@@ -275,8 +275,24 @@ impl PatchLog {
         self.active
     }
 
+    /// Record an [`Event`] in the [`PatchLog`] with the given [`ObjId`].
+    ///
+    /// All events should be recorded using [`PatchLog::push_event`] since it
+    /// checks for [`PatchLog::is_active`].
     fn push_event(&mut self, obj: ObjId, event: Event) {
-        self.events.push((obj, event));
+        if self.is_active() {
+            self.events.push((obj, event));
+        }
+    }
+
+    /// Record an [`OpId`] in the [`PatchLog`] to be in the exposed set.
+    ///
+    /// All exposed operations should be recorded using [`PatchLog::push_expose`]
+    /// since it checks for [`PatchLog::is_active`].
+    fn push_expose(&mut self, id: OpId) {
+        if self.is_active() {
+            self.expose.insert(id);
+        }
     }
 
     fn events_len(&self) -> usize {
@@ -437,14 +453,14 @@ impl PatchLog {
     }
 
     fn increment_map(&mut self, obj: ObjId, key: &str, n: i64, id: OpId) {
-        self.events.push((
+        self.push_event(
             obj,
             Event::IncrementMap {
                 key: key.into(),
                 n,
                 id,
             },
-        ))
+        )
     }
 
     pub(crate) fn increment_seq(&mut self, obj: ObjId, index: usize, n: i64, id: OpId) {
@@ -491,9 +507,9 @@ impl PatchLog {
         expose: bool,
     ) {
         if expose && value.is_object() {
-            self.expose.insert(id);
+            self.push_expose(id);
         }
-        self.events.push((
+        self.push_event(
             obj,
             Event::PutMap {
                 key: key.into(),
@@ -501,7 +517,7 @@ impl PatchLog {
                 id,
                 conflict,
             },
-        ))
+        )
     }
 
     fn put_seq(
@@ -514,9 +530,9 @@ impl PatchLog {
         expose: bool,
     ) {
         if expose && value.is_object() {
-            self.expose.insert(id);
+            self.push_expose(id);
         }
-        self.events.push((
+        self.push_event(
             obj,
             Event::PutSeq {
                 index,
@@ -524,7 +540,7 @@ impl PatchLog {
                 id,
                 conflict,
             },
-        ))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -555,14 +571,14 @@ impl PatchLog {
     }
 
     fn splice(&mut self, obj: ObjId, index: usize, text: &str, marks: Option<Arc<MarkSet>>) {
-        self.events.push((
+        self.push_event(
             obj,
             Event::Splice {
                 index,
                 text: text.to_string(),
                 marks,
             },
-        ))
+        )
     }
 
     fn mark(&mut self, obj: ObjId, index: usize, len: usize, marks: &Arc<MarkSet>) {
@@ -585,7 +601,7 @@ impl PatchLog {
         expose: bool,
     ) {
         if expose && value.is_object() {
-            self.expose.insert(id);
+            self.push_expose(id);
         }
         self.insert(obj, index, value, id, conflict)
     }
@@ -831,17 +847,36 @@ impl PatchLog {
 
     pub(crate) fn merge(&mut self, other: Self) {
         debug_assert!(self.actors().eq(other.actors()));
+        // The usage of `merge` has always been through the path of first
+        // branching (see [`Self::branch`]) the `PatchLog`, which inherits the
+        // `active` flag.
+        // The flag cannot change, since doing so closes the transaction first.
+        // This means that the flags should always agree.
+        debug_assert_eq!(
+            self.active, other.active,
+            "merging a patch log branch whose active flag disagrees with its parent"
+        );
+        // The binding is adopted regardless of `active`: an inactive log
+        // still tracks its document's actors.
         if matches!(other.binding, Binding::Bound { .. }) {
             self.binding = other.binding;
         }
-        self.completed_patches.extend(other.completed_patches);
-        self.events.extend(other.events.0);
-        self.expose.extend(other.expose.0);
+        if self.active {
+            self.completed_patches.extend(other.completed_patches);
+            self.events.extend(other.events.0);
+            self.expose.extend(other.expose.0);
+        }
     }
 
     pub(crate) fn path_hint(&mut self, hint: BTreeMap<ObjId, (Prop, ObjId)>) {
-        self.path_map = hint;
-        self.path_hint = self.events_len();
+        // An inactive log accumulates no state (see [`Self::push_event`]).
+        // Note a stored path map would survive `get_path_map`'s staleness
+        // check in an inactive log (0 events == 0 hint), so this gate is
+        // load-bearing, not just tidiness.
+        if self.active {
+            self.path_map = hint;
+            self.path_hint = self.events_len();
+        }
     }
 }
 
