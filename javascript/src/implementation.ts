@@ -93,6 +93,15 @@ export type {
   Span,
   SyncMessage,
   UpdateSpansConfig,
+  Hash,
+  Op,
+  SyncHave,
+  PatchValue,
+  Value,
+  CursorPosition,
+  MarkPatch,
+  UnmarkPatch,
+  ConflictPatch,
 } from "./wasm_types.js"
 
 /** @hidden **/
