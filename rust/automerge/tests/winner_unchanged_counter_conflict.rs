@@ -24,7 +24,7 @@
 
 use automerge::{
     hydrate, transaction::Transactable, ActorId, Author, AutoCommit, ChangeHash, ObjType, Patch,
-    ReadDoc, ScalarValue, TextEncoding, ROOT,
+    ReadDoc, ScalarValue, TextEncoding, ViewPoint, ROOT,
 };
 
 const ENCODING: TextEncoding = TextEncoding::UnicodeCodePoint;
@@ -131,8 +131,14 @@ fn replay(mut model: hydrate::Value, patches: &[Patch]) -> hydrate::Value {
 /// conflict appears.
 fn plain_diff_conflict_appears(container: Container) {
     let mut s = scenario(container);
-    let before = s.main.hydrate(ROOT, Some(&s.h_alice)).unwrap();
-    let after = s.main.hydrate(ROOT, Some(&s.h_all)).unwrap();
+    let before = s
+        .main
+        .hydrate(ROOT, Some(ViewPoint::from(&s.h_alice)))
+        .unwrap();
+    let after = s
+        .main
+        .hydrate(ROOT, Some(ViewPoint::from(&s.h_all)))
+        .unwrap();
     let patches = s.main.diff(&s.h_alice, &s.h_all);
     let model = replay(before, &patches);
     assert_eq!(model, after, "{container:?}: patches: {patches:#?}");
@@ -153,8 +159,14 @@ fn plain_diff_list_conflict_appears() {
 /// put carrying the final total, not an increment.
 fn plain_diff_conflict_clears(container: Container) {
     let mut s = scenario(container);
-    let before = s.main.hydrate(ROOT, Some(&s.h_all)).unwrap();
-    let after = s.main.hydrate(ROOT, Some(&s.h_alice)).unwrap();
+    let before = s
+        .main
+        .hydrate(ROOT, Some(ViewPoint::from(&s.h_all)))
+        .unwrap();
+    let after = s
+        .main
+        .hydrate(ROOT, Some(ViewPoint::from(&s.h_alice)))
+        .unwrap();
     let patches = s.main.diff(&s.h_all, &s.h_alice);
     let model = replay(before, &patches);
     assert_eq!(model, after, "{container:?}: patches: {patches:#?}");
@@ -245,8 +257,8 @@ fn plain_diff_map_conflict_appears_without_delta_on_winner() {
     let h_alice = main.get_heads();
     main.merge(&mut b).unwrap();
     let h_all = main.get_heads();
-    let before = main.hydrate(ROOT, Some(&h_alice)).unwrap();
-    let after = main.hydrate(ROOT, Some(&h_all)).unwrap();
+    let before = main.hydrate(ROOT, Some(ViewPoint::from(&h_alice))).unwrap();
+    let after = main.hydrate(ROOT, Some(ViewPoint::from(&h_all))).unwrap();
     let patches = main.diff(&h_alice, &h_all);
     let model = replay(before, &patches);
     assert_eq!(model, after, "patches: {patches:#?}");
@@ -256,7 +268,10 @@ fn integrate_conflict_appears(container: Container) {
     let mut s = scenario(container);
     s.main.isolate(&s.h_alice);
     s.main.update_diff_cursor();
-    let before = s.main.hydrate(ROOT, Some(&s.h_alice)).unwrap();
+    let before = s
+        .main
+        .hydrate(ROOT, Some(ViewPoint::from(&s.h_alice)))
+        .unwrap();
     s.main.integrate();
     let patches = s.main.diff_incremental();
     let after = s.main.hydrate(ROOT, None).unwrap();
