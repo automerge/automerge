@@ -1,5 +1,5 @@
 use automerge::transaction::Transaction;
-use automerge::{Author, ChangeHash, ObjId};
+use automerge::{Author, AutomergeError, ChangeHash, Config, ObjId, ReadDoc};
 use rand::distr::Alphanumeric;
 use rand::{rng, Rng, RngExt};
 use std::collections::HashMap;
@@ -9,7 +9,7 @@ use std::ops::Range;
 pub use automerge;
 
 pub use automerge::{
-    transaction::Transactable, Automerge, LoadOptions, ObjType, ScalarValue, ROOT,
+    transaction::Transactable, AutoCommit, Automerge, LoadOptions, ObjType, ScalarValue, ROOT,
 };
 
 pub const N_AUTHORS: usize = 4;
@@ -98,6 +98,19 @@ pub fn masked(doc: Automerge) -> Automerge {
     doc.with_write_frontier(write_frontier)
 }
 
+/// [`masked`] for an [`AutoCommit`]: every author except the [`local_user`]
+/// is masked at the document's current heads.
+///
+/// [`AutoCommit`] has no `set_write_frontier`, so the policy is applied one
+/// author at a time.
+pub fn masked_autocommit(mut doc: AutoCommit) -> AutoCommit {
+    let heads = doc.get_heads();
+    for author in maskable_authors() {
+        doc.mask_author(author, &heads);
+    }
+    doc
+}
+
 /// The [`policy_masked_for`] policy for the heads that `bytes` will produce.
 ///
 /// The heads are not known until the bytes are parsed, so this costs one
@@ -167,40 +180,76 @@ pub fn rand() -> usize {
     usize::from_ne_bytes(buf)
 }
 
+/// A document type that [`AuthorBlocks`] can build: one whose author is fixed
+/// at construction, and that changes author by forking.
+pub trait Authored: Sized {
+    /// An empty document written as `author`.
+    fn new_as(author: Author<'static>) -> Self;
+    /// The author of this document's next local change.
+    fn author(&self) -> Option<&Author<'static>>;
+    /// A full copy of this document, with a fresh actor, written as `author`.
+    fn fork_as(&mut self, author: Author<'static>) -> Result<Self, AutomergeError>;
+}
+
+impl Authored for Automerge {
+    fn new_as(author: Author<'static>) -> Self {
+        Automerge::from_config(Config::default().author(Some(author)))
+    }
+
+    fn author(&self) -> Option<&Author<'static>> {
+        self.get_author()
+    }
+
+    fn fork_as(&mut self, author: Author<'static>) -> Result<Self, AutomergeError> {
+        self.fork_with_author(Some(author))
+    }
+}
+
+impl Authored for AutoCommit {
+    fn new_as(author: Author<'static>) -> Self {
+        AutoCommit::from_config(Config::default().author(Some(author)))
+    }
+
+    fn author(&self) -> Option<&Author<'static>> {
+        self.get_author()
+    }
+
+    /// Commits pending edits first.
+    fn fork_as(&mut self, author: Author<'static>) -> Result<Self, AutomergeError> {
+        self.fork_with_author(Some(author))
+    }
+}
+
 /// A generated document, written by `N_AUTHORS` authors in contiguous blocks.
 ///
-/// The document starts and finishes as the [`local_user`]: the `"content"`
-/// container is theirs, and so is anything a benchmark writes to the document
-/// [`Self::finish`] returns. In between, [`Self::blocks`] splits the ops into
-/// `N_BLOCKS` equal blocks and writes block `b` as `author(b % N_AUTHORS)`, so
-/// every author owns `N_ROUNDS` blocks and, because each change of author
-/// mints a new actor, `N_ROUNDS` actors.
+/// The document starts and finishes as the [`local_user`]: anything written
+/// through [`Self::as_local_user`] is theirs, and so is anything a benchmark
+/// writes to the document [`Self::finish`] returns. In between,
+/// [`Self::blocks`] splits the ops into `N_BLOCKS` equal blocks and writes
+/// block `b` as `author(b % N_AUTHORS)`, so every author owns `N_ROUNDS`
+/// blocks and, because each change of author mints a new actor, `N_ROUNDS`
+/// actors.
 ///
 /// Authors are fixed at construction, so changing author forks the document:
 /// a full copy with a fresh actor, which binds nothing until its first write.
 /// Returning to the local user therefore adds no actor to a document that is
 /// only read.
-pub struct AuthorBlocks {
-    doc: Automerge,
+pub struct AuthorBlocks<D> {
+    doc: D,
 }
 
-impl AuthorBlocks {
+impl<D: Authored> AuthorBlocks<D> {
     /// An empty document, written as the [`local_user`].
     pub fn new() -> Self {
         Self {
-            doc: Automerge::from_config(automerge::Config::default().author(Some(local_user()))),
+            doc: D::new_as(local_user()),
         }
     }
 
-    /// Create the `"content"` container in its own change by the
-    /// [`local_user`], who is never masked. Block 0 is also `author(0)`, so
-    /// this adds a change but no extra actor.
-    pub fn content(&mut self, ty: ObjType) -> ObjId {
+    /// Write as the [`local_user`], who is never masked.
+    pub fn as_local_user<R>(&mut self, write: impl FnOnce(&mut D) -> R) -> R {
         self.continue_as(local_user());
-        let mut tx = self.doc.transaction();
-        let obj = tx.put_object(ROOT, "content", ty).unwrap();
-        tx.commit();
-        obj
+        write(&mut self.doc)
     }
 
     /// Split `ops` into `N_BLOCKS` contiguous blocks and run `block` on each
@@ -210,7 +259,7 @@ impl AuthorBlocks {
     /// `block` receives the document and the op indices for its block, and is
     /// responsible for its own transactions: most generators open one per
     /// block, `deep_history_doc` opens one per op.
-    pub fn blocks(&mut self, ops: usize, mut block: impl FnMut(&mut Automerge, Range<usize>)) {
+    pub fn blocks(&mut self, ops: usize, mut block: impl FnMut(&mut D, Range<usize>)) {
         let block_len = ops / N_BLOCKS;
         for b in 0..N_BLOCKS {
             self.continue_as(author(b % N_AUTHORS));
@@ -224,6 +273,31 @@ impl AuthorBlocks {
         }
     }
 
+    /// The document, as the [`local_user`].
+    pub fn finish(mut self) -> D {
+        self.continue_as(local_user());
+        self.doc
+    }
+
+    /// Fork to `author` unless they already are the document's author, so
+    /// consecutive writes by one author share one actor.
+    fn continue_as(&mut self, author: Author<'static>) {
+        if self.doc.author() != Some(&author) {
+            self.doc = self
+                .doc
+                .fork_as(author)
+                .expect("unsigned documents accept any author");
+        }
+    }
+}
+
+impl<D: Authored> Default for AuthorBlocks<D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AuthorBlocks<Automerge> {
     /// Like [`Self::blocks`], with one transaction per block.
     pub fn transactions(
         &mut self,
@@ -237,27 +311,16 @@ impl AuthorBlocks {
         });
     }
 
-    /// The document, as the [`local_user`].
-    pub fn finish(mut self) -> Automerge {
-        self.continue_as(local_user());
-        self.doc
-    }
-
-    /// Fork to `author` unless they already are the document's author, so
-    /// consecutive writes by one author share one actor.
-    fn continue_as(&mut self, author: Author<'static>) {
-        if self.doc.get_author() != Some(&author) {
-            self.doc = self
-                .doc
-                .fork_with_author(Some(author))
-                .expect("unsigned documents accept any author");
-        }
-    }
-}
-
-impl Default for AuthorBlocks {
-    fn default() -> Self {
-        Self::new()
+    /// Create the `"content"` container in its own change by the
+    /// [`local_user`]. Block 0 is also `author(0)`, so this adds a change but
+    /// no extra actor.
+    pub fn content(&mut self, ty: ObjType) -> ObjId {
+        self.as_local_user(|doc| {
+            let mut tx = doc.transaction();
+            let obj = tx.put_object(ROOT, "content", ty).unwrap();
+            tx.commit();
+            obj
+        })
     }
 }
 
@@ -352,9 +415,49 @@ pub fn wide_map_doc(n: u64) -> Automerge {
     doc.finish()
 }
 
+/// A text document of `n + chunk` characters built by `n / chunk` random
+/// `chunk`-wide splices from a seeded `rng`, so that the typing and apply
+/// series start from the same document on every run.
+///
+/// The splices are the single transaction of an [`AutoCommit`] per author
+/// block; the first `chunk` characters are the [`local_user`]'s together with
+/// the container.
+#[inline(never)]
+pub fn seeded_text_doc(n: u64, chunk: u64, rng: &mut impl Rng) -> AutoCommit {
+    let mut doc = AuthorBlocks::<AutoCommit>::new();
+    let text = doc.as_local_user(|doc| {
+        let text = doc.put_object(ROOT, "content", ObjType::Text).unwrap();
+        doc.splice_text(&text, 0, 0, &seeded_string(chunk, rng))
+            .unwrap();
+        doc.commit();
+        text
+    });
+
+    let mut len = chunk;
+    doc.blocks((n / chunk) as usize, |doc, range| {
+        for _ in range {
+            let pos = (rng.next_u32() as u64 % len) as usize;
+            doc.splice_text(&text, pos, 0, &seeded_string(chunk, rng))
+                .unwrap();
+            len += chunk;
+        }
+        doc.commit();
+    });
+    let doc = doc.finish();
+    assert_eq!(doc.stats().num_ops, n + 1 + chunk);
+    doc
+}
+
+fn seeded_string(n: u64, rng: &mut impl Rng) -> String {
+    rng.sample_iter(&Alphanumeric)
+        .take(n as usize)
+        .map(char::from)
+        .collect()
+}
+
 #[inline(never)]
 pub fn deep_history_doc(n: u64) -> Automerge {
-    let mut doc = AuthorBlocks::new();
+    let mut doc = AuthorBlocks::<Automerge>::new();
     doc.blocks(n as usize, |doc, range| {
         for i in range {
             let mut tx = doc.transaction();
@@ -374,10 +477,10 @@ mod tests {
 
     use super::{
         author, authors, big_paste_doc, big_random_doc, deep_history_doc, list_splice_100,
-        load_masked, local_user, maps_in_maps_doc, masked, policy_hiding_half,
+        load_masked, local_user, maps_in_maps_doc, masked, masked_autocommit, policy_hiding_half,
         policy_masked_at_heads, policy_masked_for, policy_masked_for_bytes, policy_pending_half,
-        poorly_simulated_typing_doc, text_splice_100, wide_map_doc, AuthorBlocks, N_AUTHORS,
-        N_ROUNDS,
+        poorly_simulated_typing_doc, seeded_text_doc, text_splice_100, wide_map_doc, AuthorBlocks,
+        N_AUTHORS, N_ROUNDS,
     };
     use automerge::transaction::Transactable;
     use automerge::{Author, Automerge, ChangeHash, LoadOptions, ObjType, ReadDoc, ROOT};
@@ -563,6 +666,53 @@ mod tests {
         for a in authors().into_iter().skip(1) {
             assert!(receiver.is_author_masked(&a));
         }
+    }
+
+    #[test]
+    fn seeded_text_doc_has_the_author_layout_and_is_reproducible() {
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let mut a = seeded_text_doc(N, 1, &mut StdRng::seed_from_u64(7));
+        let b = seeded_text_doc(N, 1, &mut StdRng::seed_from_u64(7));
+
+        let (_, ta) = a.get(ROOT, "content").unwrap().unwrap();
+        let (_, tb) = b.get(ROOT, "content").unwrap().unwrap();
+        assert_eq!(
+            a.text(&ta).unwrap(),
+            b.text(&tb).unwrap(),
+            "same seed, same text"
+        );
+
+        let doc = a.document();
+        let mut recorded = doc.get_authors().to_vec();
+        recorded.sort();
+        let mut expected = authors();
+        expected.sort();
+        assert_eq!(recorded, expected);
+        assert_eq!(doc.get_author(), Some(&local_user()));
+        for author in authors() {
+            assert!(doc.get_actors_for_author(&author).len() >= N_ROUNDS);
+        }
+    }
+
+    #[test]
+    fn masked_autocommit_matches_masked() {
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let mut doc = seeded_text_doc(N, 1, &mut StdRng::seed_from_u64(8));
+        let expected = policy_masked_at_heads(doc.document());
+
+        let mut doc = masked_autocommit(doc);
+        assert_eq!(doc.document().get_write_frontier(), expected);
+        assert!(!doc.is_author_masked(&local_user()));
+
+        let (_, text) = doc.get(ROOT, "content").unwrap().unwrap();
+        let before = doc.length(&text);
+        doc.splice_text(&text, 0, 0, "local").unwrap();
+        doc.commit();
+        assert_eq!(doc.length(&text), before + 5, "local write visible");
     }
 
     #[test]
