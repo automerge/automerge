@@ -326,6 +326,9 @@ impl Automerge {
         }
 
         debug_assert!(self.ops.validate_op_order());
+        #[cfg(feature = "slow_path_assertions")]
+        self.ops
+            .assert_counter_index_matches(self.mask().map(crate::automerge::view::Mask::clock));
         Ok(())
     }
 }
