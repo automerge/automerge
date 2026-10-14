@@ -371,6 +371,13 @@ impl ChangeGraph {
         .collect()
     }
 
+    pub(crate) fn is_all_within(&self, clock: &SeqClock) -> bool {
+        (0..self.seq_index.len()).all(|actor| {
+            let covered = clock.get_for_actor(&actor).map_or(0, |seq| seq.get());
+            u64::from(covered) >= self.seq_for_actor(actor)
+        })
+    }
+
     /// Node-ordered change hashes included in a causally closed sequence clock.
     pub(crate) fn hashes_at_clock(&self, clock: &SeqClock) -> Vec<ChangeHash> {
         let mut nodes = Vec::new();
@@ -917,7 +924,7 @@ impl ChangeGraph {
         I: IntoIterator<Item = NodeIdx>,
     {
         let mut to_visit: VecDeque<_> = seed.into_iter().collect();
-        let mut seen: HashSet<_> = to_visit.iter().copied().collect();
+        let mut seen: rustc_hash::FxHashSet<_> = to_visit.iter().copied().collect();
 
         std::iter::from_fn(move || {
             let idx = to_visit.pop_front()?;

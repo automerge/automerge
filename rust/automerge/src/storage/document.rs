@@ -227,6 +227,9 @@ impl<'a> Document<'a> {
         clock: &crate::clock::SeqClock,
         compress: CompressConfig,
     ) -> Document<'static> {
+        if change_graph.is_all_within(clock) {
+            return Self::new(op_set, change_graph, compress);
+        }
         let (op_metadata, ops_out_b) =
             op_set.export_at_clock(&change_graph.clock_from_seq_clock(clock));
         let mut change_out = Vec::new();
