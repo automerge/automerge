@@ -226,8 +226,7 @@ impl Automerge {
             );
             // Insert every new actor first: a later insertion would shift the
             // indices collected for the earlier ones. The second pass is pure
-            // lookup. Registration is bulk: one visibility derivation per batch,
-            // not one per new actor.
+            // lookup.
             for change in changes.iter().filter(|change| change.seq() == 1) {
                 actors.insert(change.actor_id().clone());
             }
@@ -247,7 +246,6 @@ impl Automerge {
                 &mut self.authors,
                 &mut self.visibility,
                 &self.change_graph,
-                &self.ops.actors,
                 &self.write_frontier,
             )
             .register(pairs);
