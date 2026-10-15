@@ -1,8 +1,8 @@
 use automerge::{
     marks::{ExpandMark, Mark},
     transaction::Transactable,
-    ActorId, Author, AutoCommit, Automerge, LoadOptions, ObjType, PatchAction, PatchLog, ReadDoc,
-    ScalarValue, TextEncoding, ROOT,
+    ActorId, Author, AutoCommit, Automerge, ForkOptions, LoadOptions, ObjType, PatchAction,
+    PatchLog, ReadDoc, ScalarValue, TextEncoding, ROOT,
 };
 
 #[path = "support/rich_model.rs"]
@@ -683,6 +683,69 @@ fn write_frontier_mask_survives_actor_reordering() {
         !keys.contains(&"early_actor_key".to_string()),
         "early_actor_key should be filtered by keys(); got keys={:?}",
         keys
+    );
+}
+
+// Each author in a batch is bound to its own actor, whatever order the
+// actors sort in.
+#[test]
+fn batch_with_two_new_actors_binds_each_author_to_its_own_actor() {
+    let hidden = Author::try_from("ffff").unwrap();
+    let shown = Author::try_from("aaaa").unwrap();
+
+    // `actor_late` sorts after `actor_early`, and the batch applies
+    // late-first, so inserting `actor_early` shifts `actor_late` up by one.
+    let actor_late = ActorId::try_from("ff").unwrap();
+    let actor_early = ActorId::try_from("00").unwrap();
+
+    // Sorts between the two, so a stale index can land on it.
+    let mut doc = AutoCommit::new()
+        .with_actor(ActorId::try_from("aa").unwrap())
+        .unwrap();
+    doc.put(ROOT, "good_key", "good").unwrap();
+    doc.commit();
+    let epoch = doc.get_heads();
+
+    // A new author would otherwise mint a fresh random actor, so pin the
+    // actor id or the chosen sort order is lost.
+    let mut fork_late = doc
+        .fork_with_options(
+            ForkOptions::default()
+                .author(Some(hidden.clone()))
+                .actor(actor_late),
+        )
+        .unwrap();
+    fork_late.put(ROOT, "late_key", "from_late").unwrap();
+    fork_late.commit();
+
+    let mut fork_early = doc
+        .fork_with_options(
+            ForkOptions::default()
+                .author(Some(shown.clone()))
+                .actor(actor_early),
+        )
+        .unwrap();
+    fork_early.put(ROOT, "early_key", "from_early").unwrap();
+    fork_early.commit();
+
+    doc.mask_author(hidden.clone(), &epoch);
+
+    // One batch: separate merges would not interleave the insertions.
+    let mut changes = fork_late.get_changes(&epoch);
+    changes.extend(fork_early.get_changes(&epoch));
+    doc.apply_changes(changes).unwrap();
+
+    assert!(
+        doc.get(ROOT, "late_key").unwrap().is_none(),
+        "the masked author's op must be hidden"
+    );
+    assert!(
+        doc.get(ROOT, "early_key").unwrap().is_some(),
+        "the unmasked author's op must stay visible"
+    );
+    assert!(
+        doc.get(ROOT, "good_key").unwrap().is_some(),
+        "the document's own op must stay visible"
     );
 }
 

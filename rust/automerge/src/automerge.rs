@@ -746,23 +746,20 @@ impl Automerge {
         self.write_frontier.is_author_masked(author)
     }
 
-    /// Record that `actor` belongs to `author` and re-derive the visibility.
-    ///
-    /// Must be called before `actor` records any ops. Because the actor has no
-    /// ops yet, the derived mask cannot change the visibility of anything in
-    /// the op set, so no index rebuild is needed.
-    ///
-    /// Used by [`Automerge::transaction_args`] so that a new actor of a masked
-    /// author is entered into the mask before the transaction opens.
+    /// Single-pair form of [`Automerge::register_actors`].
     fn register_actor(&mut self, author: Author<'static>, actor: usize) {
         self.register_actors([(author, actor)]);
     }
 
-    /// Bulk form of [`Automerge::register_actor`] for the batch importer:
-    /// assign all authors, derive once. Registering nothing derives
-    /// nothing: the mask already equals its derivation (an actor inserted
-    /// without an author gets `u32::MAX` from the column shift, exactly
-    /// what `derive` gives an unmasked actor).
+    /// If an `author` is masked, then assign its `actor` to the `author`, and
+    /// zero out the `actor` in the visibility mask. See
+    /// [`AuthorRegistration::register`].
+    ///
+    /// # Panics
+    ///
+    /// If a masked author's `actor` is not a [`FreshActor`].
+    ///
+    /// [`FreshActor`]: crate::change_graph::FreshActor
     pub(crate) fn register_actors(
         &mut self,
         pairs: impl IntoIterator<Item = (Author<'static>, usize)>,
@@ -771,7 +768,6 @@ impl Automerge {
             &mut self.authors,
             &mut self.visibility,
             &self.change_graph,
-            &self.ops.actors,
             &self.write_frontier,
         )
         .register(pairs);
@@ -986,14 +982,8 @@ impl Automerge {
         } else {
             None
         };
-        // If the author is part of the write-frontier, assign the actor to the
-        // author now, entering the fresh actor into the mask at the author's
-        // boundary. Otherwise, no mask entry is needed, and the committed
-        // change still carries the author footer.
         if let Some(author) = &author {
-            if self.is_author_masked(author) {
-                self.register_actor(author.clone(), actor_index);
-            }
+            self.register_actor(author.clone(), actor_index);
         }
         let masked = self
             .visibility
