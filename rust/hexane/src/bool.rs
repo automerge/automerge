@@ -957,6 +957,8 @@ pub struct BoolLoadIter<'a, C: Codec = Leb128> {
     slab_segs: usize,
     tail: u8,
     target_segments: usize,
+    /// items read so far, which bounds every slab's `len`
+    len: usize,
 }
 
 impl<'a, C: Codec> BoolLoadIter<'a, C> {
@@ -974,6 +976,7 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
             // Target half-full slabs, rounded to even so each slab starts
             // on a false run.
             target_segments: ((max_segments / 2) & !1).max(2),
+            len: 0,
         }
     }
 
@@ -1010,7 +1013,8 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
             let value = !self.run_index.is_multiple_of(2);
             self.pos = next_pos;
             self.run_index += 1;
-            // untrusted count
+            // untrusted count: the column's length must fit a usize
+            self.len = self.len.checked_add(count).ok_or(PackError::BadFormat)?;
             self.slab_items = self
                 .slab_items
                 .checked_add(count)
@@ -1040,6 +1044,7 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
         let mut slab_segs = self.slab_segs;
         let mut tail = self.tail;
         let target_segments = self.target_segments;
+        let mut len = self.len;
 
         while pos < data.len() {
             let (cb, count) = C::read_count(&data[pos..]).ok_or(PackError::BadFormat)?;
@@ -1053,6 +1058,8 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
             }
             pos = next_pos;
             run_index += 1;
+            // untrusted count: the column's length must fit a usize
+            len = len.checked_add(count).ok_or(PackError::BadFormat)?;
             slab_items += count;
             slab_segs += 1;
             if slab_segs >= target_segments {
@@ -2074,6 +2081,52 @@ mod tests {
             let (p, s) = find_partition::<Leb128>(&make_slab(data.clone()), idx, idx).unwrap();
             let recon = reconstruct(&data, &p, &s);
             assert_eq!(orig, recon, "identity failed at idx={idx}");
+        }
+    }
+
+    // Run counts come from untrusted bytes: the loader checked each
+    // slab's count, but not the column's total, and not at all in
+    // `finalize`. Counts summing past `usize::MAX` panicked in debug
+    // builds, and in release builds loaded a column whose length had
+    // wrapped.
+
+    proptest::proptest! {
+        /// Runs of falses and trues, a few up to `u64::MAX` long, load
+        /// exactly when their total fits a `usize`, and then as a column
+        /// of that length, whether `load` reads them or the runs are
+        /// pulled through `try_next_run` before `finalize`, in slabs
+        /// large and small (each slab's length was checked already).
+        #[test]
+        fn bool_load_rejects_a_length_past_usize(
+            counts in proptest::collection::vec(
+                proptest::sample::select(vec![1u64, 3, 1 << 62, i64::MAX as u64, u64::MAX]),
+                1..5,
+            ),
+            pulled in 0usize..6,
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+        ) {
+            use proptest::prop_assert_eq;
+            let opts = || crate::LoadOpts::new().with_max_segments(max_seg);
+            let mut bytes = vec![];
+            for &count in &counts {
+                bytes.extend_from_slice(&Leb128::encode_unsigned(count));
+            }
+            let total: u128 = counts.iter().map(|&c| c as u128).sum();
+            let want = usize::try_from(total).ok();
+            prop_assert_eq!(Column::<bool>::load(&bytes).ok().map(|c| c.len()), want);
+            let loaded = Column::<bool>::load_with(&bytes, opts());
+            prop_assert_eq!(loaded.ok().map(|c| c.len()), want);
+
+            let load_pulling = || -> Result<usize, crate::PackError> {
+                let mut it = Column::<bool>::load_iter(&bytes, opts());
+                for _ in 0..pulled {
+                    if it.try_next_run()?.is_none() {
+                        break;
+                    }
+                }
+                Ok(it.finalize()?.len())
+            };
+            prop_assert_eq!(load_pulling().ok(), want);
         }
     }
 }

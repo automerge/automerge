@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc eb294166797cc8564fea1b45af59abb5a892d9bbb7ec6d25818299192a07df79 # shrinks to bytes = [128]
+cc 86bbdd524abbc9addabb6165b7fc16f8c5601214a87d729ada39c2859e1a1be7 # shrinks to counts = [1, 1, 18446744073709551615], pulled = 3, max_seg = 2
