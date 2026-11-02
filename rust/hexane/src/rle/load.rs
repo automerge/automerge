@@ -668,12 +668,15 @@ mod tests {
     // Run counts come from untrusted bytes, and the loader added them up
     // unchecked: counts summing past `usize::MAX` panicked in debug
     // builds, and in release builds loaded a column whose length had
-    // wrapped.
+    // wrapped. A literal header of `i64::MIN` overflowed its negation, a
+    // panic in debug builds.
 
     proptest::proptest! {
         /// Runs of a few values up to `i64::MAX` long (`u64::MAX` for a
         /// null run) load, through every path, exactly when their total
-        /// fits a `usize`, and then as a column of that length.
+        /// fits a `usize`, and then as a column of that length. A literal
+        /// run longer than its data, even with a header of `i64::MIN`, is
+        /// an error.
         #[test]
         fn rle_load_rejects_a_length_past_usize(
             runs in proptest::collection::vec(
@@ -729,6 +732,41 @@ mod tests {
                 rle_validate_encoding::<Option<u64>, Leb128>(&bytes).is_ok(),
                 want.is_some()
             );
+
+            // with literal runs, never two in a row: a short one with its
+            // values, a long one (`u64::MAX` is a header of `i64::MIN`)
+            // running out of data
+            let mut bytes = vec![];
+            let mut total = 0u128;
+            let mut truncated = false;
+            let mut was_literal = false;
+            let mut value = 0u64;
+            for &(count, literal) in &runs {
+                let literal = literal && !was_literal;
+                if literal {
+                    let header = if count == u64::MAX { i64::MIN } else { -(count as i64) };
+                    bytes.extend_from_slice(&Leb128::encode_signed(header));
+                    for _ in 0..count.min(3) {
+                        value += 1;
+                        bytes.extend_from_slice(&Leb128::encode_unsigned(value));
+                    }
+                    truncated |= count > 3;
+                    total += count as u128;
+                } else {
+                    let count = count.min(i64::MAX as u64);
+                    value += 1;
+                    bytes.extend_from_slice(&Leb128::encode_signed(count as i64));
+                    bytes.extend_from_slice(&Leb128::encode_unsigned(value));
+                    total += count as u128;
+                }
+                was_literal = literal;
+            }
+            let want = if truncated { None } else { fits(total) };
+            prop_assert_eq!(Column::<u64>::load(&bytes).ok().map(|c| c.len()), want);
+            prop_assert_eq!(load_pulling::<u64>(&bytes, pulled).ok(), want);
+            prop_assert_eq!(load_pulling::<Option<u64>>(&bytes, pulled).ok(), want);
+            prop_assert_eq!(rle_validate_encoding::<u64, Leb128>(&bytes).is_ok(), want.is_some());
+
         }
     }
 }
