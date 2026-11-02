@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc 0df29e02c849b8bedc390586c1210bc4a73282fb6ab7970cde281989e79d6061 # shrinks to runs = [(18446744073709551615, true), (2, false)], pulled = 0
 cc 3cd453654ebc4fcd277f9fda075aab5b4e50ffad546d3badc30ef84c5edb6502 # shrinks to runs = [(2, false), (9223372036854775807, false), (9223372036854775807, false)], pulled = 3
+cc 3039a29853a657000e3b2d7a1b0eafca7242f98a7b19c499537decd5733e6a4f # shrinks to segs = [Lit(1, [4294967295])]
+cc 9dc7c795ee79dd9c52ac266a5a275225bb395821be7c1808197f18f60fad26cf # shrinks to segs = [Lit(1, [4294967295])]

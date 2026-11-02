@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 6098a3df3a8ed7d266a59698b2ae63954860c6b4458601730545ed4a8d687a32 # shrinks to short = 0, edits = [Insert(Index(0), 5)]
+cc 77cc4169e6439ceebb891a85c033d50cfae784fe3f926b00e9ecff8c48029b25 # shrinks to lit = false, local = false, pos = 0, prefix = 0, n = 0, postfix = 4294967296, tail = 1
