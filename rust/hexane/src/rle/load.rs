@@ -35,21 +35,21 @@ pub(crate) fn rle_validate_encoding<T: RleValue, C: Codec>(
             RleSegment::Lit { value, bytes } => {
                 prev_lit = Some(value);
                 prev = Some(segment);
-                len += 1;
+                len = add_len(len, 1)?;
                 segments += 1;
                 tail.lit_tail = NonZeroU32::new(bytes as u32);
                 tail.bytes += bytes as u32;
             }
             RleSegment::Run { count, bytes, .. } => {
                 prev = Some(segment);
-                len += count;
+                len = add_len(len, count)?;
                 segments += 1;
                 tail.lit_tail = None;
                 tail.bytes = bytes as u32;
             }
             RleSegment::Null { count, bytes } => {
                 prev = Some(segment);
-                len += count;
+                len = add_len(len, count)?;
                 segments += 1;
                 tail.lit_tail = None;
                 tail.bytes = bytes as u32;
@@ -61,6 +61,22 @@ pub(crate) fn rle_validate_encoding<T: RleValue, C: Codec>(
         len,
         tail,
     })
+}
+
+/// `len + count`, or an error if the column would be longer than a `usize`
+/// can count (the counts come from untrusted bytes).
+fn add_len(len: usize, count: usize) -> Result<usize, PackError> {
+    len.checked_add(count)
+        .ok_or_else(|| PackError::InvalidValue("column length overflows usize".to_string()))
+}
+
+/// The number of values a segment holds.
+fn segment_len<T: RleValue>(segment: &RleSegment<'_, T>) -> usize {
+    match segment {
+        RleSegment::LitHead { .. } => 0,
+        RleSegment::Lit { .. } => 1,
+        RleSegment::Run { count, .. } | RleSegment::Null { count, .. } => *count,
+    }
 }
 
 // ── Load iterator ──────────────────────────────────────────────────────────
@@ -88,6 +104,8 @@ pub struct RleLoadIter<'a, T: RleValue, C: Codec = Leb128> {
     /// count-1 repeats) is a load error
     prev: Option<RleSegment<'a, T>>,
     prev_lit: Option<T::Get<'a>>,
+    /// values read so far, which bounds every slab's `len`
+    len: usize,
     cut: CutState,
     target_segments: usize,
 }
@@ -189,6 +207,7 @@ impl<'a, T: RleValue, C: Codec> RleLoadIter<'a, T, C> {
             input: data,
             prev: None,
             prev_lit: None,
+            len: 0,
             cut: CutState::default(),
             target_segments: max_segments / 2,
         }
@@ -208,6 +227,7 @@ impl<'a, T: RleValue, C: Codec> RleLoadIter<'a, T, C> {
             segment
                 .validate_after(&self.prev, self.prev_lit)
                 .map_err(|e| PackError::InvalidValue(e.to_string()))?;
+            self.len = add_len(self.len, segment_len(&segment))?;
             match segment {
                 RleSegment::LitHead { .. } => self.prev_lit = None,
                 RleSegment::Lit { value, .. } => {
@@ -238,11 +258,13 @@ impl<'a, T: RleValue, C: Codec> RleLoadIter<'a, T, C> {
         let mut decoder = self.decoder;
         let mut prev = self.prev;
         let mut prev_lit = self.prev_lit;
+        let mut len = self.len;
 
         while let Some(segment) = decoder.try_next_segment()? {
             segment
                 .validate_after(&prev, prev_lit)
                 .map_err(|e| PackError::InvalidValue(e.to_string()))?;
+            len = add_len(len, segment_len(&segment))?;
             match segment {
                 RleSegment::LitHead { .. } => prev_lit = None,
                 RleSegment::Lit { value, .. } => {
@@ -626,5 +648,87 @@ mod tests {
         let resaved = loaded.save();
         let reloaded = Column::<u64>::load(&resaved).unwrap();
         assert_eq!(reloaded.to_vec(), col.to_vec());
+    }
+
+    /// The length of the column `bytes` load as, pulling up to `pulled`
+    /// runs through `try_next_run` and leaving the rest to `finalize`.
+    fn load_pulling<T: ColumnValueRef>(
+        bytes: &[u8],
+        pulled: usize,
+    ) -> Result<usize, crate::PackError> {
+        let mut it = Column::<T>::load_iter(bytes, crate::LoadOpts::new());
+        for _ in 0..pulled {
+            if it.try_next_run()?.is_none() {
+                break;
+            }
+        }
+        Ok(it.finalize()?.len())
+    }
+
+    // Run counts come from untrusted bytes, and the loader added them up
+    // unchecked: counts summing past `usize::MAX` panicked in debug
+    // builds, and in release builds loaded a column whose length had
+    // wrapped.
+
+    proptest::proptest! {
+        /// Runs of a few values up to `i64::MAX` long (`u64::MAX` for a
+        /// null run) load, through every path, exactly when their total
+        /// fits a `usize`, and then as a column of that length.
+        #[test]
+        fn rle_load_rejects_a_length_past_usize(
+            runs in proptest::collection::vec(
+                (
+                    proptest::sample::select(vec![2u64, 3, 1 << 62, i64::MAX as u64, u64::MAX]),
+                    proptest::prelude::any::<bool>(),
+                ),
+                1..5,
+            ),
+            pulled in 0usize..6,
+        ) {
+            use proptest::prop_assert_eq;
+            let fits = |total: u128| usize::try_from(total).ok();
+            // repeat runs only, of distinct values
+            let mut bytes = vec![];
+            let mut total = 0u128;
+            for (i, &(count, _)) in runs.iter().enumerate() {
+                let count = count.min(i64::MAX as u64);
+                bytes.extend_from_slice(&Leb128::encode_signed(count as i64));
+                bytes.extend_from_slice(&Leb128::encode_unsigned(i as u64 + 1));
+                total += count as u128;
+            }
+            let want = fits(total);
+            prop_assert_eq!(Column::<u64>::load(&bytes).ok().map(|c| c.len()), want);
+            prop_assert_eq!(load_pulling::<u64>(&bytes, pulled).ok(), want);
+            prop_assert_eq!(load_pulling::<Option<u64>>(&bytes, pulled).ok(), want);
+            prop_assert_eq!(rle_validate_encoding::<u64, Leb128>(&bytes).is_ok(), want.is_some());
+            if want.is_none() {
+                proptest::prop_assert!(crate::DeltaColumn::<u64>::load(&bytes).is_err());
+            }
+
+            // with null runs, never two in a row
+            let mut bytes = vec![];
+            let mut total = 0u128;
+            let mut was_null = false;
+            for (i, &(count, null)) in runs.iter().enumerate() {
+                let null = null && !was_null;
+                if null {
+                    bytes.push(0);
+                    bytes.extend_from_slice(&Leb128::encode_unsigned(count));
+                    total += count as u128;
+                } else {
+                    let count = count.min(i64::MAX as u64);
+                    bytes.extend_from_slice(&Leb128::encode_signed(count as i64));
+                    bytes.extend_from_slice(&Leb128::encode_unsigned(i as u64 + 1));
+                    total += count as u128;
+                }
+                was_null = null;
+            }
+            let want = fits(total);
+            prop_assert_eq!(load_pulling::<Option<u64>>(&bytes, pulled).ok(), want);
+            prop_assert_eq!(
+                rle_validate_encoding::<Option<u64>, Leb128>(&bytes).is_ok(),
+                want.is_some()
+            );
+        }
     }
 }

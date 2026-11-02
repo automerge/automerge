@@ -78,38 +78,6 @@ fn splice_runs_enforces_the_domain_like_insert_runs() {
     }
 }
 
-/// Run counts come off the wire, so a running total that wraps describes
-/// bytes that are not there. `load` must reject rather than panic (debug)
-/// or hand back a nonsense length (release).
-#[test]
-#[ignore = "known bug: the RLE loader sums untrusted counts unchecked"]
-fn rle_load_rejects_a_wrapped_length() {
-    fn sleb(mut v: i64, out: &mut Vec<u8>) {
-        loop {
-            let byte = (v as u8) & 0x7f;
-            v >>= 7;
-            let done = (v == 0 && byte & 0x40 == 0) || (v == -1 && byte & 0x40 != 0);
-            out.push(if done { byte } else { byte | 0x80 });
-            if done {
-                return;
-            }
-        }
-    }
-    // three repeat runs of i64::MAX items, distinct values so the
-    // canonical-form check does not reject them first: the total wraps
-    let mut bytes = Vec::new();
-    for i in 0..3u8 {
-        sleb(i64::MAX, &mut bytes);
-        bytes.push(1 + i); // the repeated value
-    }
-    let r = std::panic::catch_unwind(|| Column::<u64>::load(&bytes));
-    match r {
-        Err(_) => panic!("load panicked on untrusted counts"),
-        Ok(Err(_)) => {}
-        Ok(Ok(c)) => panic!("load accepted a wrapped length: len = {}", c.len()),
-    }
-}
-
 /// `Iter::default()` exists so it can be a placeholder field — automerge
 /// derives `Default` around one and calls `shift_next` on it — so
 /// repositioning a column-less iterator must yield nothing, not panic.
