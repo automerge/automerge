@@ -686,6 +686,13 @@ impl<'a, T: RleValue, V: AsColumnRef<T>, C: Codec> RleState<'a, T, V, C> {
             let bytes = value.pack::<C>(buf);
             WPos::lit(pos, bytes, true)
         } else {
+            // A repeat run's header is an `i64`, and a canonical encoding
+            // can't split the run in two, so a longer run has no encoding
+            // (like a `Column::fill` that long).
+            assert!(
+                count <= i64::MAX as usize,
+                "a run of {count} equal values is not encodable"
+            );
             buf.extend(C::encode_signed(count as i64));
             value.pack::<C>(buf);
             WPos::run(pos, true)
@@ -856,5 +863,118 @@ mod tests {
         }
         state.flush(&mut buf);
         rle_validate_encoding::<Option<u64>, Leb128>(&buf).unwrap();
+    }
+
+    // A repeat run's header is an `i64`, and nothing stopped an edit
+    // growing a run past `i64::MAX`: the header wrapped to a literal
+    // run's, and the column saved to bytes that didn't load.
+
+    #[derive(Clone, Copy, Debug)]
+    enum Edit {
+        Insert(proptest::sample::Index, u64),
+        Push(u64),
+    }
+
+    fn edit() -> impl proptest::strategy::Strategy<Value = Edit> {
+        use proptest::prelude::any;
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            (any::<proptest::sample::Index>(), 5u64..7).prop_map(|(i, v)| Edit::Insert(i, v)),
+            (5u64..7).prop_map(Edit::Push),
+        ]
+    }
+
+    /// `runs` with `value` inserted at `at`, merged into its neighbours.
+    fn insert_run(runs: &mut Vec<(u64, u128)>, at: u128, value: u64) {
+        let mut start = 0;
+        let mut i = 0;
+        while i < runs.len() && start + runs[i].1 < at {
+            start += runs[i].1;
+            i += 1;
+        }
+        // at the end of run `i`, or within it
+        if i < runs.len() && start + runs[i].1 > at {
+            let (v, n) = runs[i];
+            if v == value {
+                runs[i].1 += 1;
+                return;
+            }
+            let before = at - start;
+            runs.splice(i..=i, [(v, before), (value, 1), (v, n - before)]);
+            runs.retain(|r| r.1 > 0);
+        } else {
+            runs.insert((i + 1).min(runs.len()), (value, 1));
+        }
+        runs.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            if same {
+                a.1 += b.1;
+            }
+            same
+        });
+    }
+
+    /// Run `f`, an edit. A panic must say a run isn't encodable, and is
+    /// returned as `Err`.
+    fn encodable(f: impl FnOnce() + std::panic::UnwindSafe) -> Result<(), ()> {
+        std::panic::catch_unwind(f).map_err(|e| {
+            let msg = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert!(msg.ends_with("equal values is not encodable"), "{msg}");
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// Edits to a column of runs near `i64::MAX` long panic exactly
+        /// when they would make a run longer than `i64::MAX`, which has no
+        /// encoding. Until then, the column saves to bytes that load as
+        /// the same runs.
+        #[test]
+        fn a_run_longer_than_i64_max_panics(
+            short in 0usize..3,
+            edits in proptest::collection::vec(edit(), 1..5),
+        ) {
+            use proptest::prop_assert_eq;
+            use std::panic::AssertUnwindSafe;
+            let len = i64::MAX as usize - short;
+            let mut col = crate::Column::<u64>::fill(len, 5);
+            let mut runs = vec![(5u64, len as u128)];
+            for &edit in &edits {
+                let total: u128 = runs.iter().map(|r| r.1).sum();
+                let (at, value) = match edit {
+                    Edit::Insert(i, v) => (i.index(total as usize + 1), v),
+                    Edit::Push(v) => (total as usize, v),
+                };
+                insert_run(&mut runs, at as u128, value);
+                let fits = runs.iter().all(|r| r.1 <= i64::MAX as u128);
+                let done = encodable(AssertUnwindSafe(|| match edit {
+                    Edit::Insert(..) => col.insert(at, value),
+                    Edit::Push(v) => col.push(v),
+                }));
+                prop_assert_eq!(done.is_ok(), fits, "{:?}", edits);
+                if !fits {
+                    break;
+                }
+                let loaded = crate::Column::<u64>::load(&col.save());
+                prop_assert_eq!(loaded.as_ref().map(|c| c.len() as u128).ok(), Some(total + 1));
+                let loaded = loaded.unwrap();
+                let mut start = 0;
+                for &(v, n) in &runs {
+                    let (first, last) = (start as usize, (start + n - 1) as usize);
+                    prop_assert_eq!((loaded.get(first), loaded.get(last)), (Some(v), Some(v)));
+                    start += n;
+                }
+                // past `i64::MAX` items, an edit's length update overflows in
+                // debug builds (`edit.rs`, `total_len + kept - removed`), a
+                // separate bug
+                if total + 1 > i64::MAX as u128 {
+                    break;
+                }
+            }
+        }
     }
 }
