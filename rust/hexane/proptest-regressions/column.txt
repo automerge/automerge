@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 5424f83e02da48bd4534bce5d95e5b58c95d6fd3a29d63b27b4d4f4f426b7e44 # shrinks to parts = [[-9223372036854775808]], pulled = 1
+cc f0632f12bf099b59414a5f516b193de87a68e641a60788a04ccdfc049f97ad60 # shrinks to len = 9223372036854775808, fill = None, flag = false
