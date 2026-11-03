@@ -996,6 +996,9 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
             Ordering::Greater => start..start,
             Ordering::Less => {
                 let (si_end, _) = col.find_slab(end - 1);
+                // a window running past the column's end lands one past
+                // the last slab; search only the slabs there are
+                let si_end = si_end.min(self.slabs.len() - 1);
 
                 // Binary search slabs si_start+1..=si_end by first element.
                 let mut lo = si_start + 1;
@@ -2442,6 +2445,56 @@ mod tests {
             filled.splice(at, 0, flags.iter().copied());
             loaded.splice(at, 0, flags.iter().copied());
             prop_assert_eq!(filled.values().slab_segments(), loaded.values().slab_segments());
+        }
+    }
+
+    // `seek_to_value` binary-searched slabs up to the one holding the
+    // window's last row. For a window running past the column's end (by
+    // its range, or an earlier `set_max`) that was one past the last
+    // slab, and a target above the values reached read it and panicked.
+
+    proptest::proptest! {
+        /// On sorted columns of many slabs or one, empty ones included,
+        /// `seek_to_value` over any range, in a window that may run past
+        /// the column's end, returns the items equal to the target within
+        /// the range (or where it would go) and moves the iterator to their
+        /// start, as a model over the values does.
+        #[test]
+        fn seek_to_value_matches_a_model(
+            steps in proptest::collection::vec(0u64..3, 0..120),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            target in 0u64..60,
+            start in 0usize..160,
+            end in 0usize..160,
+            window in proptest::option::of(0usize..160),
+        ) {
+            use proptest::prop_assert_eq;
+            // sorted, with repeats
+            let values: Vec<u64> = steps
+                .iter()
+                .scan(0u64, |v, &s| {
+                    *v += s;
+                    Some(*v)
+                })
+                .collect();
+            let len = values.len();
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let mut it = col.iter();
+            if let Some(w) = window {
+                it.set_max(w);
+            }
+            let got = it.seek_to_value(target, start..end);
+            // the search stays in the window, and in the column
+            let end = end.min(window.unwrap_or(len)).min(len);
+            if start < end {
+                let lo = start + values[start..end].partition_point(|&v| v < target);
+                let hi = start + values[start..end].partition_point(|&v| v <= target);
+                prop_assert_eq!(got.clone(), lo..hi);
+                prop_assert_eq!(it.pos(), lo);
+                prop_assert_eq!(col.scope_to_value(target, start..end), lo..hi);
+            } else {
+                proptest::prop_assert!(got.is_empty(), "{:?}", got);
+            }
         }
     }
 }
