@@ -1215,7 +1215,12 @@ where
     {
         assert!(opts.max_segments >= 2, "max_segments must be at least 2");
         let fill = match (data.is_empty(), opts.length) {
-            (true, Some(len)) => opts.fill.fill_value().map(|value| (value, len)),
+            // a fill is one run, which holds at most `i64::MAX` items
+            // (`Column::fill`); past that, the empty data loads as it is
+            // and the length check rejects it
+            (true, Some(len)) if len <= i64::MAX as usize => {
+                opts.fill.fill_value().map(|value| (value, len))
+            }
             _ => None,
         };
         ColumnLoadIter {
@@ -2315,6 +2320,77 @@ mod tests {
             check_errors_are_final::<i64, LenWeight>(&bytes, pulled)?;
             check_errors_are_final::<u64, LenWeight>(&bytes, pulled)?;
             check_errors_are_final::<i64, IndexedDeltaWeightFn>(&bytes, pulled)?;
+        }
+    }
+
+    /// Check a filled load of empty data with the length `len`: of the
+    /// length when one run can hold it, `InvalidLength(0, len)` past that,
+    /// and never a panic.
+    #[cfg(target_pointer_width = "64")]
+    fn check_filled_load(
+        name: &str,
+        len: usize,
+        load: impl FnOnce() -> Result<usize, PackError>,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+            .map_err(|_| proptest::test_runner::TestCaseError::fail(format!("{name}: panicked")))?;
+        match got {
+            Ok(n) => proptest::prop_assert!(len <= i64::MAX as usize && n == len, "{name}: {n}"),
+            Err(PackError::InvalidLength(0, n)) => {
+                proptest::prop_assert!(len > i64::MAX as usize && n == len, "{name}: {n}")
+            }
+            Err(e) => proptest::prop_assert!(false, "{name}: {e}"),
+        }
+        Ok(())
+    }
+
+    // A filled load of empty data builds one run of the fill, which holds
+    // at most `i64::MAX` items, and `Column::fill` asserted that, so a
+    // longer length panicked. The length isn't always the caller's own:
+    // automerge loads its op columns with the length of the id column it
+    // loaded first.
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// A filled load of empty data, with lengths around `i64::MAX` and
+        /// up to `usize::MAX`, gives a column of that length when one run
+        /// can hold it, and `InvalidLength` past that: for plain, nullable,
+        /// bool, prefix and delta columns.
+        #[test]
+        fn a_filled_load_holds_one_run(
+            len in proptest::sample::select(vec![
+                0usize,
+                1,
+                5,
+                i64::MAX as usize - 1,
+                i64::MAX as usize,
+                i64::MAX as usize + 1,
+                (i64::MAX as usize) * 2,
+                usize::MAX,
+            ]),
+            fill in proptest::option::of(0u64..10),
+            flag in proptest::prelude::any::<bool>(),
+        ) {
+            let opts = || LoadOpts::new().with_length(len);
+            check_filled_load("Column<Option<u64>>", len, || {
+                Column::<Option<u64>>::load_with(&[], opts().with_fill(fill)).map(|c| c.len())
+            })?;
+            check_filled_load("Column<u64>", len, || {
+                Column::<u64>::load_with(&[], opts().with_fill(fill.unwrap_or(7))).map(|c| c.len())
+            })?;
+            check_filled_load("Column<bool>", len, || {
+                Column::<bool>::load_with(&[], opts().with_fill(flag)).map(|c| c.len())
+            })?;
+            check_filled_load("PrefixColumn<bool>", len, || {
+                crate::PrefixColumn::<bool>::load_with(&[], opts().with_fill(flag)).map(|c| c.len())
+            })?;
+            check_filled_load("DeltaColumn<i64>", len, || {
+                crate::DeltaColumn::<i64>::load_with(&[], opts().with_fill(0i64)).map(|c| c.len())
+            })?;
+            if len > 0 && len <= i64::MAX as usize {
+                let col = Column::<Option<u64>>::load_with(&[], opts().with_fill(fill)).unwrap();
+                proptest::prop_assert_eq!(col.get(len - 1), Some(fill));
+            }
         }
     }
 }
