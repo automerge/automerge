@@ -559,28 +559,28 @@ impl<C: Codec> BoolEncoderState<C> {
         }
     }
 
+    /// Write the pending run out and start the next, of the other value.
+    ///
+    /// The run is written even when empty: the format stores no values,
+    /// only alternating counts, so every run must be counted to keep the
+    /// parity of those after it. An empty one only happens first (the
+    /// zero-count false run a slab starting with `true` needs) or after
+    /// [`finish`](Self::finish) flushed the run before it.
     fn flush_run(&mut self, buf: &mut Vec<u8>) {
-        // `segments == 0` here replaces the original `buf.is_empty()` check:
-        // we want to emit the leading 0-count false run on the first
-        // transition (when the first appended value is `true`), but not on
-        // later transitions where `cur_count` would already be > 0.  The
-        // old code keyed off `self.buf.is_empty()` which worked when each
-        // encoder owned its own buf — in the State refactor `buf` is
-        // caller-owned and may already have prior content.
-        if self.cur_count > 0 || self.segments == 0 {
-            buf.extend(C::encode_count(self.cur_count));
-            self.segments += 1;
-            self.cur_count = 0;
-            self.cur_value = !self.cur_value;
-        }
+        buf.extend(C::encode_count(self.cur_count));
+        self.segments += 1;
+        self.cur_count = 0;
+        self.cur_value = !self.cur_value;
     }
 
-    /// Flush any pending run into `buf`.
+    /// Flush any pending run into `buf`. Appending afterwards goes on
+    /// from the run after it, which has the other value.
     pub fn finish(&mut self, buf: &mut Vec<u8>) {
         if self.cur_count > 0 {
             buf.extend(C::encode_count(self.cur_count));
             self.segments += 1;
             self.cur_count = 0;
+            self.cur_value = !self.cur_value;
         }
     }
 
@@ -892,6 +892,7 @@ impl<'a, C: Codec> EncoderApi<'a, bool, C> for BoolEncoder<C> {
 
 #[cfg(test)]
 mod tests {
+    use super::BoolEncoderState;
     use crate::bool::{BoolDecoder, BoolEncoding};
     use crate::encoding::{ColumnEncoding, EncoderApi};
     use crate::rle::{RleDecoder, RleEncoding};
@@ -1160,6 +1161,64 @@ mod tests {
         let bytes = Encoder::<bool>::encode([true, true, false, true]);
         let vals: Vec<bool> = BoolDecoder::<Leb128>::new(&bytes).collect();
         assert_eq!(vals, vec![true, true, false, true]);
+    }
+
+    // `BoolEncoderState::finish` flushes the pending run into the caller's
+    // buffer and the state stays usable. Appending after it must keep the
+    // values: the bool format has no stored values, only alternating run
+    // counts, so a run flushed early still decides the parity of every run
+    // after it.
+
+    fn bool_encode_in_two(first: &[bool], second: &[bool]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut st = BoolEncoderState::<Leb128>::new();
+        for &v in first {
+            st.append(&mut buf, v);
+        }
+        st.finish(&mut buf);
+        for &v in second {
+            st.append(&mut buf, v);
+        }
+        st.finish(&mut buf);
+        buf
+    }
+
+    /// The same value after a finish used to be counted as the other value:
+    /// `[false, false] | [false]` decoded as `[false, false, true]`.
+    #[test]
+    fn bool_appending_the_same_value_after_finish_keeps_it() {
+        let bytes = bool_encode_in_two(&[false, false], &[false]);
+        let vals: Vec<bool> = BoolDecoder::<Leb128>::new(&bytes).collect();
+        assert_eq!(vals, [false, false, false]);
+
+        let bytes = bool_encode_in_two(&[true], &[true, true]);
+        let vals: Vec<bool> = BoolDecoder::<Leb128>::new(&bytes).collect();
+        assert_eq!(vals, [true, true, true]);
+    }
+
+    /// A different value after a finish was and stays canonical: it loads.
+    #[test]
+    fn bool_appending_the_other_value_after_finish_still_loads() {
+        let bytes = bool_encode_in_two(&[true], &[false, false]);
+        assert_eq!(
+            Column::<bool>::load(&bytes).unwrap().to_vec(),
+            [true, false, false]
+        );
+    }
+
+    proptest::proptest! {
+        /// Every split of a sequence, with a finish at the split, decodes
+        /// to the sequence.
+        #[test]
+        fn bool_any_split_keeps_the_values(
+            vals in proptest::collection::vec(proptest::prelude::any::<bool>(), 0..64),
+            cut in proptest::prelude::any::<proptest::sample::Index>(),
+        ) {
+            let cut = cut.index(vals.len() + 1);
+            let bytes = bool_encode_in_two(&vals[..cut], &vals[cut..]);
+            let decoded: Vec<bool> = BoolDecoder::<Leb128>::new(&bytes).collect();
+            proptest::prop_assert_eq!(decoded, vals, "split at {}", cut);
+        }
     }
 
     #[test]
