@@ -759,16 +759,33 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
         // exact when a hostile slab would wrap them.
         let (lo, hi) = (T::MIN_I64 as i128, T::MAX_I64 as i128);
         let mut running: i128 = 0;
+        // the range the values could span: nulls hold the running value,
+        // so it can include a 0 that is no value
+        let (mut low, mut high) = (i128::MAX, i128::MIN);
         let col = iter.finalize_with(|w| {
             if w.len == 0 {
                 return Ok(());
             }
-            if running + (w.min_offset as i128) < lo || running + (w.max_offset as i128) > hi {
+            let (min, max) = (
+                running + w.min_offset as i128,
+                running + w.max_offset as i128,
+            );
+            if min < lo || max > hi {
                 return Err(PackError::InvalidValue("delta value out of domain".into()));
             }
+            (low, high) = (low.min(min), high.max(max));
             running += w.total as i128;
             Ok(())
         })?;
+        // The values must also lie within a 2^63-wide range, so that a
+        // delete can store the difference of any two (see `DeltaValue`).
+        // Only `i64`'s domain is wider than that. Where the slabs' bound
+        // on the range is too wide, measure the range itself.
+        if low <= high && high - low > i64::MAX as i128 && !within_2_63::<T, C>(data) {
+            return Err(PackError::InvalidValue(
+                "delta values out of domain: they span 2^63 or more".into(),
+            ));
+        }
         Ok(Self {
             col,
             _phantom: PhantomData,
@@ -1557,6 +1574,27 @@ impl DeltaRun {
 }
 
 // ── DeltaIter ──────────────────────────────────────────────────────────────
+
+/// Whether the delta column `data`, which has loaded, holds values that
+/// lie within a 2^63-wide range. Only nulls make this differ from the
+/// bound `DeltaColumn::load_with` keeps; they are rare near the limit, so
+/// this walk is too.
+fn within_2_63<T: DeltaValue, C: Codec>(data: &[u8]) -> bool {
+    use crate::encoding::RunDecoder;
+    let mut decoder = crate::decoder_in::<T::Inner, C>(data);
+    let mut running: i128 = 0;
+    let (mut low, mut high) = (i128::MAX, i128::MIN);
+    while let Some(run) = decoder.next_run() {
+        if let Some(d) = T::Inner::to_opt(run.value) {
+            // a run's values move one way, so its ends bound them
+            let first = running + d as i128;
+            let last = running + d as i128 * run.count as i128;
+            (low, high) = (low.min(first.min(last)), high.max(first.max(last)));
+            running = last;
+        }
+    }
+    low > high || high - low <= i64::MAX as i128
+}
 
 type InnerColumn<T, C = Leb128> = Column<<T as DeltaValue>::Inner, C, IndexedDeltaWeightFn>;
 
@@ -2669,6 +2707,116 @@ mod overflow_tests {
                 prop_assert_eq!(col.to_vec(), want.clone());
                 prop_assert_eq!(DeltaColumn::<Option<u64>>::load(&col.save()).unwrap().to_vec(), want);
             }
+        }
+    }
+
+    // ── load: values spanning 2^63 ─────────────────────────────────────
+    //
+    // A delta column's values must lie within a 2^63-wide range, so that
+    // a delete can always store the difference of the two values it makes
+    // neighbours. `load` checked each value against the type's bounds,
+    // all of `i64` for `i64` columns, but not the range they span. So it
+    // accepted the values `i64::MAX, 0, i64::MIN + 2`, and deleting the 0
+    // then panicked. The bytes are untrusted: automerge loads its change
+    // timestamps as a `DeltaColumn<i64>`.
+
+    /// Mostly deltas at `i64`'s edges, where values or their span overflow.
+    fn edge_delta() -> impl proptest::strategy::Strategy<Value = i64> {
+        use proptest::prelude::*;
+        prop_oneof![
+            -3..3i64,
+            proptest::sample::select(vec![
+                i64::MAX,
+                -i64::MAX,
+                i64::MIN,
+                i64::MIN + 2,
+                1 << 62,
+                -(1 << 62),
+            ]),
+        ]
+    }
+
+    /// The values `deltas` realize (nulls hold no delta), or `None` if
+    /// a delta column must reject them: a value outside `i64`, or values
+    /// spanning 2^63 or more.
+    fn realize(deltas: &[Option<i64>]) -> Option<Vec<Option<i64>>> {
+        let mut running = 0i128;
+        let values: Vec<Option<i128>> = deltas
+            .iter()
+            .map(|d| {
+                d.map(|d| {
+                    running += d as i128;
+                    running
+                })
+            })
+            .collect();
+        let present = values.iter().flatten();
+        let (lo, hi) = (present.clone().min(), present.max());
+        if let (Some(&lo), Some(&hi)) = (lo, hi) {
+            if lo < i64::MIN as i128 || hi > i64::MAX as i128 || hi - lo > i64::MAX as i128 {
+                return None;
+            }
+        }
+        Some(values.into_iter().map(|v| v.map(|v| v as i64)).collect())
+    }
+
+    /// Load `bytes` as a delta column with `max_seg`: it must load
+    /// exactly when `want` is `Some`, hold those values, and take a delete
+    /// of any one of them.
+    fn check_load_span<T>(
+        bytes: &[u8],
+        max_seg: usize,
+        want: Option<Vec<T>>,
+    ) -> Result<(), proptest::test_runner::TestCaseError>
+    where
+        T: DeltaValue + PartialEq + Debug,
+    {
+        use proptest::{prop_assert, prop_assert_eq};
+        let opts = crate::LoadOpts::new().with_max_segments(max_seg);
+        let loaded = DeltaColumn::<T>::load_with(bytes, opts);
+        let Some(want) = want else {
+            let rejected = matches!(&loaded, Err(PackError::InvalidValue(_)));
+            prop_assert!(
+                rejected,
+                "expected an invalid-value error, got {:?}",
+                loaded.map(|c| c.to_vec())
+            );
+            return Ok(());
+        };
+        let col =
+            loaded.map_err(|e| proptest::test_runner::TestCaseError::fail(format!("{e:?}")))?;
+        prop_assert_eq!(&col.to_vec(), &want);
+        for i in 0..want.len() {
+            let mut edited = col.clone();
+            edited.remove(i);
+            let mut want = want.clone();
+            want.remove(i);
+            prop_assert_eq!(edited.to_vec(), want, "after deleting {}", i);
+        }
+        Ok(())
+    }
+
+    proptest::proptest! {
+        /// Data loads exactly when every value fits an `i64` and the
+        /// non-null values span less than 2^63, in one slab or a slab per
+        /// value. A leading null doesn't widen the span to the 0 the
+        /// running sum starts from. What loads holds its values, and any
+        /// one of them can be deleted.
+        #[test]
+        fn delta_load_rejects_values_spanning_2_63(
+            deltas in proptest::collection::vec(proptest::option::of(edge_delta()), 0..6),
+            max_seg in proptest::sample::select(vec![2usize, 64]),
+        ) {
+            use crate::encoding::EncoderApi;
+            let want = realize(&deltas);
+            let bytes = crate::Encoder::<Option<i64>>::encode(deltas.iter().copied());
+            check_load_span(&bytes, max_seg, want)?;
+
+            let flat: Vec<Option<i64>> = deltas.iter().flatten().map(|&d| Some(d)).collect();
+            let want = realize(&flat).map(|v| v.into_iter().flatten().collect::<Vec<i64>>());
+            let flat: Vec<i64> = flat.into_iter().flatten().collect();
+            let bytes = crate::Encoder::<i64>::encode(flat.iter().copied());
+            check_load_span(&bytes, max_seg, want)?;
         }
     }
 }
