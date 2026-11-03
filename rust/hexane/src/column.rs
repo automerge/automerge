@@ -1990,7 +1990,11 @@ where
             if len == 0 {
                 return Ok(Column::with_max_segments(self.max_segments));
             }
-            return Ok(Column::fill(len, value));
+            let mut col = Column::fill(len, value);
+            // `fill` makes one slab of at most two segments, within any
+            // budget `load_iter` accepts
+            col.max_segments = self.max_segments;
+            return Ok(col);
         }
         if WF::ACCUMULATES {
             // `iter.finalize()` below drains and validates whatever is
@@ -2391,6 +2395,53 @@ mod tests {
                 let col = Column::<Option<u64>>::load_with(&[], opts().with_fill(fill)).unwrap();
                 proptest::prop_assert_eq!(col.get(len - 1), Some(fill));
             }
+        }
+    }
+
+    // A filled load built its column with `Column::fill`, which takes the
+    // default segment budget, whatever `with_max_segments` asked for.
+
+    proptest::proptest! {
+        /// A filled load of empty data keeps the load's segment budget:
+        /// after the same splice, its slabs match those of the same values
+        /// loaded from bytes with that budget, for nullable, bool and
+        /// prefix columns.
+        #[test]
+        fn a_filled_load_keeps_the_segment_budget(
+            len in 1usize..40,
+            max_seg in 2usize..9,
+            fill in proptest::option::of(0u64..4),
+            flag in proptest::prelude::any::<bool>(),
+            at in proptest::prelude::any::<proptest::sample::Index>(),
+            inserted in proptest::collection::vec(proptest::option::of(0u64..4), 0..200),
+        ) {
+            use proptest::prop_assert_eq;
+            let opts = || LoadOpts::new().with_length(len).with_max_segments(max_seg);
+            let at = at.index(len + 1);
+
+            let mut filled = Column::<Option<u64>>::load_with(&[], opts().with_fill(fill)).unwrap();
+            let bytes = Column::<Option<u64>>::from_values(vec![fill; len]).save();
+            let mut loaded = Column::<Option<u64>>::load_with(&bytes, opts()).unwrap();
+            prop_assert_eq!(filled.max_segments, max_seg);
+            filled.splice(at, 0, inserted.iter().copied());
+            loaded.splice(at, 0, inserted.iter().copied());
+            prop_assert_eq!(filled.slab_segments(), loaded.slab_segments());
+
+            let flags: Vec<bool> = inserted.iter().map(|v| v.is_some()).collect();
+            let mut filled = Column::<bool>::load_with(&[], opts().with_fill(flag)).unwrap();
+            let bytes = Column::<bool>::from_values(vec![flag; len]).save();
+            let mut loaded = Column::<bool>::load_with(&bytes, opts()).unwrap();
+            prop_assert_eq!(filled.max_segments, max_seg);
+            filled.splice(at, 0, flags.iter().copied());
+            loaded.splice(at, 0, flags.iter().copied());
+            prop_assert_eq!(filled.slab_segments(), loaded.slab_segments());
+
+            let mut filled =
+                crate::PrefixColumn::<bool>::load_with(&[], opts().with_fill(flag)).unwrap();
+            let mut loaded = crate::PrefixColumn::<bool>::load_with(&bytes, opts()).unwrap();
+            filled.splice(at, 0, flags.iter().copied());
+            loaded.splice(at, 0, flags.iter().copied());
+            prop_assert_eq!(filled.values().slab_segments(), loaded.values().slab_segments());
         }
     }
 }
