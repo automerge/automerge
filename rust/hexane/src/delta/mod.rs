@@ -3594,18 +3594,24 @@ mod tests {
         }
     }
 
-    /// Sorted values from `start` by runs of equal deltas, `(delta, count)`,
-    /// stopping before the values would span 2^63 or more (out of the
-    /// delta domain) or pass `i64::MAX`.
-    fn delta_runs(start: i64, runs: &[(i64, usize)]) -> Vec<i64> {
+    /// Values from `start` by runs of equal deltas, `(delta, count)`,
+    /// stopping before they would leave `i64` or span 2^63 or more (out of
+    /// the delta domain). Sorted when the deltas are non-negative.
+    pub(super) fn delta_runs(start: i64, runs: &[(i64, usize)]) -> Vec<i64> {
         let mut values = vec![start];
         let mut last = start as i128;
+        let (mut lo, mut hi) = (last, last);
         for &(d, count) in runs {
             for _ in 0..count {
                 let next = last + d as i128;
-                if next - start as i128 > i64::MAX as i128 || next > i64::MAX as i128 {
+                let (new_lo, new_hi) = (lo.min(next), hi.max(next));
+                if new_lo < i64::MIN as i128
+                    || new_hi > i64::MAX as i128
+                    || new_hi - new_lo > i64::MAX as i128
+                {
                     return values;
                 }
+                (lo, hi) = (new_lo, new_hi);
                 values.push(next as i64);
                 last = next;
             }
