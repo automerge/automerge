@@ -1,10 +1,11 @@
 use crate::column::IterState;
 use crate::sealed::Sealed;
 use std::marker::PhantomData;
-use std::ops::{Add, AddAssign, Div, Sub, SubAssign};
+use std::ops::{Add, AddAssign, Div, Range, Sub, SubAssign};
 
 use crate::column::{Column, Iter, Slab, SlabWeight, TailOf, WeightFn};
 use crate::encoding::{ColumnEncoding, RunDecoder};
+use crate::index::ColumnIndex;
 use crate::PackError;
 use crate::{Codec, Leb128};
 use crate::{ColumnValueRef, RleValue, Run};
@@ -254,9 +255,14 @@ impl<T: PrefixValue, C: Codec> WeightFn<T, C> for PrefixWeightFn<T> {
 
     #[inline]
     fn compute(slab: &Slab<TailOf<T, C>>) -> PrefixSlabWeight<T::Prefix> {
+        let prefix = if slab.len <= T::MAX_UNCHECKED_LEN {
+            T::slab_sum::<C>(slab)
+        } else {
+            checked_slab_sum::<T, C>(slab)
+        };
         PrefixSlabWeight {
             len: slab.len,
-            prefix: T::slab_sum::<C>(slab),
+            prefix,
         }
     }
 
@@ -293,6 +299,55 @@ impl<T: PrefixValue, C: Codec> WeightFn<T, C> for PrefixWeightFn<T> {
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    fn check_splice<Idx: ColumnIndex<Self::Weight>>(
+        index: &Idx,
+        old: Range<usize>,
+        new: &[Self::Weight],
+        len: usize,
+    ) {
+        if len > T::MAX_UNCHECKED_LEN {
+            check_spliced_total::<T, Idx>(index, old, new);
+        }
+    }
+}
+
+/// [`PrefixValue::slab_sum`], but panicking rather than letting the sum
+/// wrap.
+#[cold]
+#[inline(never)]
+fn checked_slab_sum<T: PrefixValue, C: Codec>(slab: &Slab<TailOf<T, C>>) -> T::Prefix {
+    let mut decoder = T::Encoding::<C>::decoder(&slab.data);
+    let mut acc = T::Prefix::default();
+    while let Some(run) = decoder.next_run() {
+        if !T::try_accumulate_run(&mut acc, &run) {
+            panic!("prefix sum overflows its type");
+        }
+    }
+    acc
+}
+
+/// Panic unless the column `index` indexes, with `new` in place of the
+/// weights of slabs `old`, sums within `T::Prefix`. Its values add
+/// nonnegative amounts, so the total bounds every prefix sum.
+#[cold]
+#[inline(never)]
+fn check_spliced_total<T, Idx>(index: &Idx, old: Range<usize>, new: &[PrefixSlabWeight<T::Prefix>])
+where
+    T: PrefixValue,
+    Idx: ColumnIndex<PrefixSlabWeight<T::Prefix>>,
+{
+    // the other slabs' total: it fits, as the column's did
+    let mut total = index.total().prefix;
+    for i in old {
+        total -= index.weight(i).prefix;
+    }
+    for w in new {
+        if !T::try_add_prefix(&mut total, &w.prefix) {
+            panic!("prefix sum overflows its type");
+        }
     }
 }
 
@@ -2001,5 +2056,194 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Loading rejects prefix data whose sums overflow `T::Prefix`, but
+    // edits and builds made such columns unchecked: release builds
+    // wrapped the sums, and debug builds panicked partway through.
+
+    /// A run count: a few, or past `u32::MAX`, where a `u32` column's sums
+    /// can overflow `u64`.
+    fn psum_count() -> impl proptest::strategy::Strategy<Value = usize> {
+        proptest::prop_oneof![
+            1usize..3,
+            proptest::sample::select(vec![1usize << 32, 1 << 33])
+        ]
+    }
+
+    fn psum_value() -> impl proptest::strategy::Strategy<Value = u32> {
+        proptest::sample::select(vec![0u32, 1, u32::MAX - 1, u32::MAX])
+    }
+
+    #[derive(Clone, Debug)]
+    enum PsumEdit {
+        Runs(proptest::sample::Index, Vec<(u32, usize)>),
+        Insert(proptest::sample::Index, u32),
+        Push(u32),
+        Cursor(proptest::sample::Index, u32, usize),
+        Remove(proptest::sample::Index, usize),
+    }
+
+    fn psum_edit() -> impl proptest::strategy::Strategy<Value = PsumEdit> {
+        use proptest::prelude::*;
+        let at = any::<proptest::sample::Index>;
+        prop_oneof![
+            (
+                at(),
+                proptest::collection::vec((psum_value(), psum_count()), 1..4)
+            )
+                .prop_map(|(i, r)| PsumEdit::Runs(i, r)),
+            (at(), psum_value()).prop_map(|(i, v)| PsumEdit::Insert(i, v)),
+            psum_value().prop_map(PsumEdit::Push),
+            (at(), psum_value(), psum_count()).prop_map(|(i, v, n)| PsumEdit::Cursor(i, v, n)),
+            (at(), psum_count()).prop_map(|(i, n)| PsumEdit::Remove(i, n)),
+        ]
+    }
+
+    /// `runs` (value, count) with `new` spliced in at item `at`, after
+    /// deleting `del` items there.
+    fn splice_psum_runs(runs: &mut Vec<(u32, u128)>, at: u128, del: u128, new: &[(u32, u128)]) {
+        let mut out = vec![];
+        let (mut pos, mut inserted) = (0u128, false);
+        let put = |out: &mut Vec<(u32, u128)>, run: (u32, u128)| {
+            if run.1 > 0 {
+                out.push(run);
+            }
+        };
+        for &(v, n) in runs.iter() {
+            let (start, end) = (pos, pos + n);
+            pos = end;
+            // the part before `at`, the deleted part, and the part after
+            put(&mut out, (v, n.min(at.saturating_sub(start))));
+            if !inserted && at <= end {
+                for &r in new {
+                    put(&mut out, r);
+                }
+                inserted = true;
+            }
+            let kept_from = start.max(at + del);
+            put(&mut out, (v, end.saturating_sub(kept_from).min(n)));
+        }
+        if !inserted {
+            for &r in new {
+                put(&mut out, r);
+            }
+        }
+        *runs = out;
+    }
+
+    /// Run `f`, a write. A panic must say a prefix sum overflows, and is
+    /// returned as `Err`.
+    fn psum_check<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Result<R, ()> {
+        std::panic::catch_unwind(f).map_err(|e| {
+            let msg = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert!(
+                msg.contains("prefix sum overflows"),
+                "unexpected panic: {msg}"
+            );
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// Spliced runs, inserts, pushes, a cursor's inserted runs and
+        /// removes on a `u32` prefix column, with runs longer than
+        /// `u32::MAX`, panic exactly when its total would pass `u64::MAX`.
+        /// Otherwise its total at the end of every run is the model's,
+        /// and it saves and loads with them.
+        #[test]
+        fn prefix_edits_reject_overflowing_sums(
+            edits in proptest::collection::vec(psum_edit(), 1..5),
+            max_seg in proptest::sample::select(vec![2usize, 64]),
+        ) {
+            use proptest::prop_assert_eq;
+            use std::panic::AssertUnwindSafe;
+            let fits = |runs: &[(u32, u128)]| {
+                runs.iter().map(|&(v, n)| v as u128 * n).sum::<u128>() <= u64::MAX as u128
+            };
+            let mut col = PrefixColumn::<u32>::with_max_segments(max_seg);
+            let mut runs: Vec<(u32, u128)> = vec![];
+            for edit in &edits {
+                let len: u128 = runs.iter().map(|r| r.1).sum();
+                let at = |i: &proptest::sample::Index| i.index(len as usize + 1);
+                let mut want = runs.clone();
+                let done = match edit {
+                    PsumEdit::Runs(i, new) => {
+                        let at = at(i);
+                        let new128: Vec<_> = new.iter().map(|&(v, n)| (v, n as u128)).collect();
+                        splice_psum_runs(&mut want, at as u128, 0, &new128);
+                        let new: Vec<_> = new.iter().map(|&(v, n)| crate::Run { count: n, value: v }).collect();
+                        psum_check(AssertUnwindSafe(|| col.splice_runs(at, 0, new)))
+                    }
+                    PsumEdit::Insert(i, v) => {
+                        let at = at(i);
+                        splice_psum_runs(&mut want, at as u128, 0, &[(*v, 1)]);
+                        psum_check(AssertUnwindSafe(|| col.insert(at, *v)))
+                    }
+                    PsumEdit::Push(v) => {
+                        splice_psum_runs(&mut want, len, 0, &[(*v, 1)]);
+                        psum_check(AssertUnwindSafe(|| col.push(*v)))
+                    }
+                    PsumEdit::Cursor(i, v, n) => {
+                        let at = at(i);
+                        splice_psum_runs(&mut want, at as u128, 0, &[(*v, *n as u128)]);
+                        psum_check(AssertUnwindSafe(|| {
+                            let mut e = col.edit();
+                            e.seek(at);
+                            e.insert_run(*v, *n);
+                            e.finish();
+                        }))
+                    }
+                    PsumEdit::Remove(_, _) if len == 0 => continue,
+                    PsumEdit::Remove(i, n) => {
+                        let at = i.index(len as usize);
+                        let n = (*n as u128).min(len - at as u128);
+                        splice_psum_runs(&mut want, at as u128, n, &[]);
+                        psum_check(AssertUnwindSafe(|| col.remove_n(at, n as usize)))
+                    }
+                };
+                prop_assert_eq!(done.is_ok(), fits(&want), "{:?} on {:?}", edit, runs);
+                if done.is_err() {
+                    break;
+                }
+                runs = want;
+                let (mut end, mut total) = (0u128, 0u128);
+                let saved = PrefixColumn::<u32>::load(&col.save()).unwrap();
+                for &(v, n) in &runs {
+                    end += n;
+                    total += v as u128 * n;
+                    let at = end as usize - 1;
+                    prop_assert_eq!(col.get_total(at) as u128, total, "at {} of {:?}", at, runs);
+                    prop_assert_eq!(saved.get_total(at) as u128, total);
+                }
+                prop_assert_eq!(col.len() as u128, end);
+            }
+        }
+    }
+
+    /// `Column::fill` with prefix weights checks its one run's sum.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "prefix sum overflows")]
+    fn a_filled_prefix_column_overflowing_its_sums_panics() {
+        crate::Column::<u32, crate::Leb128, super::PrefixWeightFn<u32>>::fill(1 << 33, u32::MAX);
+    }
+
+    /// An encoder's `into_column` with prefix weights checks its slabs'
+    /// total, which overflows here though each slab's sum fits.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "prefix sum overflows")]
+    fn an_encoded_prefix_column_overflowing_its_sums_panics() {
+        use crate::EncoderApi;
+        let mut e = crate::encoder::RleEncoder::<u32>::new().with_max_segments(2);
+        e.append_n(u32::MAX, 1 << 32);
+        e.append(0);
+        e.append_n(u32::MAX - 1, 1 << 32);
+        let _: crate::Column<u32, crate::Leb128, super::PrefixWeightFn<u32>> = e.into_column();
     }
 }

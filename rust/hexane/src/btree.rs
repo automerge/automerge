@@ -270,7 +270,6 @@ impl<A: SlabAggregate> SlabBTree<A> {
         self.total_slabs == 0
     }
 
-    #[allow(dead_code)]
     pub(crate) fn root_agg(&self) -> A {
         match self.node(self.root) {
             Node::Leaf(l) => merge_all(&l.aggs),
@@ -359,6 +358,28 @@ impl<A: SlabAggregate> SlabBTree<A> {
         tree.free(tree.root);
         tree.root = root_id;
         tree
+    }
+
+    /// Slab `slab_idx`'s aggregate, or `None` past the last slab.
+    pub(crate) fn slab_agg(&self, slab_idx: usize) -> Option<&A> {
+        // the slabs left to pass, from the start of `node`'s
+        let mut rest = slab_idx;
+        let mut node = self.node(self.root);
+        loop {
+            match node {
+                Node::Leaf(l) => return l.aggs.get(rest),
+                Node::Internal(n) => {
+                    let child = n.children.iter().find(|c| {
+                        let here = rest < c.slab_count;
+                        if !here {
+                            rest -= c.slab_count;
+                        }
+                        here
+                    })?;
+                    node = self.node(child.id);
+                }
+            }
+        }
     }
 
     // ── Splice ──────────────────────────────────────────────────────────
@@ -2452,6 +2473,24 @@ mod tests {
                     tree.root_agg(),
                     reference_root_agg(&reference),
                     "trial={trial} step={step}: root_agg"
+                );
+                let len = reference.len();
+                let probes = (0..4)
+                    .map(|_| rng.random_range(0..=len))
+                    .chain([len, len + 1]);
+                for i in probes {
+                    assert_eq!(
+                        tree.slab_agg(i),
+                        reference.get(i),
+                        "trial={trial} step={step}: slab_agg({i})"
+                    );
+                }
+            }
+            for i in 0..=reference.len() {
+                assert_eq!(
+                    tree.slab_agg(i),
+                    reference.get(i),
+                    "trial={trial}: slab_agg({i})"
                 );
             }
         }
