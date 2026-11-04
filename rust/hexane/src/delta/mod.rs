@@ -1743,7 +1743,6 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
     pub fn suspend(&self) -> DeltaIterState {
         DeltaIterState {
             inner: self.inner.suspend(),
-            running: self.running,
         }
     }
 
@@ -2144,7 +2143,6 @@ impl<T: DeltaValue, C: Codec> Iterator for DeltaRuns<'_, T, C> {
 
 pub struct DeltaIterState {
     inner: IterState,
-    running: i64,
 }
 
 impl DeltaIterState {
@@ -2153,9 +2151,13 @@ impl DeltaIterState {
         column: &'a DeltaColumn<T, C>,
     ) -> Result<DeltaIter<'a, T, C>, crate::PackError> {
         let inner = self.inner.try_resume(&column.col)?;
+        // the running value is this column's (a state from another column
+        // has another's)
+        let mut before = column.iter();
+        before.advance_by(inner.pos());
         Ok(DeltaIter {
             inner,
-            running: self.running,
+            running: before.running,
             col: Some(&column.col),
             _phantom: PhantomData,
         })
@@ -3599,6 +3601,43 @@ mod tests {
             let mut want = values;
             want.insert(got.start, target);
             prop_assert_eq!(delta.to_vec(), want);
+        }
+    }
+
+    // A resumed delta iterator restored the running value it saved, so a
+    // state from another column loaded alike read values off by the
+    // difference between the two columns.
+
+    proptest::proptest! {
+        /// A delta iterator suspended on one column and resumed on another
+        /// loaded alike, or on its own, reads the values of the column it
+        /// resumed on from its position.
+        #[test]
+        fn a_resumed_delta_iterator_reads_its_own_column(
+            a in proptest::collection::vec(-50i64..50, 0..40),
+            b in proptest::collection::vec(-50i64..50, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 4]),
+            n in 0usize..45,
+        ) {
+            use proptest::prop_assert;
+            let load = |values: &[i64]| {
+                let bytes = DeltaColumn::<i64>::from_values(values.to_vec()).save();
+                let opts = crate::LoadOpts::new().with_max_segments(max_seg);
+                DeltaColumn::<i64>::load_with(&bytes, opts).unwrap()
+            };
+            let (col_a, col_b) = (load(&a), load(&b));
+            let mut it = col_a.iter();
+            it.advance_by(n);
+            // the state keeps its window, which ends at the first column's end
+            let end = it.end_pos();
+            let state = it.suspend();
+            for (col, values) in [(&col_a, &a), (&col_b, &b)] {
+                let Ok(it) = state.try_resume(col) else { continue };
+                let to = end.min(values.len());
+                let pos = it.pos().min(to);
+                let want = values[pos..to].iter().copied();
+                prop_assert!(it.eq(want), "at {} of {:?}", pos, values);
+            }
         }
     }
 

@@ -857,7 +857,8 @@ impl IterState {
     /// Restores the iterator position in any column.
     ///
     /// Returns [`PackError::InvalidResume`] if `column` was mutated since
-    /// [`Iter::suspend`].
+    /// [`Iter::suspend`], or if the position doesn't fit it (a state taken
+    /// from another column).
     pub fn try_resume<'a, T, C, WF, Idx>(
         &self,
         column: &'a Column<T, C, WF, Idx>,
@@ -876,6 +877,10 @@ impl IterState {
         }
         let slabs = &column.slabs[..];
         if self.slab_idx >= slabs.len() {
+            // past the last slab: at or past the column's end
+            if self.pos < column.len() {
+                return Err(PackError::InvalidResume);
+            }
             return Ok(Iter {
                 slabs,
                 col: Some(column),
@@ -888,6 +893,15 @@ impl IterState {
             });
         }
         let slab = &slabs[self.slab_idx];
+        // the slab and the offset in it must put the iterator where the
+        // state says, in this column
+        let slab_start = column.index.items_before(self.slab_idx);
+        if self.slab_consumed > slab.len
+            || slab_start.checked_add(self.slab_consumed) != Some(self.pos)
+            || self.pos.checked_add(self.items_left).is_none()
+        {
+            return Err(PackError::InvalidResume);
+        }
         let mut decoder = T::Encoding::<C>::decoder(&slab.data);
         if self.slab_consumed > 0 {
             decoder.nth(self.slab_consumed - 1);
@@ -2675,6 +2689,64 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `values` saved and loaded, so that columns loaded alike share an
+    /// edit count.
+    pub(crate) fn loaded(values: &[u64], max_seg: usize) -> Column<u64> {
+        let bytes = Column::<u64>::from_values(values.to_vec()).save();
+        Column::<u64>::load_with(&bytes, LoadOpts::new().with_max_segments(max_seg)).unwrap()
+    }
+
+    // `IterState::try_resume` checked a state's edit count and slab count
+    // and took the rest on trust, so a state from another column loaded
+    // alike resumed at a position that didn't fit it: debug builds
+    // panicked, and release builds gave an iterator past its end.
+
+    proptest::proptest! {
+        /// A state suspended from one column resumes on another loaded
+        /// alike exactly when its slab and the offset in it put it at its
+        /// position there, or it is past the last slab and at or past the
+        /// end. Resumed, it reads that column from its position, to its
+        /// window's end. It always resumes on its own column.
+        #[test]
+        fn a_state_resumes_where_it_fits(
+            a in proptest::collection::vec(0u64..3, 0..40),
+            b in proptest::collection::vec(0u64..3, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 4]),
+            n in 0usize..45,
+            window in proptest::option::of(0usize..60),
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            let (col_a, col_b) = (loaded(&a, max_seg), loaded(&b, max_seg));
+            let mut it = col_a.iter();
+            if let Some(w) = window {
+                it.set_max(w);
+            }
+            it.advance_by(n);
+            let state = it.suspend();
+            let end = it.end_pos();
+
+            for (col, values) in [(&col_a, &a), (&col_b, &b)] {
+                let fits = state.num_slabs == col.slabs.len()
+                    && if state.slab_idx >= col.slabs.len() {
+                        state.pos >= col.len()
+                    } else {
+                        state.slab_consumed <= col.slabs[state.slab_idx].len
+                            && col.index.items_before(state.slab_idx) + state.slab_consumed
+                                == state.pos
+                    };
+                let resumed = state.try_resume(col);
+                prop_assert_eq!(resumed.is_ok(), fits, "{:?} on {:?}", (state.slab_idx, state.slab_consumed, state.pos), values);
+                if let Ok(it) = resumed {
+                    prop_assert_eq!(it.pos(), state.pos);
+                    let to = end.min(values.len()).max(state.pos.min(values.len()));
+                    let from = state.pos.min(to);
+                    prop_assert!(it.eq(values[from..to].iter().copied()), "{:?}", (state.slab_idx, state.slab_consumed, state.pos));
+                }
+            }
+            prop_assert!(state.try_resume(&col_a).is_ok());
         }
     }
 
