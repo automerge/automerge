@@ -1042,7 +1042,6 @@ impl<'a, T: PrefixValue, C: Codec> PrefixIter<'a, T, C> {
     pub fn suspend(&self) -> PrefixIterState<T> {
         PrefixIterState {
             inner: self.inner.suspend(),
-            total: self.total.clone(),
             base: self.base.clone(),
         }
     }
@@ -1164,7 +1163,6 @@ where
 
 pub struct PrefixIterState<T: PrefixValue> {
     inner: IterState,
-    total: T::Prefix,
     base: T::Prefix,
 }
 
@@ -1174,10 +1172,13 @@ impl<T: PrefixValue> PrefixIterState<T> {
         column: &'a PrefixColumn<T, C>,
     ) -> Result<PrefixIter<'a, T, C>, crate::PackError> {
         let inner = self.inner.try_resume(column.values())?;
+        // the running total is this column's, from the offset the state
+        // keeps (a state from another column has another's)
+        let total = column.get_prefix(inner.pos()) - self.base.clone();
         Ok(PrefixIter {
             col: Some(column),
             inner,
-            total: self.total.clone(),
+            total,
             base: self.base.clone(),
         })
     }
@@ -1934,6 +1935,45 @@ mod tests {
                 let want = index_for_prefix(&runs, t);
                 prop_assert_eq!(col.get_index_for_prefix(target), want, "prefix {}", target);
                 prop_assert_eq!(col.get_index_for_total(target), want.saturating_sub(1), "total {}", target);
+            }
+        }
+    }
+
+    // A resumed prefix iterator restored the running total it saved, so a
+    // state from another column loaded alike reported that column's sums.
+
+    proptest::proptest! {
+        /// A prefix iterator suspended on one column and resumed on
+        /// another loaded alike, or on its own, reports the running total
+        /// of the column it resumed on: the sum of its values up to the
+        /// position.
+        #[test]
+        fn a_resumed_prefix_iterator_sums_its_own_column(
+            a in proptest::collection::vec(0u64..20, 0..40),
+            b in proptest::collection::vec(0u64..20, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 4]),
+            n in 0usize..45,
+        ) {
+            use proptest::prop_assert_eq;
+            let load = |values: &[u64]| {
+                let bytes = crate::Column::<u64>::from_values(values.to_vec()).save();
+                let opts = crate::LoadOpts::new().with_max_segments(max_seg);
+                PrefixColumn::<u64>::load_with(&bytes, opts).unwrap()
+            };
+            let (col_a, col_b) = (load(&a), load(&b));
+            let mut it = col_a.iter();
+            it.advance_by(n);
+            // the state keeps its window, which ends at the first column's end
+            let end = it.end_pos();
+            let state = it.suspend();
+            for (col, values) in [(&col_a, &a), (&col_b, &b)] {
+                let Ok(mut it) = state.try_resume(col) else { continue };
+                let pos = it.pos().min(values.len());
+                let sum = |to: usize| values[..to].iter().map(|&v| v as u128).sum::<u128>();
+                prop_assert_eq!(it.total(), sum(pos), "at {} of {:?}", pos, values);
+                if pos < end.min(values.len()) {
+                    prop_assert_eq!(it.next().map(|v| v.total()), Some(sum(pos + 1)));
+                }
             }
         }
     }

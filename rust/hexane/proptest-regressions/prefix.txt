@@ -10,3 +10,4 @@ cc d4f46ae07e024521346b572fd45d7711c91096609fad1585e2bc1669f2bfb2f7 # shrinks to
 cc e2039642358cb4a3cae75193c6a176c8dc0e45b9f29b2e076830a244efcdb8a0 # shrinks to values = [0], steps = [AdvancePrefix(18446744073709551615)]
 cc 6d9fc36c8da08bd4364a274eaebf8ff8246d8dd3bf46dcbbc513f429004aed2f # shrinks to values = [0, 0, 1], max_seg = 2, steps = [SetMax(18446744073709551615), Nth(3)]
 cc f7f847c0d179b19ac221935a404a1ed1180d0538f9bbb569eaa52944e1ea4b7b # shrinks to runs = [(4294967295, 4294967297)], max_seg = 2
+cc 709812b4ba028c93557fe2d8c9773a7f04b39dbe2f1073926a21517a7f744990 # shrinks to a = [2, 1, 0, 1, 2], b = [0, 1, 2, 0, 1], max_seg = 2, n = 1
