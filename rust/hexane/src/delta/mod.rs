@@ -384,6 +384,10 @@ pub struct DeltaEncoderState<'a, T: DeltaValue, C: Codec = Leb128> {
     /// `v == null`) and to provide RleEncoder-style single-run-of-value
     /// elision for non-nullable columns.
     uniform: Option<T>,
+    /// The least and greatest values appended (`low > high` before any):
+    /// they must span less than 2^63 (see [`DeltaValue`]).
+    low: i64,
+    high: i64,
     _phantom: PhantomData<T>,
 }
 
@@ -399,6 +403,8 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoderState<'a, T, C> {
             inner: RleEncoderState::new(),
             abs: 0,
             uniform: None,
+            low: i64::MAX,
+            high: i64::MIN,
             _phantom: PhantomData,
         }
     }
@@ -427,7 +433,15 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoderState<'a, T, C> {
         }
         match value.to_i64() {
             Some(v) => {
-                let first_delta = v - self.abs;
+                // Only a domain as wide as `i64`'s can span 2^63; for
+                // the others this is compiled out.
+                if T::MAX_I64 as i128 - T::MIN_I64 as i128 > i64::MAX as i128 {
+                    self.low = self.low.min(v);
+                    self.high = self.high.max(v);
+                }
+                // wraps only if the values span 2^63 or more, which
+                // `finish` rejects
+                let first_delta = v.wrapping_sub(self.abs);
                 self.abs = v;
                 self.inner.append_n_owned(buf, Some(first_delta), 1);
                 if n > 1 {
@@ -448,6 +462,9 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoderState<'a, T, C> {
 
     /// Flush any pending run into `buf`.
     pub fn finish(&mut self, buf: &mut Vec<u8>) {
+        if self.low <= self.high && self.high.checked_sub(self.low).is_none() {
+            values_too_wide();
+        }
         self.inner.finish(buf);
     }
 
@@ -457,6 +474,15 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoderState<'a, T, C> {
     pub fn is_uniform(&self, value: T) -> bool {
         self.inner.is_empty() || self.uniform == Some(value)
     }
+}
+
+/// Values spanning 2^63 or more, outside the [`DeltaValue`] domain: a
+/// precondition violation on the writer's own data, which `load` would
+/// reject.
+#[cold]
+#[inline(never)]
+fn values_too_wide() -> ! {
+    panic!("delta values out of domain: they span 2^63 or more")
 }
 
 /// Streaming encoder for delta-encoded columns.
@@ -2385,6 +2411,95 @@ mod overflow_tests {
         let loaded = DeltaColumn::<u32>::load(&bytes);
         assert!(loaded.is_ok(), "DeltaColumn<u32> should accept u32::MAX");
         assert_eq!(loaded.unwrap().get(0), Some(u32::MAX));
+    }
+
+    // ── DeltaEncoder domain ────────────────────────────────────────────
+    //
+    // A delta column's values must lie within a range narrower than 2^63
+    // (see `DeltaValue`): a delete can make any two of them neighbours, and
+    // their difference must fit in a delta. `DeltaColumn` panics on writes
+    // outside that domain and `load` rejects bytes holding them, but
+    // `DeltaEncoder` wrote them, so its bytes then failed to load (in debug
+    // builds, it sometimes panicked on the arithmetic instead).
+
+    /// Whether `f` panics with the encoder's out-of-domain message, or
+    /// returns its result.
+    fn out_of_domain<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Result<R, ()> {
+        std::panic::catch_unwind(f).map_err(|e| {
+            let msg = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert!(
+                msg.contains("delta values out of domain"),
+                "unexpected panic: {msg}"
+            );
+        })
+    }
+
+    /// Mostly values at the domain's edges and around 0, where a span is
+    /// just under or just over 2^63.
+    fn edge_or_any() -> impl proptest::strategy::Strategy<Value = i64> {
+        use proptest::prelude::*;
+        prop_oneof![
+            proptest::sample::select(vec![
+                i64::MIN,
+                i64::MIN + 1,
+                -1,
+                0,
+                1,
+                i64::MAX - 1,
+                i64::MAX
+            ]),
+            any::<i64>(),
+        ]
+    }
+
+    proptest::proptest! {
+        /// `DeltaEncoder` panics exactly when the values (nulls aside) span
+        /// 2^63 or more, even when neighbours are close; otherwise its
+        /// bytes load back as the values. Both `append` and `encode_to`.
+        #[test]
+        fn delta_encoder_rejects_values_spanning_2_63(
+            vals in proptest::collection::vec(proptest::option::of(edge_or_any()), 0..8),
+        ) {
+            let present = vals.iter().flatten().map(|&v| v as i128);
+            let span = present.clone().max().unwrap_or(0) - present.min().unwrap_or(0);
+            let in_domain = span <= i64::MAX as i128;
+
+            let appended = out_of_domain(|| {
+                let mut e = DeltaEncoder::<Option<i64>>::new();
+                for &v in &vals {
+                    e.append(v);
+                }
+                e.save()
+            });
+            let encoded = out_of_domain(|| {
+                let mut out = Vec::new();
+                DeltaEncoder::<Option<i64>>::encode_to(&mut out, vals.iter().copied());
+                out
+            });
+            let flat: Vec<i64> = vals.iter().flatten().copied().collect();
+            let non_null = out_of_domain(|| {
+                let mut e = DeltaEncoder::<i64>::new();
+                for &v in &flat {
+                    e.append(v);
+                }
+                e.save()
+            });
+            proptest::prop_assert_eq!(appended.is_ok(), in_domain, "append {:?}", vals);
+            proptest::prop_assert_eq!(encoded.is_ok(), in_domain, "encode_to {:?}", vals);
+            proptest::prop_assert_eq!(non_null.is_ok(), in_domain, "non-null {:?}", flat);
+
+            if let (Ok(appended), Ok(encoded), Ok(non_null)) = (appended, encoded, non_null) {
+                proptest::prop_assert_eq!(&appended, &encoded);
+                let loaded = DeltaColumn::<Option<i64>>::load(&appended).unwrap().to_vec();
+                proptest::prop_assert_eq!(loaded, vals);
+                let loaded = DeltaColumn::<i64>::load(&non_null).unwrap().to_vec();
+                proptest::prop_assert_eq!(loaded, flat);
+            }
+        }
     }
 }
 
