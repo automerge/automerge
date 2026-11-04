@@ -8,3 +8,4 @@ cc 141d0d1e4fe57a8174e75254355937af6beb30e5c0ee56f2668d0df199d3a7a3 # shrinks to
 cc a4aa9aecc544cc8356e00f92f94aa378b976ac6bcd0bc9ceb27ad9fd3e17e1ee # shrinks to runs = [(4294967294, 4294967296), (4294967295, 67108864)], nulls = [false, false, false, false, false]
 cc d4f46ae07e024521346b572fd45d7711c91096609fad1585e2bc1669f2bfb2f7 # shrinks to values = [2], steps = [AdvancePrefix(0), AdvancePrefix(18446744073709551615)]
 cc e2039642358cb4a3cae75193c6a176c8dc0e45b9f29b2e076830a244efcdb8a0 # shrinks to values = [0], steps = [AdvancePrefix(18446744073709551615)]
+cc 6d9fc36c8da08bd4364a274eaebf8ff8246d8dd3bf46dcbbc513f429004aed2f # shrinks to values = [0, 0, 1], max_seg = 2, steps = [SetMax(18446744073709551615), Nth(3)]
