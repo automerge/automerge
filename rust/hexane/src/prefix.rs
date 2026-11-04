@@ -822,7 +822,12 @@ impl<'a, T: PrefixValue, C: Codec> Iterator for PrefixIter<'a, T, C> {
 
         let target_pos = self.inner.pos + n;
 
-        let found = self.col.unwrap().col.index.find_slab_at_item(target_pos);
+        let Some(col) = self.col else {
+            // a default iterator: no column, no values
+            self.inner.nth(n);
+            return None;
+        };
+        let found = col.col.index.find_slab_at_item(target_pos);
 
         if !self.inner.advance_to_slab(found.index, found.pos) {
             return None;
@@ -1137,6 +1142,7 @@ impl<'a, T: PrefixValue, C: Codec> crate::encoding::RunSrc<'a, T>
 #[cfg(test)]
 mod tests {
     use crate::prefix::PrefixColumn;
+    use crate::{Iter, Shiftable};
 
     use super::PrefixIter;
 
@@ -1146,6 +1152,58 @@ mod tests {
         assert!(it.advance_prefix(0).is_none());
         assert!(it.advance_prefix(5).is_none());
         assert!(it.next().is_none());
+    }
+
+    // A default iterator has no column. Widened with `set_max`, its window
+    // reaches past the (empty) column's end, and `nth` used to panic
+    // looking for the column. It must return `None`, as `next` does.
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        SetMax(usize),
+        Nth(usize),
+        Next,
+        Shift(std::ops::Range<usize>),
+    }
+
+    fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (0..20usize).prop_map(Op::SetMax),
+            (0..20usize).prop_map(Op::Nth),
+            Just(Op::Next),
+            (0..10usize, 0..10usize).prop_map(|(a, n)| Op::Shift(a..a + n)),
+        ]
+    }
+
+    /// Run `ops` on the default iterator `it`: it yields nothing and stays
+    /// at position 0, however its window is moved.
+    fn stays_empty<I: Shiftable>(
+        mut it: I,
+        ops: &[Op],
+    ) -> Result<I, proptest::test_runner::TestCaseError> {
+        use proptest::prop_assert;
+        for op in ops {
+            match op {
+                Op::SetMax(m) => it.set_max(*m),
+                Op::Nth(n) => prop_assert!(it.nth(*n).is_none(), "{:?}", ops),
+                Op::Next => prop_assert!(it.next().is_none(), "{:?}", ops),
+                Op::Shift(r) => it.shift(r.clone()),
+            }
+            prop_assert!(it.get_pos() == 0, "pos {} after {:?}", it.get_pos(), ops);
+        }
+        Ok(it)
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_default_iterator_yields_nothing(
+            ops in proptest::collection::vec(op(), 0..8),
+        ) {
+            stays_empty(Iter::<u64>::default(), &ops)?;
+            let it = stays_empty(PrefixIter::<u64>::default(), &ops)?;
+            proptest::prop_assert_eq!(it.total(), 0, "{:?}", ops);
+        }
     }
 
     #[test]
