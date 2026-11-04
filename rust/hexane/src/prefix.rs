@@ -173,11 +173,13 @@ where
         T::accumulate_run(&mut peek, &run);
         if peek >= target {
             // Target is within this run — ceiling division by the
-            // single-value contribution `p`.
+            // single-value contribution `p`. `remaining` is at least one
+            // (`acc` is below `target`), and `remaining + p - 1` could
+            // overflow when the sums come near the prefix type's limit.
             let mut p = T::Prefix::default();
             T::accumulate(&mut p, run.value);
             let remaining = target - acc;
-            let needed: T::Prefix = (remaining + p - one_p) / p;
+            let needed: T::Prefix = (remaining - one_p) / p + one_p;
             let needed_usize: usize = needed.try_into().unwrap_or(run.count);
             assert!(needed_usize <= run.count);
             items += needed_usize;
@@ -1868,6 +1870,70 @@ mod tests {
                 let total: u128 = values[base..pos].iter().map(|&v| v as u128).sum();
                 prop_assert_eq!(it.pos(), pos, "{:?} from {} in {:?}", step, before, steps);
                 prop_assert_eq!(it.total(), total, "{:?} from {} in {:?}", step, before, steps);
+            }
+        }
+    }
+
+    // `get_index_for_prefix` found the item within a run by a ceiling
+    // division, `(remaining + p - 1) / p`, whose sum overflowed when the
+    // column's sums came near the prefix type's limit.
+
+    /// The first index whose exclusive prefix reaches `target`, over runs
+    /// of `(value, count)`: 0 for a target of 0, one past the end for a
+    /// target past the total.
+    #[cfg(target_pointer_width = "64")]
+    fn index_for_prefix(runs: &[(u32, usize)], target: u128) -> usize {
+        if target == 0 {
+            return 0;
+        }
+        let (mut acc, mut items) = (0u128, 0usize);
+        for &(v, c) in runs {
+            let v = v as u128;
+            if v > 0 && acc + v * c as u128 >= target {
+                return items + ((target - acc - 1) / v + 1) as usize;
+            }
+            acc += v * c as u128;
+            items += c;
+        }
+        items + 1
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// Over runs of zeros, small values and values near `u32::MAX`, up
+        /// to 2^32 + 1 long so that the sums reach `u64::MAX`, in slabs
+        /// large and small, `get_index_for_prefix` and
+        /// `get_index_for_total` match a model for targets at, inside and
+        /// either side of every run's bounds, and at the ends of `u64`.
+        #[test]
+        fn prefix_searches_match_a_model(
+            runs in proptest::collection::vec(
+                (
+                    proptest::sample::select(vec![0u32, 1, 7, u32::MAX - 1, u32::MAX]),
+                    proptest::sample::select(vec![1usize, 2, 3, 1 << 26, 1 << 32, (1 << 32) + 1]),
+                ),
+                0..5,
+            ),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+        ) {
+            use proptest::prop_assert_eq;
+            let total: u128 = runs.iter().map(|&(v, c)| v as u128 * c as u128).sum();
+            proptest::prop_assume!(total <= u64::MAX as u128);
+            let mut col = PrefixColumn::<u32>::with_max_segments(max_seg);
+            col.splice_runs(0, 0, runs.iter().map(|&(value, count)| crate::Run { count, value }));
+
+            let mut targets = vec![0u128, 1, total, total + 1, u64::MAX as u128 - 1, u64::MAX as u128];
+            let mut acc = 0u128;
+            for &(v, c) in &runs {
+                let (v, c) = (v as u128, c as u128);
+                targets.extend([acc, acc + 1, acc + v, acc + v + 1, (acc + v * c).saturating_sub(1), acc + v * c]);
+                acc += v * c;
+            }
+            for t in targets {
+                let Ok(target) = u64::try_from(t) else { continue };
+                let want = index_for_prefix(&runs, t);
+                prop_assert_eq!(col.get_index_for_prefix(target), want, "prefix {}", target);
+                prop_assert_eq!(col.get_index_for_total(target), want.saturating_sub(1), "total {}", target);
             }
         }
     }
