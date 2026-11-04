@@ -29,6 +29,26 @@ use std::ops::Range;
 
 // ── RLE Encoder ─────────────────────────────────────────────────────────────
 
+/// An encoder's count of values after `n` more. Checked before anything
+/// is written: every run's count is at most the encoder's, so none wraps.
+///
+/// # Panics
+///
+/// Past `usize::MAX` values, which no column can hold.
+#[inline(always)]
+fn count_after(len: usize, n: usize) -> usize {
+    match len.checked_add(n) {
+        Some(len) => len,
+        None => too_many_values(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn too_many_values() -> ! {
+    panic!("encoder too long to append to")
+}
+
 /// State half of [`RleEncoder`] — owns the run/flush bookkeeping but **not**
 /// the output buffer.  Every mutating method takes a `&mut Vec<u8>` so the
 /// caller decides where bytes land.
@@ -67,23 +87,27 @@ impl<'a, T: RleValue, C: Codec> RleEncoderState<'a, T, C> {
     }
 
     pub fn append(&mut self, buf: &mut Vec<u8>, value: T::Get<'a>) {
+        let len = count_after(self.len, 1);
         self.flush += self.state.append(buf, RleCow::Ref(value));
-        self.len += 1;
+        self.len = len;
     }
 
     pub fn append_owned(&mut self, buf: &mut Vec<u8>, value: T) {
+        let len = count_after(self.len, 1);
         self.flush += self.state.append(buf, value);
-        self.len += 1;
+        self.len = len;
     }
 
     pub fn append_n(&mut self, buf: &mut Vec<u8>, value: T::Get<'a>, n: usize) {
+        let len = count_after(self.len, n);
         self.flush += self.state.append_n(buf, RleCow::Ref(value), n);
-        self.len += n;
+        self.len = len;
     }
 
     pub fn append_n_owned(&mut self, buf: &mut Vec<u8>, value: T, n: usize) {
+        let len = count_after(self.len, n);
         self.flush += self.state.append_n(buf, value, n);
-        self.len += n;
+        self.len = len;
     }
 
     pub fn extend(&mut self, buf: &mut Vec<u8>, iter: impl IntoIterator<Item = T::Get<'a>>) {
@@ -530,6 +554,7 @@ impl<C: Codec> BoolEncoderState<C> {
     }
 
     pub fn append(&mut self, buf: &mut Vec<u8>, value: bool) {
+        let len = count_after(self.len, 1);
         if value == self.cur_value {
             self.cur_count += 1;
         } else {
@@ -537,13 +562,14 @@ impl<C: Codec> BoolEncoderState<C> {
             self.cur_value = value;
             self.cur_count = 1;
         }
-        self.len += 1;
+        self.len = len;
     }
 
     pub fn append_n(&mut self, buf: &mut Vec<u8>, value: bool, n: usize) {
         if n == 0 {
             return;
         }
+        let len = count_after(self.len, n);
         if value == self.cur_value {
             self.cur_count += n;
         } else {
@@ -551,7 +577,7 @@ impl<C: Codec> BoolEncoderState<C> {
             self.cur_value = value;
             self.cur_count = n;
         }
-        self.len += n;
+        self.len = len;
     }
 
     pub fn extend(&mut self, buf: &mut Vec<u8>, iter: impl IntoIterator<Item = bool>) {
@@ -1279,6 +1305,103 @@ mod tests {
                 prop_assert!(bool.slabs.iter().all(|s| s.segments <= max));
             }
         }
+    }
+
+    // An encoder counted its values with an unchecked add, and `append_n`
+    // makes appending many cheap: past `usize::MAX` values the count
+    // wrapped in release builds, and debug builds panicked on the add.
+
+    #[derive(Clone, Copy, Debug)]
+    enum Append {
+        One,
+        Owned,
+        N(usize),
+        NOwned(usize),
+    }
+
+    impl Append {
+        fn count(self) -> usize {
+            match self {
+                Append::One | Append::Owned => 1,
+                Append::N(n) | Append::NOwned(n) => n,
+            }
+        }
+    }
+
+    fn append() -> impl proptest::strategy::Strategy<Value = Append> {
+        use proptest::strategy::Strategy;
+        // a few, or a quarter to a half of `usize::MAX`: each fits a run
+        let n = proptest::prop_oneof![0usize..4, usize::MAX / 4..=usize::MAX / 2];
+        proptest::prop_oneof![
+            proptest::strategy::Just(Append::One),
+            proptest::strategy::Just(Append::Owned),
+            n.clone().prop_map(Append::N),
+            n.prop_map(Append::NOwned),
+        ]
+    }
+
+    /// Run `f`, an append. A panic must say the encoder is too long, and
+    /// is returned as `Err`.
+    fn count_check(f: impl FnOnce() + std::panic::UnwindSafe) -> Result<(), ()> {
+        std::panic::catch_unwind(f).map_err(|e| {
+            let msg = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert_eq!(msg, "encoder too long to append to");
+        })
+    }
+
+    proptest::proptest! {
+        /// RLE and bool encoders count every value appended, through each
+        /// way of appending, and panic on the first append that would take
+        /// them past `usize::MAX` values (no column can hold that many).
+        #[test]
+        fn encoders_count_up_to_usize_max(
+            appends in proptest::collection::vec((append(), proptest::prelude::any::<bool>()), 0..8),
+        ) {
+            use proptest::prop_assert_eq;
+            use std::panic::AssertUnwindSafe;
+            let mut rle = super::RleEncoder::<u64>::new();
+            let mut bool = super::BoolEncoder::<Leb128>::new();
+            let mut total = 0u128;
+            for (i, &(a, b)) in appends.iter().enumerate() {
+                total += a.count() as u128;
+                let fits = total <= usize::MAX as u128;
+                // a new value each time, so no run is longer than an append
+                let v = i as u64;
+                let rle_ok = count_check(AssertUnwindSafe(|| match a {
+                    Append::One => rle.append(v),
+                    Append::Owned => rle.append_owned(v),
+                    Append::N(n) => rle.append_n(v, n),
+                    Append::NOwned(n) => rle.append_n_owned(v, n),
+                }));
+                let bool_ok = count_check(AssertUnwindSafe(|| match a {
+                    Append::One | Append::Owned => bool.append(b),
+                    Append::N(n) | Append::NOwned(n) => bool.append_n(b, n),
+                }));
+                prop_assert_eq!(rle_ok.is_ok(), fits, "{:?}", appends);
+                prop_assert_eq!(bool_ok.is_ok(), fits, "{:?}", appends);
+                if !fits {
+                    break;
+                }
+                prop_assert_eq!(rle.len() as u128, total);
+                prop_assert_eq!(bool.len() as u128, total);
+            }
+        }
+    }
+
+    /// On a 32-bit target a run's own count wrapped too: two appends of
+    /// 3,000,000,000 equal values saved a column of 1,705,032,704 (checked
+    /// by hand on wasm32-wasip1, where libtest ignores `should_panic`).
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    #[should_panic(expected = "encoder too long to append to")]
+    fn a_run_past_usize_max_values_panics() {
+        let mut e = super::RleEncoder::<u64>::new();
+        e.append_n(5, 3_000_000_000);
+        e.append_n(5, 3_000_000_000);
     }
 
     #[test]
