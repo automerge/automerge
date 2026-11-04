@@ -952,13 +952,16 @@ impl<'a, T: PrefixValue, C: Codec> Iterator for PrefixIter<'a, T, C> {
         };
         let found = col.col.index.find_slab_at_item(target_pos);
 
-        if !self.inner.advance_to_slab(found.index, found.pos) {
+        let in_slab = self.inner.advance_to_slab(found.index, found.pos);
+
+        // the tree hands back the absolute prefix at the slab start (past
+        // the last slab, the column's total); carry any reset_prefix
+        // offset across the jump
+        self.total = found.prefix - self.base.clone();
+
+        if !in_slab {
             return None;
         }
-
-        // the tree hands back the absolute prefix at the slab start;
-        // carry any reset_prefix offset across the jump
-        self.total = found.prefix - self.base.clone();
 
         Some(self.same_slab_nth(target_pos - found.pos))
     }
@@ -1789,6 +1792,82 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(it.pos(), pos, "{:?}", steps);
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum PrefixStep {
+        Next,
+        Nth(usize),
+        SetMax(usize),
+        ResetPrefix,
+    }
+
+    fn prefix_step() -> impl proptest::strategy::Strategy<Value = PrefixStep> {
+        use proptest::strategy::Strategy;
+        let at = || proptest::prop_oneof![0usize..120, (0usize..3).prop_map(|k| usize::MAX - k)];
+        proptest::prop_oneof![
+            proptest::strategy::Just(PrefixStep::Next),
+            at().prop_map(PrefixStep::Nth),
+            at().prop_map(PrefixStep::SetMax),
+            proptest::strategy::Just(PrefixStep::ResetPrefix),
+        ]
+    }
+
+    // `PrefixIter::nth` past the column's end, in a window reaching past
+    // it, consumed the rest of the column, but returned before setting
+    // its running total, which kept the sum from before the jump.
+
+    proptest::proptest! {
+        /// Over steps of `next`, `nth`, `set_max` and `reset_prefix`,
+        /// with amounts near the column's end and up to `usize::MAX`, a
+        /// prefix iterator's position and running total match a model:
+        /// the sum of the values from the last reset to the position.
+        #[test]
+        fn prefix_iter_steps_match_a_model(
+            values in proptest::collection::vec(0u64..20, 0..100),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            steps in proptest::collection::vec(prefix_step(), 0..10),
+        ) {
+            use proptest::prop_assert_eq;
+            let len = values.len();
+            let mut col = PrefixColumn::<u64>::with_max_segments(max_seg);
+            col.splice(0, 0, values.iter().copied());
+            let mut it = col.iter();
+            // the model: the next position, the window's end, and the
+            // position the total counts from
+            let (mut pos, mut max, mut base) = (0usize, len, 0usize);
+            for step in &steps {
+                let before = pos;
+                match *step {
+                    PrefixStep::Next | PrefixStep::Nth(_) => {
+                        let n = if let PrefixStep::Nth(n) = *step { n } else { 0 };
+                        let end = max.min(len);
+                        let got = if let PrefixStep::Nth(n) = *step { it.nth(n) } else { it.next() };
+                        match pos.checked_add(n).filter(|&at| at < end) {
+                            Some(at) => {
+                                pos = at + 1;
+                                prop_assert_eq!(got.map(|v| v.value), Some(values[at]));
+                            }
+                            None => {
+                                (pos, max) = (end.max(pos), end.max(pos));
+                                proptest::prop_assert!(got.is_none());
+                            }
+                        }
+                    }
+                    PrefixStep::SetMax(m) => {
+                        it.set_max(m);
+                        max = m.max(pos);
+                    }
+                    PrefixStep::ResetPrefix => {
+                        it.reset_prefix();
+                        base = pos;
+                    }
+                }
+                let total: u128 = values[base..pos].iter().map(|&v| v as u128).sum();
+                prop_assert_eq!(it.pos(), pos, "{:?} from {} in {:?}", step, before, steps);
+                prop_assert_eq!(it.total(), total, "{:?} from {} in {:?}", step, before, steps);
             }
         }
     }
