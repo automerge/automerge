@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 6ab583808af59dfe01ebab6551a8a2cbece370ec5deba1c75016fa786ee09ba7 # shrinks to vals = [Some(1), Some(-9223372036854775808)]
 cc 7a87139cbf17115e77dfbae3376d16ad0502b3ad6f518301218c1715100ef987 # shrinks to mut values = [], max_seg = 2, a = 0, b = 1, target = 0
+cc 80bd1a3478cb97a8a13f1825d351bf951983079e24702befcb03e018c9daade0 # shrinks to start = -9223372036854775808, runs = [(4611686018427387903, 2)], max_seg = 64, a = Index(0), b = Index(0)

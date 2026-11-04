@@ -1807,12 +1807,16 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
                     // (1-based) realizes running + j*d
                     // d <= 0 happens at the window boundary (the run
                     // bridges pre-window data) or on all-equal runs: the
-                    // first item is the only candidate either way
-                    let steps = if d <= 0 {
+                    // first item is the only candidate either way, as it
+                    // is when the run starts at or past the target
+                    let steps = if d <= 0 || t <= running {
                         1
                     } else {
-                        ((t - running + d - 1).div_euclid(d)).max(1)
-                    } as usize;
+                        // the least j with running + j*d >= t; `t -
+                        // running` is at most the run's `d * count`, but
+                        // `t - running + d - 1` can overflow
+                        ((t - running - 1) / d + 1) as usize
+                    };
                     run_start = pos + steps - 1;
                     let found = running + d * steps as i64 == t;
                     run_end = run_start;
@@ -3238,6 +3242,78 @@ mod tests {
             let mut want = values;
             want.insert(got.start, target);
             prop_assert_eq!(delta.to_vec(), want);
+        }
+    }
+
+    /// Sorted values from `start` by runs of equal deltas, `(delta, count)`,
+    /// stopping before the values would span 2^63 or more (out of the
+    /// delta domain) or pass `i64::MAX`.
+    fn delta_runs(start: i64, runs: &[(i64, usize)]) -> Vec<i64> {
+        let mut values = vec![start];
+        let mut last = start as i128;
+        for &(d, count) in runs {
+            for _ in 0..count {
+                let next = last + d as i128;
+                if next - start as i128 > i64::MAX as i128 || next > i64::MAX as i128 {
+                    return values;
+                }
+                values.push(next as i64);
+                last = next;
+            }
+        }
+        values
+    }
+
+    proptest::proptest! {
+        /// `seek_to_value` finds the item in a run of equal deltas where
+        /// the running sum reaches the target by a division, which used to
+        /// overflow for deltas near 2^62: debug builds panicked, and
+        /// release builds could return the wrong range. With small and
+        /// large deltas, it matches a linear search for every value, the
+        /// values either side, and the domain's ends, in any window.
+        #[test]
+        fn seek_to_value_among_large_deltas(
+            start in proptest::sample::select(vec![i64::MIN, -(1i64 << 62), -5, 0]),
+            runs in proptest::collection::vec(
+                (
+                    proptest::sample::select(vec![
+                        0i64,
+                        1,
+                        7,
+                        1 << 61,
+                        (1 << 62) - 1,
+                        1 << 62,
+                    ]),
+                    1..4usize,
+                ),
+                0..6,
+            ),
+            max_seg in proptest::sample::select(vec![2usize, 64]),
+            a in proptest::prelude::any::<proptest::sample::Index>(),
+            b in proptest::prelude::any::<proptest::sample::Index>(),
+        ) {
+            use proptest::prop_assert_eq;
+            let values = delta_runs(start, &runs);
+            let len = values.len();
+            let mut col = DeltaColumn::<i64>::with_max_segments(max_seg);
+            col.splice(0, 0, values.iter().copied());
+            let (a, b) = (a.index(len + 1), b.index(len + 1));
+            let window = a.min(b)..a.max(b);
+
+            let targets = values
+                .iter()
+                .flat_map(|&v| [v.saturating_sub(1), v, v.saturating_add(1)])
+                .chain([i64::MIN, -1, 0, 1, i64::MAX]);
+            for t in targets {
+                let want = seek_reference(&values, t, 0..len);
+                prop_assert_eq!(col.scope_to_value(t, ..), want, "{} in {:?}", t, values);
+
+                let want = seek_reference(&values, t, window.clone());
+                let mut iter = col.iter();
+                let got = iter.seek_to_value(t, window.clone());
+                prop_assert_eq!(got.clone(), want, "{} in {:?} of {:?}", t, window, values);
+                prop_assert_eq!(iter.pos(), got.start, "iterator position");
+            }
         }
     }
 
