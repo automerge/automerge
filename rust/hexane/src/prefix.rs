@@ -80,6 +80,34 @@ pub trait PrefixValue: ColumnValueRef {
     /// > 1 are rare in practice but still cheap).
     fn accumulate_run(target: &mut Self::Prefix, run: &Run<Self::Get<'_>>);
 
+    /// The most values whose sum always fits `Prefix`. A column longer
+    /// than this has its sums checked, with
+    /// [`try_accumulate_run`](Self::try_accumulate_run) and
+    /// [`try_add_prefix`](Self::try_add_prefix), so that a sum the prefix
+    /// can't hold is rejected rather than wrapped. An implementation that
+    /// lowers it overrides both, and its values add nonnegative amounts,
+    /// so that the column's total bounds every prefix sum. The default
+    /// says no column's sums overflow: right for prefix types wide
+    /// enough (`u64`'s `u128`, `i64`'s `i128`, `bool`'s `usize`).
+    const MAX_UNCHECKED_LEN: usize = usize::MAX;
+
+    /// [`accumulate_run`](Self::accumulate_run), unless the sum would not
+    /// fit `Prefix`: then `false`, with `target` as it was. Loading uses
+    /// it, so that data whose sums the prefix can't hold is rejected
+    /// rather than wrapped. The default never fails, as befits the
+    /// default [`MAX_UNCHECKED_LEN`](Self::MAX_UNCHECKED_LEN).
+    fn try_accumulate_run(target: &mut Self::Prefix, run: &Run<Self::Get<'_>>) -> bool {
+        Self::accumulate_run(target, run);
+        true
+    }
+
+    /// `*total += part`, unless the sum would not fit `Prefix`: then
+    /// `false`. See [`try_accumulate_run`](Self::try_accumulate_run).
+    fn try_add_prefix(total: &mut Self::Prefix, part: &Self::Prefix) -> bool {
+        *total += part;
+        true
+    }
+
     /// Sum all values in a slab.  Walks the encoded runs directly for
     /// efficiency — O(segments) rather than O(items).
     fn slab_sum<C: Codec>(slab: &Slab<TailOf<Self, C>>) -> Self::Prefix {
@@ -229,7 +257,27 @@ impl<T: PrefixValue, C: Codec> WeightFn<T, C> for PrefixWeightFn<T> {
         value: T::Get<'_>,
     ) -> Result<(), crate::PackError> {
         weight.len += count;
-        T::accumulate_run(&mut weight.prefix, &Run { count, value });
+        if !T::try_accumulate_run(&mut weight.prefix, &Run { count, value }) {
+            return Err(prefix_overflows());
+        }
+        Ok(())
+    }
+
+    // each slab's sum fits its prefix type (`try_accumulate_run`); so
+    // must their total, which the index keeps
+    const CHECKS_TOTAL: bool = T::MAX_UNCHECKED_LEN < usize::MAX;
+
+    #[inline]
+    fn check_total(ws: &[Self::Weight], len: usize) -> Result<(), crate::PackError> {
+        if len <= T::MAX_UNCHECKED_LEN {
+            return Ok(());
+        }
+        let mut total = T::Prefix::default();
+        for w in ws {
+            if !T::try_add_prefix(&mut total, &w.prefix) {
+                return Err(prefix_overflows());
+            }
+        }
         Ok(())
     }
 }
@@ -264,6 +312,13 @@ impl PrefixValue for u32 {
     fn accumulate_run(target: &mut u64, run: &Run<u32>) {
         *target += run.value as u64 * run.count as u64;
     }
+    const MAX_UNCHECKED_LEN: usize = U32_SUMS_FIT;
+    fn try_accumulate_run(target: &mut u64, run: &Run<u32>) -> bool {
+        try_add_u64(target, run.value as u64, run.count)
+    }
+    fn try_add_prefix(total: &mut u64, part: &u64) -> bool {
+        try_add_u64(total, *part, 1)
+    }
 }
 
 impl PrefixValue for std::num::NonZeroU32 {
@@ -274,6 +329,33 @@ impl PrefixValue for std::num::NonZeroU32 {
     fn accumulate_run(target: &mut u64, run: &Run<std::num::NonZeroU32>) {
         *target += run.value.get() as u64 * run.count as u64;
     }
+    const MAX_UNCHECKED_LEN: usize = U32_SUMS_FIT;
+    fn try_accumulate_run(target: &mut u64, run: &Run<std::num::NonZeroU32>) -> bool {
+        try_add_u64(target, run.value.get() as u64, run.count)
+    }
+    fn try_add_prefix(total: &mut u64, part: &u64) -> bool {
+        try_add_u64(total, *part, 1)
+    }
+}
+
+/// `u32::MAX * (2^32 + 1) == u64::MAX`: that many `u32`s always sum to a
+/// `u64` (and on 32-bit targets any column's do).
+const U32_SUMS_FIT: usize = (u32::MAX as usize).saturating_add(2);
+
+/// `*target += value * count`, unless that overflows a `u64`. (`value`
+/// is a `u32`'s, so the product fits a `u128`.)
+#[inline(always)]
+fn try_add_u64(target: &mut u64, value: u64, count: usize) -> bool {
+    let sum = *target as u128 + value as u128 * count as u128;
+    if sum > u64::MAX as u128 {
+        return false;
+    }
+    *target = sum as u64;
+    true
+}
+
+fn prefix_overflows() -> crate::PackError {
+    crate::PackError::InvalidValue("prefix sum overflows its type".into())
 }
 
 // ── Blanket Option<T> impl ──────────────────────────────────────────────────
@@ -308,6 +390,27 @@ where
                 },
             );
         }
+    }
+
+    const MAX_UNCHECKED_LEN: usize = T::MAX_UNCHECKED_LEN;
+
+    #[inline]
+    fn try_accumulate_run(target: &mut T::Prefix, run: &Run<Option<T::Get<'_>>>) -> bool {
+        match run.value {
+            Some(v) => T::try_accumulate_run(
+                target,
+                &Run {
+                    count: run.count,
+                    value: v,
+                },
+            ),
+            None => true,
+        }
+    }
+
+    #[inline]
+    fn try_add_prefix(total: &mut T::Prefix, part: &T::Prefix) -> bool {
+        T::try_add_prefix(total, part)
     }
 }
 
@@ -1454,6 +1557,98 @@ mod tests {
             for probe in [0, tree.len() / 2, tree.len()] {
                 assert_eq!(tree.get_prefix(probe), col.get_prefix(probe));
             }
+        }
+    }
+
+    // A prefix column's sums are kept in `T::Prefix`, which for `u32` (and
+    // `NonZeroU32`, and their `Option`s) is a `u64`. A run is cheap to
+    // encode, so a few bytes can hold values whose sum overflows it:
+    // loading them panicked in debug builds, and in release builds gave a
+    // column whose prefix sums had wrapped. `load` now rejects them.
+
+    /// Runs of values small and near `u32::MAX`, some longer than 2^32,
+    /// so that a few can overflow a `u64` sum, alone or together.
+    #[cfg(target_pointer_width = "64")]
+    fn long_runs() -> impl proptest::strategy::Strategy<Value = Vec<(u32, usize)>> {
+        proptest::collection::vec(
+            (
+                proptest::sample::select(vec![1u32, 7, u32::MAX - 1, u32::MAX]),
+                proptest::sample::select(vec![1usize, 1 << 26, 1 << 32, (1 << 32) + 1, 1 << 40]),
+            ),
+            1..5,
+        )
+    }
+
+    /// Whether `load` gives a column with `want` as its total (`None`: an
+    /// overflowing sum, which it must reject).
+    #[cfg(target_pointer_width = "64")]
+    fn loads_with_total<T: super::PrefixValue<Prefix = u64>>(
+        load: Result<PrefixColumn<T>, crate::PackError>,
+        want: Option<u64>,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        match (load, want) {
+            (Ok(col), Some(want)) => {
+                proptest::prop_assert_eq!(col.get_total(col.len() - 1), want);
+            }
+            (Err(crate::PackError::InvalidValue(_)), None) => {}
+            (load, want) => {
+                let load = load.map(|c| c.get_total(c.len() - 1));
+                proptest::prop_assert!(false, "loaded {:?}, want {:?}", load, want);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// Every load path takes the data exactly when its sum fits a
+        /// `u64`, a slab's alone or the slabs' together, and then has that
+        /// sum as its total: for `u32`, `Option<u32>` (nulls add nothing)
+        /// and `NonZeroU32` columns.
+        #[test]
+        fn prefix_load_rejects_sums_that_overflow(
+            runs in long_runs(),
+            nulls in proptest::collection::vec(proptest::prelude::any::<bool>(), 5),
+        ) {
+            use crate::encoder::RleEncoder;
+            use crate::prefix::PrefixWeightFn;
+            use crate::{Leb128, LoadOpts};
+            use std::num::NonZeroU32;
+
+            let fits = |sum: u128| u64::try_from(sum).ok();
+            let sum: u128 = runs.iter().map(|&(v, n)| v as u128 * n as u128).sum();
+
+            let mut e = RleEncoder::<u32>::new();
+            for &(v, n) in &runs {
+                e.append_n(v, n);
+            }
+            let bytes = e.save();
+            loads_with_total(PrefixColumn::<u32>::load(&bytes), fits(sum))?;
+            // in one slab, and in a slab per run, whose sums can each fit
+            // while their total doesn't
+            for max_seg in [crate::column::DEFAULT_MAX_SEG, 2] {
+                let opts = || LoadOpts::new().with_max_segments(max_seg);
+                loads_with_total(PrefixColumn::<u32>::load_with(&bytes, opts()), fits(sum))?;
+                let iter = PrefixColumn::<u32>::load_iter(&bytes, opts());
+                loads_with_total(iter.finalize(), fits(sum))?;
+                let col = crate::Column::<u32, Leb128, PrefixWeightFn<u32>>::load_with(&bytes, opts());
+                proptest::prop_assert_eq!(col.is_ok(), fits(sum).is_some());
+            }
+
+            let mut e = RleEncoder::<NonZeroU32>::new();
+            for &(v, n) in &runs {
+                e.append_n(NonZeroU32::new(v).unwrap(), n);
+            }
+            loads_with_total(PrefixColumn::<NonZeroU32>::load(&e.save()), fits(sum))?;
+
+            let mut e = RleEncoder::<Option<u32>>::new();
+            let mut sum = 0u128;
+            for (&(v, n), &null) in runs.iter().zip(&nulls) {
+                let v = (!null).then_some(v);
+                e.append_n(v, n);
+                sum += v.unwrap_or(0) as u128 * n as u128;
+            }
+            loads_with_total(PrefixColumn::<Option<u32>>::load(&e.save()), fits(sum))?;
         }
     }
 }
