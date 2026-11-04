@@ -21,11 +21,22 @@ use crate::{ColumnValueRef, RleValue, Run};
 /// `Copy` is a supertrait — the inverse-prefix search uses scalar
 /// arithmetic (`Add`/`Sub`/`Div`) by-value many times per iteration, and
 /// every concrete `UnsignedPrefix` type (u32/u64/u128/usize) is `Copy`.
-pub trait UnsignedPrefix: Copy {}
-impl UnsignedPrefix for u32 {}
-impl UnsignedPrefix for u64 {}
-impl UnsignedPrefix for usize {}
-impl UnsignedPrefix for u128 {}
+pub trait UnsignedPrefix: Copy {
+    /// `self + rhs`, or `None` if that overflows.
+    fn checked_add(self, rhs: Self) -> Option<Self>;
+}
+
+macro_rules! unsigned_prefix {
+    ($($t:ty),*) => {$(
+        impl UnsignedPrefix for $t {
+            #[inline]
+            fn checked_add(self, rhs: Self) -> Option<Self> {
+                <$t>::checked_add(self, rhs)
+            }
+        }
+    )*};
+}
+unsigned_prefix!(u32, u64, usize, u128);
 
 // ── PrefixValue trait ────────────────────────────────────────────────────────
 
@@ -1123,11 +1134,15 @@ where
         // a default iterator has no column: it is empty, as for `next`
         let col = self.col?;
         // get_index_for_total works in absolute prefixes: undo any
-        // reset_prefix offset before seeking the tree
-        let target = self.total + self.base + n;
+        // reset_prefix offset before seeking the tree. A target past the
+        // prefix type's limit is past every item.
         let one = T::Prefix::try_from(1).unwrap_or_default();
-        let seek_target = target + one;
-        let target_pos = col.get_index_for_total(seek_target);
+        let seek_target = UnsignedPrefix::checked_add(self.total + self.base, n)
+            .and_then(|target| UnsignedPrefix::checked_add(target, one));
+        let target_pos = match seek_target {
+            Some(seek_target) => col.get_index_for_total(seek_target),
+            None => col.len(),
+        };
 
         if target_pos < self.inner.pos || target_pos >= self.inner.pos + self.inner.items_left {
             if self.inner.items_left > 0 {
@@ -1713,6 +1728,67 @@ mod tests {
             for i in indices {
                 let want: u128 = values.iter().take(i.saturating_add(1)).map(|&v| v as u128).sum();
                 proptest::prop_assert_eq!(col.get_total(i), want, "get_total({}) of {:?}", i, values);
+            }
+        }
+    }
+
+    // `advance_prefix(n)` computed its target unit as `total + base + n +
+    // 1` unchecked, which wrapped for an `n` near the prefix type's limit:
+    // release builds landed on an early item, and debug builds panicked.
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Next,
+        ResetPrefix,
+        AdvancePrefix(u64),
+    }
+
+    fn step() -> impl proptest::strategy::Strategy<Value = Step> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            proptest::strategy::Just(Step::Next),
+            proptest::strategy::Just(Step::ResetPrefix),
+            (0u64..8).prop_map(Step::AdvancePrefix),
+            (0u64..3).prop_map(|k| Step::AdvancePrefix(u64::MAX - k)),
+        ]
+    }
+
+    proptest::proptest! {
+        /// Over steps of `next`, `reset_prefix` and `advance_prefix`, by
+        /// small amounts and amounts near `u64::MAX`, a `u32` column's
+        /// iterator lands on the item holding unit `n + 1` past its
+        /// position, or runs to the end and returns `None` when there is
+        /// none, as a model over the values does.
+        #[test]
+        fn advance_prefix_matches_a_model(
+            values in proptest::collection::vec(0u32..4, 0..40),
+            steps in proptest::collection::vec(step(), 0..12),
+        ) {
+            use proptest::prop_assert_eq;
+            let col = PrefixColumn::<u32>::from_values(values.clone());
+            let mut it = col.iter();
+            let mut pos = 0;
+            for s in &steps {
+                match *s {
+                    Step::Next => {
+                        prop_assert_eq!(it.next().is_some(), pos < values.len(), "{:?}", steps);
+                        pos = (pos + 1).min(values.len());
+                    }
+                    Step::ResetPrefix => it.reset_prefix(),
+                    Step::AdvancePrefix(n) => {
+                        // the first item whose units, from `pos` through
+                        // it, number more than `n`
+                        let mut sum = 0u128;
+                        let want = (pos..values.len()).find(|&j| {
+                            sum += values[j] as u128;
+                            sum > n as u128
+                        });
+                        let got = it.advance_prefix(n).map(|s| s.pos);
+                        prop_assert_eq!(got, want, "advance_prefix({}) in {:?}", n, steps);
+                        pos = want.map_or(values.len(), |j| j + 1);
+                    }
+                }
+                prop_assert_eq!(it.pos(), pos, "{:?}", steps);
             }
         }
     }
