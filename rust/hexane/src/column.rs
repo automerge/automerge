@@ -2065,6 +2065,13 @@ where
             return Err(PackError::BadFormat);
         }
         if let Some((value, len)) = self.fill {
+            // the fill's one slab is `len` copies of `value`: its weight
+            // gets the checks a loaded slab's does
+            if WF::ACCUMULATES && len > 0 {
+                let mut w = WF::Weight::default();
+                WF::accumulate_run(&mut w, len, value)?;
+                check(&w)?;
+            }
             if len == 0 {
                 return Ok(Column::with_max_segments(self.max_segments));
             }
@@ -3147,6 +3154,58 @@ pub(crate) mod tests {
             prop_assert_eq!(plain.collect::<Vec<_>>(), rest.clone());
             prop_assert_eq!(deltas.collect::<Vec<_>>(), rest.clone());
             prop_assert_eq!(prefixes.map(|v| v.value).collect::<Vec<_>>(), rest);
+        }
+    }
+
+    // A filled load took a shortcut, `Column::fill`, past the checks a
+    // load makes of each slab's weight: a delta column filled with deltas
+    // whose sums leave `i64` panicked or held values outside its domain,
+    // and a prefix column's sums wrapped.
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// A filled load of empty data loads exactly when the same run,
+        /// saved as data, loads, and then holds the same values at its
+        /// ends and the same total: for delta columns of `i64`, `u64` and
+        /// `u32` filled with deltas near the ends of `i64`, and prefix
+        /// columns of `u32` and `u64` filled with values near their ends.
+        #[test]
+        fn a_filled_load_checks_its_weight_as_loaded_data(
+            len in proptest::sample::select(vec![1usize, 2, 3, 5, 1 << 33, 1 << 40, i64::MAX as usize]),
+            delta in proptest::sample::select(vec![0i64, 1, 2, -1, 1 << 31, 1 << 62, i64::MAX, i64::MIN]),
+            value in proptest::sample::select(vec![0u64, 1, u32::MAX as u64, u64::MAX / 2, u64::MAX]),
+        ) {
+            use proptest::prop_assert_eq;
+            let opts = || LoadOpts::new().with_length(len);
+            let run = Column::<i64>::fill(len, delta).save();
+            macro_rules! same_as_data {
+                ($t:ty) => {{
+                    let filled = crate::DeltaColumn::<$t>::load_with(&[], opts().with_fill(delta));
+                    let loaded = crate::DeltaColumn::<$t>::load(&run);
+                    let ends = |c: &crate::DeltaColumn<$t>| (c.len(), c.get(0), c.get(len - 1));
+                    prop_assert_eq!(
+                        filled.as_ref().map(ends).ok(),
+                        loaded.as_ref().map(ends).ok(),
+                        "{} filled with {} x {}",
+                        stringify!($t),
+                        len,
+                        delta
+                    );
+                }};
+            }
+            same_as_data!(i64);
+            same_as_data!(u64);
+            same_as_data!(u32);
+
+            let v32 = value.min(u32::MAX as u64) as u32;
+            let filled = crate::PrefixColumn::<u32>::load_with(&[], opts().with_fill(v32));
+            let loaded = crate::PrefixColumn::<u32>::load(&Column::<u32>::fill(len, v32).save());
+            let total = |c: &crate::PrefixColumn<u32>| (c.len(), c.get_total(len - 1));
+            prop_assert_eq!(filled.as_ref().map(total).ok(), loaded.as_ref().map(total).ok(), "u32 {} x {}", len, v32);
+            let filled = crate::PrefixColumn::<u64>::load_with(&[], opts().with_fill(value));
+            let loaded = crate::PrefixColumn::<u64>::load(&Column::<u64>::fill(len, value).save());
+            let total = |c: &crate::PrefixColumn<u64>| (c.len(), c.get_total(len - 1));
+            prop_assert_eq!(filled.as_ref().map(total).ok(), loaded.as_ref().map(total).ok(), "u64 {} x {}", len, value);
         }
     }
 
