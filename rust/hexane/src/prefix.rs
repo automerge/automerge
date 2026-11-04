@@ -435,7 +435,10 @@ impl<T: PrefixValue, C: Codec> PrefixColumn<T, C> {
     /// pull the canonical runs during the decode pass, then
     /// [`finalize`](PrefixColumnLoadIter::finalize) into the finished
     /// `PrefixColumn` (per-slab prefix weights included).
-    pub fn load_iter<'a, F>(data: &'a [u8], opts: crate::LoadOpts<F>) -> PrefixColumnLoadIter<'a, T>
+    pub fn load_iter<'a, F>(
+        data: &'a [u8],
+        opts: crate::LoadOpts<F>,
+    ) -> PrefixColumnLoadIter<'a, T, C>
     where
         F: crate::MaybeFill<T::Get<'a>>,
     {
@@ -1649,6 +1652,40 @@ mod tests {
                 sum += v.unwrap_or(0) as u128 * n as u128;
             }
             loads_with_total(PrefixColumn::<Option<u32>>::load(&e.save()), fits(sum))?;
+        }
+    }
+
+    // `PrefixColumn<T, C>::load_iter` returned a `PrefixColumnLoadIter<'a,
+    // T>`, whose codec is the default, so a column with another codec was
+    // decoded as LEB128: it failed or read wrong values.
+
+    #[cfg(feature = "bijou64")]
+    proptest::proptest! {
+        /// A bijou64 prefix column saved and streamed back through
+        /// `load_iter` holds its values and their sums, as `load` gives
+        /// them.
+        #[test]
+        fn load_iter_decodes_with_the_columns_codec(
+            values in proptest::collection::vec(
+                proptest::prop_oneof![0u64..4, 0u64..1 << 20, 0u64..1 << 40],
+                1..300,
+            ),
+            max_seg in proptest::sample::select(vec![2usize, 64]),
+        ) {
+            use crate::{Bijou64, LoadOpts};
+            use proptest::prop_assert_eq;
+            let bytes = PrefixColumn::<u64, Bijou64>::from_values(values.clone()).save();
+            let opts = LoadOpts::new().with_max_segments(max_seg);
+            let col = PrefixColumn::<u64, Bijou64>::load_iter(&bytes, opts).finalize();
+            let col = match col {
+                Ok(col) => col,
+                Err(e) => return Err(proptest::test_runner::TestCaseError::fail(format!("{e:?}"))),
+            };
+            prop_assert_eq!(col.to_vec(), values.clone());
+            let loaded = PrefixColumn::<u64, Bijou64>::load(&bytes).unwrap();
+            for i in 0..=values.len() {
+                prop_assert_eq!(col.get_prefix(i), loaded.get_prefix(i), "get_prefix({})", i);
+            }
         }
     }
 }
