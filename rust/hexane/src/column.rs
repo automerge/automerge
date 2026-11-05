@@ -3012,6 +3012,7 @@ pub(crate) mod tests {
     #[derive(Clone, Copy, Debug)]
     enum UnshiftStep {
         Next,
+        Nth(usize),
         /// a range starting `k` items after the lookahead (or the inner
         /// position, with no lookahead), `len` long
         Shift(usize, usize),
@@ -3021,15 +3022,17 @@ pub(crate) mod tests {
         use proptest::strategy::Strategy;
         proptest::prop_oneof![
             proptest::strategy::Just(UnshiftStep::Next),
+            (0usize..4).prop_map(UnshiftStep::Nth),
             (0usize..3, 0usize..6).prop_map(|(k, n)| UnshiftStep::Shift(k, n)),
         ]
     }
 
     proptest::proptest! {
-        /// Over `next` and `shift`, to ranges starting at the lookahead or
-        /// after it, an `Unshift` over a plain, delta or prefix iterator
-        /// peeks and yields what a model does. Shifting to a range at the
-        /// lookahead keeps it, unless the range is empty.
+        /// Over `next`, `nth` and `shift`, to ranges starting at the
+        /// lookahead or after it, an `Unshift` over a plain, delta or prefix
+        /// iterator peeks and yields what a model does. Shifting to a range
+        /// at the lookahead keeps it, hidden while the range is empty: a
+        /// later range starting there shows it again.
         #[test]
         fn unshift_matches_a_model(
             values in proptest::collection::vec(0u64..5, 0..30),
@@ -3066,26 +3069,44 @@ pub(crate) mod tests {
                 }
             };
             let mut ahead = nth(0, &mut pos, &mut max);
+            // an empty shift at the lookahead hides it
+            let mut hidden = false;
             for step in &steps {
                 match *step {
-                    UnshiftStep::Next => {
-                        let want = ahead.map(|at| values[at]);
-                        ahead = nth(0, &mut pos, &mut max);
-                        prop_assert_eq!(plain.next(), want, "{:?}", steps);
-                        prop_assert_eq!(deltas.next(), want, "delta {:?}", steps);
-                        prop_assert_eq!(prefixes.next().map(|v| v.value), want, "prefix {:?}", steps);
+                    UnshiftStep::Next | UnshiftStep::Nth(_) => {
+                        let n = match *step {
+                            UnshiftStep::Nth(n) => n,
+                            _ => 0,
+                        };
+                        // item `n` from the lookahead, then the next one ahead
+                        let want = if hidden {
+                            None
+                        } else if n == 0 {
+                            let at = ahead;
+                            ahead = nth(0, &mut pos, &mut max);
+                            at.map(|at| values[at])
+                        } else {
+                            let at = nth(n - 1, &mut pos, &mut max);
+                            ahead = nth(0, &mut pos, &mut max);
+                            at.map(|at| values[at])
+                        };
+                        let take = |it: &mut dyn Iterator<Item = u64>| if n == 0 { it.next() } else { it.nth(n) };
+                        prop_assert_eq!(take(&mut plain), want, "{:?}", steps);
+                        prop_assert_eq!(take(&mut deltas), want, "delta {:?}", steps);
+                        let got = if n == 0 { prefixes.next() } else { prefixes.nth(n) };
+                        prop_assert_eq!(got.map(|v| v.value), want, "prefix {:?}", steps);
                     }
                     UnshiftStep::Shift(k, n) => {
                         let start = ahead.unwrap_or(pos) + k;
                         let range = start..start + n;
                         if ahead == Some(start) {
-                            // the lookahead's own item: kept, unless empty
+                            // the lookahead's own item: kept, and hidden while
+                            // the range is empty
                             max = range.end.max(pos);
-                            if range.is_empty() {
-                                ahead = None;
-                            }
+                            hidden = range.is_empty();
                         } else {
                             // `shift_next`: the window, then `nth`
+                            hidden = false;
                             max = range.end.max(pos);
                             ahead = nth(start - pos, &mut pos, &mut max);
                         }
@@ -3094,16 +3115,17 @@ pub(crate) mod tests {
                         prefixes.shift(range);
                     }
                 }
-                let want = ahead.map(|at| values[at]);
+                let want = ahead.filter(|_| !hidden).map(|at| values[at]);
                 prop_assert_eq!(plain.peek().copied(), want, "{:?}", steps);
                 prop_assert_eq!(deltas.peek().copied(), want, "delta {:?}", steps);
                 prop_assert_eq!(prefixes.peek().map(|v| v.value), want, "prefix {:?}", steps);
             }
-            let rest: Vec<u64> = ahead
-                .into_iter()
-                .chain(pos..max.min(len))
-                .map(|at| values[at])
-                .collect();
+            // a hidden lookahead ends iteration
+            let rest: Vec<u64> = if hidden {
+                vec![]
+            } else {
+                ahead.into_iter().chain(pos..max.min(len)).map(|at| values[at]).collect()
+            };
             prop_assert_eq!(plain.collect::<Vec<_>>(), rest.clone());
             prop_assert_eq!(deltas.collect::<Vec<_>>(), rest.clone());
             prop_assert_eq!(prefixes.map(|v| v.value).collect::<Vec<_>>(), rest);
