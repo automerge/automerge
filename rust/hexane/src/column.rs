@@ -787,7 +787,11 @@ pub(crate) fn normalize_splices(
             sp.pos >= dst_pos,
             "destination regions must be ascending and non-overlapping"
         );
-        assert!(sp.pos + sp.delete <= dst_len, "splice out of bounds");
+        // `pos + delete` could overflow
+        assert!(
+            sp.pos <= dst_len && sp.delete <= dst_len - sp.pos,
+            "splice out of bounds"
+        );
         assert!(
             sp.range.start >= src_pos,
             "src ranges must be ascending and non-overlapping"
@@ -1806,7 +1810,11 @@ where
     ) where
         for<'b> T::Get<'b>: AsColumnRef<T>,
     {
-        assert!(index + del <= self.len(), "splice range out of bounds");
+        // `index + del` could overflow
+        assert!(
+            index <= self.len() && del <= self.len() - index,
+            "splice range out of bounds"
+        );
         match strategy {
             CopyStrategy::Direct => {
                 use crate::shift::Shiftable;
@@ -1867,7 +1875,11 @@ where
         V: AsColumnRef<T>,
         I: IntoIterator<Item = (V, usize)>,
     {
-        assert!(index + del <= self.total_len, "splice range out of bounds");
+        // `index + del` could overflow
+        assert!(
+            index <= self.total_len && del <= self.total_len - index,
+            "splice range out of bounds"
+        );
         let mut e = self.edit_at(index);
         e.delete(del);
         for (v, n) in values {
@@ -2865,6 +2877,130 @@ pub(crate) mod tests {
                     prop_assert!(at >= len, "nothing at {} of {}", at, len);
                 }
             }
+        }
+    }
+
+    /// Run `f`, returning its panic's message as `Err`.
+    fn caught<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Result<R, String> {
+        std::panic::catch_unwind(f).map_err(|e| {
+            e.downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default()
+        })
+    }
+
+    /// A small amount, or one near `usize::MAX`.
+    fn small_or_near_usize_max() -> impl proptest::strategy::Strategy<Value = usize> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![0usize..25, (0usize..3).prop_map(|k| usize::MAX - k)]
+    }
+
+    // Splices checked `index + del <= len`, which could overflow: with
+    // `del` near `usize::MAX` it wrapped in release builds, so the check
+    // passed and the splice deleted the rest of the column. Debug builds
+    // panicked on the add.
+
+    proptest::proptest! {
+        /// `Column::splice` and `remove_n`, `DeltaColumn::splice`,
+        /// `PrefixColumn::splice`, and both columns' `copy_ranges` (in
+        /// each strategy), at indices and
+        /// deletions up to `usize::MAX`, panic with their out-of-bounds
+        /// message exactly when the range runs past the column, and
+        /// otherwise splice as a `Vec` does.
+        #[test]
+        fn splices_check_their_bounds(
+            values in proptest::collection::vec(0u64..5, 0..20),
+            index in small_or_near_usize_max(),
+            del in small_or_near_usize_max(),
+            insert in proptest::collection::vec(0u64..5, 0..3),
+        ) {
+            use proptest::prop_assert_eq;
+            use std::panic::AssertUnwindSafe;
+            let len = values.len();
+            let fits = index <= len && del <= len - index;
+            let model = |insert: &[u64]| {
+                let mut want = values.clone();
+                want.splice(index..index + del, insert.iter().copied());
+                want
+            };
+            let out = |msg: &str| Err(msg.to_string());
+
+            let mut col = Column::<u64>::from_values(values.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                col.splice(index, del, insert.iter().copied());
+                col.to_vec()
+            }));
+            let want = if fits { Ok(model(&insert)) } else { out("splice range out of bounds") };
+            prop_assert_eq!(got, want.clone(), "splice");
+
+            let mut col = Column::<u64>::from_values(values.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                col.remove_n(index, del);
+                col.to_vec()
+            }));
+            // removing nothing is a no-op, even past the end
+            let removed = if del == 0 {
+                Ok(values.clone())
+            } else if fits {
+                Ok(model(&[]))
+            } else {
+                out("splice range out of bounds")
+            };
+            prop_assert_eq!(got, removed, "remove_n");
+
+            let mut delta = crate::DeltaColumn::<u64>::from_values(values.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                delta.splice(index, del, insert.iter().copied());
+                delta.to_vec()
+            }));
+            prop_assert_eq!(got, want.clone(), "delta");
+
+            let mut prefix = crate::PrefixColumn::<u64>::from_values(values.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                prefix.splice(index, del, insert.iter().copied());
+                prefix.iter().map(|v| v.value).collect::<Vec<_>>()
+            }));
+            prop_assert_eq!(got, want.clone(), "prefix");
+
+            let mut col = Column::<u64>::from_values(values.clone());
+            let src = Column::<u64>::from_values(insert.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                let splice = crate::Splice { pos: index, delete: del, range: 0..insert.len() };
+                col.copy_ranges(src, [splice]);
+                col.to_vec()
+            }));
+            let want = if fits { Ok(model(&insert)) } else { out("splice out of bounds") };
+            prop_assert_eq!(got, want.clone(), "copy_ranges");
+
+            let mut delta = crate::DeltaColumn::<u64>::from_values(values.clone());
+            let src = crate::DeltaColumn::<u64>::from_values(insert.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                let splice = crate::Splice { pos: index, delete: del, range: 0..insert.len() };
+                delta.copy_ranges(src, [splice]);
+                delta.to_vec()
+            }));
+            prop_assert_eq!(got, want.clone(), "delta copy_ranges");
+
+            // each strategy, as `copy_ranges` picks one
+            let want = if fits { Ok(model(&insert)) } else { out("splice range out of bounds") };
+            for strategy in [CopyStrategy::Direct, CopyStrategy::Invert] {
+                let mut col = Column::<u64>::from_values(values.clone());
+                let src = Column::<u64>::from_values(insert.clone());
+                let got = caught(AssertUnwindSafe(|| {
+                    col.copy_ranges_with(index, del, src, std::iter::once(0..insert.len()).collect(), strategy);
+                    col.to_vec()
+                }));
+                prop_assert_eq!(got, want.clone(), "copy_ranges_with {:?}", strategy);
+                let mut delta = crate::DeltaColumn::<u64>::from_values(values.clone());
+                let src = crate::DeltaColumn::<u64>::from_values(insert.clone());
+                let got = caught(AssertUnwindSafe(|| {
+                    delta.copy_ranges_with(index, del, src, std::iter::once(0..insert.len()).collect(), strategy);
+                    delta.to_vec()
+                }));
+                prop_assert_eq!(got, want.clone(), "delta copy_ranges_with {:?}", strategy);
+            }
+
         }
     }
 
