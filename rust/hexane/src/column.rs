@@ -338,6 +338,7 @@ pub(crate) fn find_slab_bit<W: SlabWeight>(bit: &[W], index: usize, n: usize) ->
 /// Object-safe view of a `Column` used by [`Iter`] for index-assisted
 /// slab lookups, independent of the column's `WF` / `Idx` parameters.
 pub(crate) trait ColumnRef<T: ColumnValueRef> {
+    fn len(&self) -> usize;
     fn find_slab(&self, index: usize) -> (usize, usize);
     fn slab_data(&self, index: usize) -> &[u8];
     fn slab_start(&self, index: usize) -> usize;
@@ -350,6 +351,10 @@ where
     WF: WeightFn<T, C>,
     Idx: ColumnIndex<WF::Weight>,
 {
+    fn len(&self) -> usize {
+        self.total_len
+    }
+
     fn find_slab(&self, index: usize) -> (usize, usize) {
         self.index.find_slab(index)
     }
@@ -462,7 +467,12 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.items_left, Some(self.items_left))
+        // the window (`set_max`) can run past the column's end
+        let left = match self.col {
+            Some(col) => self.items_left.min(col.len().saturating_sub(self.pos)),
+            None => 0,
+        };
+        (left, Some(left))
     }
 
     fn fold<B, F>(mut self, init: B, mut f: F) -> B
@@ -2559,7 +2569,9 @@ mod tests {
         /// amounts near the columns' ends and up to `usize::MAX`, a column
         /// iterator yields what a model over the values does, and stays
         /// within the column. So do a bool column's, and the delta and
-        /// prefix iterators over the same values.
+        /// prefix iterators over the same values. Each one's `len()` is
+        /// the number of items it will yield, and a default iterator
+        /// behaves as an empty column's.
         #[test]
         fn iter_steps_match_a_model(
             values in proptest::collection::vec(0u64..3, 0..60),
@@ -2577,6 +2589,8 @@ mod tests {
             let prefix = crate::PrefixColumn::<u64>::from_values(values.clone());
             let (mut it, mut flag_it) = (col.iter(), flags.iter());
             let (mut delta_it, mut prefix_it) = (delta.iter(), prefix.iter());
+            // a default iterator, which has no column, is an empty one's
+            let mut default_it = values.is_empty().then(crate::Iter::<u64>::default);
 
             // the model: the next position, and the window's end
             let (mut pos, mut max) = (0usize, len);
@@ -2631,6 +2645,21 @@ mod tests {
                 prop_assert_eq!(delta_it.pos(), pos, "delta {:?}", steps);
                 prop_assert_eq!(take_step(&mut prefix_it, step), hit, "prefix {:?}", steps);
                 prop_assert_eq!(prefix_it.pos(), pos, "prefix {:?}", steps);
+
+                // each counts the items it will yield
+                let left = max.min(len) - pos;
+                prop_assert_eq!((it.len(), it.size_hint()), (left, (left, Some(left))));
+                prop_assert_eq!(it.clone().count(), left);
+                prop_assert_eq!(flag_it.len(), left);
+                prop_assert_eq!(flag_it.clone().count(), left);
+                prop_assert_eq!(delta_it.len(), left);
+                prop_assert_eq!(delta_it.clone().count(), left);
+                prop_assert_eq!(prefix_it.len(), left);
+                prop_assert_eq!(prefix_it.clone().count(), left);
+                if let Some(default_it) = &mut default_it {
+                    prop_assert_eq!(take_step(default_it, step), false);
+                    prop_assert_eq!((default_it.pos(), default_it.len()), (0, 0));
+                }
             }
         }
     }
