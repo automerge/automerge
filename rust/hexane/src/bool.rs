@@ -554,6 +554,8 @@ impl<'a, C: Codec> BoolDecoder<'a, C> {
             self.value = !self.value;
             self.remaining = count;
         } else {
+            // a count that doesn't decode (malformed bytes) ends the values
+            self.byte_pos = self.data.len();
             self.remaining = 0;
         }
     }
@@ -1623,6 +1625,21 @@ mod suspend_tests {
         let resumed: Vec<bool> =
             BoolDecoder::<Leb128>::resume(&bytes, &BoolDecoderState::start()).collect();
         assert_eq!(fresh, resumed);
+    }
+
+    proptest::proptest! {
+        /// `next`, `nth` and `next_run` read runs until `byte_pos` reaches
+        /// the end, so they finish only if every `advance_run` moves it
+        /// forward, whatever the bytes.
+        #[test]
+        fn advance_run_moves_forward(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..16)) {
+            let mut dec = BoolDecoder::<Leb128>::new(&bytes);
+            while dec.byte_pos < bytes.len() {
+                let before = dec.byte_pos;
+                dec.advance_run();
+                proptest::prop_assert!(dec.byte_pos > before, "stuck at {before} in {bytes:?}");
+            }
+        }
     }
 }
 
