@@ -444,7 +444,13 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
             // a default iterator: no column, no slabs
             None => (0, target_pos),
         };
-        if !self.advance_to_slab(si, target_pos - offset) {
+        // past the data (the window can run past it), stop at its end
+        let pos = if si < self.slabs.len() {
+            target_pos - offset
+        } else {
+            self.col.map_or(0, |col| col.slab_start(self.slabs.len()))
+        };
+        if !self.advance_to_slab(si, pos) {
             return None;
         }
         self.slab_remaining -= offset + 1;
@@ -2504,6 +2510,127 @@ mod tests {
                 prop_assert_eq!(col.scope_to_value(target, start..end), lo..hi);
             } else {
                 proptest::prop_assert!(got.is_empty(), "{:?}", got);
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum IterStep {
+        Next,
+        Nth(usize),
+        SetMax(usize),
+        Shift(usize, usize),
+    }
+
+    fn iter_step() -> impl proptest::strategy::Strategy<Value = IterStep> {
+        use proptest::strategy::Strategy;
+        // positions near the ends of the columns, and far past them
+        let at = || proptest::prop_oneof![0usize..80, (0usize..3).prop_map(|k| usize::MAX - k)];
+        proptest::prop_oneof![
+            proptest::strategy::Just(IterStep::Next),
+            at().prop_map(IterStep::Nth),
+            at().prop_map(IterStep::SetMax),
+            (at(), at()).prop_map(|(a, b)| IterStep::Shift(a, b)),
+        ]
+    }
+
+    /// Take `step` with `it`, returning whether it yielded an item.
+    fn take_step<I: crate::Shiftable>(it: &mut I, step: &IterStep) -> bool {
+        match *step {
+            IterStep::Next => it.next().is_some(),
+            IterStep::Nth(n) => it.nth(n).is_some(),
+            IterStep::SetMax(m) => {
+                it.set_max(m);
+                false
+            }
+            IterStep::Shift(a, b) => {
+                it.shift(a..b);
+                false
+            }
+        }
+    }
+
+    // A column iterator's window can run past the column's end
+    // (`set_max`). `nth` to an item past the data returned `None` but
+    // left `pos()` at that item, a position the column doesn't have.
+
+    proptest::proptest! {
+        /// Over steps of `next`, `nth`, `set_max` and `shift`, with
+        /// amounts near the columns' ends and up to `usize::MAX`, a column
+        /// iterator yields what a model over the values does, and stays
+        /// within the column. So do a bool column's, and the delta and
+        /// prefix iterators over the same values.
+        #[test]
+        fn iter_steps_match_a_model(
+            values in proptest::collection::vec(0u64..3, 0..60),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            steps in proptest::collection::vec(iter_step(), 0..10),
+        ) {
+            use proptest::prop_assert_eq;
+            let len = values.len();
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let flags = Column::<bool>::from_values_with_max_segments(
+                values.iter().map(|&v| v == 0).collect(),
+                max_seg,
+            );
+            let delta = crate::DeltaColumn::<u64>::from_values(values.clone());
+            let prefix = crate::PrefixColumn::<u64>::from_values(values.clone());
+            let (mut it, mut flag_it) = (col.iter(), flags.iter());
+            let (mut delta_it, mut prefix_it) = (delta.iter(), prefix.iter());
+
+            // the model: the next position, and the window's end
+            let (mut pos, mut max) = (0usize, len);
+            for step in &steps {
+                let before = pos;
+                // `nth(n)`: the item `n` on, if the window and the data
+                // hold it, or else the end of both
+                let nth = |n: usize, pos: &mut usize, max: &mut usize| -> Option<u64> {
+                    let end = (*max).min(len);
+                    match pos.checked_add(n).filter(|&at| at < end) {
+                        Some(at) => {
+                            *pos = at + 1;
+                            Some(values[at])
+                        }
+                        None => {
+                            (*pos, *max) = (end.max(*pos), end.max(*pos));
+                            None
+                        }
+                    }
+                };
+                let want = match *step {
+                    IterStep::Next => nth(0, &mut pos, &mut max),
+                    IterStep::Nth(n) => nth(n, &mut pos, &mut max),
+                    IterStep::SetMax(m) => {
+                        max = m.max(pos);
+                        None
+                    }
+                    IterStep::Shift(a, b) => {
+                        max = b.max(pos);
+                        if a > pos {
+                            nth(a - pos - 1, &mut pos, &mut max);
+                        }
+                        None
+                    }
+                };
+                let got = match *step {
+                    IterStep::Next => it.next(),
+                    IterStep::Nth(n) => it.nth(n),
+                    _ => {
+                        take_step(&mut it, step);
+                        None
+                    }
+                };
+                prop_assert_eq!(got, want, "{:?} from {} in {:?}", step, before, steps);
+                prop_assert_eq!(it.pos(), pos, "{:?} from {} in {:?}", step, before, steps);
+                proptest::prop_assert!(pos <= len);
+
+                let hit = want.is_some();
+                prop_assert_eq!(take_step(&mut flag_it, step), hit, "bool {:?}", steps);
+                prop_assert_eq!(flag_it.pos(), pos, "bool {:?}", steps);
+                prop_assert_eq!(take_step(&mut delta_it, step), hit, "delta {:?}", steps);
+                prop_assert_eq!(delta_it.pos(), pos, "delta {:?}", steps);
+                prop_assert_eq!(take_step(&mut prefix_it, step), hit, "prefix {:?}", steps);
+                prop_assert_eq!(prefix_it.pos(), pos, "prefix {:?}", steps);
             }
         }
     }
