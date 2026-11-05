@@ -988,6 +988,7 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
             del,
             runs.into_iter()
                 .filter(|r| r.count > 0)
+                .inspect(DeltaRun::check_domain::<T>)
                 .map(SpliceItem::Run),
         );
     }
@@ -1337,6 +1338,7 @@ where
             if run.count == 0 {
                 continue;
             }
+            run.check_domain::<T>();
             let Some(d) = run.delta else {
                 // a null run holds no delta and leaves the running value
                 // where it is
@@ -1524,6 +1526,34 @@ pub struct DeltaRun {
     /// The per-item delta; `None` is a run of nulls.
     pub delta: Option<i64>,
     pub count: usize,
+}
+
+impl DeltaRun {
+    /// Panic unless the run's values lie in `T`'s domain: a run carries
+    /// no type, so one from a wider column (an `i64` one, say) can hold
+    /// values a `T` column can't. A run's values move one way, so its
+    /// ends bound them.
+    #[inline(always)]
+    fn check_domain<T: DeltaValue>(&self) {
+        // a domain of all of `i64` holds any run an `i64` can describe
+        if T::MIN_I64 == i64::MIN && T::MAX_I64 == i64::MAX {
+            return;
+        }
+        let Some(d) = self.delta else {
+            return;
+        };
+        if self.count == 0 {
+            return;
+        }
+        let p = self.prefix as i128;
+        let first = p + d as i128;
+        let last = p + d as i128 * self.count as i128;
+        let (lo, hi) = (T::MIN_I64 as i128, T::MAX_I64 as i128);
+        assert!(
+            lo <= first.min(last) && first.max(last) <= hi,
+            "delta run out of domain: its values run from {first} to {last}"
+        );
+    }
 }
 
 // ── DeltaIter ──────────────────────────────────────────────────────────────
@@ -2482,16 +2512,22 @@ mod overflow_tests {
     /// Whether `f` panics with the encoder's out-of-domain message, or
     /// returns its result.
     fn out_of_domain<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Result<R, ()> {
+        panics_with("delta values out of domain", f)
+    }
+
+    /// Whether `f` panics with a message containing `expected`, or
+    /// returns its result.
+    fn panics_with<R>(
+        expected: &str,
+        f: impl FnOnce() -> R + std::panic::UnwindSafe,
+    ) -> Result<R, ()> {
         std::panic::catch_unwind(f).map_err(|e| {
             let msg = e
                 .downcast_ref::<&str>()
                 .map(|s| s.to_string())
                 .or_else(|| e.downcast_ref::<String>().cloned())
                 .unwrap_or_default();
-            assert!(
-                msg.contains("delta values out of domain"),
-                "unexpected panic: {msg}"
-            );
+            assert!(msg.contains(expected), "unexpected panic: {msg}");
         })
     }
 
@@ -2555,6 +2591,83 @@ mod overflow_tests {
                 proptest::prop_assert_eq!(loaded, vals);
                 let loaded = DeltaColumn::<i64>::load(&non_null).unwrap().to_vec();
                 proptest::prop_assert_eq!(loaded, flat);
+            }
+        }
+    }
+
+    // ── DeltaRun domain ────────────────────────────────────────────────
+    //
+    // `DeltaColumn::splice_runs` and `DeltaEdit::insert_runs` take
+    // `DeltaRun`s, whose values must lie in the column's domain. But a run
+    // carries no type, so runs from an `i64` column went into a `u32`
+    // column unchecked: `[-5, 7]` spliced into `[1, 2, 3]` read back as
+    // `[1, 4294967291, 7, 2, 3]`, which `save` then wrote and `load`
+    // rejected. Now each run's values are checked against the domain.
+
+    /// Mostly values in or near a `u32`'s domain, some far outside it.
+    fn around_u32() -> impl proptest::strategy::Strategy<Value = i64> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => 0..20i64,
+            1 => proptest::sample::select(vec![
+                -5,
+                -1,
+                u32::MAX as i64,
+                u32::MAX as i64 + 1,
+                1 << 40,
+            ]),
+        ]
+    }
+
+    proptest::proptest! {
+        /// Runs copied from a wider column panic exactly when one of their
+        /// values is outside the column's domain, through `splice_runs` or
+        /// the cursor's `insert_runs`. Otherwise they copy as values do,
+        /// and the column saves and loads.
+        #[test]
+        fn delta_runs_inserted_must_lie_in_the_domain(
+            src in proptest::collection::vec(around_u32(), 0..8),
+            opt_src in proptest::collection::vec(proptest::option::of(-2..3i64), 0..8),
+            dst in proptest::collection::vec(0..5u32, 1..6),
+            at in proptest::prelude::any::<proptest::sample::Index>(),
+            del in 0..3usize,
+        ) {
+            use proptest::prop_assert_eq;
+            let at = at.index(dst.len() + 1);
+            let del = del.min(dst.len() - at);
+
+            let in_domain = src.iter().all(|&v| u32::try_from(v).is_ok());
+            let spliced = panics_with("delta run out of domain", || {
+                let src = DeltaColumn::<i64>::from_values(src.clone());
+                let mut col = DeltaColumn::<u32>::from_values(dst.clone());
+                col.splice_runs(at, del, src.iter().runs());
+                col
+            });
+            prop_assert_eq!(spliced.is_ok(), in_domain, "{:?} into a u32 column", src);
+            if let Ok(col) = spliced {
+                let mut want = dst.clone();
+                want.splice(at..at + del, src.iter().map(|&v| v as u32));
+                prop_assert_eq!(col.to_vec(), want.clone());
+                prop_assert_eq!(DeltaColumn::<u32>::load(&col.save()).unwrap().to_vec(), want);
+            }
+
+            let dst: Vec<Option<u64>> = dst.iter().map(|&v| Some(v as u64)).collect();
+            let in_domain = opt_src.iter().flatten().all(|&v| v >= 0);
+            let inserted = panics_with("delta run out of domain", || {
+                let src = DeltaColumn::<Option<i64>>::from_values(opt_src.clone());
+                let mut col = DeltaColumn::<Option<u64>>::from_values(dst.clone());
+                {
+                    let mut e = col.edit();
+                    e.seek(at).delete(del).insert_runs(src.iter().runs());
+                }
+                col
+            });
+            prop_assert_eq!(inserted.is_ok(), in_domain, "{:?} into an Option<u64> column", opt_src);
+            if let Ok(col) = inserted {
+                let mut want = dst.clone();
+                want.splice(at..at + del, opt_src.iter().map(|v| v.map(|v| v as u64)));
+                prop_assert_eq!(col.to_vec(), want.clone());
+                prop_assert_eq!(DeltaColumn::<Option<u64>>::load(&col.save()).unwrap().to_vec(), want);
             }
         }
     }
