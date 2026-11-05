@@ -889,7 +889,12 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
     where
         T: Ord,
     {
-        self.iter().seek_to_value(value, range)
+        // clamped to the column, as `Column::scope_to_value` does, so an
+        // insertion point is never past the last row
+        let (start, end) = normalize_range_max(range, self.len());
+        let start = start.min(self.len());
+        let end = end.min(self.len()).max(start);
+        self.iter().seek_to_value(value, start..end)
     }
 
     pub fn insert(&mut self, index: usize, value: T) {
@@ -1755,9 +1760,12 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
         }
 
         let Some(t) = target.try_to_i64() else {
-            // outside the storable domain: greater than anything here
+            // outside the storable domain: greater than anything here,
+            // so it goes where the items end (the window's end, or the
+            // column's if that comes first)
             self.advance_to(end);
-            return end..end;
+            let at = self.pos();
+            return at..at;
         };
 
         // jump the probe to the slab where the running prefix first
@@ -1833,11 +1841,12 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
                 }
             }
         }
-        if run_start == end {
-            run_end = end;
-        }
-
         self.advance_to(run_start);
+        if run_start == end {
+            // above every value: where the items end
+            let at = self.pos();
+            return at..at;
+        }
         run_start..run_end
     }
 
@@ -3153,6 +3162,82 @@ mod tests {
                 let got = noisy_col.iter().seek_to_value(target, window.clone());
                 assert_eq!(got, want, "noisy: target {target} in {window:?}");
             }
+        }
+    }
+
+    proptest::proptest! {
+        /// A missing target gives an empty range at the insertion point,
+        /// with the iterator there, even when the window runs past the
+        /// column's end. Above every value, that's where the items end: the
+        /// window's end, or the column's if that comes first. It used to
+        /// return the window's end (`100..100` on a 3-item column) while
+        /// the iterator stopped at the column's end. A target outside the
+        /// domain (`u64::MAX`) goes there too.
+        #[test]
+        fn seek_to_value_past_the_end(
+            mut values in proptest::collection::vec(0..20u64, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 64]),
+            a in 0..60usize,
+            b in 0..60usize,
+            target in proptest::prop_oneof![
+                0..25u64,
+                proptest::strategy::Just(u64::MAX),
+            ],
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            values.sort_unstable();
+            let len = values.len();
+            let mut col = DeltaColumn::<u64>::with_max_segments(max_seg);
+            col.splice(0, 0, values.iter().copied());
+            let window = a.min(b)..a.max(b);
+
+            let mut iter = col.iter();
+            let got = iter.seek_to_value(target, window.clone());
+            if window.start <= len {
+                let inside = window.start..window.end.min(len);
+                let want = seek_reference(&values, target, inside);
+                prop_assert_eq!(got.clone(), want, "{:?} in {:?}", target, window);
+                prop_assert_eq!(iter.pos(), got.start, "iterator position");
+            } else {
+                // nothing to find: empty, wherever the iterator stopped
+                prop_assert!(got.is_empty(), "{:?} in {:?}", got, window);
+                prop_assert_eq!(iter.pos(), got.start, "iterator position");
+            }
+        }
+    }
+
+    proptest::proptest! {
+        /// `DeltaColumn::scope_to_value` keeps `Column::scope_to_value`'s
+        /// contract, which clamps the range to the column first: it used
+        /// to pass a range running past the end through, and answer with
+        /// positions past the last row (`400..400` on a 200-row column),
+        /// which no insert accepts. Now both agree for any range and
+        /// target, and the answer lies within the column, so an insert at
+        /// it is accepted.
+        #[test]
+        fn scope_to_value_matches_column(
+            mut values in proptest::collection::vec(0..30u64, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 64]),
+            a in 0..60usize,
+            b in 0..60usize,
+            target in 0..35u64,
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            values.sort_unstable();
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let mut delta = DeltaColumn::<u64>::with_max_segments(max_seg);
+            delta.splice(0, 0, values.iter().copied());
+            let range = a.min(b)..a.max(b);
+
+            let want = col.scope_to_value(target, range.clone());
+            let got = delta.scope_to_value(target, range.clone());
+            prop_assert_eq!(got.clone(), want, "{} in {:?}", target, range);
+            prop_assert!(got.end <= values.len(), "{:?} past the end", got);
+
+            delta.insert(got.start, target);
+            let mut want = values;
+            want.insert(got.start, target);
+            prop_assert_eq!(delta.to_vec(), want);
         }
     }
 

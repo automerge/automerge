@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 6ab583808af59dfe01ebab6551a8a2cbece370ec5deba1c75016fa786ee09ba7 # shrinks to vals = [Some(1), Some(-9223372036854775808)]
+cc 7a87139cbf17115e77dfbae3376d16ad0502b3ad6f518301218c1715100ef987 # shrinks to mut values = [], max_seg = 2, a = 0, b = 1, target = 0
