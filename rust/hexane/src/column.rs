@@ -2810,12 +2810,71 @@ pub(crate) mod tests {
         }
     }
 
+    // The run iterators override `seek_to`, and didn't check its direction:
+    // a backwards `seek_to` returned the run at the current position
+    // rather than `None`, as `Shiftable::seek_to` documents.
+
+    proptest::proptest! {
+        /// Seeks on `Iter::runs` and `DeltaIter::runs` to any position: one
+        /// behind the iterator is `None` and doesn't move it. One ahead
+        /// returns the run from that position (its items equal for a plain
+        /// column, following its delta for a delta column), and leaves the
+        /// iterator at the run's end. Past the column it is `None`.
+        #[test]
+        fn run_seeks_match_a_model(
+            values in proptest::collection::vec(0u64..3, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            seeks in proptest::collection::vec(0usize..45, 0..10),
+        ) {
+            use crate::Shiftable;
+            use proptest::{prop_assert, prop_assert_eq};
+            let len = values.len();
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let delta = crate::DeltaColumn::<u64>::with_max_segments(max_seg);
+            let mut delta = delta;
+            delta.splice(0, 0, values.iter().copied());
+            let mut runs = col.iter().runs();
+            let mut delta_runs = delta.iter().runs();
+            for &at in &seeks {
+                let (before, delta_before) = (runs.get_pos(), delta_runs.get_pos());
+                let run = runs.seek_to(at);
+                let delta_run = delta_runs.seek_to(at);
+                if at < before {
+                    prop_assert!(run.is_none(), "{} from {}", at, before);
+                    prop_assert_eq!(runs.get_pos(), before);
+                } else if let Some(run) = run {
+                    prop_assert!(run.count > 0 && at + run.count <= len);
+                    prop_assert!(values[at..at + run.count].iter().all(|&v| v == run.value));
+                    prop_assert_eq!(runs.get_pos(), at + run.count);
+                } else {
+                    prop_assert!(at >= len, "nothing at {} of {}", at, len);
+                }
+                if at < delta_before {
+                    prop_assert!(delta_run.is_none(), "{} from {}", at, delta_before);
+                    prop_assert_eq!(delta_runs.get_pos(), delta_before);
+                } else if let Some(run) = delta_run {
+                    prop_assert!(run.count > 0 && at + run.count <= len);
+                    let before = if at == 0 { 0 } else { values[at - 1] as i64 };
+                    prop_assert_eq!(run.prefix, before);
+                    let delta = run.delta.unwrap();
+                    for (k, &v) in values[at..at + run.count].iter().enumerate() {
+                        prop_assert_eq!(v as i64, before + (k as i64 + 1) * delta);
+                    }
+                    prop_assert_eq!(delta_runs.get_pos(), at + run.count);
+                } else {
+                    prop_assert!(at >= len, "nothing at {} of {}", at, len);
+                }
+            }
+        }
+    }
+
     #[derive(Clone, Debug)]
     enum IterStep {
         Next,
         Nth(usize),
         SetMax(usize),
         Shift(usize, usize),
+        SeekTo(usize),
     }
 
     fn iter_step() -> impl proptest::strategy::Strategy<Value = IterStep> {
@@ -2827,6 +2886,7 @@ pub(crate) mod tests {
             at().prop_map(IterStep::Nth),
             at().prop_map(IterStep::SetMax),
             (at(), at()).prop_map(|(a, b)| IterStep::Shift(a, b)),
+            at().prop_map(IterStep::SeekTo),
         ]
     }
 
@@ -2843,6 +2903,7 @@ pub(crate) mod tests {
                 it.shift(a..b);
                 false
             }
+            IterStep::SeekTo(at) => it.seek_to(at).is_some(),
         }
     }
 
@@ -2851,7 +2912,7 @@ pub(crate) mod tests {
     // left `pos()` at that item, a position the column doesn't have.
 
     proptest::proptest! {
-        /// Over steps of `next`, `nth`, `set_max` and `shift`, with
+        /// Over steps of `next`, `nth`, `set_max`, `shift` and `seek_to`, with
         /// amounts near the columns' ends and up to `usize::MAX`, a column
         /// iterator yields what a model over the values does, and stays
         /// within the column. So do a bool column's, and the delta and
@@ -2911,10 +2972,14 @@ pub(crate) mod tests {
                         }
                         None
                     }
+                    // behind the iterator, nothing and no move
+                    IterStep::SeekTo(at) if at < pos => None,
+                    IterStep::SeekTo(at) => nth(at - pos, &mut pos, &mut max),
                 };
                 let got = match *step {
                     IterStep::Next => it.next(),
                     IterStep::Nth(n) => it.nth(n),
+                    IterStep::SeekTo(at) => crate::Shiftable::seek_to(&mut it, at),
                     _ => {
                         take_step(&mut it, step);
                         None
