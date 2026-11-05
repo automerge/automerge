@@ -626,6 +626,7 @@ impl<'a> BundleChangeIterUnverified<'a> {
         columns: &RawColumns<compression::Uncompressed>,
         data: &'a [u8],
     ) -> Result<Self, ParseError> {
+        BundleChangeIterInner::check_columns(columns, data)?;
         Ok(Self {
             inner: Some(BundleChangeIterInner::try_new(columns, data)?),
         })
@@ -633,6 +634,39 @@ impl<'a> BundleChangeIterUnverified<'a> {
 }
 
 impl<'a> BundleChangeIterInner<'a> {
+    /// Check the bytes of each change column that [`Self::try_new`]
+    /// decodes, which come from outside the program: its decoders trust
+    /// their bytes, and may panic on malformed ones. Columns it doesn't
+    /// know are left to it.
+    fn check_columns(
+        columns: &RawColumns<compression::Uncompressed>,
+        data: &[u8],
+    ) -> Result<(), ParseError> {
+        for col in columns.iter() {
+            let d = &data[col.data()];
+            match col.spec() {
+                change::ACTOR => {
+                    hexane::try_decoder::<Option<ActorIdx>>(d)?;
+                }
+                change::SEQ
+                | change::START_OP
+                | change::MAX_OP
+                | change::TIMESTAMP
+                | change::DEPS => {
+                    hexane::DeltaDecoder::<Option<i64>>::try_new(d)?;
+                }
+                change::MESSAGE => {
+                    hexane::try_decoder::<Option<String>>(d)?;
+                }
+                change::DEP_COUNT | change::EXTRA_COUNT => {
+                    hexane::try_decoder::<Option<u64>>(d)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn try_new(
         columns: &RawColumns<compression::Uncompressed>,
         data: &'a [u8],
@@ -751,6 +785,7 @@ impl<'a> OpIterUnverified<'a> {
         data: &'a [u8],
         id_ctr_values: &'a [i64],
     ) -> Result<Self, ParseError> {
+        OpIterInner::check_columns(columns, data)?;
         Ok(Self {
             inner: Some(OpIterInner::try_new(columns, data, id_ctr_values)?),
         })
@@ -814,6 +849,48 @@ impl<'a> Iterator for OpIterUnverified<'a> {
 }
 
 impl<'a> OpIterInner<'a> {
+    /// Check the bytes of each op column that [`Self::try_new`] decodes,
+    /// which come from outside the program: its decoders trust their
+    /// bytes, and may panic on malformed ones. Columns it doesn't know are
+    /// left to it.
+    fn check_columns(
+        columns: &RawColumns<compression::Uncompressed>,
+        data: &[u8],
+    ) -> Result<(), ParseError> {
+        for col in columns.iter() {
+            let d = &data[col.data()];
+            type C = ColumnType;
+            match (col.spec().id(), col.spec().col_type()) {
+                (
+                    ops::OBJ_COL_ID | ops::KEY_COL_ID | ops::ID_COL_ID | ops::PRED_COL_ID,
+                    C::Actor,
+                ) => {
+                    hexane::try_decoder::<Option<ActorIdx>>(d)?;
+                }
+                (ops::OBJ_COL_ID | ops::KEY_COL_ID | ops::PRED_COL_ID, C::DeltaInteger) => {
+                    hexane::DeltaDecoder::<Option<i64>>::try_new(d)?;
+                }
+                (ops::KEY_COL_ID | ops::MARK_NAME_COL_ID, C::String) => {
+                    hexane::try_decoder::<Option<String>>(d)?;
+                }
+                (ops::INSERT_COL_ID | ops::EXPAND_COL_ID, C::Boolean) => {
+                    hexane::try_decoder::<bool>(d)?;
+                }
+                (ops::ACTION_COL_ID, C::Integer) => {
+                    hexane::try_decoder::<Option<Action>>(d)?;
+                }
+                (ops::VAL_COL_ID, C::ValueMetadata) => {
+                    hexane::try_decoder::<Option<ValueMeta>>(d)?;
+                }
+                (ops::PRED_COL_ID, C::Group) => {
+                    hexane::try_decoder::<Option<u64>>(d)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn try_next(&mut self) -> Result<Option<OpBuilder<'a>>, ParseError> {
         let id_actor = self.id_actor.next().flatten();
         let id_ctr = self.id_ctr.next().copied();
