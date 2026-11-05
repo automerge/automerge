@@ -3525,13 +3525,13 @@ mod tests {
         /// window's end, or the column's if that comes first. It used to
         /// return the window's end (`100..100` on a 3-item column) while
         /// the iterator stopped at the column's end. A target outside the
-        /// domain (`u64::MAX`) goes there too.
+        /// domain (`u64::MAX`) goes there too. Bounds of every kind
+        /// are read as `Column`'s are.
         #[test]
         fn seek_to_value_past_the_end(
             mut values in proptest::collection::vec(0..20u64, 0..40),
             max_seg in proptest::sample::select(vec![2usize, 64]),
-            a in 0..60usize,
-            b in 0..60usize,
+            window in crate::column::tests::bounds(60),
             target in proptest::prop_oneof![
                 0..25u64,
                 proptest::strategy::Just(u64::MAX),
@@ -3542,12 +3542,15 @@ mod tests {
             let len = values.len();
             let mut col = DeltaColumn::<u64>::with_max_segments(max_seg);
             col.splice(0, 0, values.iter().copied());
-            let window = a.min(b)..a.max(b);
-
             let mut iter = col.iter();
-            let got = iter.seek_to_value(target, window.clone());
-            if window.start <= len {
-                let inside = window.start..window.end.min(len);
+            let got = iter.seek_to_value(target, window);
+            let start = match window.0 {
+                std::ops::Bound::Unbounded => 0,
+                std::ops::Bound::Included(n) => n as u128,
+                std::ops::Bound::Excluded(n) => n as u128 + 1,
+            };
+            if start <= len as u128 {
+                let inside = crate::column::tests::positions_below(&window, len);
                 let want = seek_reference(&values, target, inside);
                 prop_assert_eq!(got.clone(), want, "{:?} in {:?}", target, window);
                 prop_assert_eq!(iter.pos(), got.start, "iterator position");
@@ -3564,15 +3567,14 @@ mod tests {
         /// contract, which clamps the range to the column first: it used
         /// to pass a range running past the end through, and answer with
         /// positions past the last row (`400..400` on a 200-row column),
-        /// which no insert accepts. Now both agree for any range and
-        /// target, and the answer lies within the column, so an insert at
-        /// it is accepted.
+        /// which no insert accepts. Now both agree for bounds of every
+        /// kind and any target, with a model over the values, and the
+        /// answer lies within the column, so an insert at it is accepted.
         #[test]
         fn scope_to_value_matches_column(
             mut values in proptest::collection::vec(0..30u64, 0..40),
             max_seg in proptest::sample::select(vec![2usize, 64]),
-            a in 0..60usize,
-            b in 0..60usize,
+            range in crate::column::tests::bounds(60),
             target in 0..35u64,
         ) {
             use proptest::{prop_assert, prop_assert_eq};
@@ -3580,11 +3582,17 @@ mod tests {
             let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
             let mut delta = DeltaColumn::<u64>::with_max_segments(max_seg);
             delta.splice(0, 0, values.iter().copied());
-            let range = a.min(b)..a.max(b);
-
-            let want = col.scope_to_value(target, range.clone());
-            let got = delta.scope_to_value(target, range.clone());
-            prop_assert_eq!(got.clone(), want, "{} in {:?}", target, range);
+            // the items equal to `target` within the range, or where it
+            // would go
+            let within = crate::column::tests::positions_below(&range, values.len());
+            let got = delta.scope_to_value(target, range);
+            prop_assert_eq!(got.clone(), col.scope_to_value(target, range), "{} in {:?}", target, range);
+            if !within.is_empty() {
+                let (start, end) = (within.start, within.end);
+                let lo = start + values[start..end].partition_point(|&v| v < target);
+                let hi = start + values[start..end].partition_point(|&v| v <= target);
+                prop_assert_eq!(got.clone(), lo..hi, "{} in {:?}", target, range);
+            }
             prop_assert!(got.end <= values.len(), "{:?} past the end", got);
 
             delta.insert(got.start, target);
