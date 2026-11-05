@@ -415,6 +415,7 @@ where
     /// [`into_column`](crate::encoding::EncoderApi::into_column) can build
     /// the column directly.  Must be called before appending.
     fn max_segments(&mut self, max: usize) {
+        assert!(max >= 2, "max_segments must be at least 2");
         debug_assert!(
             self.state.is_empty(),
             "max_segments must be set before appending"
@@ -811,6 +812,7 @@ impl<'a, C: Codec> EncoderApi<'a, bool, C> for BoolEncoder<C> {
     /// [`max_segments`](crate::encoding::EncoderApi::max_segments).
     /// Must be called before appending.
     fn max_segments(&mut self, max: usize) {
+        assert!(max >= 2, "max_segments must be at least 2");
         debug_assert!(
             self.state.is_empty(),
             "max_segments must be set before appending"
@@ -1218,6 +1220,64 @@ mod tests {
             let bytes = bool_encode_in_two(&vals[..cut], &vals[cut..]);
             let decoded: Vec<bool> = BoolDecoder::<Leb128>::new(&bytes).collect();
             proptest::prop_assert_eq!(decoded, vals, "split at {}", cut);
+        }
+    }
+
+    // A column's slabs need a budget of at least two segments, and
+    // `Column::with_max_segments` panics on less. The encoders'
+    // `with_max_segments` took 0 or 1, and the encoder then cut slabs the
+    // column can't hold: `into_column` failed an internal assertion after
+    // all the values were in. Now the encoders reject the budget when it's
+    // set, with the column's message.
+
+    /// Run `f`, which sets an encoder's segment budget. A panic must carry
+    /// the column's message, and is returned as `Err`.
+    fn budget_check<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Result<R, ()> {
+        std::panic::catch_unwind(f).map_err(|e| {
+            let msg = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert_eq!(msg, "max_segments must be at least 2");
+        })
+    }
+
+    proptest::proptest! {
+        /// The RLE and bool encoders panic on a budget below two when it's
+        /// set. With two or more, the column holds the values, and no slab
+        /// goes over the budget.
+        #[test]
+        fn encoders_reject_a_segment_budget_below_two(
+            max in 0..6usize,
+            vals in proptest::collection::vec(proptest::option::of(0..4u64), 0..40),
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            let bools: Vec<bool> = vals.iter().map(|v| *v == Some(0)).collect();
+            let rle = budget_check(|| {
+                let mut e = encoder::<Option<u64>>().with_max_segments(max);
+                for &v in &vals {
+                    e.append(v);
+                }
+                e.into_column::<_, _>()
+            });
+            let bool = budget_check(|| {
+                let mut e = encoder::<bool>().with_max_segments(max);
+                for &v in &bools {
+                    e.append(v);
+                }
+                e.into_column::<_, _>()
+            });
+            prop_assert_eq!(rle.is_ok(), max >= 2);
+            prop_assert_eq!(bool.is_ok(), max >= 2);
+            if let (Ok(rle), Ok(bool)) = (rle, bool) {
+                let rle: Column<Option<u64>> = rle;
+                let bool: Column<bool> = bool;
+                prop_assert_eq!(rle.to_vec(), vals);
+                prop_assert!(rle.slabs.iter().all(|s| s.segments <= max));
+                prop_assert_eq!(bool.to_vec(), bools);
+                prop_assert!(bool.slabs.iter().all(|s| s.segments <= max));
+            }
         }
     }
 

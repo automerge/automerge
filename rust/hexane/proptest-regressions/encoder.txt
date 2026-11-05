@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 8a3f7b04a328d66c7d591ac36376c527863fe77d93e0dcbf54458f5a896931a5 # shrinks to vals = [false, false, false, false, false, false, true, true, false, false, false, false], cut = Index(1418980313362273202)
+cc 0f08675e4df686b899596fc5f5cf5bf49503f91731ca2d5178c0287d23236251 # shrinks to max = 0, vals = []
