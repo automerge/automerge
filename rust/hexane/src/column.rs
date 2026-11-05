@@ -3004,6 +3004,112 @@ pub(crate) mod tests {
         }
     }
 
+    // `Unshift` holds the next item as a lookahead, so its inner iterator
+    // sits one item further on. `shift` to a range starting at the
+    // lookahead's own item asked the inner iterator to go back, and
+    // panicked.
+
+    #[derive(Clone, Copy, Debug)]
+    enum UnshiftStep {
+        Next,
+        /// a range starting `k` items after the lookahead (or the inner
+        /// position, with no lookahead), `len` long
+        Shift(usize, usize),
+    }
+
+    fn unshift_step() -> impl proptest::strategy::Strategy<Value = UnshiftStep> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            proptest::strategy::Just(UnshiftStep::Next),
+            (0usize..3, 0usize..6).prop_map(|(k, n)| UnshiftStep::Shift(k, n)),
+        ]
+    }
+
+    proptest::proptest! {
+        /// Over `next` and `shift`, to ranges starting at the lookahead or
+        /// after it, an `Unshift` over a plain, delta or prefix iterator
+        /// peeks and yields what a model does. Shifting to a range at the
+        /// lookahead keeps it, unless the range is empty.
+        #[test]
+        fn unshift_matches_a_model(
+            values in proptest::collection::vec(0u64..5, 0..30),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            steps in proptest::collection::vec(unshift_step(), 0..10),
+        ) {
+            use crate::Shiftable;
+            use proptest::prop_assert_eq;
+            let len = values.len();
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let mut delta = crate::DeltaColumn::<u64>::with_max_segments(max_seg);
+            delta.splice(0, 0, values.iter().copied());
+            let mut prefix = crate::PrefixColumn::<u64>::with_max_segments(max_seg);
+            prefix.splice(0, 0, values.iter().copied());
+            let mut plain = col.iter().unshift();
+            let mut deltas = delta.iter().unshift();
+            let mut prefixes = prefix.iter().unshift();
+
+            // the model: the inner iterator's position and window end, and
+            // the lookahead's position
+            let (mut pos, mut max) = (0usize, len);
+            // the inner iterator's `nth(n)`, as `iter_steps_match_a_model`
+            let nth = |n: usize, pos: &mut usize, max: &mut usize| -> Option<usize> {
+                let end = (*max).min(len);
+                match pos.checked_add(n).filter(|&at| at < end) {
+                    Some(at) => {
+                        *pos = at + 1;
+                        Some(at)
+                    }
+                    None => {
+                        (*pos, *max) = (end.max(*pos), end.max(*pos));
+                        None
+                    }
+                }
+            };
+            let mut ahead = nth(0, &mut pos, &mut max);
+            for step in &steps {
+                match *step {
+                    UnshiftStep::Next => {
+                        let want = ahead.map(|at| values[at]);
+                        ahead = nth(0, &mut pos, &mut max);
+                        prop_assert_eq!(plain.next(), want, "{:?}", steps);
+                        prop_assert_eq!(deltas.next(), want, "delta {:?}", steps);
+                        prop_assert_eq!(prefixes.next().map(|v| v.value), want, "prefix {:?}", steps);
+                    }
+                    UnshiftStep::Shift(k, n) => {
+                        let start = ahead.unwrap_or(pos) + k;
+                        let range = start..start + n;
+                        if ahead == Some(start) {
+                            // the lookahead's own item: kept, unless empty
+                            max = range.end.max(pos);
+                            if range.is_empty() {
+                                ahead = None;
+                            }
+                        } else {
+                            // `shift_next`: the window, then `nth`
+                            max = range.end.max(pos);
+                            ahead = nth(start - pos, &mut pos, &mut max);
+                        }
+                        plain.shift(range.clone());
+                        deltas.shift(range.clone());
+                        prefixes.shift(range);
+                    }
+                }
+                let want = ahead.map(|at| values[at]);
+                prop_assert_eq!(plain.peek().copied(), want, "{:?}", steps);
+                prop_assert_eq!(deltas.peek().copied(), want, "delta {:?}", steps);
+                prop_assert_eq!(prefixes.peek().map(|v| v.value), want, "prefix {:?}", steps);
+            }
+            let rest: Vec<u64> = ahead
+                .into_iter()
+                .chain(pos..max.min(len))
+                .map(|at| values[at])
+                .collect();
+            prop_assert_eq!(plain.collect::<Vec<_>>(), rest.clone());
+            prop_assert_eq!(deltas.collect::<Vec<_>>(), rest.clone());
+            prop_assert_eq!(prefixes.map(|v| v.value).collect::<Vec<_>>(), rest);
+        }
+    }
+
     #[derive(Clone, Debug)]
     enum IterStep {
         Next,
