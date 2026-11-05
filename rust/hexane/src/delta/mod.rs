@@ -1892,20 +1892,33 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
         }
 
         // resolve the bounds to an inclusive i64 interval, clamped to
-        // the storable domain
-        let lo = match range.start_bound() {
-            Bound::Unbounded => T::MIN_I64,
-            Bound::Included(v) => v.try_to_i64()?,
-            Bound::Excluded(v) => v.try_to_i64()?.checked_add(1)?,
-        };
-        let hi = match range.end_bound() {
-            Bound::Unbounded => T::MAX_I64,
-            Bound::Included(v) => v.try_to_i64()?,
-            Bound::Excluded(v) => v.try_to_i64()?.checked_sub(1)?,
-        };
-        if lo > hi {
-            return None;
+        // the storable domain: a null sorts below every value, and a
+        // value the domain can't hold (unsigned, past `i64::MAX`) above
+        // every value. `None` when nothing can be in range.
+        fn bounds<T: DeltaValue>(range: &impl std::ops::RangeBounds<T>) -> Option<(i64, i64)> {
+            let null = |v: &T| T::NULLABLE && *v == T::null_value();
+            let lo = match range.start_bound() {
+                Bound::Unbounded => T::MIN_I64,
+                Bound::Included(v) | Bound::Excluded(v) if null(v) => T::MIN_I64,
+                Bound::Included(v) => v.try_to_i64()?,
+                Bound::Excluded(v) => v.try_to_i64()?.checked_add(1)?,
+            };
+            let hi = match range.end_bound() {
+                Bound::Unbounded => T::MAX_I64,
+                Bound::Included(v) | Bound::Excluded(v) if null(v) => return None,
+                Bound::Included(v) => v.try_to_i64().unwrap_or(T::MAX_I64),
+                Bound::Excluded(v) => match v.try_to_i64() {
+                    Some(v) => v.checked_sub(1)?,
+                    None => T::MAX_I64,
+                },
+            };
+            (lo <= hi).then_some((lo, hi))
         }
+        let Some((lo, hi)) = bounds(&range) else {
+            // a miss leaves the iterator at the end of its window
+            self.advance_to(end);
+            return None;
+        };
 
         // the first item of a delta run hitting `[lo, hi]`, if any:
         // values are `running + d*j` for `j` in `1..=count`
@@ -3040,6 +3053,81 @@ mod tests {
                 }
                 assert_eq!(got, want, "range {lo}..{hi} len {len}");
             }
+        }
+    }
+
+    /// Scan `values[window]` for `range` again and again: the hits must be
+    /// the non-null values in the window that `range` contains (null rows
+    /// never match), each consumed, and the final miss must leave the
+    /// iterator at the window's end.
+    fn check_scan_to_range<T>(
+        values: &[T],
+        max_seg: usize,
+        window: Range<usize>,
+        range: (std::ops::Bound<T>, std::ops::Bound<T>),
+    ) -> Result<(), proptest::test_runner::TestCaseError>
+    where
+        T: DeltaValue + Ord + Copy + Debug,
+    {
+        use proptest::prop_assert_eq;
+        use std::ops::RangeBounds;
+        let mut col = DeltaColumn::<T>::with_max_segments(max_seg);
+        col.splice(0, 0, values.iter().copied());
+        let want: Vec<(usize, T)> = values[window.clone()]
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !(T::NULLABLE && **v == T::null_value()) && range.contains(*v))
+            .map(|(i, v)| (window.start + i, *v))
+            .collect();
+
+        let mut iter = col.iter_range(window.clone());
+        let mut got = vec![];
+        while let Some(hit) = iter.scan_to_range(range) {
+            prop_assert_eq!(iter.pos(), hit.0 + 1, "consumed {:?}", hit);
+            got.push(hit);
+        }
+        prop_assert_eq!(&got, &want, "{:?} in {:?}", range, window);
+        prop_assert_eq!(iter.pos(), window.end, "a miss ends the window");
+        Ok(())
+    }
+
+    fn bound<T: Clone + Debug + 'static>(
+        edges: Vec<T>,
+    ) -> impl proptest::strategy::Strategy<Value = std::ops::Bound<T>> {
+        use proptest::prelude::*;
+        use std::ops::Bound;
+        prop_oneof![
+            Just(Bound::Unbounded),
+            proptest::sample::select(edges.clone()).prop_map(Bound::Included),
+            proptest::sample::select(edges).prop_map(Bound::Excluded),
+        ]
+    }
+
+    proptest::proptest! {
+        /// `scan_to_range` clamps any bound to the values the column can
+        /// hold: a null sorts below every value, and a value past the
+        /// domain (unsigned, past `i64::MAX`) above every value. Such a
+        /// bound used to end the scan with `None` (on a `u64` column,
+        /// `0..u64::MAX` found nothing), and a miss decided before scanning
+        /// left the iterator where it was, not at the end of its window.
+        #[test]
+        fn scan_to_range_clamps_its_bounds(
+            unsigned in proptest::collection::vec(0..20u64, 0..30),
+            nullable in proptest::collection::vec(proptest::option::of(-5..15i64), 0..30),
+            max_seg in proptest::sample::select(vec![2usize, 64]),
+            a in proptest::prelude::any::<proptest::sample::Index>(),
+            b in proptest::prelude::any::<proptest::sample::Index>(),
+            u_lo in bound(vec![0u64, 5, 19, 20, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX]),
+            u_hi in bound(vec![0u64, 5, 19, 20, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX]),
+            n_lo in bound(vec![None, Some(i64::MIN), Some(-1), Some(0), Some(7), Some(i64::MAX)]),
+            n_hi in bound(vec![None, Some(i64::MIN), Some(-1), Some(0), Some(7), Some(i64::MAX)]),
+        ) {
+            let window = |len: usize| {
+                let (a, b) = (a.index(len + 1), b.index(len + 1));
+                a.min(b)..a.max(b)
+            };
+            check_scan_to_range(&unsigned, max_seg, window(unsigned.len()), (u_lo, u_hi))?;
+            check_scan_to_range(&nullable, max_seg, window(nullable.len()), (n_lo, n_hi))?;
         }
     }
 
