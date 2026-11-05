@@ -1227,6 +1227,7 @@ where
             weights: Vec::new(),
             cur_weight: WF::Weight::default(),
             cur_emitted: 0,
+            failed: false,
             _phantom: PhantomData,
         }
     }
@@ -1900,6 +1901,8 @@ pub struct ColumnLoadIter<
     cur_weight: WF::Weight,
     /// items already attributed to the slab currently being cut
     cur_emitted: usize,
+    /// an error ended the load: the runs after it don't make a column
+    failed: bool,
     _phantom: PhantomData<(WF, Idx)>,
 }
 
@@ -1911,8 +1914,18 @@ where
     Idx: ColumnIndex<WF::Weight>,
 {
     /// The next canonical run, or `None` at end of input. A fill emits
-    /// its entire contents as one run.
+    /// its entire contents as one run. An error ends the load: later calls,
+    /// and [`finalize`](Self::finalize), return [`PackError::BadFormat`].
     pub fn try_next_run(&mut self) -> Result<Option<Run<T::Get<'a>>>, PackError> {
+        if self.failed {
+            return Err(PackError::BadFormat);
+        }
+        let r = self.next_run_inner();
+        self.failed = r.is_err();
+        r
+    }
+
+    fn next_run_inner(&mut self) -> Result<Option<Run<T::Get<'a>>>, PackError> {
         use crate::encoding::LoadIterApi;
         if let Some((value, len)) = self.fill {
             if self.fill_emitted || len == 0 {
@@ -1965,6 +1978,9 @@ where
         mut check: impl FnMut(&WF::Weight) -> Result<(), PackError>,
     ) -> Result<Column<T, C, WF, Idx>, PackError> {
         use crate::encoding::LoadIterApi;
+        if self.failed {
+            return Err(PackError::BadFormat);
+        }
         if let Some((value, len)) = self.fill {
             if len == 0 {
                 return Ok(Column::with_max_segments(self.max_segments));
@@ -2232,6 +2248,74 @@ mod tests {
         let loaded = Column::<u32>::load(&bytes);
         assert!(loaded.is_ok(), "Column<u32> should accept u32::MAX");
         assert_eq!(loaded.unwrap().get(0), Some(u32::MAX));
+    }
+
+    /// Pull up to `pulled` runs of `bytes` through `load_iter`, then
+    /// `finalize`. If a run failed, every later call fails too, and so
+    /// does `load`. Otherwise `finalize` gives what `load` does, to the
+    /// byte.
+    fn check_errors_are_final<T, WF>(
+        bytes: &[u8],
+        pulled: usize,
+    ) -> Result<(), proptest::test_runner::TestCaseError>
+    where
+        T: ColumnValueRef,
+        WF: WeightFn<T, crate::Leb128>,
+    {
+        use proptest::{prop_assert, prop_assert_eq};
+        let loaded = Column::<T, crate::Leb128, WF>::load(bytes)
+            .ok()
+            .map(|c| c.save());
+        let mut it = Column::<T, crate::Leb128, WF>::load_iter(bytes, LoadOpts::new());
+        for _ in 0..pulled {
+            match it.try_next_run() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    prop_assert!(matches!(it.try_next_run(), Err(PackError::BadFormat)));
+                    prop_assert!(matches!(it.try_next_run(), Err(PackError::BadFormat)));
+                    prop_assert!(it.finalize().is_err());
+                    prop_assert!(loaded.is_none());
+                    return Ok(());
+                }
+            }
+        }
+        prop_assert_eq!(it.finalize().ok().map(|c| c.save()), loaded);
+        Ok(())
+    }
+
+    // `try_next_run` returned an error for a bad run, but the loader had
+    // already moved past it, so a caller could go on pulling runs and
+    // `finalize` a wrong column: a delta run whose sum left `i64` was in
+    // the slabs but not the index, and a non-canonical run's bytes were
+    // copied into a slab without being counted.
+
+    proptest::proptest! {
+        /// Columns saved one after another (so that the runs where they
+        /// meet may not be canonical), of values at the ends of `i64` and
+        /// small ones, loaded as `i64`, `u64` and delta columns: an error
+        /// pulling a run ends the load, and a load without one gives the
+        /// column `load` does.
+        #[test]
+        fn load_iter_errors_are_final(
+            parts in proptest::collection::vec(
+                proptest::collection::vec(
+                    proptest::sample::select(vec![0i64, 3, 5, -1, i64::MAX, i64::MIN]),
+                    1..4,
+                ),
+                1..4,
+            ),
+            pulled in 0usize..8,
+        ) {
+            use crate::delta::indexed::IndexedDeltaWeightFn;
+            let bytes: Vec<u8> = parts
+                .iter()
+                .flat_map(|part| Column::<i64>::from_values(part.clone()).save())
+                .collect();
+            check_errors_are_final::<i64, LenWeight>(&bytes, pulled)?;
+            check_errors_are_final::<u64, LenWeight>(&bytes, pulled)?;
+            check_errors_are_final::<i64, IndexedDeltaWeightFn>(&bytes, pulled)?;
+        }
     }
 }
 
