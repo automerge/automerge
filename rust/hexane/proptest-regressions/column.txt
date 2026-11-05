@@ -7,3 +7,4 @@
 cc 5424f83e02da48bd4534bce5d95e5b58c95d6fd3a29d63b27b4d4f4f426b7e44 # shrinks to parts = [[-9223372036854775808]], pulled = 1
 cc f0632f12bf099b59414a5f516b193de87a68e641a60788a04ccdfc049f97ad60 # shrinks to len = 9223372036854775808, fill = None, flag = false
 cc b0d2641dd9456d56b5eaa616a7bf15e7739b21a271f6089b63d3d9ada8c116da # shrinks to steps = [0, 0, 1], max_seg = 2, target = 1, start = 0, end = 4, window = Some(4)
+cc 0b8965049f4d5af5bb95df88f1b0348a70c47d4e7e2e3f7aca3218a6351051ce # shrinks to values = [0, 0, 0, 0, 0, 0, 0, 0], steps = [Suspend(0), Remap(1), Push(0)]

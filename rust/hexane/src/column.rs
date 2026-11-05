@@ -1344,7 +1344,11 @@ where
     where
         F: Fn(T) -> T,
     {
+        let counter = self.counter;
         *self = T::Encoding::<C>::remap(self.iter(), self.max_segments, f);
+        // a write like any other: iterators suspended before it can't
+        // resume (the rebuilt column's count starts again at 0)
+        self.counter = counter.wrapping_add(1);
     }
 
     /// Check the *structural* invariants of the slab vector and index —
@@ -2580,6 +2584,96 @@ pub(crate) mod tests {
             match want {
                 Some(want) => prop_assert_eq!(got, want, "{:?}", range),
                 None => proptest::prop_assert!(got.is_empty(), "{:?} in {:?}", got, range),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Write {
+        Push(u64),
+        Splice(usize, usize, Vec<u64>),
+        Truncate(usize),
+        Remap(u64),
+        /// not a write: suspend an iterator `n` items in
+        Suspend(usize),
+    }
+
+    fn write() -> impl proptest::strategy::Strategy<Value = Write> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            (0u64..5).prop_map(Write::Push),
+            (
+                0usize..20,
+                0usize..3,
+                proptest::collection::vec(0u64..5, 1..3)
+            )
+                .prop_map(|(at, del, vals)| Write::Splice(at, del, vals)),
+            (0usize..20).prop_map(Write::Truncate),
+            (1u64..5).prop_map(Write::Remap),
+            (0usize..20).prop_map(Write::Suspend),
+        ]
+    }
+
+    // `remap` rebuilt the column, starting its write count again at 0, so
+    // a state suspended before earlier writes could match the count again
+    // and resume over values it never described.
+
+    proptest::proptest! {
+        /// Over writes of every kind, `remap` among them, an iterator
+        /// state resumes exactly when the column hasn't been written since
+        /// it was suspended, and then reads the column from where it was.
+        #[test]
+        fn a_suspended_state_resumes_only_without_writes_since(
+            values in proptest::collection::vec(0u64..5, 0..20),
+            steps in proptest::collection::vec(write(), 0..12),
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            let mut col = Column::<u64>::from_values(values.clone());
+            let mut values = values;
+            // states, with the writes made before each and its position
+            let mut states = vec![];
+            let mut writes = 0usize;
+            for step in &steps {
+                match step {
+                    Write::Push(v) => {
+                        col.push(*v);
+                        values.push(*v);
+                        writes += 1;
+                    }
+                    Write::Splice(at, del, vals) => {
+                        let at = (*at).min(values.len());
+                        let del = (*del).min(values.len() - at);
+                        col.splice(at, del, vals.iter().copied());
+                        values.splice(at..at + del, vals.iter().copied());
+                        writes += 1;
+                    }
+                    // only a truncate that removes something is a write
+                    Write::Truncate(n) if *n < values.len() => {
+                        col.truncate(*n);
+                        values.truncate(*n);
+                        writes += 1;
+                    }
+                    Write::Truncate(_) => continue,
+                    Write::Remap(k) => {
+                        col.remap(|v| v + k);
+                        values.iter_mut().for_each(|v| *v += k);
+                        writes += 1;
+                    }
+                    Write::Suspend(n) => {
+                        let n = (*n).min(values.len());
+                        let mut it = col.iter();
+                        it.advance_by(n);
+                        states.push((it.suspend(), writes, n));
+                    }
+                }
+                for (state, at, pos) in &states {
+                    let resumed = state.try_resume(&col);
+                    prop_assert_eq!(resumed.is_ok(), *at == writes, "{:?}", steps);
+                    if let Ok(it) = resumed {
+                        prop_assert_eq!(it.pos(), *pos);
+                        prop_assert!(it.eq(values[*pos..].iter().copied()), "{:?}", steps);
+                    }
+                }
             }
         }
     }
