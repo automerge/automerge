@@ -253,12 +253,13 @@ pub(crate) fn normalize_range_max<R: std::ops::RangeBounds<usize>>(
     let start = match range.start_bound() {
         Bound::Unbounded => usize::MIN,
         Bound::Included(n) => *n,
-        Bound::Excluded(n) => *n - 1,
+        // past `usize::MAX` there are no items: saturating is exact
+        Bound::Excluded(n) => n.saturating_add(1),
     };
 
     let end = match range.end_bound() {
         Bound::Unbounded => max,
-        Bound::Included(n) => *n + 1,
+        Bound::Included(n) => n.saturating_add(1),
         Bound::Excluded(n) => *n,
     };
     if start > end {
@@ -2132,7 +2133,7 @@ where
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::column::Column;
     use crate::index::BitIndex;
@@ -2474,24 +2475,67 @@ mod tests {
         }
     }
 
+    /// A range of positions as a pair of bounds, of any kind.
+    pub(crate) type Bounds = (std::ops::Bound<usize>, std::ops::Bound<usize>);
+
+    /// Bounds of every kind: unbounded, or included or excluded at a
+    /// position below `near`, or at the end of `usize`.
+    pub(crate) fn bounds(near: usize) -> impl proptest::strategy::Strategy<Value = Bounds> {
+        use proptest::strategy::{Just, Strategy};
+        use std::ops::Bound;
+        let at = move || proptest::prop_oneof![0..near, (0usize..2).prop_map(|k| usize::MAX - k)];
+        let bound = move || {
+            proptest::prop_oneof![
+                Just(Bound::Unbounded),
+                at().prop_map(Bound::Included),
+                at().prop_map(Bound::Excluded),
+            ]
+        };
+        (bound(), bound())
+    }
+
+    /// The positions `bounds` holds below `end`, worked out without
+    /// arithmetic that can overflow. Empty, it starts where the bounds
+    /// start (a reversed `5..2` is `5..5`), or at `end` if that comes
+    /// first.
+    pub(crate) fn positions_below(bounds: &Bounds, end: usize) -> std::ops::Range<usize> {
+        use std::ops::Bound;
+        let start = match bounds.0 {
+            Bound::Unbounded => 0,
+            Bound::Included(n) => n as u128,
+            Bound::Excluded(n) => n as u128 + 1,
+        };
+        let stop = match bounds.1 {
+            Bound::Unbounded => end as u128,
+            Bound::Included(n) => n as u128 + 1,
+            Bound::Excluded(n) => n as u128,
+        };
+        let start = start.min(end as u128);
+        let stop = stop.min(end as u128).max(start);
+        start as usize..stop as usize
+    }
+
     // `seek_to_value` binary-searched slabs up to the one holding the
     // window's last row. For a window running past the column's end (by
     // its range, or an earlier `set_max`) that was one past the last
     // slab, and a target above the values reached read it and panicked.
+    // And `normalize_range_max` read an excluded start `n` as `n - 1`,
+    // underflowing at 0, and overflowed on an inclusive end at
+    // `usize::MAX`.
 
     proptest::proptest! {
         /// On sorted columns of many slabs or one, empty ones included,
-        /// `seek_to_value` over any range, in a window that may run past
-        /// the column's end, returns the items equal to the target within
-        /// the range (or where it would go) and moves the iterator to their
-        /// start, as a model over the values does.
+        /// `seek_to_value` over bounds of every kind, in a window that may
+        /// run past the column's end, returns the items equal to the
+        /// target within the range (or where it would go) and moves the
+        /// iterator to their start, as a model over the values does. So
+        /// does `Column::scope_to_value`.
         #[test]
         fn seek_to_value_matches_a_model(
             steps in proptest::collection::vec(0u64..3, 0..120),
             max_seg in proptest::sample::select(vec![2usize, 4, 64]),
             target in 0u64..60,
-            start in 0usize..160,
-            end in 0usize..160,
+            range in bounds(160),
             window in proptest::option::of(0usize..160),
         ) {
             use proptest::prop_assert_eq;
@@ -2509,17 +2553,33 @@ mod tests {
             if let Some(w) = window {
                 it.set_max(w);
             }
-            let got = it.seek_to_value(target, start..end);
+            let got = it.seek_to_value(target, range);
             // the search stays in the window, and in the column
-            let end = end.min(window.unwrap_or(len)).min(len);
-            if start < end {
+            let window_end = window.unwrap_or(len).min(len);
+            let within = positions_below(&range, window_end);
+            if !within.is_empty() {
+                let (start, end) = (within.start, within.end);
                 let lo = start + values[start..end].partition_point(|&v| v < target);
                 let hi = start + values[start..end].partition_point(|&v| v <= target);
-                prop_assert_eq!(got.clone(), lo..hi);
+                prop_assert_eq!(got.clone(), lo..hi, "{:?}", range);
                 prop_assert_eq!(it.pos(), lo);
-                prop_assert_eq!(col.scope_to_value(target, start..end), lo..hi);
             } else {
                 proptest::prop_assert!(got.is_empty(), "{:?}", got);
+            }
+
+            let within = positions_below(&range, len);
+            let want = if within.is_empty() {
+                None
+            } else {
+                let (start, end) = (within.start, within.end);
+                let lo = start + values[start..end].partition_point(|&v| v < target);
+                let hi = start + values[start..end].partition_point(|&v| v <= target);
+                Some(lo..hi)
+            };
+            let got = col.scope_to_value(target, range);
+            match want {
+                Some(want) => prop_assert_eq!(got, want, "{:?}", range),
+                None => proptest::prop_assert!(got.is_empty(), "{:?} in {:?}", got, range),
             }
         }
     }
