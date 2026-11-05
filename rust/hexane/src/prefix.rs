@@ -657,7 +657,8 @@ impl<T: PrefixValue, C: Codec> PrefixColumn<T, C> {
     /// [`PrefixedValue::total`] shows for the item at `index`.  Equals
     /// `get_prefix(index + 1)`.
     pub fn get_total(&self, index: usize) -> T::Prefix {
-        self.get_prefix(index + 1)
+        // past `usize::MAX` is past the end too
+        self.get_prefix(index.saturating_add(1))
     }
 
     /// Seek to position `to`, returning the item there together with the
@@ -1685,6 +1686,27 @@ mod tests {
             let loaded = PrefixColumn::<u64, Bijou64>::load(&bytes).unwrap();
             for i in 0..=values.len() {
                 prop_assert_eq!(col.get_prefix(i), loaded.get_prefix(i), "get_prefix({})", i);
+            }
+        }
+    }
+
+    // `get_total(index)` is `get_prefix(index + 1)`, which overflowed at
+    // `usize::MAX`: a debug build panicked, and a release build answered
+    // `get_prefix(0)`, nothing summed.
+
+    proptest::proptest! {
+        /// `get_total(i)` sums the values through `i`, or all of them for
+        /// an `i` at or past the end, up to `usize::MAX`.
+        #[test]
+        fn get_total_sums_through_the_index(
+            values in proptest::collection::vec(0u64..100, 0..200),
+        ) {
+            let col = PrefixColumn::<u64>::from_values(values.clone());
+            let len = values.len();
+            let indices = (0..len + 2).chain([usize::MAX - 1, usize::MAX]);
+            for i in indices {
+                let want: u128 = values.iter().take(i.saturating_add(1)).map(|&v| v as u128).sum();
+                proptest::prop_assert_eq!(col.get_total(i), want, "get_total({}) of {:?}", i, values);
             }
         }
     }
