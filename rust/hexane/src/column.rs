@@ -2750,6 +2750,66 @@ pub(crate) mod tests {
         }
     }
 
+    // `iter_range` over a reversed range (`4..2`) left a delta or prefix
+    // column's iterator at the range's end rather than its start, so
+    // extending the window yielded items before the start.
+
+    proptest::proptest! {
+        /// `iter_range` over any range, reversed or past the end included,
+        /// yields the items in it and sits at its start (clamped to the
+        /// column), with its window ending at the range's end, or its
+        /// start if that comes later. Extended with `set_max`, it goes on
+        /// from there. So it is for plain, delta and prefix columns, and a
+        /// prefix column's running totals count from the column's start.
+        #[test]
+        fn iter_range_matches_a_model(
+            values in proptest::collection::vec(0u64..20, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            start in 0usize..50,
+            end in 0usize..50,
+            extend in 0usize..50,
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            let len = values.len();
+            let from = start.min(len);
+            let to = end.min(len).max(from);
+            let then = extend.min(len).max(from);
+
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let mut delta = crate::DeltaColumn::<u64>::with_max_segments(max_seg);
+            delta.splice(0, 0, values.iter().copied());
+            let mut prefix = crate::PrefixColumn::<u64>::with_max_segments(max_seg);
+            prefix.splice(0, 0, values.iter().copied());
+
+            let it = col.iter_range(start..end);
+            prop_assert_eq!((it.pos(), it.end_pos()), (from, to));
+            prop_assert!(it.eq(values[from..to].iter().copied()));
+            let it = delta.iter_range(start..end);
+            prop_assert_eq!((it.pos(), it.end_pos()), (from, to));
+            prop_assert!(it.eq(values[from..to].iter().copied()));
+            let it = prefix.iter_range(start..end);
+            prop_assert_eq!((it.pos(), it.end_pos()), (from, to));
+            prop_assert!(it.map(|v| v.value).eq(values[from..to].iter().copied()));
+
+            let mut it = col.iter_range(start..end);
+            it.set_max(extend);
+            prop_assert!(it.eq(values[from..then].iter().copied()));
+            let mut it = delta.iter_range(start..end);
+            it.set_max(extend);
+            prop_assert!(it.eq(values[from..then].iter().copied()));
+            let mut it = prefix.iter_range(start..end);
+            it.set_max(extend);
+            let totals = values
+                .iter()
+                .scan(0u128, |sum, &v| {
+                    *sum += v as u128;
+                    Some(*sum)
+                })
+                .collect::<Vec<_>>();
+            prop_assert!(it.map(|v| v.total()).eq(totals[from..then].iter().copied()));
+        }
+    }
+
     #[derive(Clone, Debug)]
     enum IterStep {
         Next,
