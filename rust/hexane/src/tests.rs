@@ -1429,6 +1429,87 @@ fn copy_ranges_multi_point_strategies_agree() {
     }
 }
 
+/// One splice of [`copy_ranges_matches_a_vec`], relative to the previous
+/// one: gaps in the destination and the source, rows deleted, rows copied.
+/// Copying none (or copying past the source's end) only deletes.
+fn splice_step() -> impl Strategy<Value = (usize, usize, usize, usize)> {
+    (
+        0..4usize,
+        0..4usize,
+        0..8usize,
+        prop_oneof![Just(0usize), 0..8usize],
+    )
+}
+
+/// Ascending, non-overlapping splices from `steps`, clamped to `dst_len`.
+/// Source ranges aren't clamped: they may run past the source's end.
+fn build_splices(dst_len: usize, steps: &[(usize, usize, usize, usize)]) -> Vec<crate::Splice> {
+    let mut dst_pos = 0;
+    let mut src_pos = 0;
+    steps
+        .iter()
+        .map(|&(dst_gap, delete, src_gap, copy)| {
+            let pos = (dst_pos + dst_gap).min(dst_len);
+            let delete = delete.min(dst_len - pos);
+            let start = src_pos + src_gap;
+            dst_pos = pos + delete;
+            src_pos = start + copy;
+            crate::Splice {
+                pos,
+                delete,
+                range: start..src_pos,
+            }
+        })
+        .collect()
+}
+
+/// What `copy_ranges` must do, on a `Vec`.
+fn copy_ranges_model(dst: &[u64], src: &[u64], splices: &[crate::Splice]) -> Vec<u64> {
+    let mut want = Vec::new();
+    let mut prev = 0;
+    for sp in splices {
+        want.extend_from_slice(&dst[prev..sp.pos]);
+        let end = sp.range.end.min(src.len());
+        let start = sp.range.start.min(end);
+        want.extend_from_slice(&src[start..end]);
+        prev = sp.pos + sp.delete;
+    }
+    want.extend_from_slice(&dst[prev..]);
+    want
+}
+
+proptest! {
+    /// `copy_ranges` does what splicing a `Vec` does. A splice whose source
+    /// range is empty, or clamped to empty past the source's end, only
+    /// deletes. Sources here have many slabs (two segments each), so the
+    /// cost estimate that picks a copy strategy runs: it used to take a
+    /// slab for the range's last item, which an empty range doesn't have,
+    /// and panicked.
+    #[test]
+    fn copy_ranges_matches_a_vec(
+        src_len in 0..80usize,
+        dst_len in 0..20usize,
+        steps in proptest::collection::vec(splice_step(), 1..6),
+    ) {
+        let src_vals: Vec<u64> = (0..src_len as u64).collect();
+        let dst_vals: Vec<u64> = (100..100 + dst_len as u64).collect();
+        let splices = build_splices(dst_len, &steps);
+        let want = copy_ranges_model(&dst_vals, &src_vals, &splices);
+
+        let src = Column::<u64>::from_values_with_max_segments(src_vals.clone(), 2);
+        let mut dst = Column::<u64>::from_values_with_max_segments(dst_vals.clone(), 2);
+        dst.copy_ranges(src, splices.iter().cloned());
+        prop_assert_eq!(dst.to_vec(), want.clone(), "column {:?}", splices);
+
+        let mut src = DeltaColumn::<u64>::with_max_segments(2);
+        src.splice(0, 0, src_vals);
+        let mut dst = DeltaColumn::<u64>::with_max_segments(2);
+        dst.splice(0, 0, dst_vals);
+        dst.copy_ranges(src, splices.iter().cloned());
+        prop_assert_eq!(dst.to_vec(), want, "delta column {:?}", splices);
+    }
+}
+
 /// copy_ranges strategy equivalence with null runs in the source.
 #[test]
 fn copy_ranges_strategies_agree_nullable() {
