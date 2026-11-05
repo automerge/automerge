@@ -162,17 +162,31 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
 
     /// Iterator over indices whose realized value lies in the half-open
     /// range `[range.start, range.end)` — matching Rust's `Range<T>`
-    /// and v0's `find_by_range` semantics.  Generic over any `X` that
-    /// can be converted to `i64` so callers can pass `u32`, `i64`, or the
-    /// delta's native `T` interchangeably.
+    /// and v0's `find_by_range` semantics.  Generic over any integer
+    /// type `X` so callers can pass `u32`, `i64`, or the delta's native
+    /// `T` interchangeably. Bounds needn't fit an `i64`:
+    /// `5u64..u64::MAX` finds every value from 5 up.
     pub fn find_by_range<X>(&self, range: Range<X>) -> FindByRange<'_, T, C>
     where
-        X: TryInto<i64>,
+        X: TryInto<i64> + PartialOrd + Default,
     {
-        match (range.start.try_into(), range.end.try_into()) {
-            (Ok(lo), Ok(hi)) => FindByRange::new(lo, hi, self),
-            _ => FindByRange::default(),
-        }
+        // a bound that doesn't fit an `i64` lies above every value if it
+        // is positive, below every value if negative
+        let start_above = range.start > X::default();
+        let end_above = range.end > X::default();
+        let lo = match range.start.try_into() {
+            Ok(lo) => lo,
+            Err(_) if start_above => return FindByRange::default(),
+            Err(_) => i64::MIN,
+        };
+        let hi = match range.end.try_into() {
+            // the last value in the range is `hi - 1`
+            Ok(hi) if hi > lo => hi - 1,
+            Ok(_) => return FindByRange::default(),
+            Err(_) if end_above => i64::MAX,
+            Err(_) => return FindByRange::default(),
+        };
+        FindByRange::between(lo, hi, self)
     }
 }
 
@@ -508,14 +522,19 @@ mod tests {
     // `i64::MAX` (and a `u64` column's largest value), and the scan of a
     // run subtracted the run's starting value from the range's bounds,
     // which overflows for a bound far from the column's values. Debug
-    // builds panicked, and release builds missed matches.
+    // builds panicked, and release builds missed matches. And a bound
+    // that doesn't fit an `i64` found nothing: `5u64..u64::MAX` missed
+    // every value from 5 up. Such a bound lies above every value if
+    // positive, below every value if negative.
 
     proptest::proptest! {
         /// Over columns of rising and falling runs of small and large
         /// deltas, reaching the ends of `i64`, `find_by_range` over every
-        /// pair of bounds near the values and at the ends of `i64`, and
-        /// `find_by_value` of each value, match a linear scan. So do they
-        /// on a `u64` column of the same values, where those fit.
+        /// pair of bounds near the values and at and past the ends of
+        /// `i64`, and `find_by_value` of each value, match a linear scan.
+        /// So do they on a `u64` column of the same values, where those
+        /// fit, with bounds up to `u64::MAX`, and `find_by_range` on a
+        /// `u32` column, with `usize` bounds up to `usize::MAX`.
         #[test]
         fn find_matches_a_scan_at_the_ends_of_i64(
             start in proptest::sample::select(vec![i64::MIN, -(1i64 << 62), 0, 1 << 62, i64::MAX]),
@@ -542,12 +561,18 @@ mod tests {
             let mut col = DeltaColumn::<i64>::with_max_segments(max_seg);
             col.splice(0, 0, values.iter().copied());
 
-            let mut bounds = vec![i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+            // bounds needn't fit an `i64`: one past it is above or below
+            // every value
+            let (min, max, far) = (i64::MIN as i128, i64::MAX as i128, 1i128 << 70);
+            let mut bounds = vec![-far, min - 1, min, min + 1, -1, 0, 1, max - 1, max, max + 1, far];
             for &v in &values {
-                bounds.extend([v.saturating_sub(1), v, v.saturating_add(1)]);
+                let v = v as i128;
+                bounds.extend([v - 1, v, v + 1]);
             }
-            let scan = |lo: i64, hi: i64| -> Vec<usize> {
-                (0..values.len()).filter(|&i| lo <= values[i] && values[i] < hi).collect()
+            let scan = |lo: i128, hi: i128| -> Vec<usize> {
+                (0..values.len())
+                    .filter(|&i| lo <= values[i] as i128 && (values[i] as i128) < hi)
+                    .collect()
             };
             for &lo in &bounds {
                 for &hi in &bounds {
@@ -569,6 +594,43 @@ mod tests {
                     let got: Vec<usize> = col.find_by_value(v).collect();
                     let want: Vec<usize> = (0..unsigned.len()).filter(|&i| unsigned[i] == v).collect();
                     prop_assert_eq!(got, want, "find_by_value({}) in {:?}", v, unsigned);
+                }
+                let top = i64::MAX as u64;
+                let mut bounds = vec![0, 1, top - 1, top, top + 1, u64::MAX - 1, u64::MAX];
+                for &v in &unsigned {
+                    bounds.extend([v.saturating_sub(1), v, v + 1]);
+                }
+                for &lo in &bounds {
+                    for &hi in &bounds {
+                        let got: Vec<usize> = col.find_by_range(lo..hi).collect();
+                        let want: Vec<usize> = (0..unsigned.len())
+                            .filter(|&i| lo <= unsigned[i] && unsigned[i] < hi)
+                            .collect();
+                        prop_assert_eq!(got, want, "{}..{} in {:?}", lo, hi, unsigned);
+                    }
+                }
+            }
+
+            // a bound of another type than the column's, here `usize` on
+            // a `u32` column, where `usize::MAX` doesn't fit an `i64` on
+            // 64-bit targets
+            if values.iter().all(|&v| u32::try_from(v).is_ok()) {
+                let small: Vec<u32> = values.iter().map(|&v| v as u32).collect();
+                let mut col = DeltaColumn::<u32>::with_max_segments(max_seg);
+                col.splice(0, 0, small.iter().copied());
+                let mut bounds = vec![0usize, 1, u32::MAX as usize, i64::MAX as usize, usize::MAX];
+                for &v in &small {
+                    let v = v as usize;
+                    bounds.extend([v.saturating_sub(1), v, v + 1]);
+                }
+                for &lo in &bounds {
+                    for &hi in &bounds {
+                        let got: Vec<usize> = col.find_by_range(lo..hi).collect();
+                        let want: Vec<usize> = (0..small.len())
+                            .filter(|&i| lo <= small[i] as usize && (small[i] as usize) < hi)
+                            .collect();
+                        prop_assert_eq!(got, want, "{}..{} in {:?}", lo, hi, small);
+                    }
                 }
             }
         }
