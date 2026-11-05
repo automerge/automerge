@@ -4802,4 +4802,83 @@ mod tests {
             assert_col(&col, &mirror);
         }
     }
+
+    // A delete that empties a slab's tail can merge it with the next slab
+    // before the delta bridging the deleted items is written, and a delete
+    // that drops a slab joins its neighbours in the index the same way.
+    // Weighing them then met sums outside `i64` and panicked, though every
+    // value is in the domain.
+
+    /// Values near both ends of `u64`'s delta domain, `0..=i64::MAX`.
+    fn domain_end() -> impl proptest::strategy::Strategy<Value = u64> {
+        use proptest::prelude::*;
+        const M: u64 = i64::MAX as u64;
+        prop_oneof![Just(0u64), Just(M), 0u64..5, (0u64..5).prop_map(|k| M - k)]
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum DeleteBy {
+        Splice,
+        RemoveN,
+        Cursor,
+    }
+
+    proptest::proptest! {
+        /// Deletes across slabs, by `splice`, `remove_n` or a cursor, from
+        /// a column of values near both ends of the domain, give the
+        /// model's values. After each, the slabs keep their invariants,
+        /// and `find_by_value` (which prunes slabs by the index's
+        /// aggregates) and `get` agree with the values.
+        #[test]
+        fn deletes_across_slabs_keep_the_index(
+            values in proptest::collection::vec(domain_end(), 1..120),
+            max_seg in 2usize..10,
+            deletes in proptest::collection::vec(
+                (
+                    proptest::prelude::any::<proptest::sample::Index>(),
+                    proptest::prelude::any::<proptest::sample::Index>(),
+                    proptest::sample::select(vec![DeleteBy::Splice, DeleteBy::RemoveN, DeleteBy::Cursor]),
+                ),
+                1..6,
+            ),
+            probe in proptest::prelude::any::<proptest::sample::Index>(),
+        ) {
+            use proptest::prop_assert_eq;
+            const M: u64 = i64::MAX as u64;
+            let mut col = DeltaColumn::<u64>::with_max_segments(max_seg);
+            col.splice(0, 0, values.iter().copied());
+            let mut model = values;
+            for (at, del, by) in &deletes {
+                if model.is_empty() {
+                    break;
+                }
+                let at = at.index(model.len());
+                let del = del.index(model.len() - at) + 1;
+                match by {
+                    DeleteBy::Splice => col.splice(at, del, []),
+                    DeleteBy::RemoveN => col.remove_n(at, del),
+                    DeleteBy::Cursor => {
+                        let mut e = col.edit();
+                        e.seek(at);
+                        e.delete(del);
+                        e.finish();
+                    }
+                }
+                model.drain(at..at + del);
+                col.check_invariants();
+                prop_assert_eq!(col.to_vec(), model.clone(), "{:?}", by);
+                // (not `M` itself: a search for `i64::MAX` is fixed
+                // separately, on fix/delta-find-at-i64-limits)
+                for t in [0, 1, 4, M - 4, M - 1] {
+                    let want: Vec<usize> = (0..model.len()).filter(|&i| model[i] == t).collect();
+                    prop_assert_eq!(col.find_by_value(t).collect::<Vec<_>>(), want, "find {}", t);
+                }
+                if !model.is_empty() {
+                    let i = probe.index(model.len());
+                    prop_assert_eq!(col.get(i), Some(model[i]));
+                }
+            }
+            prop_assert_eq!(DeltaColumn::<u64>::load(&col.save()).unwrap().to_vec(), model);
+        }
+    }
 }
