@@ -625,7 +625,7 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoder<'a, T, C> {
         iter: I,
     ) -> std::ops::Range<usize> {
         let start = out.len();
-        let mut state = DeltaEncoderState::<'a, T>::new();
+        let mut state = DeltaEncoderState::<'a, T, C>::new();
         state.extend(out, iter);
         state.finish(out);
         start..out.len()
@@ -644,7 +644,7 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoder<'a, T, C> {
         value: T,
     ) -> std::ops::Range<usize> {
         let start = out.len();
-        let mut state = DeltaEncoderState::<'a, T>::new();
+        let mut state = DeltaEncoderState::<'a, T, C>::new();
         state.extend(out, iter);
         if state.is_uniform(value) {
             out.truncate(start);
@@ -3525,6 +3525,73 @@ mod tests {
             enc.save()
         };
         assert_eq!(non_null, nullable);
+    }
+
+    // ── encode_to / encode_to_unless in the encoder's codec ─────────────
+    //
+    // `DeltaEncoder::<T, C>::encode_to` and `encode_to_unless` built their
+    // encoder state with the default codec, so they wrote LEB128 whatever
+    // `C` was. With `Bijou64`, `encode_to` of `[100, 200, 300]` wrote
+    // `[3, 228, 0]` where `encode` writes `[6, 200]`, and loading those
+    // bytes as a `Bijou64` delta column gave `[114, 114]`.
+
+    /// `encode_to` appends what `encode` returns after `prefix`, which it
+    /// leaves alone, and the bytes load back as `vals`. `encode_to_unless`
+    /// does the same, unless every value equals `value` (or there are
+    /// none): then it writes nothing.
+    fn check_encode_to<C: Codec>(
+        prefix: &[u8],
+        vals: &[Option<i64>],
+        value: Option<i64>,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        use proptest::prop_assert_eq;
+        let encoded = DeltaEncoder::<Option<i64>, C>::encode(vals.iter().copied());
+
+        let mut out = prefix.to_vec();
+        let range = DeltaEncoder::<Option<i64>, C>::encode_to(&mut out, vals.iter().copied());
+        prop_assert_eq!(&out[..prefix.len()], prefix);
+        prop_assert_eq!(range.clone(), prefix.len()..out.len());
+        prop_assert_eq!(&out[range.clone()], &encoded[..]);
+        let loaded = DeltaColumn::<Option<i64>, C>::load(&out[range])
+            .unwrap()
+            .to_vec();
+        prop_assert_eq!(loaded, vals);
+
+        let mut out = prefix.to_vec();
+        let range =
+            DeltaEncoder::<Option<i64>, C>::encode_to_unless(&mut out, vals.iter().copied(), value);
+        if vals.iter().all(|&v| v == value) {
+            prop_assert_eq!(range, prefix.len()..prefix.len());
+            prop_assert_eq!(out, prefix);
+        } else {
+            prop_assert_eq!(&out[..prefix.len()], prefix);
+            prop_assert_eq!(range.clone(), prefix.len()..out.len());
+            prop_assert_eq!(&out[range], &encoded[..]);
+        }
+        Ok(())
+    }
+
+    /// A few values, so runs and uniform columns are common, some of which
+    /// encode differently in LEB128 and Bijou64, and any `i32`.
+    fn small_or_wide() -> impl proptest::strategy::Strategy<Value = Option<i64>> {
+        use proptest::prelude::*;
+        proptest::option::of(prop_oneof![
+            proptest::sample::select(vec![0i64, 1, 100, 300, -200, 70_000]),
+            any::<i32>().prop_map(i64::from),
+        ])
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn delta_encode_to_writes_the_encoders_codec(
+            prefix in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4),
+            vals in proptest::collection::vec(small_or_wide(), 0..8),
+            value in small_or_wide(),
+        ) {
+            check_encode_to::<Leb128>(&prefix, &vals, value)?;
+            #[cfg(feature = "bijou64")]
+            check_encode_to::<crate::Bijou64>(&prefix, &vals, value)?;
+        }
     }
 
     // ── encode_to_unless / save_to_unless ────────────────────────────────
