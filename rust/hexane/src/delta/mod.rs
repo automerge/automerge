@@ -1393,8 +1393,39 @@ where
         self.insert(next)
     }
 
-    /// Close the cursor: pay the boundary and write back.
-    pub fn finish(&mut self) {
+    /// Close the cursor: pay the boundary and write back (as dropping it
+    /// does).
+    ///
+    /// ```
+    /// use hexane::DeltaColumn;
+    ///
+    /// let mut col = DeltaColumn::<i64>::from_values(vec![10, 20, 30]);
+    /// let mut e = col.edit();
+    /// e.seek(1).insert(15).insert(17);
+    /// e.finish();
+    /// assert_eq!(col.to_vec(), vec![10, 15, 17, 20, 30]);
+    ///
+    /// // dropping the cursor does the same
+    /// let mut col = DeltaColumn::<Option<i64>>::from_values(vec![Some(10), None, Some(30)]);
+    /// {
+    ///     let mut e = col.edit();
+    ///     e.seek(1).delete(1).insert(Some(25));
+    /// }
+    /// assert_eq!(col.to_vec(), vec![Some(10), Some(25), Some(30)]);
+    /// ```
+    ///
+    /// This takes the cursor: paying the boundary moves it past the next
+    /// value, so it is no longer where the edits left it, and an edit after
+    /// `finish` would land past that value.
+    ///
+    /// ```compile_fail
+    /// let mut col = hexane::DeltaColumn::<i64>::from_values(vec![10, 20, 30]);
+    /// let mut e = col.edit();
+    /// e.seek(1).insert(15);
+    /// e.finish();
+    /// e.insert(17); // the cursor is gone
+    /// ```
+    pub fn finish(mut self) {
         self.settle();
         self.inner.finish();
     }

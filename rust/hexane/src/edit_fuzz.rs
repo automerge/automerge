@@ -990,7 +990,14 @@ mod delta {
                     log.push(format!("insert_run({v:?}, {ins})"));
                 }
             }
-            e.finish();
+            if rng.chance(2) {
+                e.finish();
+                log.push("finish".into());
+            } else {
+                // dropped, not finished: the Drop impl has to pay the
+                // boundary and write back as `finish` does
+                log.push("drop".into());
+            }
         }
         verify(&col, &m.values(), max_seg, &|| {
             format!("seed={seed} max_seg={max_seg} len={len} log={log:?}")
