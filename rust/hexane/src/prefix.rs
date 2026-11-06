@@ -785,6 +785,7 @@ impl<T: PrefixValue, C: Codec> PrefixColumn<T, C> {
             inner: self.col.iter(),
             total: T::Prefix::default(),
             base: T::Prefix::default(),
+            base_at: 0,
         }
     }
 
@@ -886,6 +887,9 @@ pub struct PrefixIter<'a, T: PrefixValue, C: Codec = Leb128> {
     /// [`reset_prefix`](Self::reset_prefix). Invariant:
     /// `total == absolute_prefix_at_pos - base`.
     base: T::Prefix,
+    /// Where `base` was taken: the position the running total counts
+    /// from (0 until a reset).
+    base_at: usize,
 }
 
 impl<T: PrefixValue, C: Codec> Default for PrefixIter<'_, T, C> {
@@ -895,6 +899,7 @@ impl<T: PrefixValue, C: Codec> Default for PrefixIter<'_, T, C> {
             inner: Iter::default(),
             total: T::Prefix::default(),
             base: T::Prefix::default(),
+            base_at: 0,
         }
     }
 }
@@ -906,6 +911,7 @@ impl<T: PrefixValue, C: Codec> Clone for PrefixIter<'_, T, C> {
             inner: self.inner.clone(),
             total: self.total.clone(),
             base: self.base.clone(),
+            base_at: self.base_at,
         }
     }
 }
@@ -1017,6 +1023,7 @@ impl<'a, T: PrefixValue, C: Codec> PrefixIter<'a, T, C> {
     pub fn reset_prefix(&mut self) {
         self.base += &self.total;
         self.total = T::Prefix::default();
+        self.base_at = self.inner.pos;
     }
 
     #[inline]
@@ -1042,7 +1049,8 @@ impl<'a, T: PrefixValue, C: Codec> PrefixIter<'a, T, C> {
     pub fn suspend(&self) -> PrefixIterState<T> {
         PrefixIterState {
             inner: self.inner.suspend(),
-            base: self.base.clone(),
+            base_at: self.base_at,
+            _phantom: std::marker::PhantomData,
         }
     }
 
@@ -1163,7 +1171,9 @@ where
 
 pub struct PrefixIterState<T: PrefixValue> {
     inner: IterState,
-    base: T::Prefix,
+    /// where the running total counts from (see `PrefixIter::reset_prefix`)
+    base_at: usize,
+    _phantom: std::marker::PhantomData<T>,
 }
 
 impl<T: PrefixValue> PrefixIterState<T> {
@@ -1172,14 +1182,16 @@ impl<T: PrefixValue> PrefixIterState<T> {
         column: &'a PrefixColumn<T, C>,
     ) -> Result<PrefixIter<'a, T, C>, crate::PackError> {
         let inner = self.inner.try_resume(column.values())?;
-        // the running total is this column's, from the offset the state
-        // keeps (a state from another column has another's)
-        let total = column.get_prefix(inner.pos()) - self.base.clone();
+        // the running total is this column's, from the position it counts
+        // from (a state from another column has another's sums)
+        let base = column.get_prefix(self.base_at);
+        let total = column.get_prefix(inner.pos()) - base.clone();
         Ok(PrefixIter {
             col: Some(column),
             inner,
             total,
-            base: self.base.clone(),
+            base,
+            base_at: self.base_at,
         })
     }
 }
@@ -1941,18 +1953,22 @@ mod tests {
 
     // A resumed prefix iterator restored the running total it saved, so a
     // state from another column loaded alike reported that column's sums.
+    // And after `reset_prefix`, the offset it saved, the first column's
+    // sum to the reset, could exceed the other column's sum: resuming
+    // underflowed.
 
     proptest::proptest! {
         /// A prefix iterator suspended on one column and resumed on
         /// another loaded alike, or on its own, reports the running total
-        /// of the column it resumed on: the sum of its values up to the
-        /// position.
+        /// of the column it resumed on: the sum of its values from the
+        /// position of the last `reset_prefix`, if any, to the position.
         #[test]
         fn a_resumed_prefix_iterator_sums_its_own_column(
             a in proptest::collection::vec(0u64..20, 0..40),
             b in proptest::collection::vec(0u64..20, 0..40),
             max_seg in proptest::sample::select(vec![2usize, 4]),
             n in 0usize..45,
+            reset in proptest::option::of(0usize..45),
         ) {
             use proptest::prop_assert_eq;
             let load = |values: &[u64]| {
@@ -1962,14 +1978,22 @@ mod tests {
             };
             let (col_a, col_b) = (load(&a), load(&b));
             let mut it = col_a.iter();
-            it.advance_by(n);
+            // where the running total counts from
+            let mut from = 0;
+            if let Some(r) = reset {
+                it.advance_to(r.min(n));
+                it.reset_prefix();
+                from = it.pos();
+            }
+            it.advance_to(n);
             // the state keeps its window, which ends at the first column's end
             let end = it.end_pos();
             let state = it.suspend();
             for (col, values) in [(&col_a, &a), (&col_b, &b)] {
                 let Ok(mut it) = state.try_resume(col) else { continue };
                 let pos = it.pos().min(values.len());
-                let sum = |to: usize| values[..to].iter().map(|&v| v as u128).sum::<u128>();
+                let from = from.min(values.len());
+                let sum = |to: usize| values[from..to].iter().map(|&v| v as u128).sum::<u128>();
                 prop_assert_eq!(it.total(), sum(pos), "at {} of {:?}", pos, values);
                 if pos < end.min(values.len()) {
                     prop_assert_eq!(it.next().map(|v| v.total()), Some(sum(pos + 1)));
