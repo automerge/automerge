@@ -237,6 +237,44 @@ fn string_basic() {
     assert_col(&col, &["hello".to_string(), "world".to_string()]);
 }
 
+/// A literal run of one value (header -1) whose length header is `len`,
+/// followed by `payload`.
+fn one_literal(len: u64, payload: &[u8]) -> Vec<u8> {
+    use crate::codec::Codec;
+    let mut data = Vec::new();
+    data.extend_from_slice(&crate::Leb128::encode_signed(-1));
+    data.extend_from_slice(&crate::Leb128::encode_unsigned(len));
+    data.extend_from_slice(payload);
+    data
+}
+
+proptest! {
+    /// A string's or byte string's length is a `u64` on the wire. Where
+    /// `usize` is narrower (wasm32), a length past `usize::MAX` can't be
+    /// the length of anything in the data, so loading must reject it, as
+    /// it rejects any length past the data's end, rather than truncate it:
+    /// truncated, `n + k * 2^32` reads as `n`, a second encoding of the
+    /// value loads as that value, and the encoding is no longer canonical.
+    #[test]
+    fn a_length_past_usize_is_rejected(
+        s in "[a-z]{0,16}",
+        k in 1u64..=u32::MAX as u64,
+    ) {
+        let payload = s.as_bytes();
+        let canonical = one_literal(payload.len() as u64, payload);
+        let col = Column::<String>::load(&canonical).unwrap();
+        prop_assert_eq!(col.iter().collect::<Vec<_>>(), vec![s.as_str()]);
+        let col = Column::<Vec<u8>>::load(&canonical).unwrap();
+        prop_assert_eq!(col.iter().collect::<Vec<_>>(), vec![payload]);
+
+        let long = one_literal(payload.len() as u64 + (k << 32), payload);
+        prop_assert!(Column::<String>::load(&long).is_err());
+        prop_assert!(Column::<Option<String>>::load(&long).is_err());
+        prop_assert!(Column::<Vec<u8>>::load(&long).is_err());
+        prop_assert!(Column::<Option<Vec<u8>>>::load(&long).is_err());
+    }
+}
+
 // ── Multi-slab operations ───────────────────────────────────────────────────
 
 #[test]
