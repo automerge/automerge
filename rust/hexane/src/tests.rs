@@ -1446,7 +1446,8 @@ fn splice_step() -> impl Strategy<Value = (usize, usize, usize, usize, usize)> {
 
 /// Ascending, non-overlapping splices from `steps`, clamped to `dst_len`.
 /// Source ranges aren't clamped: they may run past the source's end. Each
-/// starts at or after the previous one's start and end, reversed or not.
+/// starts at or after the furthest end so far, as `normalize_splices`
+/// requires: after a reversed range, that can be before its start.
 fn build_splices(
     dst_len: usize,
     steps: &[(usize, usize, usize, usize, usize)],
@@ -1465,7 +1466,7 @@ fn build_splices(
                 start + copy
             };
             dst_pos = pos + delete;
-            src_pos = start.max(end);
+            src_pos = src_pos.max(end);
             crate::Splice {
                 pos,
                 delete,
@@ -1501,6 +1502,10 @@ proptest! {
     /// range's last item, which an empty range doesn't have, and panicked.
     /// Normalizing used to take a reversed range for a non-empty one and
     /// merge it into the splice before, losing that one's source items.
+    /// And it kept an empty range that deletes at its own start, which
+    /// after a reversed range can lie past the next range: the normalized
+    /// ranges didn't ascend, so copying them directly skipped source
+    /// items, and inverting deleted out of bounds and panicked.
     #[test]
     fn copy_ranges_matches_a_vec(
         src_len in 0..80usize,
@@ -1521,6 +1526,11 @@ proptest! {
         prop_assert_eq!(auto.to_vec(), want.clone(), "column {:?}", splices);
 
         let norm = normalize_splices(splices.iter().cloned(), src_len, dst_len);
+        prop_assert!(
+            norm.windows(2).all(|w| w[0].range.end <= w[1].range.start),
+            "normalized ranges ascend: {:?}",
+            norm
+        );
         for strategy in [CopyStrategy::Direct, CopyStrategy::Invert] {
             let mut pinned = dst.clone();
             pinned.copy_splices_with(src.clone(), &norm, strategy);
