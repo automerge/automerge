@@ -1430,40 +1430,52 @@ fn copy_ranges_multi_point_strategies_agree() {
 }
 
 /// One splice of [`copy_ranges_matches_a_vec`], relative to the previous
-/// one: gaps in the destination and the source, rows deleted, rows copied.
-/// Copying none (or copying past the source's end) only deletes.
-fn splice_step() -> impl Strategy<Value = (usize, usize, usize, usize)> {
+/// one: gaps in the destination and the source, rows deleted, rows copied,
+/// and how far back a reversed range ends (0 for one that isn't). Copying
+/// none (or copying past the source's end, or a reversed range) only
+/// deletes.
+fn splice_step() -> impl Strategy<Value = (usize, usize, usize, usize, usize)> {
     (
         0..4usize,
         0..4usize,
         0..8usize,
         prop_oneof![Just(0usize), 0..8usize],
+        prop_oneof![2 => Just(0usize), 1 => 1..4usize],
     )
 }
 
 /// Ascending, non-overlapping splices from `steps`, clamped to `dst_len`.
-/// Source ranges aren't clamped: they may run past the source's end.
-fn build_splices(dst_len: usize, steps: &[(usize, usize, usize, usize)]) -> Vec<crate::Splice> {
+/// Source ranges aren't clamped: they may run past the source's end. Each
+/// starts at or after the previous one's start and end, reversed or not.
+fn build_splices(
+    dst_len: usize,
+    steps: &[(usize, usize, usize, usize, usize)],
+) -> Vec<crate::Splice> {
     let mut dst_pos = 0;
     let mut src_pos = 0;
     steps
         .iter()
-        .map(|&(dst_gap, delete, src_gap, copy)| {
+        .map(|&(dst_gap, delete, src_gap, copy, back)| {
             let pos = (dst_pos + dst_gap).min(dst_len);
             let delete = delete.min(dst_len - pos);
             let start = src_pos + src_gap;
+            let end = if back > 0 {
+                start.saturating_sub(back)
+            } else {
+                start + copy
+            };
             dst_pos = pos + delete;
-            src_pos = start + copy;
+            src_pos = start.max(end);
             crate::Splice {
                 pos,
                 delete,
-                range: start..src_pos,
+                range: start..end,
             }
         })
         .collect()
 }
 
-/// What `copy_ranges` must do, on a `Vec`.
+/// What `copy_ranges` must do, on a `Vec`: the splices one by one.
 fn copy_ranges_model(dst: &[u64], src: &[u64], splices: &[crate::Splice]) -> Vec<u64> {
     let mut want = Vec::new();
     let mut prev = 0;
@@ -1479,27 +1491,41 @@ fn copy_ranges_model(dst: &[u64], src: &[u64], splices: &[crate::Splice]) -> Vec
 }
 
 proptest! {
-    /// `copy_ranges` does what splicing a `Vec` does. A splice whose source
-    /// range is empty, or clamped to empty past the source's end, only
-    /// deletes. Sources here have many slabs (two segments each), so the
-    /// cost estimate that picks a copy strategy runs: it used to take a
-    /// slab for the range's last item, which an empty range doesn't have,
-    /// and panicked.
+    /// `copy_ranges` does what applying its splices one by one to a `Vec`
+    /// does, and so does each copy strategy on the normalized splices. A
+    /// splice whose source range is empty (reversed, or clamped to empty
+    /// past the source's end) only deletes.
+    ///
+    /// Sources here have many slabs (two segments each), so the cost
+    /// estimate that picks a strategy runs: it used to take a slab for the
+    /// range's last item, which an empty range doesn't have, and panicked.
+    /// Normalizing used to take a reversed range for a non-empty one and
+    /// merge it into the splice before, losing that one's source items.
     #[test]
     fn copy_ranges_matches_a_vec(
         src_len in 0..80usize,
         dst_len in 0..20usize,
         steps in proptest::collection::vec(splice_step(), 1..6),
     ) {
+        use crate::column::{normalize_splices, CopyStrategy};
+
         let src_vals: Vec<u64> = (0..src_len as u64).collect();
         let dst_vals: Vec<u64> = (100..100 + dst_len as u64).collect();
         let splices = build_splices(dst_len, &steps);
         let want = copy_ranges_model(&dst_vals, &src_vals, &splices);
 
         let src = Column::<u64>::from_values_with_max_segments(src_vals.clone(), 2);
-        let mut dst = Column::<u64>::from_values_with_max_segments(dst_vals.clone(), 2);
-        dst.copy_ranges(src, splices.iter().cloned());
-        prop_assert_eq!(dst.to_vec(), want.clone(), "column {:?}", splices);
+        let dst = Column::<u64>::from_values_with_max_segments(dst_vals.clone(), 2);
+        let mut auto = dst.clone();
+        auto.copy_ranges(src.clone(), splices.iter().cloned());
+        prop_assert_eq!(auto.to_vec(), want.clone(), "column {:?}", splices);
+
+        let norm = normalize_splices(splices.iter().cloned(), src_len, dst_len);
+        for strategy in [CopyStrategy::Direct, CopyStrategy::Invert] {
+            let mut pinned = dst.clone();
+            pinned.copy_splices_with(src.clone(), &norm, strategy);
+            prop_assert_eq!(pinned.to_vec(), want.clone(), "{:?} {:?}", strategy, norm);
+        }
 
         let mut src = DeltaColumn::<u64>::with_max_segments(2);
         src.splice(0, 0, src_vals);
