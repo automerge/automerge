@@ -131,7 +131,10 @@ impl<'a> Untangler<'a> {
         for i in self.updates_stack.iter().rev() {
             self.change_ops[*i].pos = Some(self.max);
             self.change_ops[*i].subsort = self.count;
-            self.width = 0;
+            // as in `element_update`: the doc op's walk already counted the
+            // element, unless a successor in this batch deletes it; an
+            // update that isn't visible (an increment, or one the mask
+            // hides) leaves it as it is
             if self.change_ops[*i].visible() {
                 self.width = self.change_ops[*i].width(self.seq_type, self.text_encoding);
             }
@@ -1885,5 +1888,109 @@ mod tests {
 
         let mut doc2 = AutoCommit::new();
         doc2.apply_changes_batch(changes).unwrap();
+    }
+
+    /// An edit to a list of counters, its index taken modulo the list's
+    /// length (one more for an insert).
+    #[derive(Clone, Debug)]
+    enum ListEdit {
+        Insert(usize),
+        Delete(usize),
+        Increment(usize),
+        Put(usize),
+    }
+
+    fn list_edit() -> impl proptest::strategy::Strategy<Value = ListEdit> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            (0usize..4).prop_map(ListEdit::Insert),
+            (0usize..4).prop_map(ListEdit::Delete),
+            (0usize..4).prop_map(ListEdit::Increment),
+            (0usize..4).prop_map(ListEdit::Put),
+        ]
+    }
+
+    /// Make `edits` to `list` in `doc` and commit them, `next` numbering
+    /// the counters inserted or put so that each is told apart.
+    fn edit_list(doc: &mut AutoCommit, list: &crate::ObjId, edits: &[ListEdit], next: &mut i64) {
+        for edit in edits {
+            let len = doc.length(list);
+            *next += 1;
+            let counter = crate::ScalarValue::counter(*next);
+            match *edit {
+                ListEdit::Insert(i) => doc.insert(list, i % (len + 1), counter).unwrap(),
+                ListEdit::Delete(i) if len > 0 => doc.delete(list, i % len).unwrap(),
+                ListEdit::Increment(i) if len > 0 => doc.increment(list, i % len, 1).unwrap(),
+                ListEdit::Put(i) if len > 0 => doc.put(list, i % len, counter).unwrap(),
+                _ => {}
+            }
+        }
+        doc.commit();
+    }
+
+    // Applying a batch, an update to a list's last element (an increment,
+    // or one the write frontier hides) that left it visible lost the
+    // element's width, so the patch of an insert after it in the same
+    // batch had the element's index rather than the next.
+
+    proptest::proptest! {
+        /// Two peers, one whose author may be masked partway, edit a list
+        /// of counters, and their changes reach the document in batches.
+        /// Each batch's patches, replayed onto the list as it was, give the
+        /// list as it now is.
+        #[test]
+        fn list_patches_replay_to_the_document(
+            initial in 0usize..3,
+            a_edits in proptest::collection::vec(list_edit(), 0..3),
+            b_edits in proptest::collection::vec(list_edit(), 0..3),
+            mask in proptest::prelude::any::<bool>(),
+            b_sees_a in proptest::prelude::any::<bool>(),
+            b_later in proptest::collection::vec(list_edit(), 0..3),
+        ) {
+            use crate::Author;
+            let bob = Author::try_from("bbbb").unwrap();
+            let mut main = AutoCommit::new()
+                .with_actor(ActorId::from(vec![0x01]))
+                .unwrap();
+            let list = main.put_object(ROOT, "list", crate::ObjType::List).unwrap();
+            for i in 0..initial {
+                main.insert(&list, i, crate::ScalarValue::counter(0)).unwrap();
+            }
+            main.commit();
+            let mut a = main.fork().with_actor(ActorId::from(vec![0xA0])).unwrap();
+            let mut b = main
+                .fork_with_author(Some(bob.clone()))
+                .unwrap()
+                .with_actor(ActorId::from(vec![0xB0]))
+                .unwrap();
+
+            let encoding = main.text_encoding();
+            let mut model = main.hydrate(&ROOT, None).unwrap();
+            main.update_diff_cursor();
+            let mut check = |main: &mut AutoCommit| -> Result<(), proptest::test_runner::TestCaseError> {
+                model.apply_patches(encoding, main.diff_incremental()).unwrap();
+                proptest::prop_assert_eq!(&model, &main.hydrate(&ROOT, None).unwrap());
+                Ok(())
+            };
+
+            let mut next = 0;
+            edit_list(&mut a, &list, &a_edits, &mut next);
+            edit_list(&mut b, &list, &b_edits, &mut next);
+            if mask {
+                // hide bob's later changes
+                main.merge(&mut b).unwrap();
+                check(&mut main)?;
+                main.mask_author(bob, &b.get_heads());
+                check(&mut main)?;
+            }
+            if b_sees_a {
+                b.merge(&mut a).unwrap();
+            }
+            edit_list(&mut b, &list, &b_later, &mut next);
+            // the rest in one batch
+            b.merge(&mut a).unwrap();
+            main.merge(&mut b).unwrap();
+            check(&mut main)?;
+        }
     }
 }
