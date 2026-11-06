@@ -97,6 +97,24 @@ pub trait ColumnEncoding: Default {
     /// Create a decoder that yields all items in `slab` in order.
     fn decoder(slab: &[u8]) -> Self::Decoder<'_>;
 
+    /// [`decoder`](Self::decoder) for a slab of this crate's own, whose
+    /// bytes were checked when they were loaded or written, without the
+    /// checks `decoder` makes of bytes from outside.
+    ///
+    /// Other crates can't call it: its token's type is private to this
+    /// crate, so they can't make one.
+    ///
+    /// ```compile_fail,E0603
+    /// use hexane::{ColumnEncoding, RleEncoding};
+    ///
+    /// let bytes = hexane::Column::<u64>::from_values(vec![1, 2]).save();
+    /// let _ = RleEncoding::<u64>::slab_decoder(&bytes, hexane::sealed::Trusted);
+    /// ```
+    #[doc(hidden)]
+    fn slab_decoder(slab: &[u8], _: crate::sealed::Trusted) -> Self::Decoder<'_> {
+        Self::decoder(slab)
+    }
+
     /// A [`Decoder`](Self::Decoder)'s position, detached from the bytes
     /// it was reading.
     ///

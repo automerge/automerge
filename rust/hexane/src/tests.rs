@@ -6144,3 +6144,102 @@ fn malformed_bytes_are_an_error() {
     #[cfg(feature = "bijou64")]
     assert!(crate::bijou::try_decoder::<u64>(&[0x05]).is_err());
 }
+
+// ── String decoders check their bytes ──────────────────────────────────────
+//
+// A string decoder hands out `&str`s built without a UTF-8 check, since a
+// column's own bytes were checked when loaded or written. Bytes from
+// outside weren't: `decoder::<String>` handed out a `&str` that wasn't
+// UTF-8.
+
+/// Run `f`, returning its panic's message as `Err`.
+fn panic_message<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Result<R, String> {
+    std::panic::catch_unwind(f).map_err(|e| {
+        e.downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| e.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    })
+}
+
+/// A string decoder panics on exactly the bytes `load` rejects, and
+/// otherwise decodes what `load` does.
+fn string_decoder_agrees_with_load<T>(
+    bytes: &[u8],
+    decode: impl Fn(&[u8]) -> Vec<Option<String>>,
+    load: impl Fn(&[u8]) -> Result<Vec<Option<String>>, crate::PackError>,
+) -> Result<(), TestCaseError> {
+    let got = panic_message(std::panic::AssertUnwindSafe(|| decode(bytes)));
+    match (got, load(bytes)) {
+        (Ok(got), Ok(want)) => prop_assert_eq!(got, want, "{:x?}", bytes),
+        (Err(msg), Err(_)) => prop_assert!(msg.contains("not a valid column"), "{}", msg),
+        (got, want) => prop_assert!(
+            false,
+            "{} on {:x?}: decoder {:?}, load {:?}",
+            std::any::type_name::<T>(),
+            bytes,
+            got,
+            want
+        ),
+    }
+    Ok(())
+}
+
+proptest! {
+    /// On string columns with one edit (which can split a character), and
+    /// on a literal string of any bytes, `decoder::<String>`,
+    /// `decoder::<Option<String>>` and `decoder_in::<String, Leb128>` panic
+    /// exactly when `Column::load` rejects the bytes, and otherwise decode
+    /// the same strings.
+    #[test]
+    fn string_decoders_check_their_bytes(
+        bytes in prop_oneof![
+            (
+                prop::collection::vec(prop::option::of("[aé€😀]{0,3}"), 0..6),
+                mutation(),
+            )
+                .prop_map(|(values, edit)| {
+                    edit.apply(values.into_iter().collect::<Column<Option<String>>>().save())
+                }),
+            prop::collection::vec(any::<u8>(), 0..4).prop_map(|s| {
+                let mut b = vec![0x7f, s.len() as u8];
+                b.extend(s);
+                b
+            }),
+        ],
+    ) {
+        string_decoder_agrees_with_load::<String>(
+            &bytes,
+            |b| crate::decoder::<String>(b).map(|s| Some(s.to_string())).collect(),
+            |b| Column::<String>::load(b).map(|c| c.iter().map(|s| Some(s.to_string())).collect()),
+        )?;
+        string_decoder_agrees_with_load::<Option<String>>(
+            &bytes,
+            |b| crate::decoder::<Option<String>>(b).map(|s| s.map(str::to_string)).collect(),
+            |b| {
+                Column::<Option<String>>::load(b)
+                    .map(|c| c.iter().map(|s| s.map(str::to_string)).collect())
+            },
+        )?;
+        string_decoder_agrees_with_load::<String>(
+            &bytes,
+            |b| {
+                crate::decoder_in::<String, crate::Leb128>(b)
+                    .map(|s| Some(s.to_string()))
+                    .collect()
+            },
+            |b| Column::<String>::load(b).map(|c| c.iter().map(|s| Some(s.to_string())).collect()),
+        )?;
+    }
+}
+
+/// Other value types' decoders don't check their bytes, so they cost what
+/// they did: a `u64` decoder reads a run of three 0x7f values, which as a
+/// string literal header would be malformed.
+#[test]
+fn other_decoders_are_not_checked() {
+    assert_eq!(
+        crate::decoder::<u64>(&[0x03, 0x7f]).collect::<Vec<_>>(),
+        vec![0x7f; 3]
+    );
+}
