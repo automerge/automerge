@@ -88,19 +88,19 @@
           exec cargo "$@"
         '';
 
-        # CI pins wasm-bindgen-cli 0.2.127 (see .github/workflows/ci.yaml);
-        # the CLI version must match the `wasm-bindgen` crate in rust/Cargo.lock.
+        # This CLI version must match the `wasm-bindgen` crate pinned in
+        # rust/automerge-wasm/Cargo.toml (and thus rust/Cargo.lock).
         wasm-bindgen-cli = unstable.buildWasmBindgenCli rec {
           src = pkgs.fetchCrate {
             pname = "wasm-bindgen-cli";
-            version = "0.2.127";
-            hash = "sha256-di+qBAdd7pENLiIB9CoZoab+W5xeDoByMREcCGTSzWo=";
+            version = "0.2.130";
+            hash = "sha256-9Og1O/6/VC3sc5hBjoIWBErmLW2UHGMsTQO+6+m/dng=";
           };
 
           cargoDeps = unstable.rustPlatform.fetchCargoVendor {
             inherit src;
             inherit (src) pname version;
-            hash = "sha256-FTv2GZIAQs0ePdIZXIXil7JbZ6kIT05VG6vqC1qNFxQ=";
+            hash = "sha256-j81sUf1m5yXU4FJfGj7GV+hdqVCV8mRmNb0QIsMCjqw=";
           };
         };
 
