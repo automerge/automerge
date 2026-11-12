@@ -3237,6 +3237,7 @@ pub(crate) mod tests {
         SetMax(usize),
         Shift(usize, usize),
         SeekTo(usize),
+        AdvanceTo(usize),
     }
 
     fn iter_step() -> impl proptest::strategy::Strategy<Value = IterStep> {
@@ -3249,6 +3250,7 @@ pub(crate) mod tests {
             at().prop_map(IterStep::SetMax),
             (at(), at()).prop_map(|(a, b)| IterStep::Shift(a, b)),
             at().prop_map(IterStep::SeekTo),
+            at().prop_map(IterStep::AdvanceTo),
         ]
     }
 
@@ -3265,8 +3267,30 @@ pub(crate) mod tests {
                 it.shift(a..b);
                 false
             }
+            IterStep::AdvanceTo(at) => {
+                it.advance_to(at);
+                false
+            }
             IterStep::SeekTo(at) => it.seek_to(at).is_some(),
         }
+    }
+
+    /// [`take_step`], but through `$it`'s inherent `shift` and `advance_to`
+    /// where it has its own, rather than [`crate::Shiftable`]'s.
+    macro_rules! inherent_step {
+        ($it:expr, $step:expr) => {
+            match *$step {
+                IterStep::Shift(a, b) => {
+                    $it.shift(a..b);
+                    false
+                }
+                IterStep::AdvanceTo(at) => {
+                    $it.advance_to(at);
+                    false
+                }
+                _ => take_step(&mut $it, $step),
+            }
+        };
     }
 
     // A column iterator's window can run past the column's end
@@ -3274,11 +3298,14 @@ pub(crate) mod tests {
     // left `pos()` at that item, a position the column doesn't have.
 
     proptest::proptest! {
-        /// Over steps of `next`, `nth`, `set_max`, `shift` and `seek_to`, with
-        /// amounts near the columns' ends and up to `usize::MAX`, a column
-        /// iterator yields what a model over the values does, and stays
-        /// within the column. So do a bool column's, and the delta and
-        /// prefix iterators over the same values. Each one's `len()` is
+        /// Over steps of `next`, `nth`, `set_max`, `shift`, `seek_to` and
+        /// `advance_to`, with amounts near the columns' ends and up to
+        /// `usize::MAX`, a column iterator yields what a model over the
+        /// values does, and stays within the column. So do a bool
+        /// column's, and the delta and prefix iterators over the same
+        /// values. `shift` and `advance_to` go through the plain, delta and
+        /// prefix iterators' own methods, and the bool one's `Shiftable`'s;
+        /// both move only forwards. Each one's `len()` is
         /// the number of items it will yield, and a default iterator
         /// behaves as an empty column's.
         #[test]
@@ -3337,13 +3364,19 @@ pub(crate) mod tests {
                     // behind the iterator, nothing and no move
                     IterStep::SeekTo(at) if at < pos => None,
                     IterStep::SeekTo(at) => nth(at - pos, &mut pos, &mut max),
+                    IterStep::AdvanceTo(at) => {
+                        if at > pos {
+                            nth(at - pos - 1, &mut pos, &mut max);
+                        }
+                        None
+                    }
                 };
                 let got = match *step {
                     IterStep::Next => it.next(),
                     IterStep::Nth(n) => it.nth(n),
                     IterStep::SeekTo(at) => crate::Shiftable::seek_to(&mut it, at),
                     _ => {
-                        take_step(&mut it, step);
+                        inherent_step!(it, step);
                         None
                     }
                 };
@@ -3354,9 +3387,9 @@ pub(crate) mod tests {
                 let hit = want.is_some();
                 prop_assert_eq!(take_step(&mut flag_it, step), hit, "bool {:?}", steps);
                 prop_assert_eq!(flag_it.pos(), pos, "bool {:?}", steps);
-                prop_assert_eq!(take_step(&mut delta_it, step), hit, "delta {:?}", steps);
+                prop_assert_eq!(inherent_step!(delta_it, step), hit, "delta {:?}", steps);
                 prop_assert_eq!(delta_it.pos(), pos, "delta {:?}", steps);
-                prop_assert_eq!(take_step(&mut prefix_it, step), hit, "prefix {:?}", steps);
+                prop_assert_eq!(inherent_step!(prefix_it, step), hit, "prefix {:?}", steps);
                 prop_assert_eq!(prefix_it.pos(), pos, "prefix {:?}", steps);
 
                 // each counts the items it will yield
