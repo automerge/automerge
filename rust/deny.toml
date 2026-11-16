@@ -92,6 +92,13 @@ exceptions = [
     { allow = ["BSD-2-Clause"], name = "arrayref" },
     { allow = ["BSD-3-Clause"], name = "tiny-skia" },
     { allow = ["BSD-3-Clause"], name = "tiny-skia-path" },
+    # Pulled in transitively via resvg -> usvg -> harfrust/skrifa (font
+    # shaping) as of resvg 0.50.0
+    { allow = ["Zlib"], name = "foldhash" },
+    { allow = ["Unicode-3.0"], name = "yoke" },
+    { allow = ["Unicode-3.0"], name = "yoke-derive" },
+    { allow = ["Unicode-3.0"], name = "zerofrom" },
+    { allow = ["Unicode-3.0"], name = "zerofrom-derive" },
 ]
 
 # Some crates don't have (easily) machine readable licensing information,
