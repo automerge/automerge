@@ -285,19 +285,153 @@ validate-on-load backing the one `unsafe` block in the crate.
 
 ## Formal verification
 
-Most of the crate's core is verified with [Verus](https://github.com/verus-lang/verus):
-the proofs live beside the code in `verus!` blocks, and a normal build
-compiles them away. To check them, run `cargo verus verify -p hexane
---features bijou64` with Verus installed.
+Most of the crate's core (53 of 67 non-test modules in `src/`) is verified
+with [Verus](https://github.com/verus-lang/verus): the proofs live beside the
+code in `verus!` blocks, with **zero `admit()` and zero `assume()`** calls
+across the crate, and a normal Rust build compiles them away. To check all
+proofs (~1,940 verified items), run:
 
-To read **what** is proved without reading the internal proofs, start with
-`src/spec.rs`: it states the canonical wire formats (LEB128, bijou64, RLE
-and bool), the pure sequence models, and the top-level specification
-traits (`*Spec`) in one file with no proof bodies, statically bound to the
-crate's concrete cores via `src/spec_proofs.rs`. Integration test
-`tests/verus_tcb_audit.rs` (run by `cargo test -p hexane`) mechanically
-checks that no file in `src/` introduces `admit`, `assume`, or unaudited
-`#[verifier::external_body]` / `unsafe` escapes.
+```bash
+cargo verus verify -p hexane --features bijou64
+```
+
+### Reading only the specification (ignoring the proofs)
+
+If you want to audit **what** is proved without reading ~60,000 lines of
+internal slab, B+tree, and state-machine proofs, you only need two files
+plus the thin public forwarding methods:
+
+1. **`src/spec.rs` — Top-level mathematical & executable specification:**
+   Contains no proof bodies and no `#[verifier::external_body]` escapes. It
+   writes out the canonical wire formats (LEB128, bijou64, RLE, and boolean
+   columns) and pure sequence models (splices, `copy_ranges`, windows, sorted
+   search, prefix sums, and delta realization/domain) as `open spec fn`
+   definitions, states the operation contracts as bodyless `*Spec` traits
+   plus `theorem_load_save_roundtrip`, and statically binds those traits to
+   the crate's concrete cores (`spec::bindings`, proved in `src/spec_proofs.rs`).
+2. **`tests/verus_tcb_audit.rs` — Mechanical TCB gate (run by `cargo test`):**
+   Scans `src/` to enforce zero `admit`/`assume`, zero `external_body` or
+   `unsafe` in `src/spec.rs` and `src/spec_proofs.rs` (and zero proof tactics
+   in `src/spec.rs`), a single `unsafe` site in the crate (`String::unpack`
+   in `src/lib.rs`, backed by validate-on-load), and an explicit categorized
+   allowlist of every `#[verifier::external_body]` helper, external type, and
+   non-`verus!` glue file.
+
+### How the verification works
+
+1. **Zero-overhead coexistence with normal Rust builds:**
+   `vstd` supplies the `verus! { ... }` macro. During `cargo build` and
+   `cargo test`, `verus!` erases all `spec fn`, `proof fn`, `requires`,
+   `ensures`, loop `invariant`s, and `Ghost` state, leaving plain Rust. When
+   compiled under Verus, `--cfg verus_keep_ghost` is set (enabling ghost-only
+   imports marked `#[cfg(verus_keep_ghost)]`) and Z3 checks every function
+   and proof block.
+2. **Verified cores + trusted trait bridges:**
+   Hexane's public API uses Rust features outside Verus's supported subset —
+   notably GATs for zero-copy reads (`ColumnValueRef::Get<'a>` yielding
+   `&'a str` / `&'a [u8]`, `ColumnValue::Encoding<C: Codec>`), closures,
+   `IntoIterator`, `RangeBounds`, and `Drop`. Inside `verus!`, each layer is
+   written against a verified trait bundling `spec fn` models, explicit
+   `proof fn axiom_*` laws, and `requires`/`ensures` contracts (`RleOps<'a>`,
+   `WriteOps<'a>`, `CountOps`, `Slabs`, `Decoders<'a>`, `IndexOps<W>`).
+   Outside `verus!`, zero-sized bridge types (such as `Ops<T, C>` in
+   `src/rle/model.rs`) implement those traits for `(T: RleValue, C: Codec)`
+   by stubbing `#[cfg(verus_keep_ghost)]` spec/axiom items and forwarding
+   `#[inline(always)]` executable methods to `T` and `C`. For RLE columns,
+   `Lift` (`src/rle/lift.rs`) and `ReadsAgree` (`src/cursor.rs`) bridge
+   borrowed read values (`T::Get<'s>`) and owned edit-cursor values.
+3. **The column invariant as a Verus `type_invariant`:**
+   `Column<T>` wraps `column_core::ColumnCore`, whose private fields carry a
+   `#[verifier::type_invariant]` guaranteeing that every slab is canonical
+   within segment budget, every index weight matches its slab, `total_len`
+   equals their sum, and any whole-column domain invariant holds (for
+   `DeltaColumn`, that every difference between two running sums fits `i64`).
+   Operations extract this invariant via `use_type_invariant` and state their
+   postconditions directly on `col@` (`Seq<V>`). Progressive edits
+   (`edit_core::EditCore`) `take` the column's parts out and only restore
+   them once post-edit domain checks pass (leaving the column cleanly
+   poisoned if an edit panics mid-flight).
+4. **Layered proof stack:**
+   * *Layer 1 — Varint codecs (`src/leb128_codec.rs`, `src/bijou64.rs`):*
+     Canonical encoding/decoding bijection and prefix-freeness.
+   * *Layer 2 — Slab wire formats (`src/rle/*`, `src/bool_*`):*
+     Canonical uniqueness in both directions (bytes ↔ groups/counts ↔ values,
+     so `load` followed by `save` is
+     byte-identical), plus verified loaders, decoders, streaming encoders,
+     in-place rebuilds, and slab merges.
+   * *Layer 3 — Slab indexes (`src/fenwick.rs`, `src/btree.rs`,
+     `src/index.rs`, `src/weights.rs`):* Fenwick BIT and arena-backed
+     `SlabBTree<A>` over non-commutative associative `SlabAggregate`s.
+     Because dropping a whole slab in a `DeltaColumn` temporarily makes
+     neighbours adjacent in the B-tree before the bridging delta is written,
+     `SlabAggregate::merge` requires only item counts not to overflow during
+     intermediate steps and guarantees exact aggregates whenever `merge_ok`
+     holds (which is restored once the edit's domain check passes).
+   * *Layer 4 — Column operations (`src/column_core.rs`, `src/iter_core.rs`,
+     `src/load_core.rs`, `src/cursor.rs`, `src/edit_core.rs`,
+     `src/splices.rs`, `src/copy.rs`, `src/window.rs`, `src/remap.rs`,
+     `src/raw.rs`):* End-to-end `load`/`save`, windowed `Iter` (including
+     `Shiftable`, `Unshift`, `Ranges`, and `suspend`/`try_resume`), `Edit`,
+     `splice`, `remap`, `copy_ranges` (both direct and inverted strategies),
+     and `RawColumn`.
+   * *Layer 5 — Prefix & delta columns (`src/prefix_core.rs`,
+     `src/prefix_search.rs`, `src/delta/*`):* Prefix sums and binary search;
+     delta realization, 2⁶³-span domain checking (`ddomain.rs`,
+     `dbound.rs`), min/max-pruned `find_by_range` (`dfind.rs`), sorted
+     `seek_to_value` (`dseek.rs`), `scan_to_range` (`dscan.rs`), and
+     `DeltaEdit` (`dedit_core.rs`).
+
+### Where to start reading the Verus code
+
+Every verified module opens with a `//!` header explaining its mathematical
+model, what is proved, and what it trusts. A few Verus idioms recur
+throughout:
+
+* `open spec fn` / `closed spec fn`: pure mathematical functions over
+  unbounded `int`/`nat` and `Seq<T>`, erased in normal builds (`closed` hides
+  the body outside its module).
+* `proof fn`: ghost lemmas checked by Z3 and erased at compile time.
+* `x@`: shorthand for `x.view()`, mapping a Rust value (`Vec<T>`, `&[u8]`,
+  `ColumnCore`) to its mathematical `Seq<...>`.
+* `old(x)` and `final(x)`: the entry and exit states of a `&mut` reference in
+  `requires`/`ensures`.
+* `a =~= b`: extensional `Seq` equality (asks Z3 to prove element-wise
+  equality).
+* `#[trigger]` in `forall|i: int| ...`: selects the term pattern Z3 uses to
+  instantiate a quantifier.
+
+Recommended reading order from the ground up:
+
+1. **Top-level contracts & TCB:** `src/spec.rs` and
+   `tests/verus_tcb_audit.rs` for the complete specification surface and
+   audited trust boundary.
+2. **Self-contained warm-up (no trait indirection):** `src/leb128_codec.rs`
+   (and `src/fenwick.rs`). Shows the three-part layout used across the crate:
+   mathematical format definitions (`spec_encode`, `framed`, `minimal`) →
+   inductive uniqueness lemmas (`lemma_unique`) → executable `encode`/`decode`
+   with `ensures` and a small `type_invariant`.
+3. **Wire models & the trusted-bridge pattern:** `src/bool_wire.rs` +
+   `src/bool_unique.rs` for the simplest slab format, then `src/rle/model.rs`
+   + `src/rle/unique.rs`. In `src/rle/model.rs`, read `pub trait RleOps<'a>`
+   (inside `verus!`) alongside `impl RleOps<'a> for Ops<T, C>` (just outside
+   `verus!`) to see how generic Rust types cross into Verus.
+4. **Central column hub:** `src/column_core.rs` (around `Parts`,
+   `ColumnCore`, `inv`, and `view`) alongside `pub struct Column` in
+   `src/column.rs`.
+5. **Read, load, and edit cores:** `src/iter_core.rs` (`ICore`),
+   `src/load_core.rs` (`LoadCore`), and `src/cursor.rs` + `src/edit_core.rs`
+   (`Cursor<E>` tracking ghost original values `o` and produced values `p`,
+   with the invariant that the column always holds `p + o.skip(orig)`).
+6. **Deep dives:**
+   * *In-place RLE byte splicing:* `src/rle/state.rs` → `src/rle/postfix.rs`
+     → `src/rle/writer.rs` → `src/rle/edit.rs`.
+   * *B+tree slab index:* `src/btree.rs` (starting with `SlabAggregate` and
+     `merge_ok`).
+   * *Delta columns & 2⁶³ domain reasoning:* `src/delta/agg.rs` →
+     `src/delta/ddomain.rs` → `src/delta/dbound.rs` →
+     `src/delta/dedit_core.rs`.
+
+### Detailed theorem and TCB inventory
 
 **Proved:**
 
