@@ -290,6 +290,15 @@ the proofs live beside the code in `verus!` blocks, and a normal build
 compiles them away. To check them, run `cargo verus verify -p hexane
 --features bijou64` with Verus installed.
 
+To read **what** is proved without reading the internal proofs, start with
+`src/spec.rs`: it states the canonical wire formats (LEB128, bijou64, RLE
+and bool), the pure sequence models, and the top-level specification
+traits (`*Spec`) in one file with no proof bodies, statically bound to the
+crate's concrete cores via `src/spec_proofs.rs`. Integration test
+`tests/verus_tcb_audit.rs` (run by `cargo test -p hexane`) mechanically
+checks that no file in `src/` introduces `admit`, `assume`, or unaudited
+`#[verifier::external_body]` / `unsafe` escapes.
+
 **Proved:**
 
 * The LEB128 and bijou64 codecs: each value has exactly one encoding.
