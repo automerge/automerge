@@ -23,6 +23,7 @@ pub trait SlabEdit: crate::encoding::ColumnEncoding {
     /// blanket impl so that each encoding can have its own.
     #[doc(hidden)]
     type Model: crate::cursor::Slabs<Tail = Self::Tail, State = Self::State, Rebuild = Self::Edit>
+        + crate::cursor::Saves
         + for<'a> crate::cursor::ReadsAgree<'a, <Self as ColumnEncoding>::ReadModel>;
 
     /// The encoding's verified loader, which reads its bytes run by run

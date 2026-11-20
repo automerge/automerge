@@ -697,6 +697,7 @@ pub(crate) fn save_slabs<L>(slabs: &[Slab], total: usize, out: &mut Vec<u8>)
         crate::cursor::all_ok::<RleModel<L>>(slabs@),
         total == crate::fenwick::total(crate::cursor::slab_lens(slabs@)),
     ensures
+        old(out)@.len() <= final(out)@.len(),
         final(out)@.take(old(out)@.len() as int) == old(out)@,
         ({
             let x = final(out)@.skip(old(out)@.len() as int);
@@ -1134,6 +1135,25 @@ impl<L> Slabs for RleModel<L> where L: for<'s> Lift<'s, W = L> {
     fn state_skip(s: &Slab, st: &mut RleDecoderState, n: usize, pos: Ghost<nat>) -> (r: bool) {
         Self::state_advance(s, st, n, pos);
         true
+    }
+}
+
+impl<L> crate::cursor::Saves for RleModel<L> where L: for<'s> Lift<'s, W = L> {
+    open spec fn wire_valid(bytes: Seq<u8>) -> bool {
+        valid_slab::<<L as WriteOps<'static>>::R>(bytes)
+    }
+
+    open spec fn wire_values(bytes: Seq<u8>) -> Seq<VOf<'static, L>> {
+        slab_values::<<L as WriteOps<'static>>::R>(bytes)
+    }
+
+    proof fn lemma_wire_unique(a: Seq<u8>, b: Seq<u8>) {
+        crate::rle::unique::lemma_slab_unique::<<L as WriteOps<'static>>::R>(a, b);
+    }
+
+    #[inline(always)]
+    fn save_slabs(slabs: &[Slab], total: usize, out: &mut Vec<u8>) {
+        save_slabs::<L>(slabs, total, out);
     }
 }
 

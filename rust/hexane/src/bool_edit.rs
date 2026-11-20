@@ -1942,6 +1942,7 @@ pub(crate) fn save_slabs<C: CountsOf>(slabs: &[BSlab], total: usize, out: &mut V
         crate::cursor::all_ok::<BoolModel<C>>(slabs@),
         total == crate::fenwick::total(crate::cursor::slab_lens(slabs@)),
     ensures
+        old(out)@.len() <= final(out)@.len(),
         final(out)@.take(old(out)@.len() as int) == old(out)@,
         ({
             let x = final(out)@.skip(old(out)@.len() as int);
@@ -2322,6 +2323,25 @@ impl<C: CountsOf> Slabs for BoolModel<C> {
     }
 }
 
+impl<C: CountsOf> crate::cursor::Saves for BoolModel<C> {
+    open spec fn wire_valid(bytes: Seq<u8>) -> bool {
+        bool_valid::<C::K>(bytes)
+    }
+
+    open spec fn wire_values(bytes: Seq<u8>) -> Seq<bool> {
+        bool_values::<C::K>(bytes)
+    }
+
+    proof fn lemma_wire_unique(a: Seq<u8>, b: Seq<u8>) {
+        crate::bool_unique::lemma_bool_slab_unique::<C::K>(a, b);
+    }
+
+    #[inline(always)]
+    fn save_slabs(slabs: &[BSlab], total: usize, out: &mut Vec<u8>) {
+        save_slabs::<C>(slabs, total, out);
+    }
+}
+
 /// [`Slabs::state_advance`] past the end of the run in hand: out of
 /// line, so a step inside it needs no frame.
 #[inline(never)]
@@ -2489,12 +2509,15 @@ impl<'a, C: CountsOf> crate::load_core::Loads<'a, BoolModel<C>, BoolReads<C>> fo
 
     #[inline(always)]
     fn finalize(self) -> (r: Result<Vec<BSlab>, PackError>) {
+        let ghost d0 = self.data();
         let mut l = self.l;
         let r = l.finalize::<C::K>();
         proof {
             if r is Ok {
                 lemma_read_bslabs::<C>(r->Ok_0@);
                 lemma_bmodel_all::<C>(r->Ok_0@);
+                let vs = crate::bool_wire::bool_values::<C::K>(d0);
+                assert(vs.map_values(|v: bool| v) =~= vs);
             }
         }
         r

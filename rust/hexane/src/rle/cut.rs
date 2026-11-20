@@ -1796,12 +1796,15 @@ impl<'a, L, O> crate::load_core::Loads<'a, super::edit::RleModel<L>, super::dec:
 
     #[inline(always)]
     fn finalize(self) -> (r: Result<Vec<Slab>, PackError>) {
-        let ghost (d, p, e) = (self.done_slabs(), self.pulled(), self.at_end());
+        let ghost (d, p, e, bytes) = (self.done_slabs(), self.pulled(), self.at_end(), self.data());
         let r = Load::<'a, L>::finalize(self);
         proof {
             if r is Ok {
                 lemma_read_slabs::<O>(r->Ok_0@);
                 lemma_model_all::<L, O>(r->Ok_0@);
+                super::lift::lemma_lift_slab::<'a, L>(bytes);
+                let vs = slab_values::<O>(bytes);
+                assert(super::lift::lift_seq::<'a, L>(vs) =~= vs.map_values(|v: <O as RleOps<'a>>::V| <L as Lift<'a>>::lift(v)));
             }
         }
         r

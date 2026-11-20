@@ -22,8 +22,10 @@ use crate::column_core::ColumnCore;
 #[cfg(verus_keep_ghost)]
 use crate::cursor::Weigh;
 #[cfg(verus_keep_ghost)]
-use crate::cursor::{all_ok, lemma_concat_append, lemma_vals_own, slab_lens, ws_ok};
-use crate::cursor::{ReadsAgree, Slabs};
+use crate::cursor::{
+    all_ok, lemma_concat_append, lemma_vals_own, lemma_vals_total, slab_lens, ws_ok,
+};
+use crate::cursor::{ReadsAgree, Saves, Slabs};
 #[cfg(verus_keep_ghost)]
 use crate::fenwick::{lemma_sum_le, lemma_sum_one, lemma_sum_split, sum, total};
 use crate::index::IndexOps;
@@ -40,7 +42,7 @@ verus! {
 /// A loader: reads an encoded column run by run, validating it, and cuts
 /// what it has read into slabs of the edit model `E`, whose values the
 /// read model `X` gives.
-pub(crate) trait Loads<'a, E: ReadsAgree<'a, X>, X: Decoders<'a, Tail = <E as Slabs>::Tail>>: Sized {
+pub(crate) trait Loads<'a, E: ReadsAgree<'a, X> + Saves, X: Decoders<'a, Tail = <E as Slabs>::Tail>>: Sized {
     spec fn inv(&self) -> bool;
 
     /// The values of the runs read so far.
@@ -120,6 +122,10 @@ pub(crate) trait Loads<'a, E: ReadsAgree<'a, X>, X: Decoders<'a, Tail = <E as Sl
             self.inv(),
         ensures
             r matches Ok(slabs) ==> {
+                &&& E::wire_valid(self.data())
+                &&& E::wire_values(self.data()) == Self::values_of(self.data()).map_values(
+                    |v: <X::D as Decode>::Item| E::own(v),
+                )
                 &&& all_ok::<E>(slabs@)
                 &&& vals_of::<X>(slabs@) == Self::values_of(self.data())
                 &&& slabs@.len() >= self.done_slabs().len()
@@ -158,7 +164,7 @@ fn load_failed() -> PackError {
 }
 
 impl<'a, E, X, W, G, LD> LoadCore<'a, E, X, W, G, LD> where
-    E: ReadsAgree<'a, X>,
+    E: ReadsAgree<'a, X> + Saves,
     X: Decoders<'a, Tail = <E as Slabs>::Tail>,
     G: LoadWeigh<'a, E, X, W>,
     LD: Loads<'a, E, X>,
@@ -288,7 +294,10 @@ impl<'a, E, X, W, G, LD> LoadCore<'a, E, X, W, G, LD> where
             r matches Ok(c) ==> {
                 &&& c.ready()
                 &&& c.budget() == max_segments
+                &&& E::wire_valid(self.ld.data())
+                &&& c@ == E::wire_values(self.ld.data())
                 &&& c@ == LD::values_of(self.ld.data()).map_values(|v: <X::D as Decode>::Item| E::own(v))
+                &&& expected matches Some(n) ==> c@.len() == n
             },
     {
         if self.failed {
@@ -414,6 +423,7 @@ impl<'a, E, X, W, G, LD> LoadCore<'a, E, X, W, G, LD> where
         }
         proof {
             lemma_vals_own::<E, X>(s);
+            lemma_vals_total::<E>(s);
         }
         match ColumnCore::<E, W, I, G>::from_slabs(slabs, ws, max_segments) {
             Some(c) => Ok(c),

@@ -409,6 +409,41 @@ pub(crate) trait Weigh<E: Slabs, W> {
     ;
 }
 
+/// Saving a column's slabs as one canonical wire encoding, and the
+/// uniqueness of that encoding.
+pub(crate) trait Saves: Slabs + Sized {
+    /// `bytes` is a canonical wire encoding of a column in this format.
+    spec fn wire_valid(bytes: Seq<u8>) -> bool;
+
+    /// The values a valid wire encoding `bytes` stands for.
+    spec fn wire_values(bytes: Seq<u8>) -> Seq<Self::V>;
+
+    /// Every sequence of values has at most one canonical wire encoding.
+    proof fn lemma_wire_unique(a: Seq<u8>, b: Seq<u8>)
+        requires
+            Self::wire_valid(a),
+            Self::wire_valid(b),
+            Self::wire_values(a) == Self::wire_values(b),
+        ensures
+            a == b,
+    ;
+
+    /// Append the canonical wire encoding of `slabs`' values to `out`.
+    fn save_slabs(slabs: &[Slab<Self::Tail>], total: usize, out: &mut Vec<u8>)
+        requires
+            all_ok::<Self>(slabs@),
+            total == crate::fenwick::total(slab_lens(slabs@)),
+        ensures
+            old(out)@.len() <= final(out)@.len(),
+            final(out)@.take(old(out)@.len() as int) == old(out)@,
+            ({
+                let x = final(out)@.skip(old(out)@.len() as int);
+                &&& Self::wire_valid(x)
+                &&& Self::wire_values(x) == vals_of::<Self>(slabs@)
+            }),
+    ;
+}
+
 // ── The column model ───────────────────────────────────────────────────────
 
 /// The slabs' values, one after another.

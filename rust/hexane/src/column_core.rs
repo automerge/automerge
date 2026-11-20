@@ -53,7 +53,7 @@ use crate::copy::RangeFeed;
 use crate::copy::{copy_direct, copy_invert, SrcFeed};
 #[cfg(verus_keep_ghost)]
 use crate::cursor::{all_ok, col_ok, lemma_vals_total, slab_lens, vals_of, ws_ok};
-use crate::cursor::{col_index, splice_feed, ReadsAgree, RunFeed, Slabs, Visitor, Weigh};
+use crate::cursor::{col_index, splice_feed, ReadsAgree, RunFeed, Saves, Slabs, Visitor, Weigh};
 #[cfg(verus_keep_ghost)]
 use crate::cursor::{lemma_lens_ok, lemma_vals_own};
 #[cfg(verus_keep_ghost)]
@@ -399,6 +399,27 @@ impl<E: Slabs, W, I: IndexOps<W>, G: Weigh<E, W>> ColumnCore<E, W, I, G> {
             Some(p) => p.slabs.as_slice(),
             None => &[],
         }
+    }
+
+    /// Append the canonical wire encoding of the column's values to
+    /// `out`, returning the byte range written.
+    #[verifier::spinoff_prover]
+    pub(crate) fn save_to(&self, out: &mut Vec<u8>) -> (r: Range<usize>)
+        where E: Saves
+        ensures
+            r.start == old(out)@.len(),
+            r.end == final(out)@.len(),
+            r.start <= r.end,
+            final(out)@.take(r.start as int) == old(out)@,
+            E::wire_valid(final(out)@.skip(r.start as int)),
+            E::wire_values(final(out)@.skip(r.start as int)) == self@,
+    {
+        let start = out.len();
+        let len = self.len();
+        let slabs = self.slabs();
+        self.lemma_column();
+        E::save_slabs(slabs, len, out);
+        start..out.len()
     }
 
     /// The index over the slabs; panics if an edit's panic left the

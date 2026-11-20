@@ -1354,10 +1354,9 @@ where
     }
 
     pub fn save_to(&self, out: &mut Vec<u8>) -> Range<usize> {
-        let start = out.len();
-        // verified with Verus: the canonical encoding of the slabs' values
-        T::Encoding::<C>::save_slabs(self.core.slabs(), self.core.len(), out);
-        start..out.len()
+        // verified (`ColumnCore::save_to`): appends the canonical encoding
+        // of the column's values
+        self.core.save_to(out)
     }
 
     pub fn iter(&self) -> Iter<'_, T, C> {
