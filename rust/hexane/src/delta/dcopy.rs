@@ -49,7 +49,9 @@ use crate::rle::edit::RleModel;
 use crate::rle::lift::Lift;
 use crate::rle::model::{RleOps, WriteOps};
 #[cfg(verus_keep_ghost)]
-use crate::splices::{applied, copied, cut, end_of, kept, normal, produced, ranges_in, removed};
+use crate::splices::{
+    applied, copied, cut, end_of, in_order, kept, normal, produced, ranges_in, removed,
+};
 use crate::splices::{wrong_columns, Cuts, Gaps, Normalized};
 use crate::Splice;
 use std::marker::PhantomData;
@@ -133,6 +135,7 @@ impl<'a, X: Decoders<'a>, B: DeltaOps<<X::D as Decode>::Item>> DSrc<'a, X, B> {
     }
 
     /// Move to `range`, which lies at or after the reader.
+    #[verifier::spinoff_prover]
     #[inline(always)]
     pub(crate) fn shift(&mut self, range: Range<usize>)
         requires
@@ -148,17 +151,22 @@ impl<'a, X: Decoders<'a>, B: DeltaOps<<X::D as Decode>::Item>> DSrc<'a, X, B> {
         let ghost v = vals_of::<X>(s);
         self.core.set_max::<X>(self.slabs, range.end);
         proof {
-            assert(self.core.out::<X>(s) =~= v.subrange(self.core.pos as int, range.end as int));
+            assert(self.core.out::<X>(s) == v.subrange(self.core.pos as int, range.end as int)) by {
+                assert(self.core.out::<X>(s) =~= v.subrange(self.core.pos as int, range.end as int));
+            }
         }
         if range.start > self.core.pos {
             let ghost p0 = self.core.pos as int;
             let n = range.start - self.core.pos - 1;
             let _ = d_nth::<X, B>(&mut self.core, self.slabs, Some(self.index), n, &mut self.running);
             proof {
-                assert(v.subrange(p0, range.end as int).skip(n + 1) =~= v.subrange(
-                    range.start as int,
-                    range.end as int,
-                ));
+                assert(v.subrange(p0, range.end as int).skip(n + 1)
+                    == v.subrange(range.start as int, range.end as int)) by {
+                    assert(v.subrange(p0, range.end as int).skip(n + 1) =~= v.subrange(
+                        range.start as int,
+                        range.end as int,
+                    ));
+                }
             }
         }
         self.end = range.end;
@@ -479,6 +487,7 @@ fn put_gaps<L, O, B>(
         rvals::<RleModel<L>, RleReads<O>, B>(final(col)@) == applied(rvals::<RleModel<L>, RleReads<O>, B>(dst@), src, sps@),
 {
     hide(Gaps::inv);
+    hide(in_order);
     let ghost rd = rvals::<RleModel<L>, RleReads<O>, B>(dst@);
     let ghost k = kept(src, sps@);
     let mut feed = dst.dsrc();
@@ -487,8 +496,15 @@ fn put_gaps<L, O, B>(
     let mut e = DeltaEditCore::<L, O, B>::begin(col, 0);
     proof {
         e.edit.lemma_at();
-        assert(e.rwritten() =~= Seq::<Option<i64>>::empty());
-        assert(produced(k, rd, Seq::<Splice>::empty()) =~= Seq::<Option<i64>>::empty());
+        assert(e.rwritten() == Seq::<Option<i64>>::empty()) by {
+            assert(e.rwritten() =~= Seq::<Option<i64>>::empty());
+        }
+        assert(produced(k, rd, Seq::<Splice>::empty()) == Seq::<Option<i64>>::empty()) by {
+            assert(produced(k, rd, Seq::<Splice>::empty()) =~= Seq::<Option<i64>>::empty());
+        }
+        assert(normal(gaps.gaps@, rd.len() as int, k.len() as int)) by {
+            reveal(in_order);
+        }
     }
     loop
         invariant
@@ -527,31 +543,37 @@ fn put_gaps<L, O, B>(
                 let ghost sp = gs.last();
                 let ghost (start, end) = (gap.start, gap.end);
                 proof {
-                    assert(normal(gs, rd.len() as int, k.len() as int));
-                    assert(gs.drop_last() =~= gaps0);
-                    assert(gs[gs.len() - 1] == sp);
-                    assert(sp.pos + sp.delete <= k.len());
-                    if gaps0.len() > 0 {
-                        assert(gs[gs.len() - 2] == gaps0.last());
-                        assert(gs[gs.len() - 2].pos + gs[gs.len() - 2].delete <= sp.pos);
-                        assert(gs[gs.len() - 2].range.end <= sp.range.start);
+                    assert(sp.pos + sp.delete <= k.len()
+                        && (gaps0.len() > 0 ==> gaps0.last().pos + gaps0.last().delete <= sp.pos
+                            && gaps0.last().range.end <= sp.range.start)
+                        && sp.range.start <= sp.range.end <= rd.len()) by {
+                        reveal(in_order);
+                        assert(gs.drop_last() =~= gaps0);
+                        assert(gs[gs.len() - 1] == sp);
+                        if gaps0.len() > 0 {
+                            assert(gs[gs.len() - 2] == gaps0.last());
+                        }
                     }
-                    assert(sp.range.start <= sp.range.end <= rd.len());
                 }
                 let to = at - e.edit.pos();
                 e.advance(to);
                 feed.shift(gap);
                 insert_range(&mut e, &mut feed);
                 proof {
-                    assert(copied(rd, sp) =~= rd.subrange(start as int, end as int));
-                    assert(e.rwritten() =~= produced(k, rd, gs));
+                    assert(e.rwritten() == produced(k, rd, gs)) by {
+                        assert(gs.drop_last() =~= gaps0);
+                        assert(copied(rd, sp) =~= rd.subrange(start as int, end as int));
+                        assert(e.rwritten() =~= produced(k, rd, gs));
+                    }
                 }
             },
         }
     }
     proof {
         if gaps.gaps@.len() > 0 {
-            assert(gaps.gaps@.last().pos + gaps.gaps@.last().delete <= k.len());
+            assert(gaps.gaps@.last().pos + gaps.gaps@.last().delete <= k.len()) by {
+                reveal(in_order);
+            }
         }
         assert(k.skip(e.at()) =~= k.subrange(end_of(gaps.gaps@), k.len() as int));
     }

@@ -1139,7 +1139,9 @@ impl<D: Decode> ICore<D> {
                                 assert(vv[c0.pos + i] == vv.skip(c0.pos as int)[i]);
                             }
                         }
-                        assert(self.out::<X>(s) =~= o.skip(count as int));
+                        assert(self.out::<X>(s) == o.skip(count as int)) by {
+                            assert(self.out::<X>(s) =~= o.skip(count as int));
+                        }
                         if count < max && count < o.len() && self.slab_remaining > 0 {
                             assert(o[count as int] == vv[c0.pos + count]);
                             assert(vv[c0.pos + count] == vv.skip(c0.pos as int)[count as int]);
