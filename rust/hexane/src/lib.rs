@@ -150,6 +150,8 @@ pub mod raw;
 pub(crate) mod remap;
 pub mod rle;
 pub mod shift;
+pub(crate) mod spec;
+mod spec_proofs;
 pub(crate) mod splices;
 pub(crate) mod weights;
 pub(crate) mod window;

@@ -192,6 +192,8 @@ impl<'a, E, X, W, G, LD> LoadCore<'a, E, X, W, G, LD> where
         ensures
             c.inv(),
             !c.failed,
+            c.ld.data() == data@,
+            c.ld.pulled().len() == 0,
     {
         let ld = LD::start(data, max_segments);
         let attr = Attribution::new::<G>();
@@ -213,7 +215,8 @@ impl<'a, E, X, W, G, LD> LoadCore<'a, E, X, W, G, LD> where
             final(self).inv(),
             r is Ok ==> !old(self).failed && !final(self).failed,
             r matches Ok(None) ==> final(self).ld.at_end() && final(self).ld.pulled() == old(self).ld.pulled(),
-            r matches Ok(Some(_)) ==> final(self).ld.left() < old(self).ld.left(),
+            r matches Ok(Some(run)) ==> run.count > 0 && final(self).ld.left() < old(self).ld.left()
+                && final(self).ld.pulled() == old(self).ld.pulled() + Seq::new(run.count as nat, |_j: int| run.value),
             r is Ok ==> final(self).ld.data() == old(self).ld.data(),
     {
         if self.failed {
@@ -232,7 +235,8 @@ impl<'a, E, X, W, G, LD> LoadCore<'a, E, X, W, G, LD> where
             final(self).inv(),
             r is Ok ==> !final(self).failed,
             r matches Ok(None) ==> final(self).ld.at_end() && final(self).ld.pulled() == old(self).ld.pulled(),
-            r matches Ok(Some(_)) ==> final(self).ld.left() < old(self).ld.left(),
+            r matches Ok(Some(run)) ==> run.count > 0 && final(self).ld.left() < old(self).ld.left()
+                && final(self).ld.pulled() == old(self).ld.pulled() + Seq::new(run.count as nat, |_j: int| run.value),
             r is Ok ==> final(self).ld.data() == old(self).ld.data(),
     {
         let ghost (d0, p0) = (self.ld.done_slabs(), self.ld.pulled());

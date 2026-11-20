@@ -724,7 +724,7 @@ impl RawColumn {
     // ── Range read ──────────────────────────────────────────────────────────
 
     /// The bytes `[start, end)`, if they lie within one slab.
-    fn get_span(&self, start: usize, end: usize) -> (r: Result<&[u8], PackError>)
+    pub(crate) fn get_span(&self, start: usize, end: usize) -> (r: Result<&[u8], PackError>)
         requires
             self.wf(),
         ensures
