@@ -3905,17 +3905,18 @@ impl<H: HashRetention> Automerge<H> {
         self.missing_deps_from(from.iter().copied())
     }
 
-    /// [`Self::missing_deps`], also starting from every queued change.
+    /// [`Self::missing_deps`], also starting from every queued change and bundle.
     pub fn missing_deps_with_queued(
         &self,
         from: &[ChangeHash],
     ) -> Result<Vec<ChangeHash>, AutomergeError> {
         let queued = self.staged.iter().map(|change| change.hash());
-        self.missing_deps_from(queued.chain(from.iter().copied()))
+        let bundle_heads = self.staged_bundles.iter().flat_map(|b| b.heads());
+        self.missing_deps_from(queued.chain(bundle_heads).chain(from.iter().copied()))
     }
 
     /// The first hash on each path back from `start` which is neither applied nor queued,
-    /// traversing through the dependencies of queued changes on the way.
+    /// traversing through the dependencies of queued changes and bundles on the way.
     pub(crate) fn missing_deps_from(
         &self,
         start: impl Iterator<Item = ChangeHash>,
@@ -3923,7 +3924,14 @@ impl<H: HashRetention> Automerge<H> {
         let queued_changes = self
             .staged
             .iter()
-            .map(|change| (change.hash(), change))
+            .map(|change| (change.hash(), change.deps()))
+            .collect::<HashMap<_, _>>();
+        // a bundle is entered through its heads: they are the only member
+        // hashes every bundle names
+        let queued_bundles = self
+            .staged_bundles
+            .iter()
+            .flat_map(|b| b.heads().map(move |h| (h, b.deps())))
             .collect::<HashMap<_, _>>();
 
         let mut missing = HashSet::new();
@@ -3935,8 +3943,11 @@ impl<H: HashRetention> Automerge<H> {
                 continue;
             }
 
-            if let Some(change) = queued_changes.get(&hash) {
-                stack.extend(change.deps().iter().copied());
+            if let Some(deps) = queued_changes
+                .get(&hash)
+                .or_else(|| queued_bundles.get(&hash))
+            {
+                stack.extend(deps.iter().copied());
             } else {
                 missing.insert(hash);
             }

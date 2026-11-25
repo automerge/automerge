@@ -616,6 +616,27 @@ mod tests {
     }
 
     #[test]
+    fn missing_deps_include_those_of_queued_bundles() {
+        let mut rng = make_rng();
+        let src = audited_src(&mut rng, 9);
+        let bundles = bundles_of_three(&src);
+        let sorted_deps = |b: &Bundle| {
+            let mut deps = b.deps().to_vec();
+            deps.sort();
+            deps
+        };
+
+        let mut dst = Automerge::new().enable_audit_mode().unwrap();
+        dst.apply_bundle(bundles[2].clone()).unwrap();
+        assert_eq!(dst.get_missing_deps(&[]).unwrap(), sorted_deps(&bundles[2]));
+        // through a queued bundle to what it lacks
+        dst.apply_bundle(bundles[1].clone()).unwrap();
+        assert_eq!(dst.get_missing_deps(&[]).unwrap(), sorted_deps(&bundles[1]));
+        dst.apply_bundle(bundles[0].clone()).unwrap();
+        assert!(dst.get_missing_deps(&[]).unwrap().is_empty());
+    }
+
+    #[test]
     fn legacy_save_writes_queued_bundles_as_changes() {
         use crate::automerge::{SaveFormat, SaveOptions};
         use crate::storage::{parse::Input, Chunk};
