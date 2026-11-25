@@ -1460,7 +1460,16 @@ impl<H: HashRetention> Automerge<H> {
                 bytes.extend(orphaned.raw_bytes());
             }
             for orphaned in self.staged_bundles.iter() {
-                bytes.extend(orphaned.bytes());
+                if options.format != SaveFormat::Legacy {
+                    bytes.extend(orphaned.bytes());
+                    continue;
+                }
+                // readers which predate bundles reject the whole save on one
+                match orphaned.to_changes() {
+                    Ok(changes) => changes.iter().for_each(|c| bytes.extend(c.raw_bytes())),
+                    // it could never apply, so there is nothing to keep
+                    Err(e) => tracing::warn!(err=?e, "staged bundle left out of a legacy save"),
+                }
             }
         }
         bytes

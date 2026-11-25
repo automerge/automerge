@@ -616,6 +616,46 @@ mod tests {
     }
 
     #[test]
+    fn legacy_save_writes_queued_bundles_as_changes() {
+        use crate::automerge::{SaveFormat, SaveOptions};
+        use crate::storage::{parse::Input, Chunk};
+
+        let mut rng = make_rng();
+        let src = audited_src(&mut rng, 9);
+        let bundles = bundles_of_three(&src);
+        let legacy = || SaveOptions {
+            format: SaveFormat::Legacy,
+            ..SaveOptions::default()
+        };
+
+        let mut audited = Automerge::new().enable_audit_mode().unwrap();
+        let mut next = Automerge::new();
+        for doc_bundles in [&bundles[0], &bundles[2]] {
+            audited.apply_bundle(doc_bundles.clone()).unwrap();
+            next.apply_bundle(doc_bundles.clone()).unwrap();
+        }
+        for saved in [
+            audited.save_with_options(legacy()),
+            next.save_with_options(legacy()),
+        ] {
+            // no chunk a release before bundles cannot read
+            let mut input = Input::new(&saved);
+            while !input.is_empty() {
+                let (rest, chunk) = Chunk::parse(input).unwrap();
+                assert!(!matches!(chunk, Chunk::Bundle(..)));
+                input = rest.reset();
+            }
+            // read as an older release would: in audit mode, which stages
+            // the changes until the missing ones arrive
+            let mut loaded =
+                Automerge::<crate::hash_retention::Full>::load_as(&saved, Default::default())
+                    .unwrap();
+            loaded.apply_bundle(bundles[1].clone()).unwrap();
+            assert_eq!(loaded.get_heads(), src.doc.get_heads());
+        }
+    }
+
+    #[test]
     fn a_failing_staged_bundle_is_dropped_and_the_rest_apply() {
         let mut rng = make_rng();
         let src = audited_src(&mut rng, 9);
