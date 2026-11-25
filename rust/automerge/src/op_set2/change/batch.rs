@@ -542,13 +542,15 @@ impl<H: crate::hash_retention::HashRetention> Automerge<H> {
             return BatchApply::new(ready.to_vec()).apply(self);
         }
         let result = BatchApply::new(ready.to_vec()).apply(self);
-        let completed: HashSet<crate::ChangeHash> = match result {
-            Ok(()) => ready.iter().map(|c| c.hash()).collect(),
-            Err(_) => HashSet::new(),
-        };
+        // A batch that fails is dropped rather than kept to fail every
+        // later apply and be saved as an orphan.
+        // TODO: design better error handling for changes that fail to
+        // apply: the whole ready batch is dropped, valid changes in it
+        // included, and the caller is not told which change failed.
+        let attempted: HashSet<crate::ChangeHash> = ready.iter().map(|c| c.hash()).collect();
         debug_assert!(self.staged.is_empty(), "applying a batch stages nothing");
         self.staged = staged;
-        self.staged.remove_completed(&completed);
+        self.staged.remove_completed(&attempted);
         result
     }
 

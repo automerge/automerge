@@ -1332,11 +1332,9 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     /// Applies the staged bundles waiting on `actors` that are now ready, and
-    /// those they make ready in turn. A bundle leaves staging only once it has
-    /// applied: one that fails stays staged, the rest still apply, and the
-    /// first failure is returned.
+    /// those they make ready in turn. A bundle that fails is dropped, the
+    /// rest still apply, and the first failure is returned.
     fn apply_staged_bundles(&mut self, mut actors: Vec<ActorId>) -> Result<(), AutomergeError> {
-        let mut failed = HashSet::new();
         let mut first_err = None;
         while !actors.is_empty() {
             let prepared = self
@@ -1344,23 +1342,20 @@ impl<H: HashRetention> Automerge<H> {
                 .prepare(&actors, |a| self.seq_for_actor_id(a));
             actors.clear();
             for slot in prepared {
-                if failed.contains(&slot) {
-                    continue;
-                }
                 let bundle = self.staged_bundles.get(slot);
                 if let Some(missing) = self.missing_bundle_dep(bundle) {
                     self.staged_bundles.rewait(slot, missing);
                     continue;
                 }
                 let advanced = self.advanced_by(bundle);
-                match self.apply_bundle_inner(bundle.clone()) {
-                    Ok(()) => {
-                        self.staged_bundles.remove_completed(slot);
-                        actors.extend(advanced);
-                    }
+                let result = self.apply_bundle_inner(bundle.clone());
+                // TODO: design better error handling for bundles that fail
+                // to apply: one is dropped, and only the first error is
+                // returned.
+                self.staged_bundles.remove_completed(slot);
+                match result {
+                    Ok(()) => actors.extend(advanced),
                     Err(e) => {
-                        // TODO: drop bundles that fail to apply?
-                        failed.insert(slot);
                         first_err.get_or_insert(e);
                     }
                 }
@@ -5628,7 +5623,9 @@ mod actor_hygiene_tests {
             .apply_changes(vec![good[0].clone(), broken])
             .is_err());
         assert_unchanged(&mut dst, &before, "rejected batch");
-        assert_eq!(dst.doc.staged.len(), 2);
+        // the rejected batch is dropped, not staged to fail again
+        assert!(dst.doc.staged.is_empty());
+        dst.doc.apply_changes(vec![]).unwrap();
     }
 
     #[test]

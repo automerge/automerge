@@ -616,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_staged_bundle_stays_staged_and_the_rest_apply() {
+    fn a_failing_staged_bundle_is_dropped_and_the_rest_apply() {
         let mut rng = make_rng();
         let src = audited_src(&mut rng, 9);
         let bundles = bundles_of_three(&src);
@@ -632,13 +632,10 @@ mod tests {
 
         assert!(dst.apply_bundle(bundles[0].clone()).is_err());
         assert_eq!(dst.get_heads(), src.doc.get_heads());
-        assert_eq!(dst.staged_bundles.iter().count(), 1);
-        // it is retried, and fails, whenever a later apply drains staging,
-        // though that apply's own changes land
-        assert!(dst.apply_bundle(bundles[0].clone()).is_err());
-        assert!(dst.apply_changes(vec![]).is_err());
-        assert_eq!(dst.get_heads(), src.doc.get_heads());
-        assert_eq!(dst.staged_bundles.iter().count(), 1);
+        assert!(dst.staged_bundles.is_empty());
+        // dropped, so later applies do not fail on it
+        dst.apply_changes(vec![]).unwrap();
+        Automerge::load(&dst.save()).unwrap();
     }
 
     #[test]
