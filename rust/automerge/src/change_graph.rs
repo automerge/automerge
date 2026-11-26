@@ -2229,13 +2229,26 @@ impl<H: HashRetention> ChangeGraph<H> {
     }
 
     pub(crate) fn clock_for_nodes(&self, nodes: Vec<NodeIdx>) -> Clock {
-        self.calculate_clock(nodes).map_to_clock(|actor, seq| {
+        self.clock_from_seq_clock(&self.calculate_clock(nodes))
+    }
+
+    pub(crate) fn clock_from_seq_clock(&self, clock: &SeqClock) -> Clock {
+        clock.map_to_clock(|actor, seq| {
             self.seq_index
                 .get(actor)
                 .and_then(|v| v.get(seq.get() as usize - 1))
                 .and_then(|i| self.max_ops.get(i.0 as usize))
                 .copied()
         })
+    }
+
+    /// Whether every change `actor_index` has made is covered by `seq_clock`.
+    pub(crate) fn is_actor_chain_within(&self, actor_index: usize, seq_clock: &SeqClock) -> bool {
+        let latest_seq = self.seq_for_actor(actor_index);
+        latest_seq == 0
+            || seq_clock
+                .get_for_actor(&actor_index)
+                .is_some_and(|covered| u64::from(covered.get()) >= latest_seq)
     }
 
     pub(crate) fn seq_clock_for_heads(

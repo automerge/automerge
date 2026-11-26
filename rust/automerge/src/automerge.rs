@@ -16,7 +16,7 @@ pub(crate) use crate::op_set2::{
 
 use crate::actor::{ActorInsert, ActorRemoval, ActorShift, HasActorIndices};
 use crate::change_graph::{BundleDep, BundleMember, ChangeGraph};
-use crate::clock::Clock;
+use crate::clock::{Clock, SeqClock};
 use crate::cursor::{CursorPosition, MoveCursor, OpCursor};
 use crate::exid::ExId;
 use crate::hash_retention::{Full, HashRetention, Retained};
@@ -875,14 +875,16 @@ impl<H: HashRetention> Automerge<H> {
                 seq = self.change_graph.seq_for_actor(actor_index) + 1;
                 deps = self.get_head_hashes();
                 scope = None;
-                if seq > 1 {
-                    let last_hash = self
-                        .get_hash(&self.change_id_at(actor_index, seq - 1))
-                        .expect("hash of the current actor's last change is always known");
-                    if !deps.contains(&last_hash) {
-                        deps.push(last_hash);
-                    }
-                }
+            }
+        }
+        // a change depends directly on its actor's previous change, which
+        // isolation keeps within the requested heads' history
+        if seq > 1 {
+            let last_hash = self
+                .get_hash(&self.change_id_at(actor_index, seq - 1))
+                .expect("an actor's latest change keeps its hash");
+            if !deps.contains(&last_hash) {
+                deps.push(last_hash);
             }
         }
 
@@ -1860,50 +1862,72 @@ impl<H: HashRetention> Automerge<H> {
         ReadAt::at(scope)
     }
 
-    fn get_isolated_actor_index(&mut self, level: usize) -> usize {
-        if level == 0 {
-            self.get_or_create_actor_index()
-        } else {
-            let base_actor = self.get_actor();
-            let new_actor = base_actor.with_concurrency(level);
-            self.put_actor(new_actor)
+    /// The actor for a transaction isolated at the heads `seq_clock` was
+    /// built from: `base_index` or the first actor derived from it whose
+    /// every change `seq_clock` covers. An empty change advances an actor's
+    /// seq without adding ops, so coverage is by seq, not op.
+    fn choose_isolation_actor(&self, base_index: usize, seq_clock: &SeqClock) -> IsolationActor {
+        if self
+            .change_graph
+            .is_actor_chain_within(base_index, seq_clock)
+        {
+            return IsolationActor::Existing(base_index);
         }
+        let base = self.ops.get_actor(base_index).clone();
+        (1..)
+            .find_map(|level| {
+                let derived = base.with_concurrency(level);
+                match self.ops.lookup_actor(&derived) {
+                    None => Some(IsolationActor::Fresh(derived)),
+                    Some(idx) if self.change_graph.is_actor_chain_within(idx, seq_clock) => {
+                        Some(IsolationActor::Existing(idx))
+                    }
+                    Some(_) => None,
+                }
+            })
+            .expect("unused concurrency levels are unbounded")
     }
 
     pub(crate) fn isolate_actor(&mut self, heads: &[ChangeId]) -> Isolation {
-        let mut actor_index = self.get_isolated_actor_index(0);
-        let mut clock = self
-            .visible(heads)
+        // may widen the actor table, so before the clock is built
+        let base_index = self.get_or_create_actor_index();
+        let nodes = self
+            .nodes_for_change_ids(heads)
             .expect("validated ids always have clocks");
+        let seq_clock = self.change_graph.calculate_clock(nodes);
 
-        for i in 1.. {
-            let max_op = self.change_graph.max_op_for_actor(actor_index);
-            // Only actors whose latest change is in the isolation scope can safely
-            // advance their sequence under it. Masked actors can also be selected,
-            // but their counter is not isolated: doing so would unmask their own
-            // ops. A fresh actor belongs to a masked local author if `transaction_args`
-            // would mark it masked.
-            if max_op == 0 || clock.covers(&OpId::new(max_op, actor_index)) {
-                let masked = self.visibility.hides(&OpId::new(max_op + 1, actor_index))
-                    || (max_op == 0
-                        && self
-                            .author
-                            .as_ref()
-                            .is_some_and(|a| self.write_frontier.is_author_masked(a)));
-                if !masked {
-                    clock.isolate(actor_index);
-                }
-                break;
+        let (actor_index, mut clock) = match self.choose_isolation_actor(base_index, &seq_clock) {
+            IsolationActor::Existing(idx) => (
+                idx,
+                VisibleClock::new(
+                    self.change_graph.clock_from_seq_clock(&seq_clock),
+                    self.mask(),
+                ),
+            ),
+            // inserting the actor shifts indices, so the clock is rebuilt
+            IsolationActor::Fresh(actor) => {
+                let idx = self.put_actor(actor);
+                let clock = self
+                    .visible(heads)
+                    .expect("validated ids always have clocks");
+                (idx, clock)
             }
-            actor_index = self.get_isolated_actor_index(i);
-            // need to recompute the clock b/c the actor indexes may have changed
-            clock = self
-                .visible(heads)
-                .expect("validated ids always have clocks");
+        };
+
+        // Masked actors can be selected, but their counter is not isolated:
+        // doing so would unmask their own ops. A fresh actor belongs to a
+        // masked local author if `transaction_args` would mark it masked.
+        let max_op = self.change_graph.max_op_for_actor(actor_index);
+        let masked = self.visibility.hides(&OpId::new(max_op + 1, actor_index))
+            || (max_op == 0
+                && self
+                    .author
+                    .as_ref()
+                    .is_some_and(|a| self.write_frontier.is_author_masked(a)));
+        if !masked {
+            clock.isolate(actor_index);
         }
-
         let seq = self.change_graph.seq_for_actor(actor_index) + 1;
-
         Isolation {
             actor_index,
             seq,
@@ -4217,6 +4241,14 @@ impl std::default::Default for SaveOptions {
             retain_orphans: true,
         }
     }
+}
+
+/// A candidate actor for an isolated transaction.
+enum IsolationActor {
+    /// In the actor table already, so indices are unchanged.
+    Existing(usize),
+    /// Absent from the actor table, so it has no changes and no index yet.
+    Fresh(ActorId),
 }
 
 #[derive(Debug)]
