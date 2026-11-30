@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       - name: Build JS package
         run: nix run .#release-js-build
       - name: Configure npm authentication
@@ -33,7 +33,7 @@ jobs:
     if: "!github.event.release.prerelease"
     steps:
       - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       - name: Build JS docs
         run: nix run .#release-js-docs
       - name: Deploy 🚀
