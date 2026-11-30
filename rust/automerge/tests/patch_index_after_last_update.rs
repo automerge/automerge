@@ -22,12 +22,14 @@ fn insert_indexes(patches: &[automerge::Patch]) -> Vec<usize> {
 
 #[test]
 fn an_increment_of_the_last_element_then_an_insert_after_it() {
-    let mut main = AutoCommit::new().with_actor(ActorId::from(vec![0x01]));
+    let mut main = AutoCommit::new()
+        .with_actor(ActorId::from(vec![0x01]))
+        .unwrap();
     let list = main.put_object(ROOT, "list", ObjType::List).unwrap();
     main.insert(&list, 0, ScalarValue::counter(0)).unwrap();
     main.commit();
-    let mut a = main.fork().with_actor(ActorId::from(vec![0xA0]));
-    let mut b = main.fork().with_actor(ActorId::from(vec![0xB0]));
+    let mut a = main.fork().with_actor(ActorId::from(vec![0xA0])).unwrap();
+    let mut b = main.fork().with_actor(ActorId::from(vec![0xB0])).unwrap();
     main.update_diff_cursor();
     a.increment(&list, 0, 5).unwrap();
     a.commit();
@@ -48,14 +50,17 @@ fn an_increment_of_the_last_element_then_an_insert_after_it() {
 #[test]
 fn a_hidden_delete_of_the_last_element_then_an_insert_after_it() {
     let bob = Author::try_from("bbbb").unwrap();
-    let mut main = AutoCommit::new().with_actor(ActorId::from(vec![0x01]));
+    let mut main = AutoCommit::new()
+        .with_actor(ActorId::from(vec![0x01]))
+        .unwrap();
     let list = main.put_object(ROOT, "list", ObjType::List).unwrap();
     main.commit();
-    let mut a = main.fork().with_actor(ActorId::from(vec![0xA0]));
+    let mut a = main.fork().with_actor(ActorId::from(vec![0xA0])).unwrap();
     let mut b = main
-        .fork()
-        .with_author(Some(bob.clone()))
-        .with_actor(ActorId::from(vec![0xB0]));
+        .fork_with_author(Some(bob.clone()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0xB0]))
+        .unwrap();
     main.update_diff_cursor();
     a.insert(&list, 0, 0).unwrap();
     a.commit();

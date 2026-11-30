@@ -51,6 +51,10 @@ impl Bundle {
         Ok(Self::from_meta(op_set, changes))
     }
 
+    pub(crate) fn from_storage(storage: BundleStorage<'static, Verified>) -> Self {
+        Self { storage }
+    }
+
     fn from_meta(op_set: &OpSet, changes: Vec<BundleMetadata<'_>>) -> Bundle {
         let min = changes
             .iter()
@@ -109,7 +113,7 @@ impl Bundle {
     /// compressed columns).
     pub fn bytes(&self) -> &[u8] {
         match &self.storage.compressed_bytes {
-            Some(c) => c,
+            Some(bytes) => bytes,
             None => &self.storage.bytes,
         }
     }
@@ -181,16 +185,17 @@ mod test {
     /// them in a HashMap. Before `flush_deletes` sorted their IDs, randomized
     /// map iteration could encode the same changes in a different byte order.
     #[test]
+    #[allow(deprecated)]
     fn bundle_concurrent_deletions_are_deterministic() {
         let mut doc = Automerge::new();
-        doc.set_actor(ActorId::from(&[0][..]));
+        doc.set_actor(ActorId::from(&[0][..])).unwrap();
         let mut tx = doc.transaction();
         tx.put(ROOT, "value", 1).unwrap();
         tx.commit();
         let mut left = doc.clone();
-        left.set_actor(ActorId::from(&[1][..]));
+        left.set_actor(ActorId::from(&[1][..])).unwrap();
         let mut right = doc.clone();
-        right.set_actor(ActorId::from(&[2][..]));
+        right.set_actor(ActorId::from(&[2][..])).unwrap();
         for branch in [&mut left, &mut right] {
             let mut tx = branch.transaction();
             tx.delete(ROOT, "value").unwrap();

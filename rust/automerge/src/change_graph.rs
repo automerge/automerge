@@ -10,7 +10,7 @@ use crate::actor::ActorInsert;
 use crate::actor::{ActorIndexed, ActorRefs, ActorRemoval, ActorShift, ActorTable};
 use crate::storage::BundleMetadata;
 use crate::{
-    author::Authors,
+    author::{Author, Authors},
     clock::{Clock, SeqClock},
     error::AutomergeError,
     op_set2::{change::BuildChangeMetadata, ActorIdx, ValueMeta},
@@ -24,6 +24,8 @@ use crate::{
 
 mod boundary_memo;
 use boundary_memo::BoundaryMemo;
+mod fragment;
+use fragment::FragmentCache;
 
 /// The graph of changes
 ///
@@ -52,9 +54,8 @@ pub(crate) struct ChangeGraph {
     clock_cache: HashMap<NodeIdx, SeqClock>,
     /// Each actor's changes, in `seq` order.
     seq_index: ActorIndexed<Vec<NodeIdx>>,
-    fragment_top: SeqClock,
-    fragments: Vec<FragmentNode>,
     boundary_memo: BoundaryMemo,
+    fragment_cache: FragmentCache,
 }
 
 pub(crate) struct ChangeGraphCols(ChangeGraph);
@@ -112,9 +113,8 @@ impl ChangeGraph {
             heads: BTreeSet::new(),
             clock_cache: HashMap::new(),
             seq_index: ActorIndexed::new(actors),
-            fragments: vec![],
-            fragment_top: SeqClock::new(actors),
             boundary_memo: BoundaryMemo::default(),
+            fragment_cache: FragmentCache::new(actors),
         }
     }
 
@@ -187,10 +187,7 @@ impl ChangeGraph {
         for clock in self.clock_cache.values_mut() {
             clock.shift_actor(shift)
         }
-        for f in &mut self.fragments {
-            f.clock.shift_actor(shift)
-        }
-        self.fragment_top.shift_actor(shift);
+        self.fragment_cache.insert_actor(shift);
         self.seq_index.insert(shift, vec![]);
     }
 
@@ -208,10 +205,7 @@ impl ChangeGraph {
         for clock in &mut self.clock_cache.values_mut() {
             clock.remove_actor(removal)
         }
-        for fragment in &mut self.fragments {
-            fragment.clock.remove_actor(removal)
-        }
-        self.fragment_top.remove_actor(removal);
+        self.fragment_cache.remove_actor(removal);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -247,6 +241,16 @@ impl ChangeGraph {
             .get(actor)
             .map(|v| v.len() as u64)
             .unwrap_or(0)
+    }
+
+    /// Return the stored actor-table index and sequence for an exact change hash.
+    ///
+    /// Returns `None` if the hash is absent.
+    pub(crate) fn actor_seq_for_hash(&self, hash: &ChangeHash) -> Option<(usize, u32)> {
+        let index = self.hash_to_index(hash)?;
+        let actor = usize::from(self.actors[index]);
+        let seq = self.seq[index];
+        Some((actor, seq))
     }
 
     /// Returns `true` if `actor_index` can safely advance its sequence under
@@ -317,6 +321,124 @@ impl ChangeGraph {
         ]
         .into_iter()
         .collect()
+    }
+
+    /// Node-ordered change hashes included in a causally closed sequence clock.
+    pub(crate) fn hashes_at_clock(&self, clock: &SeqClock) -> Vec<ChangeHash> {
+        let mut nodes = Vec::new();
+        for (actor, changes) in self.seq_index.iter().enumerate() {
+            if let Some(seq) = clock.get_for_actor(&actor) {
+                nodes.extend_from_slice(&changes[..seq.get() as usize]);
+            }
+        }
+        nodes.sort_unstable();
+        nodes
+            .into_iter()
+            .map(|n| self.hashes[n.0 as usize])
+            .collect()
+    }
+
+    /// Reduce the latest included change per actor to causal heads, using the
+    /// existing clock cache rather than walking every predecessor unconditionally.
+    pub(crate) fn heads_at_clock(&self, clock: &SeqClock) -> Vec<ChangeHash> {
+        let mut candidates: Vec<_> = self
+            .seq_index
+            .iter()
+            .enumerate()
+            .filter_map(|(actor, nodes)| {
+                let seq = clock.get_for_actor(&actor)?;
+                Some(nodes[seq.get() as usize - 1])
+            })
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        let mut represented = clock.empty_like();
+        let mut heads = Vec::new();
+        for node in candidates {
+            let index = node.0 as usize;
+            let actor: usize = self.actors[index].into();
+            if represented
+                .get_for_actor(&actor)
+                .is_some_and(|seq| seq.get() >= self.seq[index])
+            {
+                continue;
+            }
+            heads.push(self.hashes[index]);
+            SeqClock::merge(
+                &mut represented,
+                &self.calculate_clock(BTreeSet::from([node])),
+            );
+        }
+        heads.sort_unstable();
+        heads
+    }
+
+    /// Encode change columns for an aligned, dependency-closed sequence clock.
+    /// Panics if a selected change depends on history outside that clock.
+    pub(crate) fn encode_at_clock(
+        &self,
+        clock: &SeqClock,
+        out: &mut Vec<u8>,
+    ) -> (RawColumns<Uncompressed>, Vec<ChangeHash>, Vec<u64>) {
+        use ids::*;
+        let hashes = self.hashes_at_clock(clock);
+        let changes = self
+            .get_build_metadata(hashes.iter().copied())
+            .expect("clock changes are applied");
+        let positions: HashMap<usize, usize> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.builder, i))
+            .collect();
+        let actor =
+            hexane::Encoder::<ActorIdx>::encode_to(out, changes.iter().map(|c| c.actor.into()));
+        let seq =
+            hexane::DeltaEncoder::<usize>::encode_to(out, changes.iter().map(|c| c.seq as usize));
+        let max_op = hexane::DeltaEncoder::<usize>::encode_to(
+            out,
+            changes.iter().map(|c| c.max_op as usize),
+        );
+        let time = hexane::DeltaEncoder::<i64>::encode_to(out, changes.iter().map(|c| c.timestamp));
+        let message = hexane::Encoder::<Option<String>>::encode_to_unless(
+            out,
+            changes.iter().map(|c| c.message.as_deref()),
+            None,
+        );
+        let num_deps =
+            hexane::Encoder::<usize>::encode_to(out, changes.iter().map(|c| c.deps.len()));
+        let deps = hexane::DeltaEncoder::<usize>::encode_to(
+            out,
+            changes
+                .iter()
+                .flat_map(|c| c.deps.iter().map(|n| positions[&(*n as usize)])),
+        );
+        let meta = hexane::Encoder::<ValueMeta>::encode_to(
+            out,
+            changes.iter().map(|c| ValueMeta::from(c.extra.as_ref())),
+        );
+        let raw_start = out.len();
+        for c in &changes {
+            out.extend_from_slice(&c.extra);
+        }
+        let raw = raw_start..out.len();
+        let heads = self.heads_at_clock(clock);
+        let head_indexes = heads
+            .iter()
+            .map(|h| positions[&(self.nodes_by_hash[h].0 as usize)] as u64)
+            .collect();
+        let columns = [
+            RawColumn::new(ACTOR_COL_SPEC, actor),
+            RawColumn::new(SEQ_COL_SPEC, seq),
+            RawColumn::new(MAX_OP_COL_SPEC, max_op),
+            RawColumn::new(TIME_COL_SPEC, time),
+            RawColumn::new(MESSAGE_COL_SPEC, message),
+            RawColumn::new(DEPS_COUNT_COL_SPEC, num_deps),
+            RawColumn::new(DEPS_VAL_COL_SPEC, deps),
+            RawColumn::new(EXTRA_META_COL_SPEC, meta),
+            RawColumn::new(EXTRA_VAL_COL_SPEC, raw),
+        ]
+        .into_iter()
+        .collect();
+        (columns, heads, head_indexes)
     }
 
     pub(crate) fn validate(
@@ -546,6 +668,48 @@ impl ChangeGraph {
             .copied()
     }
 
+    /// Overwrite the stored extra bytes of the applied head `old` with those of
+    /// `forged`, which must differ only in its extra bytes (and therefore its
+    /// hash). With `rename` the recorded hash is updated to `forged.hash()`;
+    /// without it the snapshot keeps claiming `old` for a body that no longer
+    /// hashes to it. For forging snapshot fixtures that no honest encoder
+    /// produces. `old` must be a head so no dependency edge names it.
+    #[cfg(test)]
+    pub(crate) fn forge_head_extra_bytes_for_test(
+        &mut self,
+        old: &ChangeHash,
+        forged: &Change,
+        rename: bool,
+    ) {
+        let index = self.hash_to_index(old).expect("hash is applied");
+        assert!(self.heads.contains(old), "only heads can be forged");
+        let extra = forged.extra_bytes();
+        let new_hash = forged.hash();
+        let mut raw = Vec::with_capacity(self.extra_bytes_raw.len() + extra.len());
+        let mut meta = hexane::PrefixColumn::<ValueMeta>::new();
+        for i in 0..self.extra_bytes_meta.len() {
+            let current = self.extra_bytes_meta.get_prefixed(i).unwrap();
+            let range = current.prefix() as usize..current.total() as usize;
+            let bytes: &[u8] = if i == index {
+                extra
+            } else {
+                &self.extra_bytes_raw[range]
+            };
+            meta.push(ValueMeta::from(bytes));
+            raw.extend_from_slice(bytes);
+        }
+        self.extra_bytes_meta = meta;
+        self.extra_bytes_raw = raw;
+        if !rename {
+            return;
+        }
+        self.hashes[index] = new_hash;
+        let node = self.nodes_by_hash.remove(old).unwrap();
+        self.nodes_by_hash.insert(new_hash, node);
+        self.heads.remove(old);
+        self.heads.insert(new_hash);
+    }
+
     fn update_heads(&mut self, change: &Change) {
         for d in change.deps() {
             self.heads.remove(d);
@@ -583,12 +747,61 @@ impl ChangeGraph {
         if head.fragment_level() == 0 {
             self.loose_commit(n)
         } else {
-            assert!(self.fragments.is_sorted_by(|a, b| a.head.0 < b.head.0));
-            self.fragments
-                .binary_search_by_key(&n.0, |f| f.head.0)
-                .ok()
-                .map(|i| self.fragments[i].export(self))
+            self.fragment_cache.get_fragment(self, head)
         }
+    }
+
+    /// Independent proof obligations for any applied fragment, without exporting
+    /// its descriptor or reconstructing its members.
+    pub(crate) fn fragment_requirements(
+        &self,
+        head: ChangeHash,
+    ) -> Option<crate::signature::FragmentRequirements> {
+        if head.fragment_level() == 0 {
+            let (actor, seq) = self.actor_seq_for_hash(&head)?;
+            Some(crate::signature::FragmentRequirements::for_members([(
+                actor,
+                u64::from(seq),
+                head,
+            )]))
+        } else {
+            self.fragment_cache.requirements(self, head)
+        }
+    }
+
+    /// Reconstruct a fixed historical descriptor, including superseded heads.
+    pub(crate) fn get_historical_fragment(&self, head: ChangeHash) -> Option<Fragment> {
+        let n = self.nodes_by_hash.get(&head).copied()?;
+        if head.fragment_level() == 0 {
+            self.loose_commit(n)
+        } else {
+            self.fragment_cache.get_historical_fragment(self, head)
+        }
+    }
+
+    /// Check whether every member of `head`'s historical fragment passes `predicate`
+    /// without allocating a descriptor.
+    pub(crate) fn historical_members_all(
+        &self,
+        head: ChangeHash,
+        mut predicate: impl FnMut(ChangeHash) -> bool,
+    ) -> bool {
+        if head.fragment_level() == 0 {
+            self.nodes_by_hash.contains_key(&head) && predicate(head)
+        } else {
+            self.fragment_cache
+                .historical_members_all(self, head, predicate)
+        }
+    }
+
+    /// Borrow all applied change hashes in graph order.
+    pub(crate) fn applied_hashes(&self) -> &[ChangeHash] {
+        &self.hashes
+    }
+
+    /// Return the topological node index for `hash`, if present.
+    pub(crate) fn node_rank(&self, hash: &ChangeHash) -> Option<u32> {
+        self.nodes_by_hash.get(hash).map(|node| node.0)
     }
 
     fn loose_commit(&self, n: NodeIdx) -> Option<Fragment> {
@@ -609,41 +822,18 @@ impl ChangeGraph {
 
     pub(crate) fn fragments<'a, R: RangeBounds<usize> + 'a>(
         &'a self,
-        heads: &'a [ChangeHash],
         levels: R,
     ) -> impl Iterator<Item = Fragment> + 'a {
-        self.fragments_filtered(heads, levels, |_| true)
+        self.fragment_cache.fragments(self, levels)
     }
 
     pub(crate) fn fragments_filtered<'a, R: RangeBounds<usize> + 'a>(
         &'a self,
-        heads: &'a [ChangeHash],
         levels: R,
         include_head: impl Fn(&ChangeHash) -> bool + Copy + 'a,
     ) -> impl Iterator<Item = Fragment> + 'a {
-        let heads = if levels.contains(&0) { heads } else { &[] };
-        self.loose_fragments(heads, include_head).chain(
-            self.fragments
-                .iter()
-                .rev()
-                .filter(move |f| levels.contains(&self.hashes[f.head.0 as usize].fragment_level()))
-                .filter(move |f| include_head(&self.hashes[f.head.0 as usize]))
-                .map(|f| f.export(self)),
-        )
-    }
-
-    fn loose_fragments<'a>(
-        &'a self,
-        heads: &'a [ChangeHash],
-        include_head: impl Fn(&ChangeHash) -> bool + Copy + 'a,
-    ) -> impl Iterator<Item = Fragment> + 'a {
-        let nodes = heads
-            .iter()
-            .filter(|h| h.fragment_level() == 0)
-            .filter_map(|h| self.nodes_by_hash.get(h).copied());
-        self.bfs_until_clock(nodes, &self.fragment_top)
-            .filter(move |n| include_head(&self.hashes[n.0 as usize]))
-            .filter_map(|n| self.loose_commit(n))
+        self.fragment_cache
+            .fragments_matching(self, levels, move |head| include_head(&head))
     }
 
     fn fragment_content<'a>(
@@ -703,8 +893,8 @@ impl ChangeGraph {
         boundary
     }
 
-    /// Reference walk for checking the memo.
-    #[cfg(any(test, feature = "slow_path_assertions"))]
+    /// Read-only boundary discovery for historical reconstruction and checking
+    /// the memo. Never consult the compacted covering cache for boundaries.
     fn fragment_boundary_slow(&self, head: NodeIdx, level: usize) -> Vec<NodeIdx> {
         let mut pending: Vec<_> = self.parents(head).collect();
         let mut seen = HashSet::new();
@@ -730,19 +920,8 @@ impl ChangeGraph {
             return;
         }
         let deps = self.fragment_boundary(head, level);
-        let mut supercede = vec![];
-        let clock = self.calculate_clock([head].into());
-        // Compact the covering cache independently of boundary discovery.
-        for (i, f) in self.fragments.iter().enumerate().rev() {
-            if clock.covers(&f.clock) && self.hashes[f.head.0 as usize].fragment_level() < level {
-                supercede.push(i);
-            }
-        }
-        for i in supercede {
-            self.fragments.remove(i);
-        }
-        SeqClock::merge(&mut self.fragment_top, &clock);
-        self.fragments.push(FragmentNode { head, deps, clock });
+        let candidate = self.fragment_cache.candidate(self, head, deps);
+        self.fragment_cache.install(candidate);
     }
 
     pub(crate) fn add_change(
@@ -773,9 +952,12 @@ impl ChangeGraph {
         self.nodes_by_hash.insert(hash, node_idx);
         self.update_heads(change);
 
-        if let Some(author) = change.author() {
-            assert!(change.seq() == 1);
-            authors.assign_author(author.into_owned(), actor)
+        if change.seq() == 1 {
+            authors
+                .assign_identity(change.author().map(Author::into_owned), actor)
+                .expect("initial change must match the actor's author association");
+        } else {
+            assert!(change.author().is_none());
         }
 
         assert!(actor < self.seq_index.len());
@@ -796,7 +978,7 @@ impl ChangeGraph {
     }
 
     fn cache_clock(&mut self, node_idx: NodeIdx) -> SeqClock {
-        let mut clock = self.fragment_top.empty_like();
+        let mut clock = self.fragment_cache.empty_clock();
         let mut to_visit = BTreeSet::from([node_idx]);
 
         self.calculate_clock_inner(&mut clock, &mut to_visit, CACHE_STEP as usize * 2);
@@ -886,7 +1068,7 @@ impl ChangeGraph {
     }
 
     fn calculate_clock(&self, mut to_visit: BTreeSet<NodeIdx>) -> SeqClock {
-        let mut clock = self.fragment_top.empty_like();
+        let mut clock = self.fragment_cache.empty_clock();
 
         self.calculate_clock_inner(&mut clock, &mut to_visit, usize::MAX);
 
@@ -994,7 +1176,9 @@ impl ChangeGraphCols {
                         c.actor_id().clone(),
                     ));
                 }
-                authors.assign_author(author.into_owned(), graph.actors[idx].into());
+                authors.assign_author(author.into_owned(), graph.actors[idx].into())?;
+            } else if c.seq() == 1 {
+                authors.assign_identity(None, graph.actors[idx].into())?;
             }
         }
 
@@ -1112,8 +1296,7 @@ impl ChangeGraphCols {
         let clock_cache = HashMap::default();
         let hashes = vec![];
         let nodes_by_hash = HashMap::new();
-        let fragments = vec![];
-        let fragment_top = SeqClock::new(actor_table);
+        let fragment_cache = FragmentCache::new(actor_table);
 
         Ok(ChangeGraphCols(ChangeGraph {
             edges,
@@ -1132,16 +1315,15 @@ impl ChangeGraphCols {
             nodes_by_hash,
             clock_cache,
             seq_index,
-            fragments,
-            fragment_top,
             boundary_memo: BoundaryMemo::default(),
+            fragment_cache,
         }))
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("attempted to derive a clock for a change with dependencies we don't have")]
-pub struct MissingDep(ChangeHash);
+pub struct MissingDep(pub(crate) ChangeHash);
 
 #[cfg(test)]
 mod tests {
@@ -1233,6 +1415,66 @@ mod tests {
             matches!(err, LoadError::AuthorOnNonInitialSeq(2, _)),
             "expected AuthorOnNonInitialSeq(2, _), got {err:?}"
         );
+    }
+
+    #[test]
+    fn finalize_rejects_conflicting_initial_actor_identities() {
+        use crate::storage::{parse::Input, Chunk};
+        use crate::ExpandedChange;
+
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "one", 1).unwrap();
+        doc.commit();
+        doc.put(ROOT, "two", 2).unwrap();
+        doc.commit();
+        let saved = doc.save();
+        let (_, Chunk::Document(document)) = Chunk::parse(Input::new(&saved)).unwrap() else {
+            panic!("expected document");
+        };
+        let actors = document.actors().clone().into_table().unwrap();
+        let cols = ChangeGraphCols::load(&document, &actors).unwrap();
+        let mut changes = doc.get_changes(&[]);
+        changes.sort_by_key(Change::seq);
+        let mut forged: ExpandedChange = (&changes[1]).into();
+        forged.seq = 1;
+        forged.extra_bytes = vec![1, 1, 9];
+        changes[1] = forged.into();
+        let mut authors = Authors::new(&actors);
+        assert!(matches!(
+            cols.finalize(&changes, &mut authors),
+            Err(LoadError::AuthorConflict(_))
+        ));
+        assert!(
+            authors.get_authors().is_empty(),
+            "rejected named identity was not inserted"
+        );
+    }
+
+    #[test]
+    fn actor_seq_for_hash_resolves_exact_changes_including_empty_changes() {
+        let mut builder = TestGraphBuilder::new();
+        let actor_a = builder.actor();
+        let actor_b = builder.actor();
+
+        let a1 = builder.change(&actor_a, 10, &[]);
+        let a2 = builder.change(&actor_a, 0, &[a1]);
+        let b1 = builder.change(&actor_b, 1, &[]);
+        let graph = builder.build();
+
+        assert_eq!(
+            graph.actor_seq_for_hash(&a1),
+            Some((builder.index(&actor_a), 1)),
+        );
+        // Empty changes advance the change sequence, not the operation counter.
+        assert_eq!(
+            graph.actor_seq_for_hash(&a2),
+            Some((builder.index(&actor_a), 2)),
+        );
+        assert_eq!(
+            graph.actor_seq_for_hash(&b1),
+            Some((builder.index(&actor_b), 1)),
+        );
+        assert_eq!(graph.actor_seq_for_hash(&ChangeHash([0xff; 32])), None,);
     }
 
     #[test]
@@ -1525,6 +1767,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn fragment_merge_bundles_ignore_arrival_order() {
         let [f, _, _] = fragment_fork_changes();
         let mut base = Automerge::new();
@@ -1533,7 +1776,7 @@ mod tests {
             .into_iter()
             .map(|actor| {
                 let mut branch = base.clone();
-                branch.set_actor(ActorId::from(&[actor][..]));
+                branch.set_actor(ActorId::from(&[actor][..])).unwrap();
                 let mut tx = branch.transaction();
                 tx.put(ROOT, "value", actor as i64).unwrap();
                 tx.put(ROOT, format!("branch{actor}"), true).unwrap();
@@ -1666,6 +1909,40 @@ mod tests {
     }
 
     #[test]
+    fn fragment_clock_requirements_match_exported_membership() {
+        let mut builder = TestGraphBuilder::new();
+        let a = builder.actor();
+        let b = builder.actor();
+        let mut left = builder.change(&a, 0, &[]);
+        let mut right = builder.change(&b, 0, &[]);
+        for i in 0..600 {
+            left = builder.change(&a, 0, &[left]);
+            right = builder.change(&b, 0, &[right]);
+            if i % 50 == 49 {
+                left = builder.change(&a, 0, &[left, right]);
+                right = left;
+            }
+        }
+        let graph = builder.build();
+        let fragments: Vec<_> = graph.fragments(..).collect();
+        assert!(fragments.iter().any(|f| f.level > 0));
+        assert!(fragments.iter().any(|f| !f.boundary.is_empty()));
+        for fragment in fragments {
+            let expected = crate::signature::FragmentRequirements::for_members(
+                fragment.members.iter().map(|hash| {
+                    let (actor, seq) = graph.actor_seq_for_hash(hash).unwrap();
+                    (actor, u64::from(seq), *hash)
+                }),
+            );
+            assert_eq!(graph.fragment_requirements(fragment.head), Some(expected));
+            assert_eq!(graph.get_historical_fragment(fragment.head), Some(fragment));
+        }
+        assert!(graph
+            .fragment_requirements(ChangeHash([0xff; 32]))
+            .is_none());
+    }
+
+    #[test]
     fn fragments_cover_all_changes() {
         // Create a long linear chain — with ~1000 changes, we expect several
         // with fragment_level >= 1 (roughly 1 in 256).
@@ -1678,9 +1955,8 @@ mod tests {
         }
         let graph = builder.build();
         let all_hashes: BTreeSet<_> = builder.all_hashes().into_iter().collect();
-        let heads: Vec<_> = graph.heads().collect();
 
-        let fragments: Vec<_> = graph.fragments(&heads, ..).collect();
+        let fragments: Vec<_> = graph.fragments(..).collect();
 
         // Collect all members hashes across all fragments
         // (hashes may appear in multiple fragments — this is expected)
@@ -1764,8 +2040,7 @@ mod tests {
             prev = vec![h];
         }
         let graph = builder.build();
-        let heads: Vec<_> = graph.heads().collect();
-        let fragments: Vec<_> = graph.fragments(&heads, ..).collect();
+        let fragments: Vec<_> = graph.fragments(..).collect();
 
         assert_fragment_invariants(&fragments);
     }
@@ -1773,7 +2048,9 @@ mod tests {
     #[test]
     fn fragment_checkpoints_exclude_head_and_boundary() {
         // Fix the actor and change contents so fragment levels are deterministic.
-        let mut doc = AutoCommit::new().with_actor(ActorId::from(&[1][..]));
+        let mut doc = AutoCommit::new()
+            .with_actor(ActorId::from(&[1][..]))
+            .unwrap();
         for value in 0..1500 {
             doc.put(ROOT, "counter", value).unwrap();
             doc.commit();
@@ -1826,8 +2103,7 @@ mod tests {
         }
         let graph = builder.build();
         let all_hashes: BTreeSet<_> = builder.all_hashes().into_iter().collect();
-        let heads: Vec<_> = graph.heads().collect();
-        let fragments: Vec<_> = graph.fragments(&heads, ..).collect();
+        let fragments: Vec<_> = graph.fragments(..).collect();
 
         let mut covered: BTreeSet<ChangeHash> = BTreeSet::new();
         for f in &fragments {
@@ -1857,8 +2133,7 @@ mod tests {
         }
         let graph = builder.build();
         let all_hashes: BTreeSet<_> = builder.all_hashes().into_iter().collect();
-        let heads: Vec<_> = graph.heads().collect();
-        let fragments: Vec<_> = graph.fragments(&heads, ..).collect();
+        let fragments: Vec<_> = graph.fragments(..).collect();
         let covered: BTreeSet<_> = fragments
             .iter()
             .flat_map(|f| f.members.iter().copied())
@@ -1893,9 +2168,9 @@ mod tests {
         let graph = builder.build();
         let heads: Vec<_> = graph.heads().collect();
 
-        let all: Vec<_> = graph.fragments(&heads, ..).collect();
-        let loose: Vec<_> = graph.fragments(&heads, 0..=0).collect();
-        let cached: Vec<_> = graph.fragments(&heads, 1..).collect();
+        let all: Vec<_> = graph.fragments(..).collect();
+        let loose: Vec<_> = graph.fragments(0..=0).collect();
+        let cached: Vec<_> = graph.fragments(1..).collect();
 
         // loose + cached partition the full range
         assert_eq!(loose.len() + cached.len(), all.len());
@@ -1920,7 +2195,7 @@ mod tests {
         }
 
         // empty range yields nothing
-        assert_eq!(graph.fragments(&heads, 0..0).count(), 0);
+        assert_eq!(graph.fragments(0..0).count(), 0);
     }
 
     #[test]
@@ -1941,12 +2216,11 @@ mod tests {
                 continue;
             }
             let graph = builder.build();
-            let heads: Vec<_> = graph.heads().collect();
 
-            let loose: Vec<_> = graph.fragments(&heads, 0..=0).collect();
+            let loose: Vec<_> = graph.fragments(0..=0).collect();
             assert!(loose.is_empty(), "cached head must cover everything");
 
-            let cached: Vec<_> = graph.fragments(&heads, 1..).collect();
+            let cached: Vec<_> = graph.fragments(1..).collect();
             let covered: BTreeSet<ChangeHash> = cached
                 .iter()
                 .flat_map(|f| f.members.iter().copied())
@@ -1970,8 +2244,8 @@ mod tests {
         let graph = builder.build();
         let heads: Vec<_> = graph.heads().collect();
 
-        let loose: Vec<_> = graph.fragments(&heads, 0..=0).collect();
-        let cached: Vec<_> = graph.fragments(&heads, 1..).collect();
+        let loose: Vec<_> = graph.fragments(0..=0).collect();
+        let cached: Vec<_> = graph.fragments(1..).collect();
         assert!(!cached.is_empty(), "expected at least one cached fragment");
 
         // get_fragment on a loose (level 0) commit hash returns an
@@ -2030,12 +2304,14 @@ mod tests {
     /// `Fragment::members` is in topological iteration order, not start_op
     /// order).
     #[test]
+    #[allow(deprecated)]
     fn bundle_size_is_independent_of_input_hash_order() {
         use crate::transaction::Transactable;
         use crate::ROOT;
 
         let mut doc = Automerge::new();
-        doc.set_actor(crate::ActorId::from(b"alice" as &[u8]));
+        doc.set_actor(crate::ActorId::from(b"alice" as &[u8]))
+            .unwrap();
         let mut tx = doc.transaction();
         tx.put(ROOT, "counter", 0i64).unwrap();
         tx.commit();
@@ -2163,39 +2439,6 @@ impl<'a> Iterator for ChangeIter<'a> {
     }
 }
 
-#[derive(Debug, PartialEq, Clone)]
-struct FragmentNode {
-    head: NodeIdx,
-    deps: Vec<NodeIdx>,
-    clock: SeqClock,
-}
-
-impl FragmentNode {
-    fn export(&self, graph: &ChangeGraph) -> Fragment {
-        let head = graph.hashes[self.head.0 as usize];
-        let level = head.fragment_level();
-        let boundary = self
-            .deps
-            .iter()
-            .map(|d| graph.hashes[d.0 as usize])
-            .collect();
-        let clock = graph.calculate_clock(self.deps.clone().into_iter().collect());
-        let members: Vec<_> = graph.fragment_content(self.head, &clock).collect();
-        let checkpoints = members
-            .iter()
-            .copied()
-            .filter(|h| *h != head && h.fragment_level() > 0)
-            .collect();
-        Fragment {
-            head,
-            level,
-            boundary,
-            checkpoints,
-            members,
-        }
-    }
-}
-
 /// EXPERIMENTAL: A section of the change graph identified by its head hash.
 ///
 /// This is an experimental API, it may change or be removed without warning.
@@ -2203,6 +2446,7 @@ impl FragmentNode {
 #[derive(Debug, PartialEq, Clone)]
 pub struct Fragment {
     pub head: ChangeHash,
+    /// Hash-hardness level of the head; zero for loose changes.
     pub level: usize,
     /// The first ancestors at or above this fragment's level on each path.
     /// They need not remain standalone heads in the covering fragment cache.
@@ -2210,6 +2454,109 @@ pub struct Fragment {
     /// Non-zero-level members strictly below this fragment's level.
     pub checkpoints: Vec<ChangeHash>,
     pub members: Vec<ChangeHash>,
+}
+
+/// EXPERIMENTAL: Failure to parse and validate encoded fragment bytes against a
+/// [`Fragment`] descriptor.
+#[doc(hidden)]
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidFragmentBytes {
+    #[error("fragment bytes contained no chunks")]
+    Empty,
+    #[error("fragment bytes contained leftover data after the chunk group")]
+    LeftoverData,
+    #[error("invalid fragment chunk group: {0}")]
+    Load(#[from] crate::storage::load::Error),
+    #[error("fragment chunk body must be a change or bundle, not a document snapshot")]
+    WrongChunkType,
+    #[error("fragment level mismatch: expected {expected}, actual {actual}")]
+    LevelMismatch { expected: usize, actual: usize },
+    #[error("fragment head {0} is missing from members")]
+    HeadMissing(ChangeHash),
+    #[error("fragment members do not match encoded changes")]
+    MembersMismatch,
+    #[error("fragment boundary does not match encoded dependencies")]
+    BoundaryMismatch,
+}
+
+fn same_unique_hashes(left: &[ChangeHash], right: &[ChangeHash]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let left_set: HashSet<_> = left.iter().collect();
+    let right_set: HashSet<_> = right.iter().collect();
+    left_set.len() == left.len() && left_set == right_set
+}
+
+impl Fragment {
+    /// Descriptor identity ignores list order but not duplicated or missing hashes.
+    /// Callers establish canonicality separately; this only compares descriptors.
+    pub(crate) fn same_descriptor(&self, other: &Self) -> bool {
+        self.head == other.head
+            && self.level == other.level
+            && same_unique_hashes(&self.members, &other.members)
+            && same_unique_hashes(&self.boundary, &other.boundary)
+            && same_unique_hashes(&self.checkpoints, &other.checkpoints)
+    }
+
+    /// EXPERIMENTAL: Parse encoded fragment bytes (a change or bundle chunk with
+    /// an optional trailing signatures chunk), validate them against this
+    /// fragment's descriptor metadata, and retain any attached signatures.
+    #[doc(hidden)]
+    pub fn parse_with_signatures(
+        &self,
+        bytes: &[u8],
+    ) -> Result<crate::LoadedGroup, InvalidFragmentBytes> {
+        use crate::storage::load::{
+            ChunkBody, ChunkGroupReader, Error as LoadError, SingleGroupError,
+        };
+        use crate::storage::parse::Input;
+        use crate::storage::signatures::SignaturesChunk;
+
+        let group = ChunkGroupReader::read_single(Input::new(bytes)).map_err(|err| match err {
+            SingleGroupError::Empty => InvalidFragmentBytes::Empty,
+            SingleGroupError::LeftoverData => InvalidFragmentBytes::LeftoverData,
+            SingleGroupError::Load(load) => InvalidFragmentBytes::Load(load),
+        })?;
+        let signatures = group.signatures.map(SignaturesChunk::into_entries);
+
+        let (changes, actual_deps) = match *group.body {
+            ChunkBody::Change(change) | ChunkBody::CompressedChange(change) => {
+                let deps = change.deps().to_vec();
+                (vec![change], deps)
+            }
+            ChunkBody::Bundle(bundle) => {
+                let changes = bundle
+                    .to_changes()
+                    .map_err(|e| LoadError::InvalidBundleChange(e.into()))?;
+                let deps = bundle.deps().to_vec();
+                (changes, deps)
+            }
+            ChunkBody::Document(_) => return Err(InvalidFragmentBytes::WrongChunkType),
+        };
+
+        let expected_level = self.head.fragment_level();
+        if expected_level != self.level {
+            return Err(InvalidFragmentBytes::LevelMismatch {
+                expected: expected_level,
+                actual: self.level,
+            });
+        }
+        if !self.members.contains(&self.head) {
+            return Err(InvalidFragmentBytes::HeadMissing(self.head));
+        }
+        let actual_members: Vec<_> = changes.iter().map(Change::hash).collect();
+        if !same_unique_hashes(&actual_members, &self.members) {
+            return Err(InvalidFragmentBytes::MembersMismatch);
+        }
+        if !same_unique_hashes(&actual_deps, &self.boundary) {
+            return Err(InvalidFragmentBytes::BoundaryMismatch);
+        }
+        Ok(crate::LoadedGroup {
+            body: crate::storage::load::LoadedGroupBody::Changes(changes),
+            signatures,
+        })
+    }
 }
 
 #[rustfmt::skip]

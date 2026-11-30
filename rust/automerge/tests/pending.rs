@@ -181,7 +181,9 @@ fn read_columns(bytes: &[u8], pos: &mut usize) -> Vec<(u64, u64)> {
 #[test]
 #[ignore = "known bug: an actor index past u32::MAX loads as a smaller one"]
 fn an_actor_index_past_u32_loads_as_another_actor() {
-    let mut doc = AutoCommit::new().with_actor(ActorId::from(vec![1u8; 16]));
+    let mut doc = AutoCommit::new()
+        .with_actor(ActorId::from(vec![1u8; 16]))
+        .unwrap();
     for k in ["a", "b", "c"] {
         doc.put(&ROOT, k, 1).unwrap();
     }
@@ -240,15 +242,15 @@ fn an_actor_index_past_u32_loads_as_another_actor() {
 fn sync(x: &mut AutoCommit, y: &mut AutoCommit) {
     let (mut sx, mut sy) = (State::new(), State::new());
     loop {
-        let m1 = x.sync().generate_sync_message(&mut sx);
+        let m1 = x.sync().unwrap().generate_sync_message(&mut sx);
         let sent1 = m1.is_some();
         if let Some(m) = m1 {
-            y.sync().receive_sync_message(&mut sy, m).unwrap();
+            y.sync().unwrap().receive_sync_message(&mut sy, m).unwrap();
         }
-        let m2 = y.sync().generate_sync_message(&mut sy);
+        let m2 = y.sync().unwrap().generate_sync_message(&mut sy);
         let sent2 = m2.is_some();
         if let Some(m) = m2 {
-            x.sync().receive_sync_message(&mut sx, m).unwrap();
+            x.sync().unwrap().receive_sync_message(&mut sx, m).unwrap();
         }
         if !sent1 && !sent2 {
             return;
@@ -264,8 +266,12 @@ fn sync(x: &mut AutoCommit, y: &mut AutoCommit) {
 #[ignore = "known bug: bundle bytes depend on HashMap order"]
 fn bundles_of_the_same_changes_are_the_same_bytes() {
     let bundle = || {
-        let mut a = AutoCommit::new().with_actor(ActorId::from(vec![1u8; 16]));
-        let mut b = AutoCommit::new().with_actor(ActorId::from(vec![2u8; 16]));
+        let mut a = AutoCommit::new()
+            .with_actor(ActorId::from(vec![1u8; 16]))
+            .unwrap();
+        let mut b = AutoCommit::new()
+            .with_actor(ActorId::from(vec![2u8; 16]))
+            .unwrap();
         a.put(&ROOT, "k", ScalarValue::Timestamp(i64::MIN)).unwrap();
         a.commit();
         sync(&mut a, &mut b);
@@ -290,7 +296,9 @@ fn bundles_of_the_same_changes_are_the_same_bytes() {
 #[test]
 #[ignore = "known bug: commit timestamps 2^63 apart panic"]
 fn commits_far_apart_in_time() {
-    let mut doc = AutoCommit::new().with_actor(ActorId::from(vec![1u8; 16]));
+    let mut doc = AutoCommit::new()
+        .with_actor(ActorId::from(vec![1u8; 16]))
+        .unwrap();
     doc.put(&ROOT, "a", 1).unwrap();
     doc.commit_with(CommitOptions::default().with_time(i64::MIN));
     doc.put(&ROOT, "a", 2).unwrap();
@@ -310,7 +318,9 @@ fn commits_far_apart_in_time() {
 #[test]
 #[ignore = "known bug: a counter incremented past i64::MAX overflows"]
 fn incrementing_a_counter_past_i64_max() {
-    let mut doc = AutoCommit::new().with_actor(ActorId::from(vec![1u8; 16]));
+    let mut doc = AutoCommit::new()
+        .with_actor(ActorId::from(vec![1u8; 16]))
+        .unwrap();
     doc.put(&ROOT, "c", ScalarValue::counter(i64::MAX)).unwrap();
     let _ = doc.increment(&ROOT, "c", 1);
     let _ = doc.get(&ROOT, "c");
@@ -325,7 +335,9 @@ fn incrementing_a_counter_past_i64_max() {
 #[test]
 #[ignore = "known bug: committing while isolated at older heads forks the actor's seq"]
 fn committing_while_isolated_keeps_the_history_loadable() {
-    let mut doc = AutoCommit::new().with_actor(ActorId::from(vec![1u8; 16]));
+    let mut doc = AutoCommit::new()
+        .with_actor(ActorId::from(vec![1u8; 16]))
+        .unwrap();
     doc.isolate(&[]);
     let list = doc.put_object(&ROOT, "a", ObjType::List).unwrap();
     doc.empty_change(CommitOptions::default());
