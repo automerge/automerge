@@ -196,26 +196,26 @@ something is the way it is.
 
 ### Releasing
 
-There are four artefacts in this repository which need releasing:
+The NPM package is released by a GitHub Actions workflow which is triggered by a GitHub release. The Rust crate is released manually.
 
-* The `@automerge/automerge` NPM package
-* The `@automerge/automerge-wasm` NPM package
-* The automerge deno crate
-* The `automerge` rust crate
+#### JavaScript package
 
-#### JS Packages
+The JS package is released by a GitHub Actions workflow which picks up releases
+and publishes them to npm using trusted publishing. The steps to release are:
 
-The NPM package is released automatically by CI tooling whenever a new Github release
-is created. This means that the process for releasing a new JS version is:
+1. Bump the version in `javascript/package.json` and merge the PR to `main` after CI passes.
+2. Create the tag `js/automerge-<version>` at that commit and publish a GitHub Release for it.
+   Mark it as a prerelease if the package version is a prerelease (for example, `3.6.0-alpha.0`).
+3. Check the [Release workflow](.github/workflows/release.yaml) and the npm dist-tag:
+   - Stable versions go to `latest` and also deploy the JS docs.
+   - `alpha` and `beta` prereleases go to `next`.
+   - Other named prereleases use their suffix without trailing numeric counters.
+     For example, `3.6.0-signing-experimental.2` goes to `signing-experimental`.
+     Use an npm-compatible tag name other than `latest`.
 
-1. Bump the version in `@automerge/automerge` also in `javascript/package.json`
-2. Put in a PR to main with the version bump, wait for tests to run and merge to `main`
-3. Once merged to main, create a tag of the form `js/automerge-<version>`
-4. Create a new release on Github referring to the tag in question
 
-This does depend on an access token available as `NPM_TOKEN` in the
-actions environment, this token is generated with a 30 day expiry date so needs
-(manually) refreshing every so often.
+To build and inspect the package locally without publishing, run
+`nix run .#release-js-build` followed by `nix run .#release-js-pack -- --dry-run`.
 
 #### Rust Package
 
