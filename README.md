@@ -196,7 +196,9 @@ something is the way it is.
 
 ### Releasing
 
-The NPM package is released by a GitHub Actions workflow which is triggered by a GitHub release. The Rust crate is released manually.
+Both the JavaScript package and the Rust crates are released by GitHub Actions
+workflows. The JavaScript package is triggered by GitHub Releases and the Rust
+crates are triggered by pushing tags.
 
 #### JavaScript package
 
@@ -217,12 +219,36 @@ and publishes them to npm using trusted publishing. The steps to release are:
 To build and inspect the package locally without publishing, run
 `nix run .#release-js-build` followed by `nix run .#release-js-pack -- --dry-run`.
 
-#### Rust Package
+#### Rust crates
 
-This is much easier, but less automatic. The steps to release are:
+Bump the versions of the crates in the various `Cargo.toml`s which you intend
+to release, update their internal dependency version requirements as needed,
+and merge the PR to `main` after CI passes. Update the changelog when releasing
+`automerge`.
 
-1. Bump the version in `automerge/Cargo.toml`
-2. Push a PR and merge once clean
-3. Tag the release as `rust/automerge@<version>`
-4. Push the tag to the repository
-5. Publish the release with `cargo publish`
+Create and push the normal tag for each crate you intend to release:
+
+- `rust/hexane-<version>`
+- `rust/automerge-<version>`
+- `rust/automerge-test-<version>`
+
+You can push these tags together or separately, in either order. Name the tags
+explicitly when pushing: GitHub does not trigger workflows if more than three
+tags are pushed at once. No GitHub Release is required.
+
+One problem we have had to solve here is that `automerge` depends on `hexane`
+and you may be releasing a new version of both crates at once. To get around
+this the [Release Rust crates workflow](.github/workflows/release-rust.yaml)
+waits for up to 20 minutes for the non-dev workspace dependencies to appear on
+crates.io. That allows you to push both tags at once and the `automerge` 
+workflow will wait for the `hexane` one to finish.
+
+To verify packaging locally without publishing, run Cargo from `rust/` once
+its dependencies are available, for example:
+
+```sh
+cargo publish --registry crates-io --dry-run --package automerge
+```
+
+For either registry, check whether the version is already present before retrying
+a failed publish job. A published version cannot be uploaded again.
