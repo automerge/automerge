@@ -3,34 +3,91 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
-  publish-js:
+  build-js:
+    if: github.repository == 'automerge/automerge' && startsWith(github.event.release.tag_name, 'js/automerge-')
     runs-on: ubuntu-latest
+    outputs:
+      dist-tag: ${{ steps.version.outputs.dist-tag }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check release version and choose npm dist-tag
+        id: version
+        env:
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          version=$(jq -er '.version' javascript/package.json)
+          if [[ "$GITHUB_REF_NAME" != "js/automerge-$version" ]]; then
+            echo "Release tag must be js/automerge-$version (from javascript/package.json)" >&2
+            exit 1
+          fi
+
+          release_version=${version%%+*}
+          if [[ "$release_version" == *-* && "$PRERELEASE" == true ]]; then
+            dist_tag=${release_version#*-}
+            # Drop trailing numeric prerelease counters, keeping the named channel.
+            while [[ "$dist_tag" =~ \.[0-9]+$ ]]; do
+              dist_tag=${dist_tag%.*}
+            done
+            case "$dist_tag" in
+              alpha|beta) dist_tag=next ;;
+            esac
+            if [[ "${dist_tag,,}" == latest || "$dist_tag" =~ ^[0-9]+$ ]]; then
+              echo "Use a named prerelease suffix other than latest (got $dist_tag)" >&2
+              exit 1
+            fi
+          elif [[ "$release_version" != *-* && "$PRERELEASE" == false ]]; then
+            dist_tag=latest
+          else
+            echo "GitHub prerelease status must match package version $version" >&2
+            exit 1
+          fi
+          printf 'dist-tag=%s\n' "$dist_tag" >> "$GITHUB_OUTPUT"
       - uses: cachix/install-nix-action@v32
       - name: Build JS package
         run: nix run .#release-js-build
-      - name: Configure npm authentication
-        run: |
-          printf '%s\n' "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" \
-            > "$RUNNER_TEMP/.npmrc"
-      - name: "npm publish pre-release"
-        if: github.event.release.prerelease
-        run: nix run .#release-js-publish -- --tag next --access public
+      - name: Pack JS package
+        run: nix run .#release-js-pack -- --pack-destination "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/automerge-automerge-*.tgz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-js:
+    needs: build-js
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Publish to npm using trusted publishing
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/.npmrc
-      - name: "npm publish release"
-        if: "!github.event.release.prerelease"
-        run: nix run .#release-js-publish -- --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/.npmrc
+          DIST_TAG: ${{ needs.build-js.outputs.dist-tag }}
+        run: >-
+          npm publish "$RUNNER_TEMP"/npm-package/automerge-automerge-*.tgz
+          --ignore-scripts --registry https://registry.npmjs.org --tag="$DIST_TAG" --access public
 
   publish-js-docs:
+    needs: build-js
     runs-on: ubuntu-latest
     if: "!github.event.release.prerelease"
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
