@@ -58,7 +58,7 @@ pub trait ReadDoc {
     /// Iterate over the object `obj` as at `at`
     ///
     /// See [`Self::iter()`]
-    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<&[ChangeHash]>) -> DocIter<'_>;
+    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<ViewPoint>) -> DocIter<'_>;
 
     /// Iterate over all the objects in the document
     ///
@@ -170,7 +170,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         index: usize,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError>;
 
     /// Get the string represented by the given text object.
@@ -201,7 +201,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError>;
 
     /// Obtain the stable address (Cursor) for a [`usize`] position in a Sequence (either [`ObjType::List`] or [`ObjType::Text`]).
@@ -226,7 +226,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError>;
 
@@ -239,7 +239,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError>;
 
     /// Get a value out of the document.
@@ -276,7 +276,7 @@ pub trait ReadDoc {
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError>;
 
     /// Get all conflicting values out of the document at this prop that conflict.

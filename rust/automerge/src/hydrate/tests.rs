@@ -28,8 +28,8 @@ fn simple_hydrate() -> Result<(), AutomergeError> {
     doc.splice_text(&text, 6, 0, "big bad ")?;
     assert_eq!(doc.text(&text)?, "hello big bad world".to_owned());
     let heads = doc.get_heads();
-    let cursor = doc.diff_cursor().to_vec();
-    let patches = doc.diff(&cursor, &heads);
+    let cursor = doc.diff_cursor();
+    let patches = doc.diff(cursor, &heads);
     doc.update_diff_cursor();
     hydrated.apply_patches(TextEncoding::platform_default(), patches)?;
     let hydrate::Value::Text(val) = &hydrated.as_map().unwrap().get("text").unwrap() else {

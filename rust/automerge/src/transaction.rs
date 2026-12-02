@@ -92,12 +92,9 @@ macro_rules! impl_read_doc_for_tx {
             fn iter_at<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                at: Option<&[crate::ChangeHash]>,
+                at: Option<crate::ViewPoint>,
             ) -> crate::iter::DocIter<'_> {
-                self.doc.iter_for(
-                    obj.as_ref(),
-                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
-                )
+                self.doc.iter_for(obj.as_ref(), self.get_scope(at.as_ref()))
             }
 
             fn map_range<'b, O: AsRef<crate::exid::ExId>, R: std::ops::RangeBounds<String> + 'b>(
@@ -211,12 +208,12 @@ macro_rules! impl_read_doc_for_tx {
                 &self,
                 obj: O,
                 position: I,
-                at: Option<&[crate::ChangeHash]>,
+                at: Option<crate::ViewPoint>,
             ) -> Result<crate::Cursor, crate::AutomergeError> {
                 self.doc.get_cursor_for(
                     obj.as_ref(),
                     position.into(),
-                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
+                    self.get_scope(at.as_ref()),
                     crate::cursor::MoveCursor::After,
                 )
             }
@@ -228,13 +225,13 @@ macro_rules! impl_read_doc_for_tx {
                 &self,
                 obj: O,
                 position: I,
-                at: Option<&[crate::ChangeHash]>,
+                at: Option<crate::ViewPoint>,
                 move_cursor: crate::cursor::MoveCursor,
             ) -> Result<crate::Cursor, crate::AutomergeError> {
                 self.doc.get_cursor_for(
                     obj.as_ref(),
                     position.into(),
-                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
+                    self.get_scope(at.as_ref()),
                     move_cursor,
                 )
             }
@@ -243,13 +240,10 @@ macro_rules! impl_read_doc_for_tx {
                 &self,
                 obj: O,
                 address: &crate::Cursor,
-                at: Option<&[crate::ChangeHash]>,
+                at: Option<crate::ViewPoint>,
             ) -> Result<usize, crate::AutomergeError> {
-                self.doc.get_cursor_position_for(
-                    obj.as_ref(),
-                    address,
-                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
-                )
+                self.doc
+                    .get_cursor_position_for(obj.as_ref(), address, self.get_scope(at.as_ref()))
             }
 
             fn marks<O: AsRef<crate::exid::ExId>>(
@@ -271,27 +265,22 @@ macro_rules! impl_read_doc_for_tx {
             fn hydrate<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                at: Option<&[crate::ChangeHash]>,
+                at: Option<crate::ViewPoint>,
             ) -> Result<crate::hydrate::Value, crate::AutomergeError> {
                 // Use the transaction read scope to correctly handle isolated
                 // views, and not the `doc`'s scope.
-                self.doc.hydrate_obj_for(
-                    obj.as_ref(),
-                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
-                )
+                self.doc
+                    .hydrate_obj_for(obj.as_ref(), self.get_scope(at.as_ref()))
             }
 
             fn get_marks<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
                 index: usize,
-                at: Option<&[crate::ChangeHash]>,
+                at: Option<crate::ViewPoint>,
             ) -> Result<crate::marks::MarkSet, crate::AutomergeError> {
-                self.doc.get_marks_for(
-                    obj.as_ref(),
-                    index,
-                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
-                )
+                self.doc
+                    .get_marks_for(obj.as_ref(), index, self.get_scope(at.as_ref()))
             }
 
             fn get<O: AsRef<crate::exid::ExId>, P: Into<crate::Prop>>(
