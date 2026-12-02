@@ -143,7 +143,7 @@ fn puts_x(patches: &[Patch]) -> bool {
 
 fn restores_existing_values(mode: Import) {
     let mut case = PendingMask::new();
-    assert!(case.doc.diff(&[], &case.original_heads).is_empty());
+    assert!(case.doc.diff([], &case.original_heads).is_empty());
     let mut view = case.doc.hydrate(ROOT, None).unwrap();
     case.doc.update_diff_cursor();
     case.import_boundary(mode);
@@ -159,7 +159,7 @@ fn restores_existing_values(mode: Import) {
     // Both arguments of the historical diff still identify the same heads,
     // but their visible state has changed with the resolution. Repeating the
     // diff must reflect that change.
-    let patches = case.doc.diff(&[], &case.original_heads);
+    let patches = case.doc.diff([], &case.original_heads);
     assert!(puts_x(&patches), "historical view must now include x");
     let mut view = case.doc.hydrate(ROOT, Some(&[])).unwrap();
     view.apply_patches(ENCODING, patches).unwrap();
@@ -226,7 +226,7 @@ fn resolution_outside_isolation_still_updates_indexes(mode: Import) {
         // The pinned clock did not change. The full document's indexes must
         // nevertheless reflect the resolution, even with tracking disabled.
         let heads = case.doc.document().get_heads();
-        let patches = case.doc.diff(&[], &heads);
+        let patches = case.doc.diff([], &heads);
         let mut full_view = case.doc.hydrate(ROOT, Some(&[])).unwrap();
         full_view.apply_patches(ENCODING, patches).unwrap();
         assert_eq!(full_view, case.doc.hydrate(ROOT, Some(&heads)).unwrap());
@@ -283,7 +283,7 @@ fn pending_resolution_updates_current_state_indexes() {
 
     // This uses the current-state fast path without pending patch events.
     // Its view must agree with the writer-frontier-aware reads.
-    let patches = case.doc.diff(&[], &heads);
+    let patches = case.doc.diff([], &heads);
     assert!(puts_x(&patches), "stale current-state indexes: {patches:?}");
 }
 

@@ -122,8 +122,8 @@ impl Transaction<'_> {
         f(tx, self.doc, &mut self.patch_log.events())
     }
 
-    fn get_scope(&self, heads: Option<&[ChangeHash]>) -> view::ReadAt<'_> {
-        super::get_scope(self.doc, self.inner.as_ref(), heads)
+    fn get_scope(&self, at: Option<&crate::ViewPoint>) -> view::ReadAt<'_> {
+        super::get_scope(self.doc, self.inner.as_ref(), at)
     }
 
     pub(crate) fn batch_init_root_map(

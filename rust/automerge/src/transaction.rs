@@ -53,15 +53,15 @@ fn commit_transaction(
 fn get_scope<'a>(
     doc: &'a crate::Automerge,
     inner: Option<&'a TransactionInner>,
-    heads: Option<&[crate::ChangeHash]>,
+    at: Option<&crate::ViewPoint>,
 ) -> crate::automerge::view::ReadAt<'a> {
     use std::borrow::Cow;
 
-    if let Some(h) = heads {
+    if let Some(view) = at {
         // a transaction is in flight: its pending ops are in the op set
         // but not under the graph's heads, so the current-heads
         // shortcut in `read_at` would wrongly expose them
-        doc.read_scoped(Cow::Owned(doc.visible(h)))
+        doc.read_scoped(Cow::Owned(doc.visible(view.heads())))
     } else {
         inner.and_then(|i| i.get_scope().as_ref()).map_or_else(
             || doc.read_current(),
@@ -83,17 +83,21 @@ macro_rules! impl_read_doc_for_tx {
             fn keys_at<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> crate::iter::Keys<'_> {
-                self.doc.keys_for(obj.as_ref(), self.get_scope(Some(heads)))
+                self.doc
+                    .keys_for(obj.as_ref(), self.get_scope(Some(&at.into())))
             }
 
             fn iter_at<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                heads: Option<&[crate::ChangeHash]>,
+                at: Option<&[crate::ChangeHash]>,
             ) -> crate::iter::DocIter<'_> {
-                self.doc.iter_for(obj.as_ref(), self.get_scope(heads))
+                self.doc.iter_for(
+                    obj.as_ref(),
+                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
+                )
             }
 
             fn map_range<'b, O: AsRef<crate::exid::ExId>, R: std::ops::RangeBounds<String> + 'b>(
@@ -113,10 +117,10 @@ macro_rules! impl_read_doc_for_tx {
                 &'b self,
                 obj: O,
                 range: R,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> crate::iter::MapRange<'b> {
                 self.doc
-                    .map_range_for(obj.as_ref(), range, self.get_scope(Some(heads)))
+                    .map_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into())))
             }
 
             fn list_range<O: AsRef<crate::exid::ExId>, R: std::ops::RangeBounds<usize>>(
@@ -132,10 +136,10 @@ macro_rules! impl_read_doc_for_tx {
                 &self,
                 obj: O,
                 range: R,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> crate::iter::ListRange<'_> {
                 self.doc
-                    .list_range_for(obj.as_ref(), range, self.get_scope(Some(heads)))
+                    .list_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into())))
             }
 
             fn values<O: AsRef<crate::exid::ExId>>(&self, obj: O) -> crate::iter::Values<'_> {
@@ -145,10 +149,10 @@ macro_rules! impl_read_doc_for_tx {
             fn values_at<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> crate::iter::Values<'_> {
                 self.doc
-                    .values_for(obj.as_ref(), self.get_scope(Some(heads)))
+                    .values_for(obj.as_ref(), self.get_scope(Some(&at.into())))
             }
 
             fn length<O: AsRef<crate::exid::ExId>>(&self, obj: O) -> usize {
@@ -158,10 +162,10 @@ macro_rules! impl_read_doc_for_tx {
             fn length_at<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> usize {
                 self.doc
-                    .length_for(obj.as_ref(), self.get_scope(Some(heads)))
+                    .length_for(obj.as_ref(), self.get_scope(Some(&at.into())))
             }
 
             fn object_type<O: AsRef<crate::exid::ExId>>(
@@ -181,9 +185,10 @@ macro_rules! impl_read_doc_for_tx {
             fn text_at<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> Result<String, crate::AutomergeError> {
-                self.doc.text_for(obj.as_ref(), self.get_scope(Some(heads)))
+                self.doc
+                    .text_for(obj.as_ref(), self.get_scope(Some(&at.into())))
             }
 
             fn spans<O: AsRef<crate::exid::ExId>>(
@@ -196,10 +201,10 @@ macro_rules! impl_read_doc_for_tx {
             fn spans_at<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> Result<crate::iter::Spans<'_>, crate::AutomergeError> {
                 self.doc
-                    .spans_for(obj.as_ref(), self.get_scope(Some(heads)))
+                    .spans_for(obj.as_ref(), self.get_scope(Some(&at.into())))
             }
 
             fn get_cursor<O: AsRef<crate::exid::ExId>, I: Into<crate::cursor::CursorPosition>>(
@@ -211,7 +216,7 @@ macro_rules! impl_read_doc_for_tx {
                 self.doc.get_cursor_for(
                     obj.as_ref(),
                     position.into(),
-                    self.get_scope(at),
+                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
                     crate::cursor::MoveCursor::After,
                 )
             }
@@ -229,7 +234,7 @@ macro_rules! impl_read_doc_for_tx {
                 self.doc.get_cursor_for(
                     obj.as_ref(),
                     position.into(),
-                    self.get_scope(at),
+                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
                     move_cursor,
                 )
             }
@@ -240,8 +245,11 @@ macro_rules! impl_read_doc_for_tx {
                 address: &crate::Cursor,
                 at: Option<&[crate::ChangeHash]>,
             ) -> Result<usize, crate::AutomergeError> {
-                self.doc
-                    .get_cursor_position_for(obj.as_ref(), address, self.get_scope(at))
+                self.doc.get_cursor_position_for(
+                    obj.as_ref(),
+                    address,
+                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
+                )
             }
 
             fn marks<O: AsRef<crate::exid::ExId>>(
@@ -254,31 +262,36 @@ macro_rules! impl_read_doc_for_tx {
             fn marks_at<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> Result<Vec<crate::marks::Mark>, crate::AutomergeError> {
                 self.doc
-                    .marks_for(obj.as_ref(), self.get_scope(Some(heads)))
+                    .marks_for(obj.as_ref(), self.get_scope(Some(&at.into())))
             }
 
             fn hydrate<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                heads: Option<&[crate::ChangeHash]>,
+                at: Option<&[crate::ChangeHash]>,
             ) -> Result<crate::hydrate::Value, crate::AutomergeError> {
                 // Use the transaction read scope to correctly handle isolated
                 // views, and not the `doc`'s scope.
-                self.doc
-                    .hydrate_obj_for(obj.as_ref(), self.get_scope(heads))
+                self.doc.hydrate_obj_for(
+                    obj.as_ref(),
+                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
+                )
             }
 
             fn get_marks<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
                 index: usize,
-                heads: Option<&[crate::ChangeHash]>,
+                at: Option<&[crate::ChangeHash]>,
             ) -> Result<crate::marks::MarkSet, crate::AutomergeError> {
-                self.doc
-                    .get_marks_for(obj.as_ref(), index, self.get_scope(heads))
+                self.doc.get_marks_for(
+                    obj.as_ref(),
+                    index,
+                    self.get_scope(at.map(crate::ViewPoint::from).as_ref()),
+                )
             }
 
             fn get<O: AsRef<crate::exid::ExId>, P: Into<crate::Prop>>(
@@ -294,10 +307,10 @@ macro_rules! impl_read_doc_for_tx {
                 &self,
                 obj: O,
                 prop: P,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> Result<Option<(crate::Value<'_>, crate::exid::ExId)>, crate::AutomergeError> {
                 self.doc
-                    .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(heads)))
+                    .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into())))
             }
 
             fn get_all<O: AsRef<crate::exid::ExId>, P: Into<crate::Prop>>(
@@ -313,10 +326,10 @@ macro_rules! impl_read_doc_for_tx {
                 &self,
                 obj: O,
                 prop: P,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> Result<Vec<(crate::Value<'_>, crate::exid::ExId)>, crate::AutomergeError> {
                 self.doc
-                    .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(heads)))
+                    .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into())))
             }
 
             fn parents<O: AsRef<crate::exid::ExId>>(
@@ -329,10 +342,10 @@ macro_rules! impl_read_doc_for_tx {
             fn parents_at<O: AsRef<crate::exid::ExId>>(
                 &self,
                 obj: O,
-                heads: &[crate::ChangeHash],
+                at: impl Into<crate::ViewPoint>,
             ) -> Result<crate::automerge::Parents<'_>, crate::AutomergeError> {
                 self.doc
-                    .parents_for(obj.as_ref(), self.get_scope(Some(heads)))
+                    .parents_for(obj.as_ref(), self.get_scope(Some(&at.into())))
             }
 
             fn get_missing_deps(&self, heads: &[crate::ChangeHash]) -> Vec<crate::ChangeHash> {

@@ -484,7 +484,7 @@ fn current_state_diff_with_block_applies_to_hydrated_value_from_fuzz_trace() {
 
     let mut actual = doc.hydrate(&ROOT, Some(&[])).unwrap();
     let expected = doc.hydrate(&ROOT, Some(&current_heads)).unwrap();
-    let patches = doc.diff(&[], &current_heads);
+    let patches = doc.diff([], &current_heads);
     actual
         .apply_patches(TextEncoding::UnicodeCodePoint, patches)
         .unwrap();
@@ -4080,7 +4080,7 @@ fn inactive_incremental_diff_starts_from_empty_at_isolated_heads() {
     doc.isolate(&heads);
 
     // Initial and reset cursors must report only the isolated historical view.
-    let expected = doc.diff(&[], &heads);
+    let expected = doc.diff([], &heads);
     assert_eq!(expected.len(), 1);
     assert_eq!(doc.diff_incremental(), expected);
     assert!(doc.diff_incremental().is_empty());
