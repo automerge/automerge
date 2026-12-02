@@ -295,6 +295,7 @@ mod text_value;
 pub mod transaction;
 mod types;
 mod value;
+mod view_point;
 mod write_frontier;
 
 pub use crate::anonymize::AnonymizeError;
@@ -333,6 +334,7 @@ pub use text_value::ConcreteTextValue;
 pub use transaction::BlockOrText;
 pub use types::{ActorId, ChangeHash, ObjType, OpType, ParseChangeHashError, Prop, TextEncoding};
 pub use value::{ScalarValue, Value};
+pub use view_point::ViewPoint;
 
 /// The object ID for the root map of a document
 pub const ROOT: ObjId = ObjId::Root;

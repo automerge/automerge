@@ -929,12 +929,12 @@ fn historical_diff_reflects_current_write_frontier_state() {
 
     // Repeating a historical diff reflects changes in write-frontier state even
     // though the heads have not changed.
-    let original = doc.diff(&[], &heads);
+    let original = doc.diff([], &heads);
     doc.mask_author(bad.clone(), &epoch);
-    let masked = doc.diff(&[], &heads);
+    let masked = doc.diff([], &heads);
     assert_ne!(masked, original);
     doc.reveal_author(&bad);
-    assert_eq!(doc.diff(&[], &heads), original);
+    assert_eq!(doc.diff([], &heads), original);
 
     doc.update_diff_cursor();
     assert!(doc.diff(&heads, &heads).is_empty());

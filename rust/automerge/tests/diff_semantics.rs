@@ -194,7 +194,7 @@ fn restored_nested_lists_include_unchanged_other_author_descendants() {
     let mut log = PatchLog::active();
     doc.reveal_author(&author, &mut log).unwrap();
     let patches = doc.make_patches(&mut log);
-    assert_eq!(patches, doc.diff(&[], &doc.get_heads()));
+    assert_eq!(patches, doc.diff([], doc.get_heads()));
     view.apply_patches(ENCODING, patches).unwrap();
     assert_eq!(view, doc.hydrate(None));
 }
@@ -229,7 +229,7 @@ fn restored_text_preserves_other_author_marks_and_block_children() {
     let patches = doc.make_patches(&mut log);
     // Hydrated text currently does not model marks/block children, so verify
     // the actual rich-text patches, including their complete paths and IDs.
-    assert_eq!(patches, doc.diff(&[], &doc.get_heads()));
+    assert_eq!(patches, doc.diff([], doc.get_heads()));
     assert!(patches.iter().any(|p| p.obj == text && matches!(
         &p.action,
         PatchAction::SpliceText { value, marks: Some(marks), .. }
