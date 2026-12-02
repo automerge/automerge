@@ -56,6 +56,7 @@ optional = true
 # dev-dependencies are not used to build the library itself.
 automerge-sync = { path = "../automerge-sync" }
 automerge-test = { path = "../automerge-test" }
+ciborium = "0.2.2"
 maplit = { version = "^1.0" }
 pretty_assertions = "1.0.0"
 prettytable = "0.10.0"
