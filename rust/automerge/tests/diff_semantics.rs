@@ -1,3 +1,4 @@
+use automerge::ViewPoint;
 use automerge::{
     marks::{ExpandMark, Mark},
     transaction::Transactable,
@@ -29,7 +30,7 @@ fn historical_and_incremental_diffs_are_distinct(isolated: bool) {
         doc.commit();
         doc.isolate(&before);
         doc.update_diff_cursor();
-        let mut view = doc.hydrate(ROOT, Some(&before)).unwrap();
+        let mut view = doc.hydrate(ROOT, Some(ViewPoint::from(&before))).unwrap();
         doc.mask_author(author, &[]);
         doc.isolate(&after);
         check_diffs(&mut doc, &before, &after, &mut view);
@@ -79,8 +80,11 @@ fn check_diffs(
     ));
     assert_eq!(incremental[1], historical[0]);
     view.apply_patches(ENCODING, incremental).unwrap();
-    assert_eq!(*view, doc.hydrate(ROOT, Some(after)).unwrap());
-    assert_eq!(doc.diff_cursor(), after);
+    assert_eq!(
+        *view,
+        doc.hydrate(ROOT, Some(ViewPoint::from(after))).unwrap()
+    );
+    assert_eq!(doc.diff_cursor(), ViewPoint::from(after));
     assert!(doc.diff_incremental().is_empty());
 }
 
@@ -132,14 +136,14 @@ fn historical_object_diff_respects_object_and_recursive_scope() {
     }));
     // Object-scoped patches retain their paths from ROOT, so apply them to a
     // root view and compare just the map (the unrelated root edit is excluded).
-    let mut root = doc.hydrate(ROOT, Some(&before)).unwrap();
+    let mut root = doc.hydrate(ROOT, Some(ViewPoint::from(&before))).unwrap();
     root.apply_patches(ENCODING, recursive).unwrap();
     let automerge::hydrate::Value::Map(root) = root else {
         panic!("expected root map");
     };
     assert_eq!(
         root.get("map").unwrap(),
-        &doc.hydrate(&map, Some(&after)).unwrap()
+        &doc.hydrate(&map, Some(ViewPoint::from(&after))).unwrap()
     );
 
     observed
@@ -334,9 +338,12 @@ fn historical_diff_restored_siblings_do_not_snapshot_retained_objects() {
             );
         }
     }
-    let mut view = doc.hydrate(ROOT, Some(&before)).unwrap();
+    let mut view = doc.hydrate(ROOT, Some(ViewPoint::from(&before))).unwrap();
     view.apply_patches(ENCODING, patches).unwrap();
-    assert_eq!(view, doc.hydrate(ROOT, Some(&after)).unwrap());
+    assert_eq!(
+        view,
+        doc.hydrate(ROOT, Some(ViewPoint::from(&after))).unwrap()
+    );
 }
 
 #[test]

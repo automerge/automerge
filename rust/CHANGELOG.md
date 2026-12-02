@@ -14,6 +14,12 @@
   themselves.
   The operations will fail when an `ActorId` becomes associated with more than
   one author.
+* `ReadDoc::hydrate`, `ReadDoc::iter_at`, `ReadDoc::get_marks`,
+  `ReadDoc::get_cursor`, `ReadDoc::get_cursor_moving`,
+  `ReadDoc::get_cursor_position` and `Automerge::hydrate` now take
+  `Option<ViewPoint>` instead of `Option<&[ChangeHash]>`. `None` still reads
+  the current document. Callers passing `Some(&heads)` should pass
+  `Some(heads.into())`. `AutoCommit::diff_cursor` now returns a `ViewPoint`.
 
 ### Deprecated
 

@@ -934,7 +934,7 @@ impl Automerge {
 
         let heads = get_heads(heads)?;
         let hydrated = if let Some(h) = heads {
-            self.doc.hydrate(&id, Some(&h))?
+            self.doc.hydrate(&id, Some(am::ViewPoint::from(&h)))?
         } else {
             self.doc.hydrate(&id, None)?
         };
@@ -1300,7 +1300,7 @@ impl Automerge {
             .dyn_into::<Object>()
             .map_err(|_| error::ApplyPatch::NotObjectd)?;
 
-        let shortcut = self.doc.diff_cursor().is_empty();
+        let shortcut = self.doc.diff_cursor().heads().is_empty();
         let patches = self.doc.diff_incremental();
 
         let mut cache = interop::ExportCache::new(self)?;
@@ -1805,7 +1805,7 @@ impl Automerge {
         let heads = get_heads(heads)?;
         self.doc.update_diff_cursor();
         let mut cache = interop::ExportCache::new(self)?;
-        Ok(cache.materialize(obj, obj_type.into(), heads.as_deref(), &meta)?)
+        Ok(cache.materialize(obj, obj_type.into(), heads.map(am::ViewPoint::from), &meta)?)
     }
 
     // skip_typescript as the heads and move_cursor arguments are optional which
@@ -1845,14 +1845,19 @@ impl Automerge {
         };
 
         let cursor = if move_cursor.is_undefined() {
-            self.doc.get_cursor(obj, position, heads.as_deref())?
+            self.doc
+                .get_cursor(obj, position, heads.map(am::ViewPoint::from))?
         } else {
             let move_cursor = JS(move_cursor)
                 .try_into()
                 .map_err(|_| error::Cursor::InvalidMoveCursor)?;
 
-            self.doc
-                .get_cursor_moving(obj, position, heads.as_deref(), move_cursor)?
+            self.doc.get_cursor_moving(
+                obj,
+                position,
+                heads.map(am::ViewPoint::from),
+                move_cursor,
+            )?
         };
 
         Ok(cursor.to_string())
@@ -1873,9 +1878,9 @@ impl Automerge {
         let cursor = cursor.as_string().ok_or(error::Cursor::InvalidCursor)?;
         let cursor = am::Cursor::try_from(cursor)?;
         let heads = get_heads(heads)?;
-        let position = self
-            .doc
-            .get_cursor_position(obj, &cursor, heads.as_deref())?;
+        let position =
+            self.doc
+                .get_cursor_position(obj, &cursor, heads.map(am::ViewPoint::from))?;
         Ok(position as f64)
     }
 
@@ -1968,7 +1973,7 @@ impl Automerge {
         let heads = get_heads(heads)?;
         let marks = self
             .doc
-            .get_marks(obj, index as usize, heads.as_deref())
+            .get_marks(obj, index as usize, heads.map(am::ViewPoint::from))
             .map_err(to_js_err)?;
         let result = Object::new();
         for (mark, value) in marks.iter() {
@@ -1981,10 +1986,10 @@ impl Automerge {
     pub(crate) fn text_at(
         &self,
         obj: &am::ObjId,
-        heads: Option<&[am::ChangeHash]>,
+        at: Option<am::ViewPoint>,
     ) -> Result<String, am::AutomergeError> {
-        if let Some(heads) = heads {
-            Ok(self.doc.text_at(obj, heads)?)
+        if let Some(at) = at {
+            Ok(self.doc.text_at(obj, at)?)
         } else {
             Ok(self.doc.text(obj)?)
         }
