@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use automerge::ViewPoint;
 use automerge::{
     hydrate_list, hydrate_map,
     iter::Span,
@@ -1083,7 +1084,10 @@ fn get_marks_agrees_with_marks_at_every_index() {
     let marks_at = doc.marks_at(&text, &heads).unwrap();
     for index in 0..len_at + 2 {
         assert_eq!(
-            mark_pairs(&doc.get_marks(&text, index, Some(&heads)).unwrap()),
+            mark_pairs(
+                &doc.get_marks(&text, index, Some(ViewPoint::from(&heads)))
+                    .unwrap()
+            ),
             marks_covering(&marks_at, index),
             "marks at index {index} at heads"
         );

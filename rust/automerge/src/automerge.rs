@@ -2620,8 +2620,8 @@ impl Automerge {
 
     /// Materialise the whole document at the given [`ViewPoint`], or the
     /// current state when `at` is `None`.
-    pub fn hydrate(&self, at: Option<&[ChangeHash]>) -> hydrate::Value {
-        let read = self.read_at(at.map(ViewPoint::from).as_ref());
+    pub fn hydrate(&self, at: Option<ViewPoint>) -> hydrate::Value {
+        let read = self.read_at(at.as_ref());
         self.hydrate_map(&ObjId::root(), &read)
     }
 
@@ -3084,9 +3084,9 @@ impl ReadDoc for Automerge {
         self.keys_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
-    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<&[ChangeHash]>) -> DocIter<'_> {
+    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<ViewPoint>) -> DocIter<'_> {
         //let obj = self.exid_to_obj(obj.as_ref()).unwrap();
-        self.iter_for(obj.as_ref(), self.read_at(at.map(ViewPoint::from).as_ref()))
+        self.iter_for(obj.as_ref(), self.read_at(at.as_ref()))
     }
 
     fn map_range<'a, O: AsRef<ExId>, R: RangeBounds<String> + 'a>(
@@ -3155,12 +3155,12 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError> {
         self.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.read_at(at.map(ViewPoint::from).as_ref()),
+            self.read_at(at.as_ref()),
             MoveCursor::After,
         )
     }
@@ -3169,13 +3169,13 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
         self.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.read_at(at.map(ViewPoint::from).as_ref()),
+            self.read_at(at.as_ref()),
             move_cursor,
         )
     }
@@ -3184,13 +3184,9 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        self.get_cursor_position_for(
-            obj.as_ref(),
-            cursor,
-            self.read_at(at.map(ViewPoint::from).as_ref()),
-        )
+        self.get_cursor_position_for(obj.as_ref(), cursor, self.read_at(at.as_ref()))
     }
 
     fn text_at<O: AsRef<ExId>>(
@@ -3216,10 +3212,10 @@ impl ReadDoc for Automerge {
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
         let obj = self.exid_to_obj(obj.as_ref())?;
-        let read = self.read_at(at.map(ViewPoint::from).as_ref());
+        let read = self.read_at(at.as_ref());
         Ok(match obj.typ {
             ObjType::List => self.hydrate_list(&obj.id, &read),
             ObjType::Text => self.hydrate_text(&obj.id, &read),
@@ -3231,13 +3227,9 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         index: usize,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError> {
-        self.get_marks_for(
-            obj.as_ref(),
-            index,
-            self.read_at(at.map(ViewPoint::from).as_ref()),
-        )
+        self.get_marks_for(obj.as_ref(), index, self.read_at(at.as_ref()))
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(

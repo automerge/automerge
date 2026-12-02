@@ -259,9 +259,12 @@ impl AutoCommit {
         self.diff_cursor = ViewPoint::new(heads);
     }
 
-    /// Returns the cursor set by [`Self::update_diff_cursor()`]
-    pub fn diff_cursor(&self) -> Vec<ChangeHash> {
-        self.diff_cursor.heads().to_vec()
+    /// Returns the cursor set by [`Self::update_diff_cursor()`].
+    ///
+    /// Before tracking starts, or after [`Self::reset_diff_cursor()`], this is
+    /// the empty document.
+    pub fn diff_cursor(&self) -> ViewPoint {
+        self.diff_cursor.clone()
     }
 
     /// Generate the patches recorded in `patch_log`
@@ -1059,11 +1062,8 @@ impl ReadDoc for AutoCommit {
             .keys_for(obj.as_ref(), self.get_scope(Some(&at.into())))
     }
 
-    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<&[ChangeHash]>) -> DocIter<'_> {
-        self.doc.iter_for(
-            obj.as_ref(),
-            self.get_scope(at.map(ViewPoint::from).as_ref()),
-        )
+    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<ViewPoint>) -> DocIter<'_> {
+        self.doc.iter_for(obj.as_ref(), self.get_scope(at.as_ref()))
     }
 
     fn iter(&self) -> DocIter<'_> {
@@ -1143,13 +1143,10 @@ impl ReadDoc for AutoCommit {
         &self,
         obj: O,
         index: usize,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError> {
-        self.doc.get_marks_for(
-            obj.as_ref(),
-            index,
-            self.get_scope(at.map(ViewPoint::from).as_ref()),
-        )
+        self.doc
+            .get_marks_for(obj.as_ref(), index, self.get_scope(at.as_ref()))
     }
 
     fn text<O: AsRef<ExId>>(&self, obj: O) -> Result<String, AutomergeError> {
@@ -1182,12 +1179,12 @@ impl ReadDoc for AutoCommit {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError> {
         self.doc.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at.map(ViewPoint::from).as_ref()),
+            self.get_scope(at.as_ref()),
             MoveCursor::After,
         )
     }
@@ -1196,13 +1193,13 @@ impl ReadDoc for AutoCommit {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
         self.doc.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at.map(ViewPoint::from).as_ref()),
+            self.get_scope(at.as_ref()),
             move_cursor,
         )
     }
@@ -1211,27 +1208,22 @@ impl ReadDoc for AutoCommit {
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        self.doc.get_cursor_position_for(
-            obj.as_ref(),
-            cursor,
-            self.get_scope(at.map(ViewPoint::from).as_ref()),
-        )
+        self.doc
+            .get_cursor_position_for(obj.as_ref(), cursor, self.get_scope(at.as_ref()))
     }
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
         // Like every other read, hydration goes through `get_scope` so an
         // isolated document (or one with a transaction in flight) hydrates
         // the view the other reads see.
-        self.doc.hydrate_obj_for(
-            obj.as_ref(),
-            self.get_scope(at.map(ViewPoint::from).as_ref()),
-        )
+        self.doc
+            .hydrate_obj_for(obj.as_ref(), self.get_scope(at.as_ref()))
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1683,5 +1675,21 @@ mod tests {
         let reversed = vec![heads[1], heads[0]];
         assert!(doc.diff(heads.clone(), reversed.clone()).is_empty());
         assert!(doc.document().diff(heads, reversed).is_empty());
+    }
+
+    #[test]
+    fn diff_cursor_is_a_view_point() {
+        let (mut doc, _) = doc_with_history();
+        doc.update_diff_cursor();
+        assert_eq!(doc.diff_cursor(), doc.view_point());
+
+        doc.put(ROOT, "later", 1).unwrap();
+        doc.commit();
+        assert_ne!(doc.diff_cursor(), doc.view_point());
+        let _ = doc.diff_incremental();
+        assert_eq!(doc.diff_cursor(), doc.view_point());
+
+        doc.reset_diff_cursor();
+        assert_eq!(doc.diff_cursor(), ViewPoint::default());
     }
 }
