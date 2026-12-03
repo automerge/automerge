@@ -741,6 +741,11 @@ impl Automerge {
         self.write_frontier.get_write_frontier().clone()
     }
 
+    /// Return the current [`WriteFrontier`] policy.
+    pub fn write_frontier(&self) -> WriteFrontier {
+        self.write_frontier.clone()
+    }
+
     /// Whether `author` is currently masked, e.g. so an application can
     /// disable editing for a masked local author.
     pub fn is_author_masked(&self, author: &Author<'_>) -> bool {
@@ -2493,10 +2498,30 @@ impl Automerge {
 
     /// The [`ViewPoint`] of the current state of this document.
     ///
-    /// Reading at this view point is equivalent to reading the document
-    /// directly.
+    /// The view point describes the document's current heads and
+    /// write-frontier.
+    ///
+    /// This provides a way to snapshot the document before later changes. That
+    /// is, if the document undergoes further changes, the previous state could
+    /// be read again by using the view point.
     pub fn view_point(&self) -> ViewPoint {
-        ViewPoint::new(self.get_heads())
+        ViewPoint::new(self.get_heads()).with_write_frontier(self.write_frontier())
+    }
+
+    /// The construction of a [`ViewPoint`] via [`ViewPoint::new`] and
+    /// `ViewPoint::from(heads)` will result in a [`ViewPoint`] that does not
+    /// set a write-frontier, and follows the current write-frontier of the
+    /// document, at any point in time.
+    ///
+    /// This method takes a [`ViewPoint`] and sets the write-frontier of the
+    /// current document, effectively pinning the write-frontier to this point
+    /// in time.
+    ///
+    /// If the [`ViewPoint`] already has a write-frontier, then [`ViewPoint`] is
+    /// returned unchanged.
+    pub fn view_at(&self, at: impl Into<ViewPoint>) -> ViewPoint {
+        let at = at.into();
+        at.or_write_frontier(|| self.write_frontier())
     }
 
     /// Get every applied change that is not a transitive dependency of

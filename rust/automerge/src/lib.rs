@@ -335,6 +335,7 @@ pub use transaction::BlockOrText;
 pub use types::{ActorId, ChangeHash, ObjType, OpType, ParseChangeHashError, Prop, TextEncoding};
 pub use value::{ScalarValue, Value};
 pub use view_point::ViewPoint;
+pub use write_frontier::WriteFrontier;
 
 /// The object ID for the root map of a document
 pub const ROOT: ObjId = ObjId::Root;
