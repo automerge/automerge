@@ -26,6 +26,7 @@ small_fragments = []
 cfg-if = "1.0"
 # zlib-rs backend: pure Rust (works on wasm), ~25% faster inflate than the
 # default miniz_oxide backend natively and ~2x faster on wasm
+ed25519-dalek = { version = "3.0", default-features = false, features = ["alloc"] }
 flate2 = { version = "^1.0.22", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4.3"
 hex = "^0.4.3"

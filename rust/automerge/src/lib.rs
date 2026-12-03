@@ -293,6 +293,10 @@ pub mod op_set2;
 pub mod patches;
 mod read;
 mod sequence_tree;
+// The crate-internal verifier and evidence store are used once signing mode
+// is ported; drop this then.
+#[allow(dead_code)]
+pub mod signature;
 mod staged_bundles;
 mod staging;
 mod storage;
@@ -327,6 +331,9 @@ pub use op_set2::{ChangeMetadata, Parent, Parents, ScalarValue as ScalarValueRef
 pub use patches::{Patch, PatchAction};
 pub use read::Stats;
 pub use sequence_tree::SequenceTree;
+pub use signature::{
+    signing_message, verify_signature, Signature, SignatureBytes, SignatureTag, Verification,
+};
 pub use storage::{
     AuditedMember, Bundle, BundleChange, InvalidBundle, MalformedBundle, VerificationMode,
 };
