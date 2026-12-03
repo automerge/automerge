@@ -477,6 +477,7 @@ impl OpSet {
         &self,
         obj: &ObjId,
         index: NonZeroUsize,
+        include_marks: bool,
     ) -> Option<QueryNth> {
         let range = self.scope_to_obj(obj);
 
@@ -494,10 +495,15 @@ impl OpSet {
             elemid = self.elemid_at(pos, range.end)?.0;
         }
 
-        let marks = self.cols.index.mark.rich_text_at(pos, None);
+        let marks = if include_marks {
+            let marks = self.cols.index.mark.rich_text_at(pos, None);
+            MarkSet::from_query_state(&marks)
+        } else {
+            None
+        };
 
         Some(QueryNth {
-            marks: MarkSet::from_query_state(&marks),
+            marks,
             pos: pos + 1,
             index,
             elemid,
@@ -520,31 +526,40 @@ impl OpSet {
                 Some(0) => {
                     for i in 0..run.count {
                         let p = pos + i + 1;
-                        // Zero-width text-index entries can be sticky mark ops,
-                        // but they can also be visible text elements such as an
-                        // empty string scalar. Only mark ops are transparent for
-                        // this scan; a visible non-mark element is a real insertion
-                        // boundary.
-                        if self.get(p).is_some_and(|op| !op.is_mark()) {
-                            return found.last().map(|p| p.1);
-                        }
-                        let e = expand.shift_next(p..end)?;
-                        if let Some(Some(m)) = marks.shift_next(p..end) {
-                            // can't insert between mark start/end pair
-                            if let MarkIdx::End(id) = m {
-                                if let Some(j) =
-                                    found.iter().position(|m| m.0 == MarkIdx::Start(id))
-                                {
-                                    found.truncate(j);
-                                    continue;
+                        match marks.shift_next(p..end) {
+                            Some(Some(m)) => {
+                                let e = expand.shift_next(p..end)?;
+                                // can't insert between mark start/end pair
+                                if let MarkIdx::End(id) = m {
+                                    if let Some(j) =
+                                        found.iter().position(|m| m.0 == MarkIdx::Start(id))
+                                    {
+                                        found.truncate(j);
+                                        continue;
+                                    }
+                                }
+                                if matches!(
+                                    (m, e),
+                                    (MarkIdx::Start(_), true) | (MarkIdx::End(_), false)
+                                ) {
+                                    found.push((m, p));
                                 }
                             }
-                            if matches!(
-                                (m, e),
-                                (MarkIdx::Start(_), true) | (MarkIdx::End(_), false)
-                            ) {
-                                found.push((m, p));
+                            Some(None) => {
+                                // Zero-width text-index entries without a mark-index
+                                // entry can be masked mark ops or visible non-mark
+                                // elements such as an empty string scalar. Only mark
+                                // ops are transparent for this scan; a visible
+                                // non-mark element is a real insertion boundary.
+                                if self
+                                    .action_iter_range(&(p..(p + 1)))
+                                    .next()
+                                    .is_some_and(|a| a != Action::Mark)
+                                {
+                                    return found.last().map(|p| p.1);
+                                }
                             }
+                            None => return found.last().map(|p| p.1),
                         }
                     }
                 }
@@ -586,28 +601,53 @@ impl OpSet {
         seq_type: SequenceType,
         read: &ReadAt<'_>,
     ) -> Result<QueryNth, AutomergeError> {
+        self.query_insert_at_inner(obj, index, seq_type, read, true)
+    }
+
+    pub(crate) fn query_insert_at_without_marks(
+        &self,
+        obj: &ObjId,
+        index: usize,
+        seq_type: SequenceType,
+        read: &ReadAt<'_>,
+    ) -> Result<QueryNth, AutomergeError> {
+        self.query_insert_at_inner(obj, index, seq_type, read, false)
+    }
+
+    fn query_insert_at_inner(
+        &self,
+        obj: &ObjId,
+        index: usize,
+        seq_type: SequenceType,
+        read: &ReadAt<'_>,
+        include_marks: bool,
+    ) -> Result<QueryNth, AutomergeError> {
         if read.historical().is_none() && index > 0 {
             let index = NonZeroUsize::new(index).unwrap();
             let query = if seq_type == SequenceType::List {
                 self.query_insert_at_list(obj, index)
             } else {
-                self.query_insert_at_text(obj, index)
+                self.query_insert_at_text(obj, index, include_marks)
             };
             if let Some(q) = query {
                 #[cfg(feature = "slow_path_assertions")]
-                assert_eq!(
-                    Ok(&q),
-                    InsertQuery::new(
+                {
+                    let mut slow = InsertQuery::new(
                         self.iter_obj(obj),
                         index.get(),
                         seq_type,
                         self.text_encoding,
                         read.historical_slow().cloned(),
-                        Default::default()
+                        Default::default(),
                     )
-                    .resolve(0)
-                    .as_ref()
-                );
+                    .resolve(0);
+                    if !include_marks {
+                        if let Ok(ref mut slow_q) = slow {
+                            slow_q.marks = None;
+                        }
+                    }
+                    assert_eq!(Ok(&q), slow.as_ref());
+                }
                 return Ok(q);
             }
         }
@@ -1014,7 +1054,7 @@ impl OpSet {
 
     pub(crate) fn calculate_marks_fast(&self, obj: &ObjId) -> Vec<crate::marks::Mark> {
         use super::op_set::mark_index::MarkIdx;
-        use crate::marks::MarkAccumulator;
+        use crate::marks::{MarkAccumulator, MarkStateMachine};
 
         let mut acc = MarkAccumulator::default();
         if !self.cols.index.mark.has_any_marks() {
@@ -1030,8 +1070,8 @@ impl OpSet {
         let base = widths.total();
         let mut widths_at = range.start;
 
-        let mut state = RichTextQueryState::default();
-        let mut seg: Option<(usize, std::sync::Arc<MarkSet>)> = None;
+        let mut marks = MarkStateMachine::default();
+        let mut seg_start: usize = 0;
         let mut iter = self.cols.index.mark.iter_range(range.clone());
         let mut pos = range.start;
         while let Some(run) = iter.next_run() {
@@ -1047,31 +1087,29 @@ impl OpSet {
                     .expect("mark boundary lies within the text index");
                 widths_at = pos + 1;
                 let seq = (seek.pv.prefix() - base) as usize;
-                if let Some((start, set)) = seg.take() {
-                    if seq > start {
-                        acc.add(start, seq - start, &set);
+                if seq > seg_start {
+                    if let Some(set) = marks.current() {
+                        acc.add(seg_start, seq - seg_start, set);
                     }
                 }
                 match idx {
                     MarkIdx::Start(id) => {
                         if let Some(data) = self.cols.index.mark.mark_data(&id) {
-                            state.map.insert(id, data.clone());
+                            marks.mark_begin(id, data.as_borrowed());
                         }
                     }
                     MarkIdx::End(id) => {
-                        state.map.remove(&id);
+                        marks.mark_end_by_begin(id);
                     }
                 }
-                if let Some(set) = MarkSet::from_query_state(&state) {
-                    seg = Some((seq, set));
-                }
+                seg_start = seq;
                 pos += 1;
             }
         }
-        if let Some((start, set)) = seg {
+        if let Some(set) = marks.current() {
             let end = (text.get_prefix(range.end) - base) as usize;
-            if end > start {
-                acc.add(start, end - start, &set);
+            if end > seg_start {
+                acc.add(seg_start, end - seg_start, set);
             }
         }
         acc.into_iter_no_unmark().collect()
