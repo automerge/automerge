@@ -40,14 +40,7 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
-ignore = [
-    # rustybuzz and ttf-parser are unmaintained, but they are only used by
-    # resvg, which benchmark-battery uses to render graphs of benchmark
-    # results. There is no safe upgrade available (resvg still depends on
-    # them) and they are not part of any published artifact.
-    "RUSTSEC-2026-0206",
-    "RUSTSEC-2026-0192",
-]
+ignore = []
 # Threshold for security vulnerabilities, any vulnerability with a CVSS score
 # lower than the range specified will be ignored. Note that ignored advisories
 # will still output a note when they are encountered.
@@ -166,12 +159,14 @@ deny = [
 skip = [
     { crate = "itertools@0.13.0", reason = "this is brought in by criterion-plot, which we only use in benchmarks" },
     { crate = "winnow@0.7.15", reason = "brought in by toml via cbindgen; 1.0.0 brought in by toml_parser via the same path" },
-    { crate = "syn@2.0.119", reason = "pulled in by cbindgen, divan, test-log and thiserror 1.0 (via prettytable); the rest of the tree uses syn 3.0" },
+    { crate = "syn@2.0.119", reason = "cbindgen and several proc macros still require syn 2 while others have moved to syn 3" },
     # usvg depends on roxmltree 0.21 while its fontconfig-parser dependency
     # is still on roxmltree 0.20; both come from resvg, used by
     # benchmark-battery to render benchmark graphs
     { crate = "roxmltree@0.20.0", reason = "brought in by fontconfig-parser via resvg; usvg uses 0.21" },
-    { crate = "miniz_oxide@0.8.9", reason = "brought in by benchmark-battery via resvg@0.48.1" },
+    { crate = "miniz_oxide@0.8.9", reason = "png (via resvg in benchmark-battery) uses 0.8 while flate2 uses 0.9" },
+    { crate = "windows-sys@0.101.0", reason = "clap's anstyle-query and anstyle-wincon use 0.101 while rustix and other dependencies still use 0.61" },
+    { crate = "windows-link@0.101.0", reason = "each version of windows-sys brings in a different version of windows-link" },
 ]
 # Similarly to `skip` allows you to skip certain crates during duplicate
 # detection. Unlike skip, it also includes the entire tree of transitive
