@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
+use automerge::ViewPoint;
 use automerge::{
     hydrate,
     marks::{ExpandMark, Mark as TextMark},
@@ -852,7 +853,10 @@ impl Runner {
                 TestCaseError::fail(format!("model rejected patches: {e} ({patches:?})"))
             })?;
         let expected = match &self.isolated {
-            Some(heads) => self.main.hydrate(ROOT, Some(heads)).unwrap(),
+            Some(heads) => self
+                .main
+                .hydrate(ROOT, Some(ViewPoint::from(heads)))
+                .unwrap(),
             None => self.main.hydrate(ROOT, None).unwrap(),
         };
         prop_assert_eq!(&self.model, &expected, "patches: {:?}", patches);

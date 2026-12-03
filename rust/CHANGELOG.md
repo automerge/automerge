@@ -14,6 +14,12 @@
   themselves.
   The operations will fail when an `ActorId` becomes associated with more than
   one author.
+* `ReadDoc::hydrate`, `ReadDoc::iter_at`, `ReadDoc::get_marks`,
+  `ReadDoc::get_cursor`, `ReadDoc::get_cursor_moving`,
+  `ReadDoc::get_cursor_position` and `Automerge::hydrate` now take
+  `Option<ViewPoint>` instead of `Option<&[ChangeHash]>`. `None` still reads
+  the current document. Callers passing `Some(&heads)` should pass
+  `Some(heads.into())`. `AutoCommit::diff_cursor` now returns a `ViewPoint`.
 
 ### Deprecated
 
@@ -22,6 +28,13 @@
 
 ### Added
 
+* `ViewPoint` is introduced to identify the position from which a document is
+  read. It currently holds only the heads of the document, and a write-frontier
+  will be added in a later release. Every `ReadDoc` `*_at` method, and `diff`
+  and `diff_obj` on `Automerge` and `AutoCommit`, now take
+  `impl Into<ViewPoint>`. `Vec<ChangeHash>` and `&[ChangeHash]` convert into
+  a `ViewPoint`, so existing callers are unaffected. `Automerge::view_point`
+  and `AutoCommit::view_point` return the current position.
 * `Automerge::from_config` and `Autocommit::from_config` are introduced to allow
   the construction of new documents with the given options. Currently the
   options consist of an opaque `Author` or an ED25519 public key `Author`, and

@@ -1,3 +1,4 @@
+use automerge::ViewPoint;
 use automerge::{
     sync::{State, SyncDoc},
     transaction::Transactable,
@@ -143,7 +144,7 @@ fn puts_x(patches: &[Patch]) -> bool {
 
 fn restores_existing_values(mode: Import) {
     let mut case = PendingMask::new();
-    assert!(case.doc.diff(&[], &case.original_heads).is_empty());
+    assert!(case.doc.diff([], &case.original_heads).is_empty());
     let mut view = case.doc.hydrate(ROOT, None).unwrap();
     case.doc.update_diff_cursor();
     case.import_boundary(mode);
@@ -159,13 +160,15 @@ fn restores_existing_values(mode: Import) {
     // Both arguments of the historical diff still identify the same heads,
     // but their visible state has changed with the resolution. Repeating the
     // diff must reflect that change.
-    let patches = case.doc.diff(&[], &case.original_heads);
+    let patches = case.doc.diff([], &case.original_heads);
     assert!(puts_x(&patches), "historical view must now include x");
-    let mut view = case.doc.hydrate(ROOT, Some(&[])).unwrap();
+    let mut view = case.doc.hydrate(ROOT, Some(ViewPoint::from(&[]))).unwrap();
     view.apply_patches(ENCODING, patches).unwrap();
     assert_eq!(
         view,
-        case.doc.hydrate(ROOT, Some(&case.original_heads)).unwrap()
+        case.doc
+            .hydrate(ROOT, Some(ViewPoint::from(&case.original_heads)))
+            .unwrap()
     );
 }
 
@@ -175,7 +178,10 @@ fn isolated_restoration_composes_with_integration(mode: Import) {
         // x=1 and must not expose either `future` or the boundary's `ack`.
         let mut case = PendingMask::with_later_changes(true);
         case.doc.isolate(&case.original_heads);
-        let mut view = case.doc.hydrate(ROOT, Some(&case.original_heads)).unwrap();
+        let mut view = case
+            .doc
+            .hydrate(ROOT, Some(ViewPoint::from(&case.original_heads)))
+            .unwrap();
         case.doc.update_diff_cursor();
         case.import_boundary(mode);
         assert_eq!(case.doc.get_heads(), case.original_heads);
@@ -200,7 +206,9 @@ fn isolated_restoration_composes_with_integration(mode: Import) {
             view.apply_patches(ENCODING, patches).unwrap();
             assert_eq!(
                 view,
-                case.doc.hydrate(ROOT, Some(&case.original_heads)).unwrap()
+                case.doc
+                    .hydrate(ROOT, Some(ViewPoint::from(&case.original_heads)))
+                    .unwrap()
             );
             assert!(case.doc.diff_incremental().is_empty());
         }
@@ -226,16 +234,21 @@ fn resolution_outside_isolation_still_updates_indexes(mode: Import) {
         // The pinned clock did not change. The full document's indexes must
         // nevertheless reflect the resolution, even with tracking disabled.
         let heads = case.doc.document().get_heads();
-        let patches = case.doc.diff(&[], &heads);
-        let mut full_view = case.doc.hydrate(ROOT, Some(&[])).unwrap();
+        let patches = case.doc.diff([], &heads);
+        let mut full_view = case.doc.hydrate(ROOT, Some(ViewPoint::from(&[]))).unwrap();
         full_view.apply_patches(ENCODING, patches).unwrap();
-        assert_eq!(full_view, case.doc.hydrate(ROOT, Some(&heads)).unwrap());
+        assert_eq!(
+            full_view,
+            case.doc
+                .hydrate(ROOT, Some(ViewPoint::from(&heads)))
+                .unwrap()
+        );
         assert_eq!(
             case.doc.get_at(ROOT, "x", &heads).unwrap().unwrap().0,
             2.into()
         );
 
-        let mut isolated_view = case.doc.hydrate(ROOT, Some(&[])).unwrap();
+        let mut isolated_view = case.doc.hydrate(ROOT, Some(ViewPoint::from(&[]))).unwrap();
         case.doc.integrate();
         isolated_view
             .apply_patches(ENCODING, case.doc.diff_incremental())
@@ -283,7 +296,7 @@ fn pending_resolution_updates_current_state_indexes() {
 
     // This uses the current-state fast path without pending patch events.
     // Its view must agree with the writer-frontier-aware reads.
-    let patches = case.doc.diff(&[], &heads);
+    let patches = case.doc.diff([], &heads);
     assert!(puts_x(&patches), "stale current-state indexes: {patches:?}");
 }
 
@@ -397,12 +410,17 @@ fn pending_subtree_restoration(isolated: bool) {
     }
     doc.mask_author(author, &boundary_heads);
     doc.update_diff_cursor();
-    let mut view = doc.hydrate(ROOT, Some(&observed_heads)).unwrap();
+    let mut view = doc
+        .hydrate(ROOT, Some(ViewPoint::from(&observed_heads)))
+        .unwrap();
     doc.apply_changes([boundary]).unwrap();
     view.apply_patches(ENCODING, doc.diff_incremental())
         .unwrap();
     let heads = doc.get_heads();
-    assert_eq!(view, doc.hydrate(ROOT, Some(&heads)).unwrap());
+    assert_eq!(
+        view,
+        doc.hydrate(ROOT, Some(ViewPoint::from(&heads))).unwrap()
+    );
     assert_eq!(
         doc.text(&text).unwrap(),
         if isolated { "abcX" } else { "abcXY" }
@@ -440,13 +458,16 @@ fn isolated_reveal_restores_only_the_pinned_subtree_contents() {
     doc.commit();
     doc.isolate(&heads);
     doc.mask_author(author.clone(), &[]);
-    let mut view = doc.hydrate(ROOT, Some(&heads)).unwrap();
+    let mut view = doc.hydrate(ROOT, Some(ViewPoint::from(&heads))).unwrap();
     doc.update_diff_cursor();
     doc.reveal_author(&author);
     view.apply_patches(ENCODING, doc.diff_incremental())
         .unwrap();
     assert_eq!(doc.text(&text).unwrap(), "abcX");
-    assert_eq!(view, doc.hydrate(ROOT, Some(&heads)).unwrap());
+    assert_eq!(
+        view,
+        doc.hydrate(ROOT, Some(ViewPoint::from(&heads))).unwrap()
+    );
     assert!(doc.diff_incremental().is_empty());
 }
 
@@ -479,7 +500,7 @@ fn queued_boundary_restores_only_the_isolated_view_when_dependency_arrives() {
     doc.apply_changes([original]).unwrap();
     doc.isolate(&pinned);
     doc.mask_author(author, &boundary_heads);
-    let mut view = doc.hydrate(ROOT, Some(&pinned)).unwrap();
+    let mut view = doc.hydrate(ROOT, Some(ViewPoint::from(&pinned))).unwrap();
     doc.update_diff_cursor();
 
     doc.apply_changes([boundary.clone()]).unwrap();
@@ -491,7 +512,10 @@ fn queued_boundary_restores_only_the_isolated_view_when_dependency_arrives() {
     assert_eq!(doc.get(ROOT, "x").unwrap().unwrap().0, 1.into());
     view.apply_patches(ENCODING, doc.diff_incremental())
         .unwrap();
-    assert_eq!(view, doc.hydrate(ROOT, Some(&pinned)).unwrap());
+    assert_eq!(
+        view,
+        doc.hydrate(ROOT, Some(ViewPoint::from(&pinned))).unwrap()
+    );
 
     // Re-importing an already resolved boundary is not another transition.
     doc.apply_changes([boundary]).unwrap();
@@ -551,7 +575,7 @@ fn restored_subtree_paths_survive_pending_and_subsequent_isolated_edits() {
     doc.apply_changes(original).unwrap();
     doc.isolate(&pinned);
     doc.mask_author(masked, &boundary_heads);
-    let mut view = doc.hydrate(ROOT, Some(&pinned)).unwrap();
+    let mut view = doc.hydrate(ROOT, Some(ViewPoint::from(&pinned))).unwrap();
     doc.update_diff_cursor();
 
     // Leave a pending patch, and advance the isolation heads with a local edit.
@@ -568,7 +592,10 @@ fn restored_subtree_paths_survive_pending_and_subsequent_isolated_edits() {
     let heads = doc.get_heads();
     view.apply_patches(ENCODING, doc.diff_incremental())
         .unwrap();
-    assert_eq!(view, doc.hydrate(ROOT, Some(&heads)).unwrap());
+    assert_eq!(
+        view,
+        doc.hydrate(ROOT, Some(ViewPoint::from(&heads))).unwrap()
+    );
     assert_eq!(doc.text(&text).unwrap(), "abcXlocal");
 
     doc.integrate();
@@ -598,7 +625,7 @@ fn loading_into_an_empty_isolated_document_does_not_log_the_loaded_state() {
             let mut doc = AutoCommit::new_with_encoding(ENCODING);
             doc.isolate(&[]);
             doc.mask_author(author, &boundary);
-            let mut view = doc.hydrate(ROOT, Some(&[])).unwrap();
+            let mut view = doc.hydrate(ROOT, Some(ViewPoint::from(&[]))).unwrap();
             if tracking {
                 doc.update_diff_cursor();
             }

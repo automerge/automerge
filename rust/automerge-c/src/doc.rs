@@ -423,7 +423,11 @@ pub unsafe extern "C" fn AMgetCursor(
     match heads.as_ref() {
         None => to_result(doc.get_cursor(obj_id, position, None)),
         Some(heads) => match <Vec<am::ChangeHash>>::try_from(heads) {
-            Ok(heads) => to_result(doc.get_cursor(obj_id, position, Some(heads.as_slice()))),
+            Ok(heads) => to_result(doc.get_cursor(
+                obj_id,
+                position,
+                Some(am::ViewPoint::from(heads.as_slice())),
+            )),
             Err(e) => AMresult::error(&e.to_string()).into(),
         },
     }
@@ -467,9 +471,11 @@ pub unsafe extern "C" fn AMgetCursorPosition(
     match heads.as_ref() {
         None => to_result(doc.get_cursor_position(obj_id, cursor.as_ref(), None)),
         Some(heads) => match <Vec<am::ChangeHash>>::try_from(heads) {
-            Ok(heads) => {
-                to_result(doc.get_cursor_position(obj_id, cursor.as_ref(), Some(heads.as_slice())))
-            }
+            Ok(heads) => to_result(doc.get_cursor_position(
+                obj_id,
+                cursor.as_ref(),
+                Some(am::ViewPoint::from(heads.as_slice())),
+            )),
             Err(e) => AMresult::error(&e.to_string()).into(),
         },
     }

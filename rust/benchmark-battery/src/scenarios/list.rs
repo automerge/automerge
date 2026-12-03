@@ -48,10 +48,20 @@ fn list_cursor_at() -> Box<dyn FnMut()> {
     tx.commit();
     Box::new(move || {
         let pos = rand() % len;
-        let cursor = doc.get_cursor(&list, pos, Some(&heads)).unwrap();
+        let cursor = doc
+            .get_cursor(
+                &list,
+                pos,
+                Some(benchmark_battery::automerge::ViewPoint::from(&heads)),
+            )
+            .unwrap();
         black_box(
-            doc.get_cursor_position(&list, &cursor, Some(&heads))
-                .unwrap(),
+            doc.get_cursor_position(
+                &list,
+                &cursor,
+                Some(benchmark_battery::automerge::ViewPoint::from(&heads)),
+            )
+            .unwrap(),
         );
     })
 }

@@ -14,6 +14,7 @@ pub(crate) use crate::op_set2::{
     ChangeMetadata, KeyRef, OpQuery, OpQueryTerm, OpSet, OpType, Parents,
 };
 pub(crate) use crate::read::ReadDoc;
+use crate::view_point::ViewPoint;
 
 use crate::actor::{ActorRemoval, ActorShift, ActorTable, HasActorIndices};
 use crate::change_graph::ChangeGraph;
@@ -2072,12 +2073,8 @@ impl Automerge {
         self.get_change_by_hash(&hash)
     }
 
-    pub(crate) fn clock_range(
-        &self,
-        before: &[ChangeHash],
-        after: &[ChangeHash],
-    ) -> ClockRange<'static> {
-        ClockRange::between(self.visible(before), self.visible(after))
+    pub(crate) fn clock_range(&self, before: &ViewPoint, after: &ViewPoint) -> ClockRange<'static> {
+        ClockRange::between(self.visible(before.heads()), self.visible(after.heads()))
     }
 
     /// The clock a read at `heads` observes: causal(heads) ∩ mask.
@@ -2096,17 +2093,17 @@ impl Automerge {
         self.visible(&self.get_heads())
     }
 
-    /// Return a [`ReadAt`] that depends on the provided `heads`.
+    /// Return a [`ReadAt`] that depends on the provided [`ViewPoint`].
     ///
-    /// If `heads` is `None` or is the current set of heads, then a current
+    /// If `at` is `None` or is at the current set of heads, then a current
     /// read ([`ReadAt::current`]) is returned, carrying the active mask.
     ///
-    /// Otherwise, a historical snapshot ([`ReadAt::at`]) is taken with the
-    /// provided `heads`.
-    pub(crate) fn read_at(&self, heads: Option<&[ChangeHash]>) -> ReadAt<'_> {
-        match heads {
-            Some(h) if !self.change_graph.heads_are_current(h) => {
-                ReadAt::at(Cow::Owned(self.visible(h)))
+    /// Otherwise, a historical snapshot ([`ReadAt::at`]) is taken at the
+    /// provided view point.
+    pub(crate) fn read_at(&self, at: Option<&ViewPoint>) -> ReadAt<'_> {
+        match at {
+            Some(view) if !self.change_graph.heads_are_current(view.heads()) => {
+                ReadAt::at(Cow::Owned(self.visible(view.heads())))
             }
             _ => self.read_current(),
         }
@@ -2359,10 +2356,12 @@ impl Automerge {
     }
 
     /// Create patches representing the change in the current state of the document between the
-    /// `before` and `after` heads.  If the arguments are reverse it will observe the same changes
-    /// in the opposite order.
-    pub fn diff(&self, before_heads: &[ChangeHash], after_heads: &[ChangeHash]) -> Vec<Patch> {
-        let clock = self.clock_range(before_heads, after_heads);
+    /// `before` and `after` view points.  If the arguments are reverse it will observe the same
+    /// changes in the opposite order.
+    pub fn diff(&self, before: impl Into<ViewPoint>, after: impl Into<ViewPoint>) -> Vec<Patch> {
+        let before = before.into();
+        let after = after.into();
+        let clock = self.clock_range(&before, &after);
         let mut patch_log = PatchLog::active();
         patch_log
             .record(
@@ -2370,37 +2369,38 @@ impl Automerge {
                 |events| {
                     DiffIter::log(self, ObjMeta::root(), clock, events, true);
                 },
-                |d| d.visible(after_heads),
+                |d| d.visible(after.heads()),
             )
             .expect("a fresh patch log belongs to any document");
         patch_log.make_patches(self)
     }
 
     /// Create patches representing the change in the current state of an object
-    /// in the document between the `before_heads` and `after_heads` heads. If
+    /// in the document between the `before` and `after` view points. If
     /// the arguments are reverse it will observe the same changes in the
     /// opposite order.
     ///
     /// # Arguments
     ///
     /// * `obj` - The object to start the diff at.
-    /// * `before_heads` - heads from [`Self::get_heads()`] at beginning point
-    ///   in the documents history
-    /// * `after_heads` - heads from [`Self::get_heads()`] at ending point in
-    ///   the documents history.
+    /// * `before` - a [`ViewPoint`] (e.g. from [`Self::view_point()`]) at the
+    ///   beginning point in the documents history
+    /// * `after` - a [`ViewPoint`] at the ending point in the documents history.
     /// * `recursive` - if false, do not also diff child objects
     ///
-    /// Note: `before_heads` and `after_heads` do not have to be chronological.
+    /// Note: `before` and `after` do not have to be chronological.
     /// Document state can move backward.
     pub fn diff_obj(
         &self,
         obj: &ExId,
-        before_heads: &[ChangeHash],
-        after_heads: &[ChangeHash],
+        before: impl Into<ViewPoint>,
+        after: impl Into<ViewPoint>,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
         let obj = self.exid_to_obj(obj.as_ref())?;
-        let clock = self.clock_range(before_heads, after_heads);
+        let before = before.into();
+        let after = after.into();
+        let clock = self.clock_range(&before, &after);
         let mut patch_log = PatchLog::active();
         patch_log
             .record(
@@ -2408,7 +2408,7 @@ impl Automerge {
                 |events| {
                     DiffIter::log(self, obj, clock, events, recursive);
                 },
-                |d| d.visible(after_heads),
+                |d| d.visible(after.heads()),
             )
             .expect("a fresh patch log belongs to any document");
         Ok(patch_log.make_patches(self))
@@ -2482,6 +2482,14 @@ impl Automerge {
         let mut deps: Vec<_> = self.deps.iter().copied().collect();
         deps.sort_unstable();
         deps
+    }
+
+    /// The [`ViewPoint`] of the current state of this document.
+    ///
+    /// Reading at this view point is equivalent to reading the document
+    /// directly.
+    pub fn view_point(&self) -> ViewPoint {
+        ViewPoint::new(self.get_heads())
     }
 
     /// Get every applied change that is not a transitive dependency of
@@ -2610,8 +2618,10 @@ impl Automerge {
         acc.into_iter_no_unmark().collect()
     }
 
-    pub fn hydrate(&self, heads: Option<&[ChangeHash]>) -> hydrate::Value {
-        let read = self.read_at(heads);
+    /// Materialise the whole document at the given [`ViewPoint`], or the
+    /// current state when `at` is `None`.
+    pub fn hydrate(&self, at: Option<ViewPoint>) -> hydrate::Value {
+        let read = self.read_at(at.as_ref());
         self.hydrate_map(&ObjId::root(), &read)
     }
 
@@ -3061,22 +3071,22 @@ impl ReadDoc for Automerge {
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Parents<'_>, AutomergeError> {
-        self.parents_for(obj.as_ref(), self.read_at(Some(heads)))
+        self.parents_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn keys<O: AsRef<ExId>>(&self, obj: O) -> Keys<'_> {
         self.keys_for(obj.as_ref(), self.read_current())
     }
 
-    fn keys_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Keys<'_> {
-        self.keys_for(obj.as_ref(), self.read_at(Some(heads)))
+    fn keys_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Keys<'_> {
+        self.keys_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
-    fn iter_at<O: AsRef<ExId>>(&self, obj: O, heads: Option<&[ChangeHash]>) -> DocIter<'_> {
+    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<ViewPoint>) -> DocIter<'_> {
         //let obj = self.exid_to_obj(obj.as_ref()).unwrap();
-        self.iter_for(obj.as_ref(), self.read_at(heads))
+        self.iter_for(obj.as_ref(), self.read_at(at.as_ref()))
     }
 
     fn map_range<'a, O: AsRef<ExId>, R: RangeBounds<String> + 'a>(
@@ -3091,9 +3101,9 @@ impl ReadDoc for Automerge {
         &'a self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> MapRange<'a> {
-        self.map_range_for(obj.as_ref(), range, self.read_at(Some(heads)))
+        self.map_range_for(obj.as_ref(), range, self.read_at(Some(&at.into())))
     }
 
     fn list_range<O: AsRef<ExId>, R: RangeBounds<usize>>(&self, obj: O, range: R) -> ListRange<'_> {
@@ -3104,25 +3114,25 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> ListRange<'_> {
-        self.list_range_for(obj.as_ref(), range, self.read_at(Some(heads)))
+        self.list_range_for(obj.as_ref(), range, self.read_at(Some(&at.into())))
     }
 
     fn values<O: AsRef<ExId>>(&self, obj: O) -> Values<'_> {
         self.values_for(obj.as_ref(), self.read_current())
     }
 
-    fn values_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Values<'_> {
-        self.values_for(obj.as_ref(), self.read_at(Some(heads)))
+    fn values_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Values<'_> {
+        self.values_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn length<O: AsRef<ExId>>(&self, obj: O) -> usize {
         self.length_for(obj.as_ref(), self.read_current())
     }
 
-    fn length_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> usize {
-        self.length_for(obj.as_ref(), self.read_at(Some(heads)))
+    fn length_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> usize {
+        self.length_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn text<O: AsRef<ExId>>(&self, obj: O) -> Result<String, AutomergeError> {
@@ -3136,21 +3146,21 @@ impl ReadDoc for Automerge {
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Spans<'_>, AutomergeError> {
-        self.spans_for(obj.as_ref(), self.read_at(Some(heads)))
+        self.spans_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn get_cursor<O: AsRef<ExId>, I: Into<CursorPosition>>(
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError> {
         self.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.read_at(at),
+            self.read_at(at.as_ref()),
             MoveCursor::After,
         )
     }
@@ -3159,27 +3169,32 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
-        self.get_cursor_for(obj.as_ref(), position.into(), self.read_at(at), move_cursor)
+        self.get_cursor_for(
+            obj.as_ref(),
+            position.into(),
+            self.read_at(at.as_ref()),
+            move_cursor,
+        )
     }
 
     fn get_cursor_position<O: AsRef<ExId>>(
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        self.get_cursor_position_for(obj.as_ref(), cursor, self.read_at(at))
+        self.get_cursor_position_for(obj.as_ref(), cursor, self.read_at(at.as_ref()))
     }
 
     fn text_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<String, AutomergeError> {
-        self.text_for(obj.as_ref(), self.read_at(Some(heads)))
+        self.text_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn marks<O: AsRef<ExId>>(&self, obj: O) -> Result<Vec<Mark>, AutomergeError> {
@@ -3189,18 +3204,18 @@ impl ReadDoc for Automerge {
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<Mark>, AutomergeError> {
-        self.marks_for(obj.as_ref(), self.read_at(Some(heads)))
+        self.marks_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
         let obj = self.exid_to_obj(obj.as_ref())?;
-        let read = self.read_at(heads);
+        let read = self.read_at(at.as_ref());
         Ok(match obj.typ {
             ObjType::List => self.hydrate_list(&obj.id, &read),
             ObjType::Text => self.hydrate_text(&obj.id, &read),
@@ -3212,9 +3227,9 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         index: usize,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError> {
-        self.get_marks_for(obj.as_ref(), index, self.read_at(heads))
+        self.get_marks_for(obj.as_ref(), index, self.read_at(at.as_ref()))
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(
@@ -3229,9 +3244,9 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError> {
-        self.get_for(obj.as_ref(), prop.into(), self.read_at(Some(heads)))
+        self.get_for(obj.as_ref(), prop.into(), self.read_at(Some(&at.into())))
     }
 
     fn get_all<O: AsRef<ExId>, P: Into<Prop>>(
@@ -3246,9 +3261,9 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError> {
-        self.get_all_for(obj.as_ref(), prop.into(), self.read_at(Some(heads)))
+        self.get_all_for(obj.as_ref(), prop.into(), self.read_at(Some(&at.into())))
     }
 
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {

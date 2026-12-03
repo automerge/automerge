@@ -1,3 +1,4 @@
+use automerge::ViewPoint;
 use automerge::{
     marks::{ExpandMark, Mark},
     transaction::Transactable,
@@ -724,12 +725,18 @@ fn mask_reflected_in_hydrate_with_implicit_and_explicit_current_heads() {
     );
     assert_eq!(doc.get_heads(), heads2);
     assert_eq!(
-        doc.hydrate(&ROOT, Some(&heads2)).unwrap(),
+        doc.hydrate(&ROOT, Some(ViewPoint::from(&heads2))).unwrap(),
         before,
         "current heads must also exclude masked counter increments"
     );
-    assert_eq!(doc.document().hydrate(Some(&heads2)), before);
-    assert_eq!(doc.hydrate(&ROOT, Some(&heads1)).unwrap(), before);
+    assert_eq!(
+        doc.document().hydrate(Some(ViewPoint::from(&heads2))),
+        before
+    );
+    assert_eq!(
+        doc.hydrate(&ROOT, Some(ViewPoint::from(&heads1))).unwrap(),
+        before
+    );
 
     doc.reveal_author(&aaaa);
     assert_eq!(
@@ -738,9 +745,18 @@ fn mask_reflected_in_hydrate_with_implicit_and_explicit_current_heads() {
         "unmask must restore the materialized state"
     );
     assert_eq!(doc.get_heads(), heads2);
-    assert_eq!(doc.hydrate(&ROOT, Some(&heads2)).unwrap(), after);
-    assert_eq!(doc.document().hydrate(Some(&heads2)), after);
-    assert_eq!(doc.hydrate(&ROOT, Some(&heads1)).unwrap(), before);
+    assert_eq!(
+        doc.hydrate(&ROOT, Some(ViewPoint::from(&heads2))).unwrap(),
+        after
+    );
+    assert_eq!(
+        doc.document().hydrate(Some(ViewPoint::from(&heads2))),
+        after
+    );
+    assert_eq!(
+        doc.hydrate(&ROOT, Some(ViewPoint::from(&heads1))).unwrap(),
+        before
+    );
 }
 
 /// Positional reads share the indexed fast path with `text()`/`length()`,
@@ -929,12 +945,12 @@ fn historical_diff_reflects_current_write_frontier_state() {
 
     // Repeating a historical diff reflects changes in write-frontier state even
     // though the heads have not changed.
-    let original = doc.diff(&[], &heads);
+    let original = doc.diff([], &heads);
     doc.mask_author(bad.clone(), &epoch);
-    let masked = doc.diff(&[], &heads);
+    let masked = doc.diff([], &heads);
     assert_ne!(masked, original);
     doc.reveal_author(&bad);
-    assert_eq!(doc.diff(&[], &heads), original);
+    assert_eq!(doc.diff([], &heads), original);
 
     doc.update_diff_cursor();
     assert!(doc.diff(&heads, &heads).is_empty());
@@ -1040,7 +1056,7 @@ fn mask_tracks_the_isolated_view() {
     doc.merge(&mut fork).unwrap();
 
     doc.isolate(&epoch);
-    let mut view = doc.hydrate(&ROOT, Some(&epoch)).unwrap();
+    let mut view = doc.hydrate(&ROOT, Some(ViewPoint::from(&epoch))).unwrap();
     doc.update_diff_cursor();
     // Neither transition changes the isolated view. Only integration should
     // produce the insertion patch in the internal log.
