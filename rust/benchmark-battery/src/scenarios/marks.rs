@@ -20,6 +20,7 @@ pub fn benchmarks() -> Vec<SampledBenchmark> {
         splice_without_marks(),
         update_spans_existing(1_000),
         update_spans_fresh(1_000),
+        update_spans_shared_marks(500),
     ]
 }
 
@@ -60,17 +61,20 @@ fn marked_text(runs: usize) -> (AutoCommit, ObjId) {
 /// Rewrites a marked text with one unmarked run appended: most marks are
 /// unchanged, as when an editor writes back a document it read.
 fn update_spans_existing(runs: usize) -> SampledBenchmark {
-    let mut edited = marked_spans(runs);
-    edited.push(Span::Text {
-        text: "appended".into(),
-        marks: None,
-    });
     SampledBenchmark::batched(
         "marks",
         "marks/update_spans_existing",
-        move || marked_text(runs),
-        move |(mut doc, text)| {
-            doc.update_spans(&text, UpdateSpansConfig::default(), edited.clone())
+        move || {
+            let (doc, text) = marked_text(runs);
+            let mut edited = marked_spans(runs);
+            edited.push(Span::Text {
+                text: "appended".into(),
+                marks: None,
+            });
+            (doc, text, edited)
+        },
+        |(mut doc, text, edited)| {
+            doc.update_spans(&text, UpdateSpansConfig::default(), edited)
                 .unwrap();
             (doc, text)
         },
@@ -79,18 +83,79 @@ fn update_spans_existing(runs: usize) -> SampledBenchmark {
 
 /// Writes marked spans into an empty text.
 fn update_spans_fresh(runs: usize) -> SampledBenchmark {
-    let spans = marked_spans(runs);
     SampledBenchmark::batched(
         "marks",
         "marks/update_spans_fresh",
-        || {
+        move || {
             let mut doc = AutoCommit::new();
             let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+            (doc, text, marked_spans(runs))
+        },
+        |(mut doc, text, spans)| {
+            doc.update_spans(&text, UpdateSpansConfig::default(), spans)
+                .unwrap();
             (doc, text)
         },
-        move |(mut doc, text)| {
+    )
+}
+
+/// Pairs of adjacent runs where `bold` spans both runs and the second adds
+/// `code`, separated by unmarked text. Exercises coalescing marks across runs
+/// on repeated `update_spans` calls.
+fn shared_mark_spans(pairs: usize) -> Vec<Span> {
+    let bold: Arc<MarkSet> = Arc::new(
+        [("bold".to_string(), ScalarValue::from(true))]
+            .into_iter()
+            .collect(),
+    );
+    let bold_code: Arc<MarkSet> = Arc::new(
+        [
+            ("bold".to_string(), ScalarValue::from(true)),
+            ("code".to_string(), ScalarValue::from(true)),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let mut spans = Vec::with_capacity(pairs * 3);
+    for i in 0..pairs {
+        spans.push(Span::Text {
+            text: format!("step {i}: "),
+            marks: Some(Arc::clone(&bold)),
+        });
+        spans.push(Span::Text {
+            text: format!("svc-{i}"),
+            marks: Some(Arc::clone(&bold_code)),
+        });
+        spans.push(Span::Text {
+            text: " ok ".into(),
+            marks: None,
+        });
+    }
+    spans
+}
+
+/// Repeatedly rewrites a document whose marks span adjacent runs. Without
+/// coalescing adjacent same-value marks, every write unmarks and re-marks
+/// every shared mark, growing the op set and slowing down monotonically.
+fn update_spans_shared_marks(pairs: usize) -> SampledBenchmark {
+    SampledBenchmark::batched(
+        "marks",
+        "marks/update_spans_shared_marks",
+        move || {
+            let mut doc = AutoCommit::new();
+            let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+            let spans = shared_mark_spans(pairs);
             doc.update_spans(&text, UpdateSpansConfig::default(), spans.clone())
                 .unwrap();
+            doc.commit();
+            (doc, text, spans)
+        },
+        |(mut doc, text, spans)| {
+            for _ in 0..5 {
+                doc.update_spans(&text, UpdateSpansConfig::default(), spans.clone())
+                    .unwrap();
+                doc.commit();
+            }
             (doc, text)
         },
     )
