@@ -256,7 +256,7 @@ impl AutoCommit {
         self.patch_log
             .transition_to(&self.doc, |d| d.visible(&heads))
             .expect("AutoCommit's patch log always belongs to its document");
-        self.diff_cursor = ViewPoint::new(heads);
+        self.diff_cursor = self.view_point();
     }
 
     /// Returns the cursor set by [`Self::update_diff_cursor()`].
@@ -299,10 +299,14 @@ impl AutoCommit {
         recursive: bool,
     ) -> Vec<Patch> {
         self.ensure_transaction_closed();
-        if before == after {
+        // A view point from bare heads follows the document, so compare under
+        // the document's write-frontier rather than structurally.
+        if before.eq_under(&after, || self.doc.write_frontier()) {
             return Vec::new();
         }
-        if before.heads().is_empty() && after == self.doc.view_point() {
+        if before.heads().is_empty()
+            && after.eq_under(&self.doc.view_point(), || self.doc.write_frontier())
+        {
             // The view set by `log_current_state` equals the current visible
             // clock, so patches are generated fast: no historical clocks are
             // needed.
@@ -889,7 +893,14 @@ impl AutoCommit {
     /// isolated, the view point is at the isolation heads, like
     /// [`Self::get_heads`].
     pub fn view_point(&mut self) -> ViewPoint {
-        ViewPoint::new(self.get_heads())
+        let view = ViewPoint::new(self.get_heads());
+        view.with_write_frontier(self.doc.write_frontier())
+    }
+
+    /// Pin the document's current write-frontier to `at`, see
+    /// [`Automerge::view_at`].
+    pub fn view_at(&mut self, at: impl Into<ViewPoint>) -> ViewPoint {
+        self.doc.view_at(at)
     }
 
     /// Commit any uncommitted changes
@@ -1609,7 +1620,7 @@ mod author_tests;
 mod tests {
     use super::*;
     use crate::transaction::Transactable;
-    use crate::ROOT;
+    use crate::{Author, WriteFrontier, ROOT};
 
     fn is_send<S: Send>() {}
 
@@ -1633,8 +1644,12 @@ mod tests {
     fn view_point_is_current_heads() {
         let (mut doc, _) = doc_with_history();
         let inner = doc.document();
-        assert_eq!(inner.view_point(), ViewPoint::from(inner.get_heads()));
-        assert_eq!(doc.view_point(), ViewPoint::from(doc.get_heads()));
+        assert_eq!(
+            inner.view_point(),
+            inner.view_at(ViewPoint::from(inner.get_heads()))
+        );
+        let view = ViewPoint::from(doc.get_heads());
+        assert_eq!(doc.view_point(), doc.view_at(view));
     }
 
     #[test]
@@ -1652,9 +1667,9 @@ mod tests {
         let (mut doc, before) = doc_with_history();
         let after = doc.get_heads();
         doc.isolate(&before);
-        assert_eq!(doc.view_point(), ViewPoint::from(&before));
+        assert_eq!(doc.view_point(), doc.view_at(ViewPoint::from(&before)));
         doc.integrate();
-        assert_eq!(doc.view_point(), ViewPoint::from(&after));
+        assert_eq!(doc.view_point(), doc.view_at(ViewPoint::from(&after)));
     }
 
     /// The same heads in a different order denote the same [`ViewPoint`], so
@@ -1691,5 +1706,81 @@ mod tests {
 
         doc.reset_diff_cursor();
         assert_eq!(doc.diff_cursor(), ViewPoint::default());
+    }
+
+    #[test]
+    fn view_point_pins_the_write_frontier() {
+        let (mut doc, _) = doc_with_history();
+        let vp = doc.view_point();
+        assert_eq!(vp.write_frontier(), Some(&doc.document().write_frontier()));
+        assert_eq!(vp.heads(), doc.get_heads().as_slice());
+    }
+
+    #[test]
+    fn view_at_pins_current_frontier_onto_heads() {
+        let (mut doc, before) = doc_with_history();
+        let vp = doc.view_at(&before);
+        assert_eq!(vp.heads(), before.as_slice());
+        assert_eq!(vp.write_frontier(), Some(&doc.document().write_frontier()));
+        // at the current heads it is exactly view_point()
+        let heads = doc.get_heads();
+        assert_eq!(doc.view_at(&heads), doc.view_point());
+    }
+
+    #[test]
+    fn view_at_leaves_a_pinned_view_point_unchanged() {
+        let (mut doc, before) = doc_with_history();
+        let pinned = ViewPoint::from(&before).with_write_frontier(WriteFrontier::new());
+        // mask someone so the document's frontier differs from the pinned one
+        doc.mask_author(Author::from(vec![9u8; 4]), &[]);
+        assert_ne!(doc.document().write_frontier(), WriteFrontier::new());
+        assert_eq!(doc.view_at(pinned.clone()), pinned);
+    }
+
+    #[test]
+    fn view_point_is_stable_across_frontier_changes() {
+        let (mut doc, _) = doc_with_history();
+        let taken = doc.view_point();
+        doc.mask_author(Author::from(vec![9u8; 4]), &[]);
+        assert_ne!(taken, doc.view_point());
+        assert_eq!(taken.heads(), doc.view_point().heads());
+    }
+
+    #[test]
+    fn following_view_point_is_not_structurally_equal_to_view_point() {
+        let (mut doc, _) = doc_with_history();
+        let heads = doc.get_heads();
+        assert_ne!(ViewPoint::from(&heads), doc.view_point());
+        assert!(
+            ViewPoint::from(&heads).eq_under(&doc.view_point(), || doc.document().write_frontier())
+        );
+    }
+
+    /// `diff(&heads, &heads)` has two following view points and
+    /// `diff(view_point(), view_point())` two pinned ones. Both must still
+    /// short-circuit, and so must the mixed case.
+    #[test]
+    fn diff_short_circuit_holds_across_following_and_pinned() {
+        let (mut doc, _) = doc_with_history();
+        let heads = doc.get_heads();
+        let vp = doc.view_point();
+        assert!(doc.diff(&heads, &heads).is_empty());
+        assert!(doc.diff(vp.clone(), vp.clone()).is_empty());
+        assert!(doc.diff(&heads, vp.clone()).is_empty());
+        assert!(doc.diff(vp, &heads).is_empty());
+    }
+
+    /// The empty-to-current fast path must fire whether `after` follows the
+    /// document or pins its current frontier. Both routes must agree with the
+    /// historical path on `Automerge`.
+    #[test]
+    fn diff_fast_path_fires_for_following_and_pinned_after() {
+        let (mut doc, _) = doc_with_history();
+        let heads = doc.get_heads();
+        let vp = doc.view_point();
+        let expected = doc.document().clone().diff([], &heads);
+        assert!(!expected.is_empty());
+        assert_eq!(doc.diff([], &heads), expected);
+        assert_eq!(doc.diff([], vp), expected);
     }
 }

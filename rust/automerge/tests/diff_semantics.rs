@@ -47,6 +47,7 @@ fn historical_and_incremental_diffs_are_distinct(isolated: bool) {
         check_diffs(&mut doc, &before, &after, &mut view);
     }
 }
+
 fn check_diffs(
     doc: &mut AutoCommit,
     before: &[automerge::ChangeHash],
@@ -84,7 +85,7 @@ fn check_diffs(
         *view,
         doc.hydrate(ROOT, Some(ViewPoint::from(after))).unwrap()
     );
-    assert_eq!(doc.diff_cursor(), ViewPoint::from(after));
+    assert_eq!(doc.diff_cursor(), doc.view_at(ViewPoint::from(after)));
     assert!(doc.diff_incremental().is_empty());
 }
 
