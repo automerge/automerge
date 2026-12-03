@@ -57,9 +57,9 @@ pub(super) trait DiffHook: Sized {
 pub(super) fn diff<Old, New, D>(
     d: &mut D,
     old: &Old,
-    old_range: Range<usize>,
+    mut old_range: Range<usize>,
     new: &New,
-    new_range: Range<usize>,
+    mut new_range: Range<usize>,
 ) -> Result<(), D::Error>
 where
     Old: Index<usize> + ?Sized,
@@ -67,10 +67,35 @@ where
     D: DiffHook,
     New::Output: PartialEq<Old::Output>,
 {
-    let max_d = max_d(old_range.len(), new_range.len());
-    let mut vb = V::new(max_d);
-    let mut vf = V::new(max_d);
-    conquer(d, old, old_range, new, new_range, &mut vf, &mut vb)?;
+    let common_prefix = common_prefix_len(old, old_range.clone(), new, new_range.clone());
+    if common_prefix > 0 {
+        d.equal(old_range.start, new_range.start, common_prefix)?;
+    }
+    old_range.start += common_prefix;
+    new_range.start += common_prefix;
+
+    let common_suffix = common_suffix_len(old, old_range.clone(), new, new_range.clone());
+    let suffix_start = (old_range.end - common_suffix, new_range.end - common_suffix);
+    old_range.end -= common_suffix;
+    new_range.end -= common_suffix;
+
+    if is_empty_range(&old_range) && is_empty_range(&new_range) {
+        // Do nothing
+    } else if is_empty_range(&new_range) {
+        d.delete(old_range.start, old_range.len(), new_range.start)?;
+    } else if is_empty_range(&old_range) {
+        d.insert(old_range.start, new_range.start, new_range.len())?;
+    } else {
+        let max_d = max_d(old_range.len(), new_range.len());
+        let mut vb = V::new(max_d);
+        let mut vf = V::new(max_d);
+        conquer(d, old, old_range, new, new_range, &mut vf, &mut vb)?;
+    }
+
+    if common_suffix > 0 {
+        d.equal(suffix_start.0, suffix_start.1, common_suffix)?;
+    }
+
     d.finish()
 }
 
