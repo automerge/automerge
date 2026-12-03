@@ -3,15 +3,16 @@ import * as Automerge from "../src/entrypoints/fullfat_node.js"
 
 type CounterDoc = { counter: number }
 
-// Fixed timestamps keep the change hashes, and so the fragment levels,
-// the same on every run: these tests need the head to be a level-0 commit.
+// Fixed timestamps keep the change hashes, and so the fragment levels, the
+// same on every run. With 1,500 updates this one gives a level-0 head,
+// nonempty boundaries and actual checkpoints, which these tests need.
 function makeDoc(
   numChanges = 1500,
   auditMode = true,
 ): Automerge.Doc<CounterDoc> {
   let doc = Automerge.init<CounterDoc>({ actor: "0123456789abcdef", auditMode })
   for (let i = 0; i <= numChanges; i++) {
-    doc = Automerge.change(doc, { time: 0 }, d => {
+    doc = Automerge.change(doc, { time: 1700000013 }, d => {
       d.counter = i
     })
   }
@@ -135,6 +136,7 @@ describe("the fragments API", () => {
 
     assert.ok(fragments.length > 0)
     assert.ok(fragments.some(fragment => fragment.boundary.length > 0))
+    assert.ok(fragments.some(fragment => fragment.checkpoints.length > 0))
     for (const fragment of fragments) {
       assert.ok(fragment.members.includes(fragment.head))
       assert.ok(!fragment.checkpoints.includes(fragment.head))
@@ -225,7 +227,7 @@ describe("the fragments API", () => {
       const heads = Automerge.getHeads(doc)
       const behind = Automerge.clone(doc)
       for (let i = 0; i < 800; i++) {
-        doc = Automerge.change(doc, { time: 0 }, d => {
+        doc = Automerge.change(doc, { time: 1700000013 }, d => {
           d.counter = 1000 + i
         })
       }
