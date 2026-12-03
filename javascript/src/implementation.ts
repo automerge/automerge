@@ -61,6 +61,8 @@ import type {
   DecodedChange,
   DiffOptions,
   Heads,
+  ViewPoint,
+  WriteFrontier,
   MaterializeValue,
   JsSyncState,
   SyncMessage,
@@ -328,12 +330,14 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
  *
  * @typeParam T - The type of the value contained in the document
  * @param doc - The document to create a view of
- * @param heads - The hashes of the heads to create a view at
+ * @param at - The heads, or {@link ViewPoint}, to create a view at. Bare
+ *   heads read under the document's current write-frontier.
  */
-export function view<T>(doc: Doc<T>, heads: Heads): Doc<T> {
+export function view<T>(doc: Doc<T>, at: Heads | ViewPoint): Doc<T> {
   const state = _state(doc)
   const handle = state.handle
-  return state.handle.materialize("/", heads, {
+  const heads = viewPointHeads(at)
+  return state.handle.materialize("/", at, {
     ...state,
     handle,
     heads,
@@ -1254,16 +1258,30 @@ export function getHistory<T>(doc: Doc<T>): State<T>[] {
 }
 
 /**
- * Create a set of patches representing the change from one set of heads to another
+ * Create a set of patches representing the change from one view point to another.
+ *
+ * Each of `before` and `after` may be bare heads or a {@link ViewPoint}.
+ *
+ * A view point can be used to read the document using a different
+ * write-frontier to the document's current write-frontier.
+ *
+ * To get a snapshot of a document's view point, along with its write-frontier,
+ * use {@link getViewPoint} or {@link viewAt}.
  *
  * If either of the heads are missing from the document the returned set of patches will be empty
  */
-export function diff(doc: Doc<unknown>, before: Heads, after: Heads): Patch[] {
-  checkHeads(before, "before heads")
-  checkHeads(after, "after heads")
+export function diff(
+  doc: Doc<unknown>,
+  before: Heads | ViewPoint,
+  after: Heads | ViewPoint,
+): Patch[] {
+  checkViewPoint(before, "before")
+  checkViewPoint(after, "after")
   const state = _state(doc)
   if (
     state.mostRecentPatch &&
+    Array.isArray(before) &&
+    Array.isArray(after) &&
     equals(state.mostRecentPatch.before, before) &&
     equals(state.mostRecentPatch.after, after)
   ) {
@@ -1286,12 +1304,12 @@ export function diff(doc: Doc<unknown>, before: Heads, after: Heads): Patch[] {
 export function diffPath(
   doc: Doc<unknown>,
   path: Prop[],
-  before: Heads,
-  after: Heads,
+  before: Heads | ViewPoint,
+  after: Heads | ViewPoint,
   opts?: DiffOptions,
 ): Patch[] {
-  checkHeads(before, "before")
-  checkHeads(after, "after")
+  checkViewPoint(before, "before")
+  checkViewPoint(after, "after")
   const state = _state(doc)
   const objPath = absoluteObjPath(doc, path, "diff")
   return state.handle.diffPath(objPath, before, after, opts)
@@ -1309,10 +1327,18 @@ function headsEqual(heads1: Heads, heads2: Heads): boolean {
   return true
 }
 
-function checkHeads(heads: Heads, fieldname: string) {
-  if (!Array.isArray(heads)) {
-    throw new Error(`invalid ${fieldname}: must be an array`)
+function checkViewPoint(at: Heads | ViewPoint, fieldname: string) {
+  if (Array.isArray(at)) return
+  if (!isObject(at) || !Array.isArray((at as ViewPoint).heads)) {
+    throw new Error(
+      `invalid ${fieldname}: must be an array of heads or a view point`,
+    )
   }
+}
+
+/** The heads of a {@link ViewPoint}, or of bare heads. */
+function viewPointHeads(at: Heads | ViewPoint): Heads {
+  return Array.isArray(at) ? at : at.heads
 }
 
 /** @hidden */
@@ -1506,6 +1532,78 @@ export function getHeads<T>(doc: Doc<T>): Heads {
   return state.heads || state.handle.getHeads()
 }
 
+/**
+ * Get the {@link ViewPoint} of this document: its heads together with its
+ * current write-frontier.
+ *
+ * Unlike bare heads, a view point keeps describing the same view of the
+ * document after the write-frontier changes, so it is the right thing to
+ * store if you intend to {@link diff} against it later.
+ */
+export function getViewPoint<T>(doc: Doc<T>): ViewPoint {
+  const state = _state(doc)
+  if (state.heads) {
+    return state.handle.viewAt(state.heads)
+  }
+  return state.handle.getViewPoint()
+}
+
+/**
+ * The view point at `at`, with the document's current write-frontier.
+ *
+ * Bare heads become a view point that reads under the write-frontier the
+ * document has now, even if it later changes. A view point that already
+ * carries a write-frontier is returned unchanged.
+ */
+
+/**
+ * If `at` is {@link Heads} or a {@link ViewPoint} that does not specify a
+ * write-frontier, then a {@link ViewPoint} is returned that specifies the
+ * document's current write-frontier.
+ *
+ * If the {@link ViewPoint} already specifies a write-frontier, then it is
+ * returned unchanged.
+ */
+export function viewAt<T>(doc: Doc<T>, at: Heads | ViewPoint): ViewPoint {
+  checkViewPoint(at, "at")
+  const state = _state(doc)
+  return state.handle.viewAt(at)
+}
+
+/**
+ * Whether two view points describe the same view.
+ *
+ * Heads are compared as sets. A view point with a write-frontier is never
+ * equal to one without, even if that is the document's current
+ * write-frontier. Use {@link viewAt} on both first to compare them with
+ * respect to a document.
+ */
+export function equalsViewPoint(
+  a: Heads | ViewPoint,
+  b: Heads | ViewPoint,
+): boolean {
+  const headsA = viewPointHeads(a)
+  const headsB = viewPointHeads(b)
+  if (!equalsHeads(headsA, headsB)) return false
+  const frontierA = Array.isArray(a) ? undefined : a.writeFrontier
+  const frontierB = Array.isArray(b) ? undefined : b.writeFrontier
+  if (frontierA === undefined || frontierB === undefined) {
+    return frontierA === frontierB
+  }
+  return equalsWriteFrontier(frontierA, frontierB)
+}
+
+function equalsHeads(a: Heads, b: Heads): boolean {
+  return headsEqual([...a].sort(), [...b].sort())
+}
+
+function equalsWriteFrontier(a: WriteFrontier, b: WriteFrontier): boolean {
+  const authorsA = Object.keys(a).sort()
+  const authorsB = Object.keys(b).sort()
+  if (!equalsHeads(authorsA, authorsB)) return false
+  return authorsA.every(author => equalsHeads(a[author], b[author]))
+}
+
 /** @hidden */
 export function dump<T>(doc: Doc<T>) {
   const state = _state(doc)
@@ -1564,6 +1662,8 @@ export type {
   DecodedChange,
   DecodedSyncMessage,
   Heads,
+  ViewPoint,
+  WriteFrontier,
   MaterializeValue,
 }
 
