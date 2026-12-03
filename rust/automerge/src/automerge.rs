@@ -7,6 +7,7 @@ use std::ops::RangeBounds;
 use itertools::Itertools;
 
 use crate::author::{Author, Authors};
+use crate::config::{Config, DocumentAuthor, ForkOptions};
 pub(crate) use crate::op_set2::change::ChangeCollector;
 pub(crate) use crate::op_set2::types::ScalarValue;
 pub(crate) use crate::op_set2::{
@@ -16,7 +17,7 @@ pub(crate) use crate::read::ReadDoc;
 
 use crate::actor::{ActorRemoval, ActorShift, ActorTable, HasActorIndices};
 use crate::change_graph::ChangeGraph;
-use crate::clock::Clock;
+use crate::clock::{Clock, SeqClock};
 use crate::cursor::{CursorPosition, MoveCursor, OpCursor};
 use crate::exid::ExId;
 use crate::hydrate;
@@ -25,7 +26,9 @@ use crate::marks::{Mark, MarkAccumulator, MarkSet};
 use crate::patches::{Patch, PatchLog};
 use crate::staging::StagedChanges;
 use crate::storage::document::ReconstructError;
-use crate::storage::{self, change, load, Bundle, CompressConfig, Document, VerificationMode};
+use crate::storage::{
+    self, change, load, parse, Bundle, CompressConfig, Document, VerificationMode,
+};
 use crate::transaction::{
     self, CommitOptions, Failure, OwnedTransaction, Success, Transactable, Transaction,
     TransactionArgs,
@@ -36,6 +39,7 @@ use crate::{AutomergeError, Change, Cursor, Fragment, ObjType, Prop};
 use actor::ActorMaintenance;
 use author::AuthorRegistration;
 use history::History;
+use signing::SigningState;
 use std::borrow::Cow;
 use view::{ClockRange, Mask, ReadAt, VisibleClock};
 
@@ -44,6 +48,7 @@ mod apply;
 mod author;
 pub(crate) mod current_state;
 mod history;
+pub mod signing;
 pub(crate) mod view;
 mod visibility;
 
@@ -119,7 +124,7 @@ pub struct LoadOptions<'a> {
     string_migration: StringMigration,
     patch_log: Option<&'a mut PatchLog>,
     text_encoding: TextEncoding,
-    author: Option<Author<'static>>,
+    author: DocumentAuthor<'static>,
     write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
 }
 
@@ -175,6 +180,15 @@ impl<'a> LoadOptions<'a> {
     /// library for convenience. The way this works is that after loading the document we iterate
     /// through all visible [`ScalarValue::Str`] values and emit a change which creates a new
     /// [`ObjType::Text`] at the same path with the same content.
+    ///
+    /// Under [`LoadOptions::signing`] the migration change is ordinary new
+    /// local work authored by the configured [`LoadOptions::author`]: it is
+    /// an unpublished draft with a signing request, is omitted from saves
+    /// until signed, and the loaded history remains published.
+    #[deprecated(
+        since = "0.13.0",
+        note = "migrate legacy scalar strings explicitly in application code"
+    )]
     pub fn migrate_strings(self, migration: StringMigration) -> Self {
         Self {
             string_migration: migration,
@@ -189,9 +203,12 @@ impl<'a> LoadOptions<'a> {
         }
     }
 
+    /// Load in unsigned mode with this local author.
+    ///
+    /// This replaces a previous signing choice without changing historical authors.
     pub fn author(self, author: Author<'static>) -> Self {
         Self {
-            author: Some(author),
+            author: DocumentAuthor::Set(author),
             ..self
         }
     }
@@ -205,6 +222,28 @@ impl<'a> LoadOptions<'a> {
             ..self
         }
     }
+
+    /// Load the stream in required signing mode, admitting only canonical
+    /// fragments and loose changes with valid attached proofs.
+    ///
+    /// Document snapshots are admitted only with their attached signatures
+    /// chunk (as written by a required-mode [`Automerge::save`]); the
+    /// snapshot's history is reconstructed and its canonical groups verified
+    /// before anything is adopted. Bare snapshots are rejected.
+    ///
+    /// Conversely, loading without this option rejects any stream containing
+    /// a signed group (`load::Error::SignedContent`) under either
+    /// [`OnPartialLoad`] policy; signatures are never silently stripped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SigningAuthorError`] if `author` is not a usable Ed25519 key.
+    pub fn signing(self, author: Author<'static>) -> Result<Self, crate::SigningAuthorError> {
+        Ok(Self {
+            author: DocumentAuthor::signing(author)?,
+            ..self
+        })
+    }
 }
 
 impl std::default::Default for LoadOptions<'static> {
@@ -215,7 +254,7 @@ impl std::default::Default for LoadOptions<'static> {
             patch_log: None,
             string_migration: StringMigration::NoMigration,
             text_encoding: TextEncoding::platform_default(),
-            author: None,
+            author: DocumentAuthor::Unset,
             write_frontier: HashMap::new(),
         }
     }
@@ -247,7 +286,7 @@ impl std::default::Default for LoadOptions<'static> {
 ///
 /// ## Sync
 ///
-/// This type implements [`crate::sync::SyncDoc`]
+/// Use [`Self::sync`] to acquire an implementation of [`crate::sync::SyncDoc`]
 ///
 /// ## Authors and Actors
 ///
@@ -286,7 +325,7 @@ impl std::default::Default for LoadOptions<'static> {
 /// ```rust
 /// # use automerge::{Author, Automerge, AutomergeError, ROOT, transaction::Transactable};
 /// let author = Author::from(vec![1,2,3]);
-/// let mut doc = Automerge::new().with_author(Some(author.clone()));
+/// let mut doc = Automerge::from_config(automerge::Config::default().author(Some(author.clone())));
 /// doc.transact(|tx| {
 ///     tx.put(ROOT, "foo", "bar")?;
 ///     Ok::<_, AutomergeError>(())
@@ -304,12 +343,23 @@ impl std::default::Default for LoadOptions<'static> {
 /// Prior to the introduction of author IDs, actor IDs were often used in applications to determine
 /// authorship. New code should migrate to using author IDs. If you do need to map from an actor ID
 /// to an author ID you can use [`Automerge::get_author_for_actor`].
+///
+/// ### Immutable instance author
+///
+/// The local author is fixed when the instance is created: by
+/// [`Config::author`] (unsigned, any author or none),
+/// [`Config::signing`] (required mode, validated Ed25519 author) or
+/// [`LoadOptions::author`]/[`LoadOptions::signing`]. There is no setter. To write under a different
+/// author create a new instance with [`Automerge::fork_with_author`], which in
+/// required mode is only allowed once every local draft has been published.
 #[derive(Debug, Clone)]
 pub struct Automerge {
     /// Unapplied change contents held for possible application.
     pub(crate) staged: StagedChanges,
     /// Graph of changes
     pub(crate) change_graph: ChangeGraph,
+    /// Mode and retained signing state.
+    pub(crate) signing: SigningState,
     authors: Authors,
     /// Authors whose changes are hidden past a heads boundary.
     ///
@@ -326,17 +376,58 @@ pub struct Automerge {
     pub(crate) ops: OpSet,
     /// The current actor.
     actor: Actor,
-    /// The current author.
-    author: Option<Author<'static>>,
+}
+
+/// Validated full-fork identity choices, consumed after pending edits commit.
+pub(crate) struct PreparedFork {
+    author: Option<DocumentAuthor<'static>>,
+    actor: ActorId,
 }
 
 impl Automerge {
     /// Create a new document with a random actor id.
     pub fn new() -> Self {
-        Self::new_with_encoding(TextEncoding::platform_default())
+        Self::from_config(Config::default())
+    }
+
+    /// Create a document using its construction-time configuration.
+    ///
+    /// Signing keys are prepared by [`Config::signing`]; consuming the
+    /// configuration cannot fail or change its signing intent.
+    pub fn from_config(config: Config) -> Self {
+        let ops = OpSet::new(config.text_encoding);
+        let change_graph = ChangeGraph::new(&ops.actors);
+        let authors = Authors::new(&ops.actors);
+        let write_frontier = WriteFrontier::new();
+        let visibility = visibility::FrontierVisibility::new(
+            &write_frontier,
+            &change_graph,
+            &authors,
+            &ops.actors,
+        );
+        let signing = SigningState::new(config.author, &ops.actors);
+        Self {
+            staged: StagedChanges::new(),
+            change_graph,
+            signing,
+            authors,
+            write_frontier,
+            visibility,
+            ops,
+            deps: Default::default(),
+            actor: Actor::Unused(ActorId::random()),
+        }
     }
 
     /// Return a copy of this document with its data anonymized using a fresh random seed.
+    ///
+    /// The result is a diagnostic transformation, not a mode conversion: it is
+    /// always a new **unsigned** document with rewritten change hashes and no
+    /// authors, signatures, publication state or local drafts, regardless of
+    /// whether `self` is in required signing mode. It therefore carries no
+    /// signature or publication guarantee and cannot be merged or loaded into
+    /// a required-mode document. `self` is left unchanged, including any
+    /// unpublished drafts and pending incoming groups.
     ///
     // Anonymization replaces actor IDs, map keys, mark names, scalar values, change metadata, and
     // extra bytes. It retains the change graph, operation and object types, sequence positions,
@@ -365,27 +456,7 @@ impl Automerge {
     }
 
     pub fn new_with_encoding(encoding: TextEncoding) -> Self {
-        let ops = OpSet::new(encoding);
-        let change_graph = ChangeGraph::new(&ops.actors);
-        let authors = Authors::new(&ops.actors);
-        let write_frontier = WriteFrontier::new();
-        let visibility = visibility::FrontierVisibility::new(
-            &write_frontier,
-            &change_graph,
-            &authors,
-            &ops.actors,
-        );
-        Automerge {
-            staged: StagedChanges::new(),
-            change_graph,
-            authors,
-            write_frontier,
-            visibility,
-            ops,
-            deps: Default::default(),
-            actor: Actor::Unused(ActorId::random()),
-            author: None,
-        }
+        Self::from_config(Config::default().text_encoding(encoding))
     }
 
     // TODO(finto): document that there are various invariants on the
@@ -407,13 +478,13 @@ impl Automerge {
         let mut doc = Automerge {
             staged: StagedChanges::new(),
             change_graph,
+            signing: SigningState::default(),
             authors,
             write_frontier,
             visibility,
             ops,
             deps,
             actor: Actor::Unused(ActorId::random()),
-            author: None,
         };
         doc.remove_unused_actors(false);
         if doc.mask_hides_existing_ops() {
@@ -467,19 +538,68 @@ impl Automerge {
         }
     }
 
-    /// Set the actor id for this document.
-    pub fn with_actor(mut self, actor: ActorId) -> Self {
-        self.set_actor(actor);
-        self
+    /// Choose an actor for this document, consuming it. See [`Self::set_actor`]
+    /// for the consequences of manually selecting an actor before imports.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the actor's established identity differs from the local author.
+    pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
+        self.select_actor(actor)?;
+        Ok(self)
     }
 
-    /// Set the actor id for this document.
-    pub fn set_actor(&mut self, actor: ActorId) -> &mut Self {
+    /// Choose an actor without changing its established author association.
+    ///
+    /// Prefer automatic actor management. If later imports bind a previously
+    /// unused selected actor to a different identity, starting a local
+    /// transaction panics rather than continuing that identity's chain, in
+    /// either mode. Choose a fresh compatible actor before editing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if named or anonymous actor history belongs to a
+    /// different local identity. Rejection leaves the selected actor unchanged.
+    #[deprecated(
+        since = "0.13.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
+    pub fn set_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
+        self.select_actor(actor)
+    }
+
+    pub(crate) fn select_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
         match self.ops.lookup_actor(&actor) {
-            Some(idx) => self.actor = Actor::Cached(idx),
+            Some(idx) => {
+                self.check_actor_author(idx)?;
+                self.actor = Actor::Cached(idx);
+            }
             None => self.actor = Actor::Unused(actor),
         }
-        self
+        Ok(self)
+    }
+
+    /// Check actor identity without assignment, before other side effects
+    /// such as committing pending edits for a fork.
+    pub fn check_actor_binding(&self, actor: &ActorId) -> Result<(), AutomergeError> {
+        match self.ops.lookup_actor(actor) {
+            Some(index) => self.check_actor_author(index),
+            None => Ok(()),
+        }
+    }
+
+    /// An established named or anonymous actor may only continue under the
+    /// same identity. Unbound slots have no history to attribute yet.
+    fn check_actor_author(&self, index: usize) -> Result<(), AutomergeError> {
+        let bound = self.authors.get_author_for_actor(index);
+        if self.authors.is_bound(index)
+            && bound.as_ref().map(Author::as_bytes) != self.get_author().map(Author::as_bytes)
+        {
+            return Err(AutomergeError::ActorAuthorMismatch {
+                actor: self.ops.actors[index].clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Set the write-frontier for this document.
@@ -519,32 +639,12 @@ impl Automerge {
         self.republish_mask(log, |policy| *policy = WriteFrontier::from(write_frontier))
     }
 
-    /// Set the actor id for this document.
-    pub fn with_author(mut self, author: Option<Author<'static>>) -> Self {
-        self.set_author(author);
-        self
-    }
-
-    /// Set the author for this document.
-    ///
-    /// The [`Author`] is only changed, if `author` differs from
-    /// [`Automerge::get_author`]. If the author does change then a new
-    /// [`ActorId`] is generated for that author. Notably, this could be a
-    /// different [`ActorId`] compared to previous edits for the same author.
-    ///
-    /// If you are using authors *never* manually manage the [`ActorId`].
-    pub fn set_author(&mut self, author: Option<Author<'static>>) -> &mut Self {
-        if author.as_ref() != self.get_author() {
-            self.author = author;
-            // TODO: re-use old actors
-            self.actor = Actor::Unused(ActorId::random());
-        }
-        self
-    }
-
     /// Get the current author of this document.
+    ///
+    /// The author is fixed for the lifetime of the instance; see
+    /// [`Self::fork_with_author`] to obtain an instance with another author.
     pub fn get_author(&self) -> Option<&Author<'static>> {
-        self.author.as_ref()
+        self.signing.author()
     }
 
     /// Mask all changes made by `author` after the `from` heads.
@@ -725,6 +825,7 @@ impl Automerge {
             &mut self.actor,
             &mut self.authors,
             &mut self.visibility,
+            &mut self.signing,
         )
         .remove(actor);
     }
@@ -751,6 +852,7 @@ impl Automerge {
             &mut self.actor,
             &mut self.authors,
             &mut self.visibility,
+            &mut self.signing,
         )
         .remove_unused();
     }
@@ -849,12 +951,19 @@ impl Automerge {
                 seq = self.change_graph.seq_for_actor(actor_index) + 1;
                 deps = self.get_heads();
                 scope = None;
-                if seq > 1 {
-                    let last_hash = self.get_hash(actor_index, seq - 1).unwrap();
-                    if !deps.contains(&last_hash) {
-                        deps.push(last_hash);
-                    }
-                }
+            }
+        }
+
+        // A previously configured actor may have been bound to another author
+        // by an import since it was chosen; a local change must never
+        // continue that author's chain. Checked before any mutation below.
+        self.check_actor_author(actor_index)
+            .expect("local actor identity must match the document author");
+
+        if seq > 1 {
+            let last_hash = self.get_hash(actor_index, seq - 1).unwrap();
+            if !deps.contains(&last_hash) {
+                deps.push(last_hash);
             }
         }
 
@@ -865,7 +974,11 @@ impl Automerge {
         self.staged.remove_actor_branch_from(&actor, seq);
 
         let start_op = NonZeroU64::MIN.saturating_add(self.change_graph.max_op());
-        let author = if seq == 1 { self.author.clone() } else { None };
+        let author = if seq == 1 {
+            self.get_author().cloned()
+        } else {
+            None
+        };
         // If the author is part of the write-frontier, assign the actor to the
         // author now, entering the fresh actor into the mask at the author's
         // boundary. Otherwise, no mask entry is needed, and the committed
@@ -1014,8 +1127,101 @@ impl Automerge {
     /// This will create a new actor ID for the forked document
     pub fn fork(&self) -> Self {
         let mut f = self.clone();
-        f.set_actor(ActorId::random());
+        f.actor = Actor::Unused(ActorId::random());
         f
+    }
+
+    /// Fork this document at the current point for use by `author`.
+    ///
+    /// The fork is a full copy with a fresh actor, like [`Self::fork`], whose
+    /// local author is `author` instead of this document's. Unsigned documents
+    /// accept any author, including `None`. Historical authors, proofs and the
+    /// source document are never changed, and the fork inherits no signing
+    /// eligibility it would not otherwise have.
+    ///
+    /// Requesting the same author as this document behaves exactly like
+    /// [`Self::fork`].
+    ///
+    /// # Errors
+    ///
+    /// In required signing mode the new author must be a usable Ed25519 key
+    /// ([`SigningAuthorError`]), and switching to a *different* author is only
+    /// allowed once no local draft remains unpublished
+    /// ([`SigningError::UnpublishedLocalChanges`]). Signed-but-unpublished
+    /// drafts still block; retained incoming groups do not. Publish the drafts
+    /// first (see [`Self::signing_requests`]) or keep the current author.
+    ///
+    /// [`SigningAuthorError`]: crate::SigningAuthorError
+    /// [`SigningError::UnpublishedLocalChanges`]: crate::signature::error::SigningError::UnpublishedLocalChanges
+    pub fn fork_with_author(
+        &self,
+        author: Option<Author<'static>>,
+    ) -> Result<Self, AutomergeError> {
+        self.fork_with_options(ForkOptions::default().author(author))
+    }
+
+    /// Create a full fork after checking all requested identity choices.
+    /// Rejection leaves this document unchanged; signing mode is inherited.
+    ///
+    /// # Errors
+    /// Rejects unusable required-mode author keys, incompatible actor identities,
+    /// or changing the signing author while local drafts remain unpublished.
+    pub fn fork_with_options(&self, options: ForkOptions) -> Result<Self, AutomergeError> {
+        let prepared = self.prepare_fork(options, None)?;
+        Ok(self.fork_prepared(prepared))
+    }
+
+    pub(crate) fn prepare_fork(
+        &self,
+        options: ForkOptions,
+        pending_actor: Option<&ActorId>,
+    ) -> Result<PreparedFork, AutomergeError> {
+        let author = options.author.unwrap_or_else(|| self.get_author().cloned());
+        let changed = author.as_ref() != self.get_author();
+        let prepared_author = if changed {
+            Some(
+                self.signing
+                    .prepare_fork_author(author.clone(), pending_actor.is_some())?,
+            )
+        } else {
+            None
+        };
+        if let Some(actor) = &options.actor {
+            if let Some(index) = self.ops.lookup_actor(actor) {
+                let existing = self.authors.get_author_for_actor(index);
+                if self.authors.is_bound(index)
+                    && existing.as_ref().map(Author::as_bytes)
+                        != author.as_ref().map(Author::as_bytes)
+                {
+                    return Err(AutomergeError::ActorAuthorMismatch {
+                        actor: actor.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(actor) = pending_actor {
+            if changed && options.actor.as_ref() == Some(actor) {
+                return Err(AutomergeError::ActorAuthorMismatch {
+                    actor: actor.clone(),
+                });
+            }
+        }
+        Ok(PreparedFork {
+            author: prepared_author,
+            actor: options.actor.unwrap_or_else(ActorId::random),
+        })
+    }
+
+    pub(crate) fn fork_prepared(&self, prepared: PreparedFork) -> Self {
+        let mut fork = self.clone();
+        if let Some(author) = prepared.author {
+            fork.signing.replace_fork_author(author);
+        }
+        fork.actor = match fork.ops.lookup_actor(&prepared.actor) {
+            Some(index) => Actor::Cached(index),
+            None => Actor::Unused(prepared.actor),
+        };
+        fork
     }
 
     /// Fork this document at the given heads
@@ -1027,6 +1233,9 @@ impl Automerge {
     /// document. A boundary that is not reachable from `heads` is simply
     /// pending in the fork.
     pub fn fork_at(&self, heads: &[ChangeHash]) -> Result<Self, AutomergeError> {
+        if self.signing.is_required() {
+            return Err(crate::signature::error::SigningError::ForkAtNotSupported.into());
+        }
         let mut seen = HashSet::new();
         let mut heads = heads
             .iter()
@@ -1046,7 +1255,6 @@ impl Automerge {
             hashes.push(hash);
         }
         let mut f = Self::new_with_encoding(self.text_encoding());
-        f.set_actor(ActorId::random());
         let changes = self.get_changes_by_hashes(hashes.into_iter().rev())?;
         f.apply_changes(changes)?;
         f.set_write_frontier(self.get_write_frontier());
@@ -1213,134 +1421,201 @@ impl Automerge {
     /// Best-effort rescue for documents which fail strict loading.
     ///
     /// This returns only the current hydrated value and does not preserve the original change graph.
+    ///
+    /// Rescue is an unsigned diagnostic: it has no author and performs no
+    /// proof validation, so it refuses bytes carrying attached signatures
+    /// with [`SigningError::RescueNotSupported`] rather than presenting
+    /// signed history as if it had been loaded without its guarantees. Load
+    /// such bytes with [`LoadOptions::signing`] instead.
+    ///
+    /// [`SigningError::RescueNotSupported`]: crate::signature::error::SigningError::RescueNotSupported
     pub fn rescue(data: &[u8]) -> Result<hydrate::Value, AutomergeError> {
-        Ok(Self::load_with_options_and_mark_validation(
+        match Self::load_with_options_and_mark_validation(
             data,
             Default::default(),
             load::MarkOrderValidation::AllowInvalid,
-        )?
-        .hydrate(None))
+        ) {
+            Ok(doc) => Ok(doc.hydrate(None)),
+            Err(AutomergeError::Load(load::Error::SignedContent)) => {
+                Err(crate::signature::error::SigningError::RescueNotSupported.into())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn load_with_options_and_mark_validation(
         data: &[u8],
-        options: LoadOptions<'_>,
+        mut options: LoadOptions<'_>,
         mark_order: load::MarkOrderValidation,
     ) -> Result<Self, AutomergeError> {
+        let author = match std::mem::take(&mut options.author) {
+            DocumentAuthor::Verifier(verifier) => {
+                options.author = DocumentAuthor::Verifier(verifier);
+                return Self::load_signing_with_options(data, options);
+            }
+            DocumentAuthor::Unset => None,
+            DocumentAuthor::Set(author) => Some(author),
+        };
         if data.is_empty() {
             tracing::trace!("no data, initializing empty document");
-            let mut doc =
-                Self::new_with_encoding(options.text_encoding).with_author(options.author);
+            let mut doc = Self::from_config(
+                Config::default()
+                    .text_encoding(options.text_encoding)
+                    .author(author),
+            );
             if !options.write_frontier.is_empty() {
                 doc.set_write_frontier(options.write_frontier);
             }
             return Ok(doc);
         }
-        tracing::trace!("loading first chunk");
-        let (remaining, first_chunk) = storage::Chunk::parse(storage::parse::Input::new(data))
-            .map_err(|e| load::Error::Parse(Box::new(e)))?;
-        if !first_chunk.checksum_valid() {
-            return Err(load::Error::BadChecksum.into());
-        }
+        tracing::trace!("loading first chunk group");
+        let mut reader = storage::load::ChunkGroupReader::new(parse::Input::new(data));
+        let first_group = reader
+            .next()
+            .transpose()
+            .map_err(|e| e.error)?
+            .expect("nonempty input must yield a chunk group or a loading error");
 
-        let mut changes = vec![];
-        let mut first_chunk_was_doc = false;
-        // If `first_chunk` is `storage::Chunk::Document`, then these
-        // write-frontier is consumed. For every other variant, the
-        // write-frontier is applied after the match.
+        // Snapshot reconstruction consumes the write frontier. For other
+        // bodies, apply it after loading the changes below.
         let mut write_frontier = Some(options.write_frontier);
-        let mut am = match first_chunk {
-            storage::Chunk::Document(d) => {
-                tracing::trace!("first chunk is document chunk, inflating");
-                first_chunk_was_doc = true;
-                match d.reconstruct(
-                    options.verification_mode,
-                    options.text_encoding,
-                    write_frontier.take().unwrap_or_default(),
-                ) {
-                    Ok(doc) => doc,
-                    Err(ReconstructError::InvalidMarkOrderDoc {
-                        doc,
-                        error_message: _,
-                    }) if mark_order.allows_invalid() => *doc,
-                    // Same policy violation, same error as the apply path.
-                    Err(ReconstructError::AuthorOnNonInitialSeq(seq, actor)) => {
-                        return Err(AutomergeError::AuthorOnNonInitialSeq(seq, actor))
-                    }
-                    Err(e) => return Err(load::Error::InflateDocument(Box::new(e)).into()),
+        let initial = first_group.initialize_with::<Automerge, AutomergeError>(|document| {
+            match document.reconstruct(
+                options.verification_mode,
+                options.text_encoding,
+                write_frontier.take().unwrap_or_default(),
+            ) {
+                Ok(doc) => Ok(doc),
+                Err(ReconstructError::InvalidMarkOrderDoc {
+                    doc,
+                    error_message: _,
+                }) if mark_order.allows_invalid() => Ok(*doc),
+                // Same policy violation, same error as the apply path.
+                Err(ReconstructError::AuthorOnNonInitialSeq(seq, actor)) => {
+                    Err(AutomergeError::AuthorOnNonInitialSeq(seq, actor))
                 }
+                Err(e) => Err(load::Error::InflateDocument(Box::new(e)).into()),
             }
-            storage::Chunk::Change(stored_change) => {
-                tracing::trace!("first chunk is change chunk");
-                changes.push(
-                    Change::new_from_unverified(stored_change.into_owned(), None)
-                        .map_err(|e| load::Error::InvalidChangeColumns(Box::new(e)))?,
-                );
-                Self::new_with_encoding(options.text_encoding)
-            }
-            storage::Chunk::Bundle(bundle) => {
-                tracing::trace!("first chunk is change chunk");
-                let bundle = Bundle::new_from_unverified(bundle.into_owned())
-                    .map_err(|e| load::Error::InvalidBundleColumn(Box::new(e)))?;
-                let bundle_changes = bundle
-                    .to_changes()
-                    .map_err(|e| load::Error::InvalidBundleChange(Box::new(e)))?;
-                changes.extend(bundle_changes);
-                Self::new_with_encoding(options.text_encoding)
-            }
-            storage::Chunk::CompressedChange(stored_change, compressed) => {
-                tracing::trace!("first chunk is compressed change");
-                changes.push(
-                    Change::new_from_unverified(
-                        stored_change.into_owned(),
-                        Some(compressed.into_owned()),
-                    )
-                    .map_err(|e| load::Error::InvalidChangeColumns(Box::new(e)))?,
-                );
-                Self::new_with_encoding(options.text_encoding)
-            }
+        })?;
+        let (mut document, pending_changes, from_snapshot) = match initial {
+            load::InitialLoad::Document(document) => (document, Vec::new(), true),
+            load::InitialLoad::Changes(changes) => (
+                Self::new_with_encoding(options.text_encoding),
+                changes,
+                false,
+            ),
         };
-        tracing::trace!("loading change chunks");
-        match load::load_changes(
-            remaining.reset(),
-            options.text_encoding,
-            &am.change_graph,
-            mark_order,
-        ) {
+        tracing::trace!("loading remaining chunk groups");
+        match reader.load_changes(options.text_encoding, &document.change_graph, mark_order) {
             load::LoadedChanges::Complete(c) => {
-                am.apply_changes(changes.into_iter().chain(c))?;
-                // Only allow missing deps if the first chunk was a document chunk
+                document.apply_changes(pending_changes.into_iter().chain(c))?;
+                // Only allow missing deps if the first group contained a document
                 // See https://github.com/automerge/automerge/pull/599#issuecomment-1549667472
-                if !am.staged.is_empty()
-                    && !first_chunk_was_doc
+                if !document.staged.is_empty()
+                    && !from_snapshot
                     && options.on_partial_load == OnPartialLoad::Error
                 {
                     return Err(AutomergeError::MissingDeps);
                 }
             }
+            // Signed content anywhere in an unsigned load is a mode mismatch,
+            // not a damaged tail: never recover the unsigned prefix around it.
+            load::LoadedChanges::Partial {
+                error: error @ load::Error::SignedContent,
+                ..
+            } => return Err(error.into()),
             load::LoadedChanges::Partial { error, .. } => {
                 if options.on_partial_load == OnPartialLoad::Error {
                     return Err(error.into());
                 }
             }
         }
+        // A migration produces local history. Establish the configured identity
+        // first so its initial actor binding agrees with later local changes.
+        document.signing = SigningState::Unsigned { author };
         if let StringMigration::ConvertToText = options.string_migration {
-            am.convert_scalar_strings_to_text()?;
+            document.convert_scalar_strings_to_text()?;
         }
-        // For non-document chunks the write-frontier was not threaded through
-        // `reconstruct`; apply them now, before any current-state patches are
-        // logged, so the logged state is masked.
+        // For non-document bodies the write frontier was not passed through
+        // `reconstruct`. Apply it before logging current-state patches so the
+        // logged state is masked.
         if let Some(write_frontier) = write_frontier.take() {
             if !write_frontier.is_empty() {
-                am.set_write_frontier(write_frontier);
+                document.set_write_frontier(write_frontier);
             }
         }
         if let Some(patch_log) = options.patch_log {
             if patch_log.is_active() {
-                am.log_current_state(ObjMeta::root(), patch_log, true);
+                document.log_current_state(ObjMeta::root(), patch_log, true);
             }
         }
-        Ok(am.with_author(options.author))
+        Ok(document)
+    }
+
+    fn load_signing_with_options(
+        data: &[u8],
+        options: LoadOptions<'_>,
+    ) -> Result<Self, AutomergeError> {
+        let mut document = Self::from_config(Config {
+            author: options.author,
+            text_encoding: options.text_encoding,
+        });
+        if !data.is_empty() {
+            let reader = storage::load::ChunkGroupReader::new(parse::Input::new(data));
+            match reader.load_groups() {
+                load::LoadedGroups::Complete(groups) => {
+                    let groups = document.expand_signed_snapshots(groups)?;
+                    document.admit_loaded_groups(groups, &mut PatchLog::inactive())?;
+                    if document.signing.has_pending_groups()
+                        && options.on_partial_load == OnPartialLoad::Error
+                    {
+                        return Err(AutomergeError::MissingDeps);
+                    }
+                }
+                load::LoadedGroups::Partial {
+                    mut loaded,
+                    error,
+                    kind,
+                    ..
+                } => {
+                    // Damaged proof and unrecognised chunk types are never
+                    // skippable in a signed stream: an unknown chunk may be
+                    // evidence this loader cannot evaluate.
+                    if options.on_partial_load == OnPartialLoad::Error
+                        || matches!(
+                            kind,
+                            load::FailureKind::Signatures | load::FailureKind::UnknownChunkType
+                        )
+                    {
+                        return Err(error.into());
+                    }
+                    // An incomplete prefix (< 9 bytes) may have truncated a trailing
+                    // signatures chunk before its type was identifiable. Never treat
+                    // bare content before that boundary as authenticated.
+                    if kind == load::FailureKind::IncompletePrefix
+                        && loaded
+                            .last()
+                            .is_some_and(|group| group.signatures.is_none())
+                    {
+                        loaded.pop();
+                    }
+                    let loaded = document.expand_signed_snapshots(loaded)?;
+                    document.admit_loaded_groups(loaded, &mut PatchLog::inactive())?;
+                }
+            }
+        }
+        if let StringMigration::ConvertToText = options.string_migration {
+            document.convert_scalar_strings_to_text()?;
+        }
+        if !options.write_frontier.is_empty() {
+            document.set_write_frontier(options.write_frontier);
+        }
+        if let Some(patch_log) = options.patch_log {
+            if patch_log.is_active() {
+                document.log_current_state(ObjMeta::root(), patch_log, true);
+            }
+        }
+        Ok(document)
     }
 
     /// Create the patches from a [`PatchLog`]
@@ -1379,6 +1654,20 @@ impl Automerge {
         data: &[u8],
         patch_log: &mut PatchLog,
     ) -> Result<usize, AutomergeError> {
+        if self.signing.is_required() {
+            patch_log.validate(&self.ops.actors)?;
+            let groups =
+                match storage::load::ChunkGroupReader::new(storage::parse::Input::new(data))
+                    .load_groups()
+                {
+                    load::LoadedGroups::Complete(groups) => groups,
+                    load::LoadedGroups::Partial { error, .. } => return Err(error.into()),
+                };
+            let groups = self.expand_signed_snapshots(groups)?;
+            let start = self.ops.len();
+            self.admit_loaded_groups(groups, patch_log)?;
+            return Ok(self.ops.len() - start);
+        }
         if self.is_empty() {
             let mut doc = Self::load_with_options(
                 data,
@@ -1389,8 +1678,10 @@ impl Automerge {
             )?;
             // Ensure that the author, actor, and write-frontier state are carried
             // over for an empty document.
-            doc.set_author(self.get_author().cloned());
-            doc = doc.with_actor(self.actor_id().clone());
+            doc.signing = SigningState::Unsigned {
+                author: self.get_author().cloned(),
+            };
+            doc.select_actor(self.actor_id().clone())?;
             doc.set_write_frontier(self.get_write_frontier());
             // Finish the log's pending segment against the OLD document
             // before it is replaced: its observed view and events name this
@@ -1403,13 +1694,19 @@ impl Automerge {
             *self = doc;
             return Ok(self.ops.len());
         }
-        let changes = match load::load_changes(
-            storage::parse::Input::new(data),
-            self.text_encoding(),
-            &self.change_graph,
-            load::MarkOrderValidation::Validate,
-        ) {
+        let changes = match storage::load::ChunkGroupReader::new(storage::parse::Input::new(data))
+            .load_changes(
+                self.text_encoding(),
+                &self.change_graph,
+                load::MarkOrderValidation::Validate,
+            ) {
             load::LoadedChanges::Complete(c) => c,
+            // Signed content is a deliberate rejection, not a damaged tail to
+            // recover from: nothing in the delivery is applied.
+            load::LoadedChanges::Partial {
+                error: error @ load::Error::SignedContent,
+                ..
+            } => return Err(error.into()),
             load::LoadedChanges::Partial { error, loaded, .. } => {
                 tracing::warn!(successful_chunks=loaded.len(), err=?error, "partial load");
                 loaded
@@ -1451,44 +1748,142 @@ impl Automerge {
         self.seq_for_actor(change.actor_id()) >= change.seq()
     }
 
-    /// Apply changes to this document.
+    /// Apply changes or chunk groups to this document.
     ///
-    /// This is idempotent in the sense that if a change has already been applied it will be
-    /// ignored.
-    pub fn apply_changes(
-        &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
+    /// Each item may be a [`Change`], a [`crate::LoadedGroup`], a parsed change,
+    /// or encoded bytes containing one change/bundle chunk with an optional
+    /// trailing signatures chunk. Already-decoded inputs are not parsed again.
+    /// Use [`Self::load_incremental`] for a stream containing multiple groups or
+    /// a document snapshot.
+    ///
+    /// In signing mode each group must carry its own valid proof; bare changes
+    /// are rejected. In unsigned mode any group carrying attached signatures
+    /// is rejected with a load error rather than silently stripped.
+    /// All inputs are converted before any history is applied, so a conversion
+    /// error leaves the document unchanged. Already-applied changes are ignored.
+    ///
+    /// ```
+    /// # use automerge::{Author, Automerge, AutomergeError, LoadedGroup};
+    /// # fn example(author: Author<'static>, encoded_groups: Vec<Vec<u8>>, encoded_group: Vec<u8>) -> Result<(), AutomergeError> {
+    /// let mut doc = Automerge::from_config(automerge::Config::default().signing(author)?);
+    /// doc.apply_changes(encoded_groups)?;
+    ///
+    /// // Or inspect decoded contents before admitting the same proof-bearing groups.
+    /// let group = LoadedGroup::try_from(encoded_group)?;
+    /// for change in group.changes() {
+    ///     println!("{}", change.hash());
+    /// }
+    /// doc.apply_changes([group])?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn apply_changes<I>(&mut self, changes: I) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
         self.apply_changes_log_patches(changes, &mut PatchLog::inactive())
     }
 
     /// Like [`Self::apply_changes()`] but log the resulting changes to the current state of the
     /// document to `patch_log`
-    pub fn apply_changes_log_patches<I: IntoIterator<Item = Change> + Clone>(
+    pub fn apply_changes_log_patches<I>(
         &mut self,
         changes: I,
         patch_log: &mut PatchLog,
-    ) -> Result<(), AutomergeError> {
+    ) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
         self.apply_changes_batch_log_patches(changes, patch_log)
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
+    ///
+    /// Both documents must share a signing mode; see
+    /// [`Self::merge_and_log_patches`] for the required-mode contract.
     pub fn merge(&mut self, other: &mut Self) -> Result<Vec<ChangeHash>, AutomergeError> {
         self.merge_and_log_patches(other, &mut PatchLog::inactive())
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them whilst logging
     /// the resulting changes to the current state of the document to `patch_log`
+    ///
+    /// Unsigned documents merge all applied history as before. When both
+    /// documents are in required signing mode, only the source's *published*
+    /// history is transferred, as complete canonical groups with their proofs,
+    /// through the same admission as [`Self::apply_changes`]: the source's
+    /// unpublished drafts and retained pending groups are left out without
+    /// rejecting the merge, and publication is re-derived by the receiver
+    /// (never copied). Receiver drafts unrelated to the imported groups are
+    /// retained as drafts. A merge can publish history the receiver already
+    /// holds as a draft when the source supplies the proof; on such an actual
+    /// publication the receiver's existing local provenance for that history
+    /// is retired, exactly as a locally completed group would retire it. No
+    /// provenance is imported from the source.
+    ///
+    /// A required-mode merge copies the selected source groups (changes and
+    /// proofs) before admitting them, so its peak memory is bounded by the
+    /// published history being transferred. This is a known limitation of
+    /// the current implementation, recorded rather than optimised.
+    ///
+    /// The returned heads are the receiver's applied heads, so in required
+    /// mode they may include receiver drafts that are not yet published.
+    ///
+    /// # Errors
+    ///
+    /// Mixing an unsigned document with a required-mode document in either
+    /// direction fails with [`SigningError::MergeModeMismatch`] before any
+    /// document or log mutation, even when both documents are empty.
+    ///
+    /// [`SigningError::MergeModeMismatch`]: crate::signature::error::SigningError::MergeModeMismatch
     pub fn merge_and_log_patches(
         &mut self,
         other: &mut Self,
         patch_log: &mut PatchLog,
     ) -> Result<Vec<ChangeHash>, AutomergeError> {
+        self.try_guard_mode(other)?;
+        if self.signing.is_required() {
+            let mut groups = other.published_groups(&self.published_heads());
+            // Oldest first so admission resolves causal context in one pass.
+            groups.reverse();
+            let groups = groups.into_iter().map(crate::LoadedGroup::from).collect();
+            self.admit_loaded_groups(groups, patch_log)?;
+            return Ok(self.get_heads());
+        }
         // TODO: Make this fallible and figure out how to do this transactionally
         let changes = self.get_changes_added(other);
+
+        let fragments = if changes.is_empty() {
+            Vec::new()
+        } else {
+            let incoming_hashes = changes.iter().map(Change::hash).collect::<HashSet<_>>();
+
+            let mut fragments: Vec<_> = other
+                .change_graph
+                .fragments_filtered(.., |head| incoming_hashes.contains(head))
+                .collect();
+            fragments.reverse();
+            fragments
+        };
+
         tracing::trace!(changes=?changes.iter().map(|c| c.hash()).collect::<Vec<_>>(), "merging new changes");
-        self.apply_changes_log_patches(changes, patch_log)?;
+        self.apply_changes_with_fragments_log_patches(changes, fragments, patch_log)?;
         Ok(self.get_heads())
+    }
+
+    /// Reject a merge between documents of different signing modes.
+    ///
+    /// Shared with [`crate::AutoCommit`], which must decide before closing
+    /// either document's open transaction.
+    pub(crate) fn try_guard_mode(&self, other: &Self) -> Result<(), AutomergeError> {
+        if !self.signing.is_same_mode(&other.signing) {
+            return Err(crate::signature::error::SigningError::MergeModeMismatch.into());
+        }
+        Ok(())
     }
 
     /// EXPERIMENTAL: Write the set of changes in `hashes` to a "bundle"
@@ -1497,18 +1892,38 @@ impl Automerge {
     /// the same compression tricks as the document encoding we use in
     /// [`Automerge::save`].
     ///
+    /// Only unsigned documents support arbitrary bundles. In signing mode,
+    /// use [`Self::bundle_fragments`] to transfer complete proof-bearing groups.
+    ///
     /// This is an experimental API, the bundle format is still subject to change
     /// and so should not be used in production just yet.
+    ///
+    /// # Errors
+    /// Returns [`SigningError::BundleNotSupported`] in signing mode, or a
+    /// missing-change error when an unsigned bundle names unknown history.
+    ///
+    /// [`SigningError::BundleNotSupported`]: crate::signature::error::SigningError::BundleNotSupported
     pub fn bundle<I>(&self, hashes: I) -> Result<Bundle, AutomergeError>
     where
         I: IntoIterator<Item = ChangeHash>,
     {
+        self.signing
+            .with_required(|| Err(crate::signature::error::SigningError::BundleNotSupported))?;
         Bundle::for_hashes(&self.ops, &self.change_graph, hashes)
     }
 
     /// Save the entirety of this document in a compact form.
+    ///
+    /// In required signing mode only *published* history is saved, as a
+    /// snapshot followed by the signatures chunk proving it; local drafts and
+    /// pending incoming groups stay in the live document. The actor table may
+    /// include IDs used only by drafts; this is not a metadata-privacy boundary.
+    /// See [`Self::save`].
     pub fn save_with_options(&self, options: SaveOptions) -> Vec<u8> {
         self.assert_no_unused_actors(true);
+        if self.signing.is_required() {
+            return self.save_published(options.compress());
+        }
 
         let doc = Document::new(&self.ops, &self.change_graph, options.compress());
         let mut bytes = doc.into_bytes();
@@ -1527,15 +1942,47 @@ impl Automerge {
     }
 
     /// Save the entirety of this document in a compact form.
+    ///
+    /// Unsigned documents produce a plain snapshot. Required-mode documents
+    /// produce a snapshot of the published projection plus one trailing
+    /// signatures chunk carrying the complete proof of a published cover
+    /// (an empty signatures chunk for an empty document). Unpublished drafts
+    /// and pending groups are not saved and remain in the live document; use
+    /// [`Self::has_unpublished_changes`] before shutdown. Neither the signing
+    /// mode nor the published clock is serialized: load with
+    /// [`LoadOptions::signing`] and a local author, and the loader re-derives
+    /// publication from the proof. Unsigned loaders reject signed bytes.
     pub fn save(&self) -> Vec<u8> {
         self.save_with_options(SaveOptions::default())
     }
 
     /// Save the document and attempt to load it before returning - slow!
+    ///
+    /// In required mode this verifies the published projection with a
+    /// required-mode load, not an unsigned one.
     pub fn save_and_verify(&self) -> Result<Vec<u8>, AutomergeError> {
         let bytes = self.save();
-        Self::load(&bytes)?;
+        self.verify_saved(&bytes)?;
         Ok(bytes)
+    }
+
+    pub(crate) fn verify_saved(&self, bytes: &[u8]) -> Result<(), AutomergeError> {
+        match self.get_author() {
+            Some(_) if self.signing.is_required() => {
+                Self::load_with_options(
+                    bytes,
+                    LoadOptions {
+                        author: self.signing.document_author(),
+                        text_encoding: self.text_encoding(),
+                        ..LoadOptions::default()
+                    },
+                )?;
+            }
+            _ => {
+                Self::load(bytes)?;
+            }
+        }
+        Ok(())
     }
 
     /// Save this document, but don't run it through `DEFLATE` afterwards
@@ -1552,11 +1999,48 @@ impl Automerge {
     /// changes. This is useful if you know you have only made a small change since the last
     /// [`Self::save()`] and you want to immediately send it somewhere (e.g. you've inserted a
     /// single character in a text object).
+    ///
+    /// In required signing mode the output contains only *published* history,
+    /// as complete canonical groups (a change or bundle chunk followed by its
+    /// signatures chunk). A group is emitted whole whenever any of its members
+    /// lies outside the causal past of `heads`, so already-known members and
+    /// proofs may be resent; receivers ignore duplicates. Unpublished drafts
+    /// are never emitted.
     pub fn save_after(&self, heads: &[ChangeHash]) -> Vec<u8> {
+        if self.signing.is_required() {
+            let mut groups = self.published_groups(heads);
+            // Oldest first so a receiver can apply in one pass.
+            groups.reverse();
+            return self.encode_published_groups(groups);
+        }
         let changes = self.get_changes(heads);
         let mut bytes = vec![];
         for c in changes {
             bytes.extend(c.raw_bytes());
+        }
+        bytes
+    }
+
+    fn encode_published_groups(
+        &self,
+        groups: Vec<signing::persistence::PublishedGroup>,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for mut group in groups {
+            if group.changes.len() == 1 && group.fragment.head.fragment_level() == 0 {
+                bytes.extend_from_slice(&group.changes[0].bytes());
+            } else {
+                let bundle = Bundle::for_hashes(
+                    &self.ops,
+                    &self.change_graph,
+                    group.fragment.members.iter().copied(),
+                )
+                .expect("published members are applied");
+                bytes.extend_from_slice(bundle.bytes());
+            }
+            bytes.extend_from_slice(
+                storage::signatures::SignaturesChunk::encode(group.signatures).bytes(),
+            );
         }
         bytes
     }
@@ -1599,6 +2083,12 @@ impl Automerge {
     /// The clock a read at `heads` observes: causal(heads) ∩ mask.
     pub(crate) fn visible(&self, heads: &[ChangeHash]) -> VisibleClock {
         VisibleClock::new(self.change_graph.clock_at(heads), self.mask())
+    }
+
+    /// Similar to [`Automerge::visible`], but the [`SeqClock`] is predefined
+    /// rather than calculated from a set of heads.
+    fn visible_from(&self, clock: &SeqClock) -> VisibleClock {
+        VisibleClock::new(self.change_graph.clock_from_seq_clock(clock), self.mask())
     }
 
     /// The visible clock at the current heads.
@@ -1656,47 +2146,79 @@ impl Automerge {
         ReadAt::at(scope)
     }
 
-    fn get_isolated_actor_index(&mut self, level: usize) -> usize {
-        if level == 0 {
-            self.get_or_create_actor_index()
-        } else {
-            let base_actor = self.get_actor();
-            let new_actor = base_actor.with_concurrency(level);
-            self.put_actor(new_actor)
+    /// Choose an actor for a transaction isolated at the heads `seq_clock` was
+    /// built from, without mutating the document.
+    ///
+    /// Prefers `base_index`, then successive concurrency actors derived from it:
+    ///   * [`ChosenIsolatedActor::Existing`] for an actor already in the table
+    ///     whose latest change is in the ancestry, or
+    ///   * [`ChosenIsolatedActor::Fresh`] for the first derived actor absent from
+    ///     the table, which therefore has no changes.
+    fn choose_isolation_actor(
+        &self,
+        base_index: usize,
+        seq_clock: &SeqClock,
+    ) -> ChosenIsolatedActor {
+        if self
+            .change_graph
+            .is_actor_chain_within(base_index, seq_clock)
+        {
+            return ChosenIsolatedActor::Existing(base_index);
         }
+        let base = self.ops.get_actor(base_index).clone();
+        (1..)
+            .find_map(|level| {
+                let derived = base.with_concurrency(level);
+                match self.ops.lookup_actor(&derived) {
+                    None => Some(ChosenIsolatedActor::Fresh(derived)),
+                    Some(idx) if self.change_graph.is_actor_chain_within(idx, seq_clock) => {
+                        Some(ChosenIsolatedActor::Existing(idx))
+                    }
+                    Some(_) => None,
+                }
+            })
+            .expect("unused concurrency levels are unbounded")
     }
 
+    /// Selects an actor for a transaction isolated at `heads` (see
+    /// [`Automerge::choose_isolation_actor`]), returning its next change sequence
+    /// number and operation visibility clock.
+    ///
+    /// For an unmasked actor, adjusts the returned clock to make its new
+    /// operations visible within the transaction. For a masked actor, leaves
+    /// the clock unchanged so its operations remain hidden.
     pub(crate) fn isolate_actor(&mut self, heads: &[ChangeHash]) -> Isolation {
-        let mut actor_index = self.get_isolated_actor_index(0);
-        let mut clock = self.visible(heads);
+        // This may widen the actor table, so it must always happen before
+        // computing the `seq_clock` below.
+        let base_index = self.get_or_create_actor_index();
+        let seq_clock = self.change_graph.seq_clock_for_heads(heads);
 
-        for i in 1.. {
-            let max_op = self.change_graph.max_op_for_actor(actor_index);
-            // Only actors whose latest change is in the isolation scope can safely
-            // advance their sequence under it. Masked actors can also be selected,
-            // but their counter is not isolated: doing so would unmask their own
-            // ops. A fresh actor belongs to a masked local author if `transaction_args`
-            // would mark it masked.
-            if max_op == 0 || clock.covers(&OpId::new(max_op, actor_index)) {
-                let masked = self.visibility.hides(&OpId::new(max_op + 1, actor_index))
-                    || (max_op == 0
-                        && self.author.as_ref().is_some_and(|a| {
-                            self.write_frontier
-                                .get_write_frontier_for_author(a)
-                                .is_some()
-                        }));
-                if !masked {
-                    clock.isolate(actor_index);
-                }
-                break;
+        let (actor_index, mut clock) = match self.choose_isolation_actor(base_index, &seq_clock) {
+            // The actor is already in the actor table, so actor indices are
+            // unchanged. Derive the `VisibleClock` from `seq_clock`.
+            ChosenIsolatedActor::Existing(idx) => (idx, self.visible_from(&seq_clock)),
+            // The actor table is modified by `put_actor`, making `seq_clock`
+            // stale. Build a fresh `VisibleClock`.
+            ChosenIsolatedActor::Fresh(actor_id) => {
+                let idx = self.put_actor(actor_id);
+                (idx, self.visible(heads))
             }
-            actor_index = self.get_isolated_actor_index(i);
-            // need to recompute the clock b/c the actor indexes may have changed
-            clock = self.visible(heads);
+        };
+
+        // Preserve masking, including for a fresh actor whose local author
+        // already has a write frontier.
+        let max_op = self.change_graph.max_op_for_actor(actor_index);
+        let masked = self.visibility.hides(&OpId::new(max_op + 1, actor_index))
+            || (max_op == 0
+                && self.get_author().is_some_and(|a| {
+                    self.write_frontier
+                        .get_write_frontier_for_author(a)
+                        .is_some()
+                }));
+        if !masked {
+            clock.isolate(actor_index);
         }
-
         let seq = self.change_graph.seq_for_actor(actor_index) + 1;
-
         Isolation {
             actor_index,
             seq,
@@ -1714,14 +2236,25 @@ impl Automerge {
     /// visibility [`Mask`] — publishing that is the caller's single
     /// [`Automerge::republish_mask`] step after the op set is consistent.
     pub(crate) fn update_history(&mut self, change: &Change) -> HistoryUpdate {
-        History::new(
+        let update = History::new(
             &mut self.change_graph,
             &mut self.deps,
             &mut self.authors,
             &self.ops.actors,
             &self.visibility,
+            &mut self.signing,
         )
-        .update(change)
+        .update(change);
+        let has_recorded_author = self
+            .ops
+            .actors
+            .lookup(change.actor_id())
+            .and_then(|actor| self.authors.get_author_for_actor(actor))
+            .is_some();
+        if has_recorded_author {
+            self.signing.record_local_change(change.hash());
+        }
+        update
     }
 
     /// Ensure `actor` is in the actor table and return its index, shifting
@@ -1733,6 +2266,7 @@ impl Automerge {
             &mut self.actor,
             &mut self.authors,
             &mut self.visibility,
+            &mut self.signing,
         )
         .insert(actor)
     }
@@ -1888,10 +2422,9 @@ impl Automerge {
     #[doc(hidden)]
     pub fn fragments<R: RangeBounds<usize>>(&self, levels: R) -> Vec<Fragment> {
         // these produce fragments newest to oldest
-        let mut fragments: Vec<_> = self
-            .change_graph
-            .fragments(&self.get_heads(), levels)
-            .collect();
+        let mut fragments = self
+            .signing
+            .fragments(&self.change_graph, &self.authors, levels);
         // but we want to return them oldest to newest
         fragments.reverse();
         fragments
@@ -1903,11 +2436,15 @@ impl Automerge {
     /// warning.
     #[doc(hidden)]
     pub fn get_fragment(&self, head: ChangeHash) -> Option<Fragment> {
-        self.change_graph.get_fragment(head)
+        self.signing
+            .get_fragment(&self.change_graph, &self.authors, head)
     }
 
     /// EXPERIMENTAL: Encode each fragment as bytes, either as a single change
     /// (level-0 fragments with one member) or as a bundle.
+    /// In signing mode, each content chunk is immediately followed by its complete
+    /// signature chunk; noncanonical descriptors or fragments lacking proof are
+    /// omitted rather than emitted without signatures.
     ///
     /// This is an experimental API, it may change or be removed without
     /// warning.
@@ -1916,12 +2453,26 @@ impl Automerge {
         fragments
             .into_iter()
             .filter_map(|f| {
-                if f.head.fragment_level() == 0 && f.members.len() == 1 {
-                    // there should be a unwrap().into_owned()/to_vec() to avoid a memory copy
-                    Some(self.get_change_by_hash(&f.head)?.bytes().to_vec())
+                let proof = match &self.signing {
+                    SigningState::Unsigned { .. } => None,
+                    SigningState::Required(signing) => {
+                        Some(signing.fragment_proof(&self.change_graph, &self.authors, &f)?)
+                    }
+                };
+                let mut bytes = if f.head.fragment_level() == 0 && f.members.len() == 1 {
+                    self.get_change_by_hash(&f.head)?.bytes().to_vec()
                 } else {
-                    Some(self.bundle(f.members).ok()?.bytes().to_vec())
+                    // The proof (if any) is appended below; encode the bare
+                    // chunk rather than going through the public `bundle`.
+                    Bundle::for_hashes(&self.ops, &self.change_graph, f.members)
+                        .ok()?
+                        .bytes()
+                        .to_vec()
+                };
+                if let Some(proof) = proof {
+                    bytes.extend_from_slice(proof.bytes());
                 }
+                Some(bytes)
             })
             .collect()
     }
@@ -1933,6 +2484,15 @@ impl Automerge {
         deps
     }
 
+    /// Get every applied change that is not a transitive dependency of
+    /// `have_deps`.
+    ///
+    /// This is an *inspector*: it returns raw applied history, including
+    /// unpublished drafts in required signing mode, and carries no proof.
+    /// Raw changes are not authenticated transport and are rejected by a
+    /// required-mode receiver; transfer published history with
+    /// [`Self::save`]/[`Self::save_after`], [`Self::merge`] or
+    /// [`Self::bundle_fragments`] instead.
     pub fn get_changes(&self, have_deps: &[ChangeHash]) -> Vec<Change> {
         ChangeCollector::exclude_hashes(&self.ops, &self.change_graph, have_deps)
     }
@@ -2463,6 +3023,7 @@ impl Automerge {
         let queued_changes = self
             .staged
             .iter()
+            .chain(self.signing.queued_changes())
             .map(|change| (change.hash(), change))
             .collect::<HashMap<_, _>>();
 
@@ -2698,7 +3259,11 @@ impl ReadDoc for Automerge {
     }
 
     fn get_missing_deps(&self, heads: &[ChangeHash]) -> Vec<ChangeHash> {
-        let queued = self.staged.iter().map(|change| change.hash());
+        let queued = self
+            .staged
+            .iter()
+            .chain(self.signing.queued_changes())
+            .map(|change| change.hash());
         self.missing_deps_from(queued.chain(heads.iter().copied()))
     }
 
@@ -2769,4 +3334,13 @@ pub(crate) struct Isolation {
     actor_index: usize,
     seq: u64,
     clock: VisibleClock,
+}
+
+/// A candidate actor for an isolated transaction.
+enum ChosenIsolatedActor {
+    /// The actor is already in the actor table, so actor indices are unchanged.
+    Existing(usize),
+    /// The actor is absent from the actor table, so it has no changes and no
+    /// index yet.
+    Fresh(ActorId),
 }

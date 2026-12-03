@@ -1,4 +1,5 @@
 use crate::author::Author;
+use crate::signature::error::SigningError;
 use crate::storage::load::Error as LoadError;
 use crate::types::{ActorId, ScalarValue};
 use crate::value::DataType;
@@ -9,8 +10,28 @@ use thiserror::Error;
 #[error("patch logs cannot be shared between documents; this probably means a PatchLog created for one document was reused with another")]
 pub struct PatchLogMismatch;
 
+/// A signing-mode current author is absent or cannot supply a usable Ed25519 key.
+///
+/// Returned by signing-mode construction, loading and [`Automerge::fork_with_author`].
+/// Rejection leaves the source document unchanged. No signing key is required.
+///
+/// [`Automerge::fork_with_author`]: crate::Automerge::fork_with_author
+#[derive(Error, Debug)]
+#[error("{0}")]
+pub struct SigningAuthorError(#[source] pub(crate) SigningAuthorErrorInner);
+
+#[derive(Error, Debug)]
+pub(crate) enum SigningAuthorErrorInner {
+    #[error("signing mode needs an author")]
+    MissingAuthor,
+    #[error("signing author is unusable: {0}")]
+    InvalidKey(#[source] crate::signature::ed25519::error::VerifyingAuthor),
+}
+
 #[derive(Error, Debug)]
 pub enum AutomergeError {
+    #[error("actor {actor} is associated with a different author identity")]
+    ActorAuthorMismatch { actor: ActorId },
     #[error(transparent)]
     ChangeGraph(#[from] crate::change_graph::MissingDep),
     #[error("failed to load compressed data: {0}")]
@@ -74,10 +95,20 @@ pub enum AutomergeError {
     HydrateError(#[from] HydrateError),
     #[error(transparent)]
     PatchLogMismatch(#[from] PatchLogMismatch),
+    #[error(transparent)]
+    SigningAuthor(#[from] SigningAuthorError),
     #[error("{0}")]
     EncodingError(String),
     #[error("failed to unbundle: {0}")]
     Unbundle(Box<dyn std::error::Error + Send + Sync + 'static>),
+    #[error(transparent)]
+    Signing(#[from] SigningError),
+}
+
+impl From<std::convert::Infallible> for AutomergeError {
+    fn from(error: std::convert::Infallible) -> Self {
+        match error {}
+    }
 }
 
 impl AutomergeError {

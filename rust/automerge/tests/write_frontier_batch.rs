@@ -19,9 +19,13 @@ fn masked_author() -> Author<'static> {
 
 fn source_doc() -> AutoCommit {
     // Setting an author generates a new actor, so set the deterministic actor last.
-    AutoCommit::new_with_encoding(ENCODING)
-        .with_author(Some(good_author()))
-        .with_actor(ActorId::from(vec![0x10]))
+    AutoCommit::from_config(
+        automerge::Config::default()
+            .text_encoding(ENCODING)
+            .author(Some(good_author())),
+    )
+    .with_actor(ActorId::from(vec![0x10]))
+    .unwrap()
 }
 
 fn assert_patches_reproduce_doc(mut view: hydrate::Value, doc: &AutoCommit, patches: &[Patch]) {
@@ -43,13 +47,17 @@ fn masked_incoming_list_insert_does_not_advance_patch_index() {
     let mut target = source.clone();
 
     source = source
-        .with_author(Some(masked_author()))
-        .with_actor(ActorId::from(vec![0x20]));
+        .fork_with_author(Some(masked_author()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0x20]))
+        .unwrap();
     source.insert(&list, 0, "X").unwrap(); // XR
     source.commit();
     source = source
-        .with_author(Some(good_author()))
-        .with_actor(ActorId::from(vec![0x30]));
+        .fork_with_author(Some(good_author()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0x30]))
+        .unwrap();
     // Y is anchored after X, but X must occupy no space in the receiver's view.
     source.insert(&list, 1, "Y").unwrap(); // XYR
     source.commit();
@@ -85,8 +93,10 @@ fn masked_existing_list_insert_does_not_advance_patch_index() {
 
     // The masked author inserts X ahead of R.
     source = source
-        .with_author(Some(masked_author()))
-        .with_actor(ActorId::from(vec![0x20]));
+        .fork_with_author(Some(masked_author()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0x20]))
+        .unwrap();
     source.insert(&list, 0, "X").unwrap(); // XR
     source.commit();
     let with_x = source.get_heads();
@@ -101,8 +111,10 @@ fn masked_existing_list_insert_does_not_advance_patch_index() {
     // A later good-authored insert, anchored after the (hidden) X, arrives in
     // the batch on its own. X occupies no space in the receiver's view.
     source = source
-        .with_author(Some(good_author()))
-        .with_actor(ActorId::from(vec![0x30]));
+        .fork_with_author(Some(good_author()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0x30]))
+        .unwrap();
     source.insert(&list, 1, "Y").unwrap(); // XYR
     source.commit();
 
@@ -128,13 +140,17 @@ fn masked_incoming_text_insert_does_not_advance_patch_index() {
     let mut target = source.clone();
 
     source = source
-        .with_author(Some(masked_author()))
-        .with_actor(ActorId::from(vec![0x20]));
+        .fork_with_author(Some(masked_author()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0x20]))
+        .unwrap();
     source.splice_text(&text, 0, 0, "X").unwrap();
     source.commit();
     source = source
-        .with_author(Some(good_author()))
-        .with_actor(ActorId::from(vec![0x30]));
+        .fork_with_author(Some(good_author()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0x30]))
+        .unwrap();
     source.splice_text(&text, 1, 0, "Y").unwrap();
     source.commit();
 
@@ -161,8 +177,10 @@ fn masked_incoming_replacement_does_not_displace_visible_insert_patch() {
     source.insert(&list, 0, "Y").unwrap();
     source.commit();
     source = source
-        .with_author(Some(masked_author()))
-        .with_actor(ActorId::from(vec![0x20]));
+        .fork_with_author(Some(masked_author()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0x20]))
+        .unwrap();
     source.put(&list, 0, "X").unwrap();
     source.commit();
 
@@ -190,8 +208,10 @@ fn assert_masked_marks_not_patched(import_marks_first: bool) {
     let mut target = source.clone();
 
     source = source
-        .with_author(Some(masked_author()))
-        .with_actor(ActorId::from(vec![0x20]));
+        .fork_with_author(Some(masked_author()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0x20]))
+        .unwrap();
     source
         .mark(
             &text,
@@ -202,8 +222,10 @@ fn assert_masked_marks_not_patched(import_marks_first: bool) {
     source.commit();
     let mark_change = source.get_last_local_change().unwrap();
     source = source
-        .with_author(Some(good_author()))
-        .with_actor(ActorId::from(vec![0x30]));
+        .fork_with_author(Some(good_author()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0x30]))
+        .unwrap();
     source.splice_text(&text, 1, 0, "X").unwrap();
     source.commit();
     let insert_change = source.get_last_local_change().unwrap();
@@ -262,9 +284,13 @@ fn already_imported_masked_marks_do_not_leak_into_allowed_insertion_patches() {
 /// (post-boundary), plus the boundary hash.
 fn alice_changes() -> (AutoCommit, ChangeHash, Author<'static>) {
     let alice = Author::try_from("aaaa").unwrap();
-    let mut a = AutoCommit::new_with_encoding(ENCODING)
-        .with_author(Some(alice.clone()))
-        .with_actor(ActorId::from(vec![0xA0]));
+    let mut a = AutoCommit::from_config(
+        automerge::Config::default()
+            .text_encoding(ENCODING)
+            .author(Some(alice.clone())),
+    )
+    .with_actor(ActorId::from(vec![0xA0]))
+    .unwrap();
     a.put(ROOT, "a1", 1).unwrap();
     a.commit();
     a.put(ROOT, "h", 2).unwrap();
@@ -300,7 +326,9 @@ fn boundary_in_batch_every_order() {
     let (mut a, h, alice) = alice_changes();
     let changes: Vec<Change> = a.get_changes(&[]);
     for order in (0..changes.len()).permutations(changes.len()) {
-        let mut obs = AutoCommit::new_with_encoding(ENCODING).with_actor(ActorId::from(vec![0x01]));
+        let mut obs = AutoCommit::new_with_encoding(ENCODING)
+            .with_actor(ActorId::from(vec![0x01]))
+            .unwrap();
         obs.mask_author(alice.clone(), &[h]);
         let mut view = obs.hydrate(ROOT, None).unwrap();
         obs.update_diff_cursor();
@@ -336,15 +364,21 @@ fn boundary_in_batch_every_order() {
 fn boundary_in_batch_with_concurrent_winner_every_order() {
     let (mut a, h, alice) = alice_changes();
     let bob = Author::try_from("bbbb").unwrap();
-    let mut b = AutoCommit::new_with_encoding(ENCODING)
-        .with_author(Some(bob))
-        .with_actor(ActorId::from(vec![0xB0]));
+    let mut b = AutoCommit::from_config(
+        automerge::Config::default()
+            .text_encoding(ENCODING)
+            .author(Some(bob)),
+    )
+    .with_actor(ActorId::from(vec![0xB0]))
+    .unwrap();
     b.put(ROOT, "a2", 99).unwrap();
     b.commit();
     let mut changes: Vec<Change> = a.get_changes(&[]);
     changes.extend(b.get_changes(&[]));
     for order in (0..changes.len()).permutations(changes.len()) {
-        let mut obs = AutoCommit::new_with_encoding(ENCODING).with_actor(ActorId::from(vec![0x01]));
+        let mut obs = AutoCommit::new_with_encoding(ENCODING)
+            .with_actor(ActorId::from(vec![0x01]))
+            .unwrap();
         obs.mask_author(alice.clone(), &[h]);
         let mut view = obs.hydrate(ROOT, None).unwrap();
         obs.update_diff_cursor();
@@ -380,9 +414,10 @@ fn boundary_in_batch_with_concurrent_winner_every_order() {
 
 // ==================== error-path atomicity ====================
 
+#[allow(deprecated)]
 fn patch_log_from_actor(actor: &[u8]) -> PatchLog {
     let mut source = AutoCommit::new();
-    source.set_actor(ActorId::from(actor));
+    source.set_actor(ActorId::from(actor)).unwrap();
     source.put(ROOT, "source", "value").unwrap();
     let source_changes = source.get_changes(&[]);
 
@@ -399,16 +434,19 @@ fn mismatched_write_frontier_logs_leave_visibility_and_log_unchanged() {
     // an empty target. A missing trailing actor must not be silently accepted.
     for foreign_actor in [0x00, 0xff] {
         for empty_target in [false, true] {
-            let mut source = Automerge::new().with_actor(ActorId::from(vec![foreign_actor]));
+            let mut source = Automerge::new()
+                .with_actor(ActorId::from(vec![foreign_actor]))
+                .unwrap();
             let mut tx = source.transaction_log_patches(PatchLog::active()).unwrap();
             tx.put(ROOT, "foreign", true).unwrap();
             let (_, mut log) = tx.commit();
             let expected_patches = source.make_patches(&mut log);
 
             let author = Author::try_from("aaaa").unwrap();
-            let mut target = Automerge::new()
-                .with_author(Some(author.clone()))
-                .with_actor(ActorId::from(vec![0x80]));
+            let mut target =
+                Automerge::from_config(automerge::Config::default().author(Some(author.clone())))
+                    .with_actor(ActorId::from(vec![0x80]))
+                    .unwrap();
             if !empty_target {
                 let mut tx = target.transaction();
                 tx.put(ROOT, "x", 1).unwrap();
@@ -475,14 +513,14 @@ fn patch_log_mismatch_preserves_previously_queued_changes() {
 fn batch_insert_after_value_restored_by_mask() {
     let good = Author::try_from("900d").unwrap();
     let bad = Author::try_from("badd").unwrap();
-    let mut g = AutoCommit::new().with_author(Some(good));
+    let mut g = AutoCommit::from_config(automerge::Config::default().author(Some(good)));
     let list = g.put_object(ROOT, "list", ObjType::List).unwrap();
     g.insert(&list, 0, "a").unwrap();
     g.insert(&list, 1, "b").unwrap();
     g.commit();
 
     // Bad author deletes "a" on a fork.
-    let mut b = g.fork().with_author(Some(bad.clone()));
+    let mut b = g.fork_with_author(Some(bad.clone())).unwrap();
     b.delete(&list, 0).unwrap();
     b.commit();
 

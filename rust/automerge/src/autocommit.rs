@@ -13,6 +13,7 @@ use crate::patches::PatchLog;
 use crate::sync::SyncDoc;
 use crate::transaction::{CommitOptions, Transactable};
 use crate::types::ObjMeta;
+use crate::SignatureBatchOutcome;
 use crate::{hydrate, AnonymizeError, Bundle, Fragment, OnPartialLoad, TextEncoding};
 use crate::{sync, ObjType, Patch, ReadDoc, ScalarValue, ROOT};
 use crate::{
@@ -45,7 +46,7 @@ use crate::{LoadOptions, VerificationMode};
 ///
 /// ## Synchronization
 ///
-/// To synchronise call [`Self::sync()`] which returns an implementation of [`SyncDoc`]
+/// To synchronise call [`Self::sync()`], which checks eligibility before returning [`SyncDoc`] access
 ///
 /// ## Patches, maintaining materialized views
 ///
@@ -95,8 +96,17 @@ impl AutoCommit {
         self.doc.diff_opset(&other.doc)
     }
 
+    /// Create a document from construction-time configuration.
+    pub fn from_config(config: crate::Config) -> AutoCommit {
+        Self::from_document(Automerge::from_config(config))
+    }
+
     pub fn new_with_encoding(encoding: TextEncoding) -> AutoCommit {
-        let doc = Automerge::new_with_encoding(encoding);
+        Self::from_document(Automerge::new_with_encoding(encoding))
+    }
+
+    /// Wrap a fresh document with no transaction, patches or cursors.
+    fn from_document(doc: Automerge) -> AutoCommit {
         AutoCommit {
             doc,
             transaction: None,
@@ -107,7 +117,58 @@ impl AutoCommit {
         }
     }
 
-    /// Return a copy of this document with its data anonymized.
+    /// Verify and insert signatures for applied changes, then complete
+    /// publication once. See [`Automerge::insert_signatures`].
+    ///
+    /// The required-mode check runs first: an unsigned document returns
+    /// [`SignatureBatchOutcome::Rejected`] with its pending transaction left
+    /// open. In required mode the pending transaction is committed, then the
+    /// batch runs with this document's patch collection.
+    pub fn insert_signatures(
+        &mut self,
+        inputs: impl IntoIterator<Item = (ChangeHash, crate::signature::ed25519::Signature)>,
+    ) -> SignatureBatchOutcome {
+        if let Err(error) = self.doc.signing.require() {
+            return SignatureBatchOutcome::Rejected {
+                error: error.into(),
+            };
+        }
+        self.with_patch_log(|doc, log| {
+            Ok::<_, std::convert::Infallible>(doc.insert_signatures_log_patches(inputs, log))
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// Discover the signatures the fixed local author should produce next.
+    /// See [`Automerge::signing_requests`].
+    ///
+    /// The required-mode check runs first: an unsigned document fails with its
+    /// pending transaction left open. In required mode the pending
+    /// transaction is committed so its change can be requested, then the
+    /// owned snapshot is returned.
+    pub fn signing_requests(
+        &mut self,
+    ) -> Result<crate::SigningRequests, crate::signing::error::SigningMode> {
+        self.doc.signing.require()?;
+        self.ensure_transaction_closed();
+        self.doc.signing_requests()
+    }
+
+    /// Whether locally committed drafts remain unpublished. See
+    /// [`Automerge::has_unpublished_changes`].
+    ///
+    /// Read-only: an open transaction is neither closed nor counted, since
+    /// its operations are not applied history yet.
+    pub fn has_unpublished_changes(&self) -> bool {
+        self.doc.has_unpublished_changes()
+    }
+
+    /// Return a copy of this document with its data anonymized, committing
+    /// pending edits first.
+    ///
+    /// The copy is always a new unsigned diagnostic document with rewritten
+    /// hashes and no proofs, drafts or publication state; see
+    /// [`Automerge::anonymize`].
     pub fn anonymize(&mut self) -> Result<Self, AnonymizeError> {
         self.ensure_transaction_closed();
         Ok(Self {
@@ -324,7 +385,53 @@ impl AutoCommit {
         }
     }
 
+    /// Fork this document for use by `author`. See
+    /// [`Automerge::fork_with_author`].
+    ///
+    /// # Errors
+    ///
+    /// Eligibility is decided before the open transaction is closed: a
+    /// rejected different-author fork leaves pending edits, author and actor
+    /// untouched. Uncommitted edits count as unpublished local changes in
+    /// required mode. A permitted fork first commits pending edits into this
+    /// document, as [`Self::fork`] does.
+    pub fn fork_with_author(
+        &mut self,
+        author: Option<Author<'static>>,
+    ) -> Result<Self, AutomergeError> {
+        self.fork_with_options(crate::ForkOptions::default().author(author))
+    }
+
+    /// Check all full-fork choices before committing pending source edits.
+    ///
+    /// # Errors
+    /// See [`Automerge::fork_with_options`]. Pending edits also prevent changing
+    /// a signing author or taking their actor under a different identity.
+    pub fn fork_with_options(
+        &mut self,
+        options: crate::ForkOptions,
+    ) -> Result<Self, AutomergeError> {
+        let pending_actor = self
+            .transaction
+            .as_ref()
+            .filter(|_| self.pending_ops() > 0)
+            .map(|(_, tx)| &self.doc.ops.actors[tx.actor_index()]);
+        let prepared = self.doc.prepare_fork(options, pending_actor)?;
+        self.ensure_transaction_closed();
+        Ok(Self::from_document(self.doc.fork_prepared(prepared)))
+    }
+
+    /// Fork this document at the given heads, committing pending edits first.
+    ///
+    /// Not supported in required signing mode: the request is rejected with
+    /// [`SigningError::ForkAtNotSupported`] before the open transaction is
+    /// closed, so pending edits stay pending.
+    ///
+    /// [`SigningError::ForkAtNotSupported`]: crate::signature::error::SigningError::ForkAtNotSupported
     pub fn fork_at(&mut self, heads: &[ChangeHash]) -> Result<Self, AutomergeError> {
+        self.doc
+            .signing
+            .with_required(|| Err(crate::signature::error::SigningError::ForkAtNotSupported))?;
         self.ensure_transaction_closed();
         Ok(Self {
             doc: self.doc.fork_at(heads)?,
@@ -343,28 +450,35 @@ impl AutoCommit {
         &self.doc
     }
 
-    pub fn with_actor(mut self, actor: ActorId) -> Self {
-        self.ensure_transaction_closed();
-        self.doc.set_actor(actor);
-        self
+    /// Choose an actor, consuming this document. See [`Self::set_actor`].
+    pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
+        self.select_actor(actor)?;
+        Ok(self)
     }
 
-    pub fn set_actor(&mut self, actor: ActorId) -> &mut Self {
-        self.ensure_transaction_closed();
-        self.doc.set_actor(actor);
-        self
+    /// Choose an actor, checking its identity before committing pending edits.
+    ///
+    /// Prefer automatic actor management. If later imports bind a previously
+    /// unused selected actor to a different identity, the next local edit
+    /// panics; see [`Automerge::set_actor`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects an actor established under a different named or anonymous
+    /// identity, leaving the transaction open and the current actor unchanged.
+    #[deprecated(
+        since = "0.13.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
+    pub fn set_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
+        self.select_actor(actor)
     }
 
-    pub fn with_author(mut self, author: Option<Author<'static>>) -> Self {
+    fn select_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
+        self.check_actor_binding(&actor)?;
         self.ensure_transaction_closed();
-        self.doc.set_author(author);
-        self
-    }
-
-    pub fn set_author(&mut self, author: Option<Author<'static>>) -> &mut Self {
-        self.ensure_transaction_closed();
-        self.doc.set_author(author);
-        self
+        self.doc.select_actor(actor)?;
+        Ok(self)
     }
 
     pub fn get_actor(&self) -> &ActorId {
@@ -373,6 +487,13 @@ impl AutoCommit {
 
     pub fn get_actors_for_author(&self, author: &Author<'_>) -> Vec<ActorId> {
         self.doc.get_actors_for_author(author)
+    }
+
+    /// Read-only check that `actor` may be used by this document's fixed
+    /// author; see [`Automerge::check_actor_binding`]. Does not close the
+    /// open transaction.
+    pub fn check_actor_binding(&self, actor: &ActorId) -> Result<(), AutomergeError> {
+        self.doc.check_actor_binding(actor)
     }
 
     pub fn get_author_for_actor(&self, actor: &ActorId) -> Option<Author<'_>> {
@@ -537,22 +658,33 @@ impl AutoCommit {
         self.with_patch_log(|doc, log| doc.load_incremental_log_patches(data, log))
     }
 
-    pub fn apply_changes(
-        &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
+    /// Apply changes, encoded chunk groups, or already-decoded groups.
+    /// See [`Automerge::apply_changes`] for accepted inputs and signing rules.
+    pub fn apply_changes<I>(&mut self, changes: I) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
         self.with_patch_log(|doc, log| doc.apply_changes_log_patches(changes, log))
     }
 
-    pub fn apply_changes_batch(
-        &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
+    pub fn apply_changes_batch<I>(&mut self, changes: I) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
         self.with_patch_log(|doc, log| doc.apply_changes_batch_log_patches(changes, log))
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
+    ///
+    /// See [`Automerge::merge_and_log_patches`] for the signing-mode contract.
+    /// A mode mismatch is rejected before either document's open transaction
+    /// is closed, so pending edits on both sides are left as they were.
     pub fn merge(&mut self, other: &mut AutoCommit) -> Result<Vec<ChangeHash>, AutomergeError> {
+        self.doc.try_guard_mode(&other.doc)?;
         other.ensure_transaction_closed();
         self.with_patch_log(|doc, log| doc.merge_and_log_patches(&mut other.doc, log))
     }
@@ -562,24 +694,31 @@ impl AutoCommit {
         self.save_with_options(SaveOptions::default())
     }
 
+    /// See [`Automerge::save_with_options`]. In required signing mode the
+    /// incremental cursor advances to the published heads actually emitted,
+    /// not to the document heads.
     pub fn save_with_options(&mut self, options: SaveOptions) -> Vec<u8> {
         self.ensure_transaction_closed();
         self.doc.remove_unused_actors(true);
         let bytes = self.doc.save_with_options(options);
         if !bytes.is_empty() {
-            self.save_cursor = self.doc.get_heads()
+            self.save_cursor = self.doc.published_heads()
         }
         bytes
     }
 
     /// Save the document and attempt to load it before returning - slow!
+    ///
+    /// See [`Automerge::save_and_verify`]: required-mode output is verified
+    /// by a required-mode load of the published projection.
     pub fn save_and_verify(&mut self) -> Result<Vec<u8>, AutomergeError> {
         let bytes = self.save();
-        Self::load(&bytes)?;
+        self.doc.verify_saved(&bytes)?;
         Ok(bytes)
     }
 
-    /// EXPERIMENTAL: Write the set of changes in `hashes` to a "bundle"
+    /// EXPERIMENTAL: Write the set of changes in `hashes` to a "bundle".
+    /// See [`Automerge::bundle`] for signing-mode rejection.
     ///
     /// A "bundle" is a compact representation of a set of changes which uses
     /// the same compression tricks as the document encoding we use in
@@ -618,11 +757,16 @@ impl AutoCommit {
     /// changes. This is useful if you know you have only made a small change since the last [`Self::save()`]
     /// and you want to immediately send it somewhere (e.g. you've inserted a single character in a
     /// text object).
+    ///
+    /// In required signing mode only published history is emitted (see
+    /// [`Automerge::save_after`]) and the cursor records the published heads
+    /// that were actually emitted, so drafts published later are still
+    /// included by a subsequent call.
     pub fn save_incremental(&mut self) -> Vec<u8> {
         self.ensure_transaction_closed();
         let bytes = self.doc.save_after(&self.save_cursor);
         if !bytes.is_empty() {
-            self.save_cursor = self.doc.get_heads()
+            self.save_cursor = self.doc.published_heads()
         }
         bytes
     }
@@ -817,13 +961,20 @@ impl AutoCommit {
         .expect("AutoCommit's patch log always belongs to its document")
     }
 
-    /// An implementation of [`crate::sync::SyncDoc`] for this autocommit
+    /// Acquire borrowed sync access, committing pending edits only after
+    /// checking that this unsigned document can use the protocol.
     ///
-    /// This ensures that any outstanding transactions for this document are committed before
-    /// taking part in the sync protocol
-    pub fn sync(&mut self) -> impl SyncDoc + '_ {
+    /// # Errors
+    /// Required signing mode returns [`SigningError::SyncNotSupported`]
+    /// without closing the open transaction.
+    ///
+    /// [`SigningError::SyncNotSupported`]: crate::signature::error::SigningError::SyncNotSupported
+    pub fn sync(&mut self) -> Result<impl SyncDoc + '_, AutomergeError> {
+        self.doc
+            .signing
+            .with_required(|| Err(crate::signature::error::SigningError::SyncNotSupported))?;
         self.ensure_transaction_closed();
-        SyncWrapper { inner: self }
+        Ok(SyncWrapper { inner: self })
     }
 
     /// Get the hash of the change that contains the given `opid`.
@@ -1406,7 +1557,7 @@ struct SyncWrapper<'a> {
 
 impl SyncDoc for SyncWrapper<'_> {
     fn generate_sync_message(&self, sync_state: &mut sync::State) -> Option<sync::Message> {
-        self.inner.doc.generate_sync_message(sync_state)
+        self.inner.doc.generate_unsigned_sync_message(sync_state)
     }
 
     fn receive_sync_message(
@@ -1414,9 +1565,8 @@ impl SyncDoc for SyncWrapper<'_> {
         sync_state: &mut sync::State,
         message: sync::Message,
     ) -> Result<(), AutomergeError> {
-        self.inner.with_patch_log(|doc, log| {
-            doc.receive_sync_message_log_patches(sync_state, message, log)
-        })
+        self.inner
+            .with_patch_log(|doc, log| doc.receive_sync_message_inner(sync_state, message, log))
     }
 
     // I dont like this function - it makes sense on automerge but not autocommit
@@ -1429,9 +1579,13 @@ impl SyncDoc for SyncWrapper<'_> {
     ) -> Result<(), AutomergeError> {
         self.inner
             .doc
-            .receive_sync_message_log_patches(sync_state, message, patch_log)
+            .receive_sync_message_inner(sync_state, message, patch_log)
     }
 }
+
+#[cfg(test)]
+#[path = "autocommit/author_tests.rs"]
+mod author_tests;
 
 #[cfg(test)]
 mod tests {
