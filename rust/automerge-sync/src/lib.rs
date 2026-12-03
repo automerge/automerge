@@ -274,8 +274,7 @@ impl Sync {
                 let hashes = doc.change_hashes(&[])?;
                 MessageBuilder::new_v2(doc.save_with_options(legacy_opts()), hashes)
             } else {
-                let all_hashes = Self::get_hashes_to_send(doc, their_have, their_need)
-                    .expect("Should have only used hashes that are in the document");
+                let all_hashes = Self::get_hashes_to_send(doc, their_have, their_need)?;
                 // deduplicate the changes to send with those we have already sent and clone it now
                 let hashes: Vec<_> = all_hashes
                     .into_iter()

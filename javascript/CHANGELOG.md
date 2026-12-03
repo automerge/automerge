@@ -8,6 +8,12 @@
   author)` and `Automerge.isAuthorMasked(doc, author)` hide and restore an
   author's changes beyond a set of heads; the patch callback receives the
   resulting patches.
+* The `auditMode` option to `init`, `from`, `load` and `clone`, and
+  `isAuditMode(doc)`. It defaults to `true`, which behaves as before. With
+  `false` a document does not keep change hashes: its heads are change IDs
+  (`"seq@actor"`, the new `ChangeId` type), `save` and `saveIncremental` write
+  the bundle format, and the sync functions throw. `Heads` is now
+  `(Hash | ChangeId)[]`, and `inspectChange` also takes a change ID.
 
 ### Changed
 
@@ -24,6 +30,19 @@
 * `addFragments` is renamed `applyFragments`, and the experimental
   `syncFragments(doc, fragments)` exchanges fragments with a peer, returning
   the new document and the fragments to send back.
+* `load`, `loadIncremental` and `applyFragments` queue bundles whose
+  dependencies are missing until they arrive, rather than failing, and
+  `save` keeps them; in audit mode it writes them as their changes, which
+  older versions can read.
+* A change or bundle that fails to apply throws, and is dropped rather than
+  kept to fail every later apply.
+* `getChangesAdded` throws for two documents in different audit modes, and a
+  malformed hash passed to `hasHeads` throws an `Error` rather than a
+  `RangeError`.
+* Every new change depends directly on its actor's previous change, including
+  one made with `changeAt` on older heads.
+* In `@automerge/automerge-wasm`, `npm run build` builds only the Node target;
+  `npm run build-all-targets` builds the rest.
 
 ### Removed
 

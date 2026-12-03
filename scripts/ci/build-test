@@ -6,6 +6,8 @@ pushd rust
 # skips; CI is the place that can afford them.
 RUST_LOG=error cargo test -p automerge --features slow_path_assertions,deep_fuzz
 RUST_LOG=error cargo test -p automerge --features utf16-indexing
+# deep fragment hierarchies from test-sized documents
+RUST_LOG=error cargo test -p automerge --features small_fragments
 RUST_LOG=error cargo test -p hexane --features slow_path_assertions,deep_fuzz
 RUST_LOG=error cargo test -p automerge-test
 RUST_LOG=error cargo test -p automerge-c

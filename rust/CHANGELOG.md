@@ -24,7 +24,20 @@
   `BundleChange` now name the new bundle format (see Added). Bundles that API
   saved in 0.8 to 0.12 (chunk type 3, now called BundleV0) still load.
 * `AutomergeError` has new variants (`AuditModeRequired`, `InvalidChangeId`,
-  `DecodeBundle`, `InvalidFragment`, `MalformedBundle`).
+  `DecodeBundle`, `InvalidFragment`, `MalformedBundle`, `UnretainedHashes`).
+  The payloads `automerge::error::MissingDep` and
+  `automerge::error::UnretainedHashes` can now be named.
+* `Automerge::load_with` (deprecated since 0.5.2) is removed; use
+  `load_with_options`. `AutoCommit::load_with` remains.
+* `transaction_at` and `into_transaction` return `AutomergeError` rather than
+  `PatchLogMismatch`.
+* `has_our_changes` is now a method of `automerge_sync::SyncDoc` rather than
+  of `Automerge`, so implementors of `SyncDoc` must provide it.
+* `diff` and `diff_obj` take `impl HeadsOrViewpoint`: pass `&[ChangeHash]`,
+  `&Vec<ChangeHash>`, an array reference or a `Viewpoint`. A `&&[ChangeHash]`
+  no longer coerces.
+* `automerge-c` is 0.3.0, needs Rust 1.90 and links against `automerge-sync`.
+  Its C API is unchanged.
 
 ### Added
 
@@ -49,6 +62,28 @@
   side; a viewpoint is read under its own write-frontier, so masking and
   revealing authors, which leave the heads unchanged, show up in the patches.
   `diff_incremental` reports these changes too.
+
+### Changed
+
+* A change that fails to apply (a malformed actor or op data) returns an
+  error rather than panicking. The batch of ready changes it arrived in, or
+  the queued bundle, is dropped, so later applies and saves are unaffected.
+* Bundles whose dependencies are missing are queued by `load`,
+  `load_incremental` and `apply_fragments` until the dependencies arrive,
+  rather than failing; `save` keeps them, and `get_missing_deps` reports
+  what they lack. `load` tolerates missing dependencies whenever the data
+  holds a document chunk or a bundle, not only when it starts with a document.
+* A legacy-format save writes queued bundles as their changes, so versions
+  which predate bundles can read it.
+* `load_incremental` skips a bundle whose heads the document already has
+  without decoding it.
+* Every new change depends directly on its actor's previous change, including
+  one made with `transaction_at` on older heads. `transaction_at` reuses the
+  document's actor only when the heads cover all of that actor's changes,
+  and otherwise commits under a derived actor.
+* `VerificationMode::DontCheck`, and so `load_unverified_heads` and `rescue`,
+  loads documents with misordered marks. `rescue` no longer verifies heads.
+* `save` no longer panics on unused actors in release builds.
 
 ### Fixed
 

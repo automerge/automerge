@@ -5,13 +5,15 @@ use crate::value::DataType;
 use crate::{Change, ChangeHash, Cursor, LoadChangeError, ObjType, PatchAction};
 use thiserror::Error;
 
+pub use crate::change_graph::{MissingDep, UnretainedHashes};
+
 #[derive(Error, Debug)]
 pub enum AutomergeError {
     #[error(transparent)]
-    ChangeGraph(#[from] crate::change_graph::MissingDep),
+    ChangeGraph(#[from] MissingDep),
     /// Writing a bundle needs hashes this document has freed.
     #[error(transparent)]
-    UnretainedHashes(#[from] crate::change_graph::UnretainedHashes),
+    UnretainedHashes(#[from] UnretainedHashes),
     #[error("failed to load compressed data: {0}")]
     Deflate(#[source] std::io::Error),
     #[error("duplicate seq {0} found for actor {1}")]
@@ -168,7 +170,7 @@ pub enum InvalidOpType {
 #[derive(Error, Debug)]
 pub enum HydrateError {
     //#[error(transparent)]
-    //ChangeGraph(#[from] crate::change_graph::MissingDep),
+    //ChangeGraph(#[from] MissingDep),
     #[error("general failure")]
     Fail,
     #[error("invalid index {0} for sequence")]
