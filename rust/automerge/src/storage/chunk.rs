@@ -199,7 +199,7 @@ impl TryFrom<u8> for ChunkType {
             1 => Ok(Self::Change),
             2 => Ok(Self::Compressed),
             3 => Ok(Self::BundleV0),
-            4 => Ok(Self::Bundle),
+            5 => Ok(Self::Bundle),
             other => Err(other),
         }
     }
@@ -212,7 +212,7 @@ impl From<ChunkType> for u8 {
             ChunkType::Change => 1,
             ChunkType::Compressed => 2,
             ChunkType::BundleV0 => 3,
-            ChunkType::Bundle => 4,
+            ChunkType::Bundle => 5,
         }
     }
 }

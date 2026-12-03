@@ -49,8 +49,8 @@
   format by default (`SaveFormat::Legacy` writes the document format older
   versions read). The default types convert with `into_next()`, and next
   documents back with `into_audit()`, which recomputes every hash.
-* `ChangeId`, `Bundle` and the bundle loader: every type loads bundles as
-  well as everything earlier versions saved.
+* `ChangeId`, `Bundle` and the bundle loader: every type loads bundles
+  (chunk type 5) as well as everything earlier versions saved.
 * Write-frontiers: `mask_author(author, heads)` hides an author's changes
   outside the history of `heads` from every read, diff and patch, without
   removing them from the history; `reveal_author`, `set_write_frontier`,

@@ -65,6 +65,8 @@ pub(crate) fn read_uleb(b: &[u8], at: &mut usize) -> u64 {
     }
 }
 
+const BUNDLE_CHUNK_TYPE: u8 = 5;
+
 fn write_uleb(out: &mut Vec<u8>, v: u64) {
     leb128::write::unsigned(out, v).unwrap();
 }
@@ -223,7 +225,7 @@ pub(crate) struct Prefix {
 impl Prefix {
     pub(crate) fn parse(chunk: &[u8]) -> Prefix {
         let mut at = 8;
-        assert_eq!(chunk[at], 4, "bundle chunk type");
+        assert_eq!(chunk[at], BUNDLE_CHUNK_TYPE, "bundle chunk type");
         at += 1;
         let len = read_uleb(chunk, &mut at) as usize;
         let data = &chunk[at..at + len];
@@ -306,13 +308,13 @@ impl Prefix {
         let mut len = Vec::new();
         write_uleb(&mut len, d.len() as u64);
         let mut hasher = Sha256::new();
-        hasher.update([4u8]);
+        hasher.update([BUNDLE_CHUNK_TYPE]);
         hasher.update(&len);
         hasher.update(&d);
         let sum = hasher.finalize();
         let mut out = vec![0x85, 0x6f, 0x4a, 0x83];
         out.extend(&sum[..4]);
-        out.push(4);
+        out.push(BUNDLE_CHUNK_TYPE);
         out.extend(len);
         out.extend(d);
         out
