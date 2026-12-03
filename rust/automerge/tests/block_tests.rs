@@ -1059,3 +1059,90 @@ fn update_spans_with_a_mark_across_two_runs_writes_nothing_when_unchanged() {
     assert_eq!(doc.stats().num_ops, before);
     assert_eq!(doc.spans(&text).unwrap().collect::<Vec<_>>(), spans());
 }
+
+#[test]
+fn update_spans_with_blocks_and_shared_marks_edits_one_paragraph_without_rewriting_marks() {
+    let mut doc = automerge::AutoCommit::new();
+    let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+
+    let make_doc = |middle: &str| {
+        let mut spans = Vec::new();
+        for i in 0..8 {
+            spans.push(Span::Block(hydrate_map! {
+                "type" => "paragraph",
+                "parents" => hydrate_list![],
+                "attrs" => hydrate_map!{ "id" => i as i64 },
+            }));
+            if i == 4 {
+                spans.push(Span::Text {
+                    text: middle.to_string(),
+                    marks: markset(vec![("bold", true.into())]),
+                });
+            } else {
+                spans.push(Span::Text {
+                    text: format!("Step {i}: migrate "),
+                    marks: markset(vec![("bold", true.into())]),
+                });
+                spans.push(Span::Text {
+                    text: format!("svc-{i}"),
+                    marks: markset(vec![("bold", true.into()), ("code", true.into())]),
+                });
+            }
+        }
+        spans
+    };
+
+    doc.update_spans(&text, UpdateSpansConfig::default(), make_doc("initial"))
+        .unwrap();
+    doc.commit();
+
+    let after_first = doc.stats().num_ops;
+    doc.update_spans(&text, UpdateSpansConfig::default(), make_doc("initial"))
+        .unwrap();
+    doc.commit();
+    assert_eq!(doc.stats().num_ops, after_first);
+
+    // Edit only paragraph 4; marks on the unchanged paragraphs stay intact.
+    doc.update_spans(&text, UpdateSpansConfig::default(), make_doc("updated"))
+        .unwrap();
+    doc.commit();
+    assert_eq!(
+        doc.spans(&text).unwrap().collect::<Vec<_>>(),
+        make_doc("updated")
+    );
+
+    let after_edit = doc.stats().num_ops;
+    doc.update_spans(&text, UpdateSpansConfig::default(), make_doc("updated"))
+        .unwrap();
+    doc.commit();
+    assert_eq!(doc.stats().num_ops, after_edit);
+}
+
+#[test]
+fn update_spans_preserves_combining_characters_and_crlf_across_edits() {
+    let mut doc = automerge::AutoCommit::new();
+    let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+
+    let initial = vec![Span::Text {
+        text: "hello e\u{0301} line1\r\nend".into(),
+        marks: markset(vec![("bold", true.into())]),
+    }];
+    doc.update_spans(&text, UpdateSpansConfig::default(), initial)
+        .unwrap();
+    doc.commit();
+
+    let edited = vec![Span::Text {
+        text: "hello e\u{0301} line1\r\nupdated\r\nend".into(),
+        marks: markset(vec![("bold", true.into())]),
+    }];
+    doc.update_spans(&text, UpdateSpansConfig::default(), edited.clone())
+        .unwrap();
+    doc.commit();
+    assert_eq!(doc.spans(&text).unwrap().collect::<Vec<_>>(), edited);
+
+    let after = doc.stats().num_ops;
+    doc.update_spans(&text, UpdateSpansConfig::default(), edited)
+        .unwrap();
+    doc.commit();
+    assert_eq!(doc.stats().num_ops, after);
+}
