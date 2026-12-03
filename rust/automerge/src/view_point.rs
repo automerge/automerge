@@ -8,9 +8,13 @@
 //!
 //! [`Automerge`]: crate::Automerge
 
+use crate::write_frontier::WriteFrontier;
 use crate::ChangeHash;
 
 /// A position from which a document is read.
+///
+/// A [`ViewPoint`] can be used as a snapshot of a document to perform
+/// historical reads or see the difference between two snapshots.
 ///
 /// # Heads
 ///
@@ -22,18 +26,43 @@ use crate::ChangeHash;
 ///
 /// The [`Default`] view point has no heads, i.e. it is the empty document.
 ///
-/// # Equality
+/// # Write-frontier
 ///
-/// Two [`ViewPoint`]s are equal when they denote the same heads, independent of
-/// the order in which the heads were supplied.
+/// A [`ViewPoint`], by default, will follow any document's [`WriteFrontier`].
+///
+/// A [`ViewPoint`] can have a write-frontier through a few ways:
+///   1. By using [`ViewPoint::with_write_frontier`],
+///   2. By getting a [`ViewPoint`] from [`Automerge::view_point`], which
+///      returns the view point with the document's current write-frontier, and
+///   3. By supplying a view point to [`Automerge::view_at`], which will modify
+///      the view point if it is defaulting to follow the document's
+///      write-frontier.
+///
+/// [`Automerge::view_point`]: crate::Automerge::view_point
+/// [`Automerge::view_at`]: crate::Automerge::view_at
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ViewPoint {
     /// Sorted and deduplicated.
     heads: Vec<ChangeHash>,
+    frontier: Frontier,
+}
+
+/// The write-frontier a [`ViewPoint`] reads under.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Frontier {
+    /// Follow the document's write-frontier at the time of the read.
+    #[default]
+    Current,
+    /// Use the supplied [`WriteFrontier`] while reading from the document.
+    Fixed(WriteFrontier),
 }
 
 impl ViewPoint {
     /// Construct a [`ViewPoint`] at the given `heads`.
+    ///
+    /// Any reads from this [`ViewPoint`] will use the document's
+    /// write-frontier. Use [`ViewPoint::with_write_frontier`] to supply a
+    /// different write-frontier.
     ///
     /// The heads are sorted and deduplicated so that equality is
     /// order-independent and matches [`Automerge::get_heads`].
@@ -42,7 +71,10 @@ impl ViewPoint {
     pub fn new(mut heads: Vec<ChangeHash>) -> Self {
         heads.sort_unstable();
         heads.dedup();
-        Self { heads }
+        Self {
+            heads,
+            frontier: Frontier::Current,
+        }
     }
 
     /// The heads of this [`ViewPoint`].
@@ -53,6 +85,51 @@ impl ViewPoint {
     /// Consume this [`ViewPoint`], returning its heads.
     pub fn into_heads(self) -> Vec<ChangeHash> {
         self.heads
+    }
+
+    /// The view point's write-frontier, or `None` if it follows the
+    /// document's write-frontier.
+    pub fn write_frontier(&self) -> Option<&WriteFrontier> {
+        match &self.frontier {
+            Frontier::Current => None,
+            Frontier::Fixed(frontier) => Some(frontier),
+        }
+    }
+
+    /// Give this [`ViewPoint`] `write_frontier` as its write-frontier, replacing
+    /// any existing one.
+    pub fn with_write_frontier(mut self, write_frontier: WriteFrontier) -> Self {
+        self.frontier = Frontier::Fixed(write_frontier);
+        self
+    }
+
+    /// Set the [`WriteFrontier`] of the [`ViewPoint`] when its frontier is set
+    /// to [`Frontier::Current`].
+    pub(crate) fn or_write_frontier(self, f: impl FnOnce() -> WriteFrontier) -> Self {
+        if let Frontier::Current = self.frontier {
+            self.with_write_frontier(f())
+        } else {
+            self
+        }
+    }
+
+    /// Compare two view points under `default`, the write-frontier that a view
+    /// point following the document would read under.
+    ///
+    /// Heads are compared first. `default` is only invoked when exactly one
+    /// side follows the document, so comparing two following view points, or
+    /// two with a write-frontier, never computes it.
+    pub(crate) fn eq_under(&self, other: &Self, default: impl FnOnce() -> WriteFrontier) -> bool {
+        if self.heads == other.heads {
+            match (&self.frontier, &other.frontier) {
+                (Frontier::Current, Frontier::Current) => true,
+                (Frontier::Current, Frontier::Fixed(frontier)) => default() == *frontier,
+                (Frontier::Fixed(frontier), Frontier::Current) => *frontier == default(),
+                (Frontier::Fixed(left), Frontier::Fixed(right)) => left == right,
+            }
+        } else {
+            false
+        }
     }
 }
 
@@ -95,53 +172,30 @@ impl From<&ViewPoint> for ViewPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Author;
 
     fn hash(b: u8) -> ChangeHash {
         ChangeHash([b; 32])
     }
 
-    #[test]
-    fn heads_are_sorted() {
-        let vp = ViewPoint::new(vec![hash(3), hash(1), hash(2)]);
-        assert_eq!(vp.heads(), &[hash(1), hash(2), hash(3)]);
+    fn author(b: u8) -> Author<'static> {
+        Author::from(vec![b; 4])
     }
 
-    #[test]
-    fn heads_are_deduplicated() {
-        let vp = ViewPoint::new(vec![hash(1), hash(2), hash(1)]);
-        assert_eq!(vp.heads(), &[hash(1), hash(2)]);
+    fn frontier(entries: &[(u8, &[u8])]) -> WriteFrontier {
+        let mut wf = WriteFrontier::new();
+        for (a, heads) in entries {
+            wf.mask_author(author(*a), heads.iter().copied().map(hash).collect());
+        }
+        wf
     }
 
-    #[test]
-    fn equality_is_order_independent() {
-        let a = ViewPoint::new(vec![hash(1), hash(2)]);
-        let b = ViewPoint::new(vec![hash(2), hash(1)]);
-        assert_eq!(a, b);
-        assert_ne!(a, ViewPoint::new(vec![hash(1)]));
+    /// A `default` that must not be called.
+    fn never() -> WriteFrontier {
+        panic!("default write-frontier should not be computed")
     }
 
-    #[test]
-    fn empty_heads_is_the_empty_document() {
-        let vp = ViewPoint::new(Vec::new());
-        assert!(vp.heads().is_empty());
-        assert_eq!(vp, ViewPoint::from(&[][..]));
-    }
-
-    #[test]
-    fn from_impls_agree() {
-        let heads = vec![hash(2), hash(1)];
-        let expected = ViewPoint::new(heads.clone());
-        assert_eq!(ViewPoint::from(heads.clone()), expected);
-        assert_eq!(ViewPoint::from(heads.as_slice()), expected);
-        assert_eq!(ViewPoint::from(&heads), expected);
-        assert_eq!(ViewPoint::from([hash(2), hash(1)]), expected);
-        assert_eq!(ViewPoint::from(&[hash(2), hash(1)]), expected);
-        assert_eq!(ViewPoint::from(&expected), expected);
-    }
-
-    #[test]
-    fn into_heads_round_trips() {
-        let vp = ViewPoint::new(vec![hash(2), hash(1)]);
-        assert_eq!(vp.clone().into_heads(), vp.heads().to_vec());
-    }
+    mod equality;
+    mod heads;
+    mod write_frontier;
 }
