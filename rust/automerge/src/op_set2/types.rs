@@ -70,6 +70,15 @@ pub(crate) struct MarkData<'a> {
     pub(crate) value: ScalarValue<'a>,
 }
 
+impl MarkData<'_> {
+    pub(crate) fn as_borrowed(&self) -> MarkData<'_> {
+        MarkData {
+            name: Cow::Borrowed(self.name.as_ref()),
+            value: self.value.as_borrowed(),
+        }
+    }
+}
+
 impl NoActorIndices for MarkData<'_> {}
 
 /// The description of an [`Action`] in an Automerge operation.
@@ -270,10 +279,28 @@ impl<'a> ScalarValue<'a> {
         Self::Str(Cow::Borrowed(s))
     }
 
+    pub(crate) fn as_borrowed(&self) -> ScalarValue<'_> {
+        match self {
+            Self::Bytes(b) => ScalarValue::Bytes(Cow::Borrowed(b.as_ref())),
+            Self::Str(s) => ScalarValue::Str(Cow::Borrowed(s.as_ref())),
+            Self::Int(n) => ScalarValue::Int(*n),
+            Self::Uint(n) => ScalarValue::Uint(*n),
+            Self::F64(n) => ScalarValue::F64(*n),
+            Self::Counter(n) => ScalarValue::Counter(*n),
+            Self::Timestamp(n) => ScalarValue::Timestamp(*n),
+            Self::Boolean(b) => ScalarValue::Boolean(*b),
+            Self::Unknown { type_code, bytes } => ScalarValue::Unknown {
+                type_code: *type_code,
+                bytes: Cow::Borrowed(bytes.as_ref()),
+            },
+            Self::Null => ScalarValue::Null,
+        }
+    }
+
     pub(crate) fn to_owned(&self) -> types::ScalarValue {
         match self {
             Self::Bytes(b) => types::ScalarValue::Bytes(b.to_vec()),
-            Self::Str(s) => types::ScalarValue::Str(s.to_string().into()),
+            Self::Str(s) => types::ScalarValue::Str(smol_str::SmolStr::new(s.as_ref())),
             Self::Int(n) => types::ScalarValue::Int(*n),
             Self::Uint(n) => types::ScalarValue::Uint(*n),
             Self::F64(n) => types::ScalarValue::F64(*n),
