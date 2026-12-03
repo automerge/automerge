@@ -3,10 +3,21 @@ import * as Automerge from "../src/entrypoints/fullfat_node.js"
 
 type CounterDoc = { counter: number }
 
+// Timestamps affect change hashes and thus fragment levels. For 1,500 updates,
+// this timestamp gives us both nonempty boundaries and actual checkpoints.
+const FIXED_TIME = 1700000013
+
 function makeDoc(numChanges = 1500): Automerge.Doc<CounterDoc> {
-  let doc = Automerge.from<CounterDoc>({ counter: 0 }, { actor: "0123456789abcdef" })
+  // Use change rather than from so the initial commit also gets a fixed time.
+  let doc = Automerge.change(
+    Automerge.init<CounterDoc>({ actor: "0123456789abcdef" }),
+    { time: FIXED_TIME },
+    d => {
+      d.counter = 0
+    },
+  )
   for (let i = 1; i <= numChanges; i++) {
-    doc = Automerge.change(doc, d => {
+    doc = Automerge.change(doc, { time: FIXED_TIME }, d => {
       d.counter = i
     })
   }
@@ -120,6 +131,7 @@ describe("the fragments API", () => {
 
     assert.ok(fragments.length > 0)
     assert.ok(fragments.some(fragment => fragment.boundary.length > 0))
+    assert.ok(fragments.some(fragment => fragment.checkpoints.length > 0))
     for (const fragment of fragments) {
       assert.ok(fragment.members.includes(fragment.head))
       assert.ok(!fragment.checkpoints.includes(fragment.head))
