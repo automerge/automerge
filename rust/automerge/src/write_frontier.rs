@@ -4,10 +4,10 @@ use crate::{Author, ChangeHash};
 
 /// A record of write-frontiers for a set of [`Author`]s.
 ///
-/// A frontier is a set of heads, i.e. [`Vec<ChangeHash>`]. A write-frontier is
-/// then an inclusive bound at which the Automerge document will materialize for
-/// the given author. Any changes after this frontier will be considered
-/// invisible.
+/// A frontier is a set of heads, i.e. [`Vec<ChangeHash>`], ensured to be sorted
+/// and unique. A write-frontier is then an inclusive bound at which the
+/// Automerge document will materialize for the given author. Any changes after
+/// this frontier will be considered invisible.
 ///
 /// Each author is uniquely masked, and the heads are the inclusive bounds at
 /// which the Automerge document will materialize for this author. Any changes
@@ -22,6 +22,22 @@ impl WriteFrontier {
     /// Initialize the [`WriteFrontier`] beginning with no [`Author`]s being masked.
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Build a [`WriteFrontier`] from an existing [`HashMap`], ensuring the
+    /// changes associated with the [`Author`] are both sorted and unique.
+    fn normalize(frontier: HashMap<Author<'static>, Vec<ChangeHash>>) -> Self {
+        let frontier = frontier
+            .into_iter()
+            .map(|(author, mut changes)| {
+                changes.sort_unstable();
+                changes.dedup();
+                (author, changes)
+            })
+            .collect();
+        Self {
+            author_frontier: frontier,
+        }
     }
 
     /// Returns `true` if no [`Author`]s have been masked.
@@ -50,7 +66,9 @@ impl WriteFrontier {
     }
 
     /// Mask the given [`Author`] at the given `heads`.
-    pub(crate) fn mask_author(&mut self, author: Author<'static>, heads: Vec<ChangeHash>) {
+    pub(crate) fn mask_author(&mut self, author: Author<'static>, mut heads: Vec<ChangeHash>) {
+        heads.sort_unstable();
+        heads.dedup();
         self.author_frontier.insert(author, heads);
     }
 
@@ -63,8 +81,6 @@ impl WriteFrontier {
 
 impl From<HashMap<Author<'static>, Vec<ChangeHash>>> for WriteFrontier {
     fn from(write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>) -> Self {
-        Self {
-            author_frontier: write_frontier,
-        }
+        Self::normalize(write_frontier)
     }
 }
