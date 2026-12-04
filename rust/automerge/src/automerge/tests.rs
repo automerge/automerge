@@ -2022,3 +2022,22 @@ fn hash_for_opid() {
     assert_eq!(doc.hash_for_opid(&id2), hash2);
 
 }
+
+#[test]
+fn anonymous_initial_change_binds_identity_in_live_and_loaded_documents() {
+    let actor = ActorId::from([1]);
+    let mut doc = super::Automerge::<crate::hash_retention::Retained>::new().with_actor(actor.clone());
+    let mut tx = doc.transaction();
+    tx.put(ROOT, "v", 1).unwrap();
+    tx.commit();
+    let mut loaded = super::Automerge::<crate::hash_retention::Retained>::load(&doc.save()).unwrap();
+    for document in [&mut doc, &mut loaded] {
+        let index = document.ops.actors.lookup(&actor).unwrap();
+        assert!(document.authors.is_bound(index));
+        assert!(document
+            .authors
+            .assign_author(Author::from(vec![7]), index)
+            .is_err());
+        assert!(document.get_authors().is_empty());
+    }
+}

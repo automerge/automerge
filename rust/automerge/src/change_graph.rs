@@ -6,7 +6,7 @@ use std::ops::Add;
 use std::ops::{Range, RangeBounds};
 
 use crate::actor::{ActorIndexed, ActorRefs, ActorRemoval, ActorShift, ActorTable};
-use crate::author::Authors;
+use crate::author::{Author, Authors};
 use crate::change_id::ChangeId;
 use crate::hash_retention::{Full, HashRetention, Retained};
 use crate::types::SmallHashMap;
@@ -142,6 +142,8 @@ pub struct UncheckedHashes;
 pub(crate) enum GraphLoadError {
     #[error("actor {actor} has an author footer at seq {seq}")]
     AuthorOnNonInitialSeq { seq: u64, actor: usize },
+    #[error(transparent)]
+    AuthorConflict(#[from] crate::author::AuthorConflict),
 }
 
 impl From<UncheckedHashes> for AutomergeError {
@@ -861,7 +863,7 @@ impl<H: HashRetention> ChangeGraph<H> {
 
     /// An author footer is only valid on an actor's first change: skipping a
     /// later one would leave its ops unattributed, so masking could not hide
-    /// them.
+    /// them. A first change without one binds its actor as anonymous.
     fn assign_authors(
         &self,
         nodes: Range<usize>,
@@ -870,41 +872,40 @@ impl<H: HashRetention> ChangeGraph<H> {
         // a prefix column's `get` walks from the start: iterate to stay linear
         for (meta, i) in self.extra_bytes_meta.iter_range(nodes.clone()).zip(nodes) {
             let extra = &self.extra_bytes_raw[meta.prefix() as usize..meta.total() as usize];
-            let Some(author) = crate::change::decode_author_footer(extra) else {
-                continue;
-            };
+            let author = crate::change::decode_author_footer(extra);
             let actor = self.actors[i].into();
-            if self.seq[i] != 1 {
+            if self.seq[i] == 1 {
+                authors.assign_identity(author.map(Author::into_owned), actor)?;
+            } else if author.is_some() {
                 return Err(GraphLoadError::AuthorOnNonInitialSeq {
                     seq: self.seq[i] as u64,
                     actor,
                 });
             }
-            authors.assign_author(author.into_owned(), actor);
         }
         Ok(())
     }
 
-    /// The authors `members` (`(actor index, seq, extra bytes)`) assign.
+    /// The identities `members` (`(actor index, seq, extra bytes)`) assign:
+    /// each first change binds its actor, anonymously without a footer.
     /// Errors if a member names a second author for an actor.
     fn member_authors<'b>(
         members: impl Iterator<Item = (usize, u64, &'b [u8])>,
         authors: &Authors,
         actor_ids: &ActorTable,
-    ) -> Result<Vec<(usize, crate::Author<'b>)>, AutomergeError> {
+    ) -> Result<Vec<(usize, Option<crate::Author<'b>>)>, AutomergeError> {
         let mut claimed = HashSet::new();
         let mut assigned = Vec::new();
         for (actor, seq, extra) in members {
-            if extra.is_empty() {
+            let author = crate::change::decode_author_footer(extra);
+            if author.is_none() && seq != 1 {
                 continue;
             }
-            let Some(author) = crate::change::decode_author_footer(extra) else {
-                continue;
-            };
-            let existing = authors.get_author_for_actor(actor);
-            if existing.is_some_and(|a| a != author) || !claimed.insert(actor) {
+            let conflicts = authors.is_bound(actor)
+                && authors.get_author_for_actor(actor).as_ref() != author.as_ref();
+            if conflicts || !claimed.insert(actor) {
                 return Err(AutomergeError::DuplicateAuthor(
-                    author.into_owned(),
+                    author.map_or(crate::Author::from(vec![]), crate::Author::into_owned),
                     actor_ids[actor].clone(),
                     seq,
                 ));
@@ -2646,12 +2647,14 @@ impl<H: HashRetention> ChangeGraph<H> {
         &mut self,
         base: NodeIdx,
         hashes: Option<&[ChangeHash]>,
-        new_authors: Vec<(usize, crate::Author<'_>)>,
+        new_authors: Vec<(usize, Option<crate::Author<'_>>)>,
         authors: &mut Authors,
     ) -> bool {
         self.cache_clocks_from(base.0 as usize);
         for (actor, author) in new_authors {
-            authors.assign_author(author.into_owned(), actor);
+            authors
+                .assign_identity(author.map(crate::Author::into_owned), actor)
+                .expect("member_authors checked each identity");
         }
         if Self::tracks_pins() {
             // most of a bundle is covered by its own fragments, so pinning
@@ -3180,6 +3183,48 @@ mod tests {
         );
     }
 
+    /// Two first changes for one actor, anonymous then named, cannot both
+    /// bind it: the load fails without inserting the rejected author.
+    #[test]
+    fn finalize_rejects_conflicting_initial_actor_identities() {
+        use crate::ExpandedChange;
+
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "one", 1).unwrap();
+        doc.commit();
+        doc.put(ROOT, "two", 2).unwrap();
+        doc.commit();
+        let mut changes = doc.get_changes(&[]).unwrap();
+        changes.sort_by_key(Change::seq);
+        let mut forged: ExpandedChange = (&changes[1]).into();
+        forged.seq = 1;
+        forged.extra_bytes = vec![1, 1, 9];
+        let forged_changes = vec![changes[0].clone(), forged.into()];
+
+        let actors = ActorTable::from_sorted(vec![changes[0].actor_id().clone()]).unwrap();
+        let mut graph: ChangeGraph = ChangeGraph::new(&actors);
+        graph.add_nodes(forged_changes.iter().map(|c| (c, 0usize)));
+        let cols = ChangeGraphCols { graph };
+
+        let mut authors = Authors::new(&actors);
+        let computed = crate::op_set2::change::CollectedHashes {
+            hashes: forged_changes.iter().map(Change::hash).collect(),
+            num_ops: forged_changes.iter().map(|c| c.len() as u64).collect(),
+            heads: Default::default(),
+        };
+        let err = cols
+            .finalize(computed, &mut authors)
+            .expect_err("conflicting first changes must fail the load");
+        assert!(
+            matches!(err, GraphLoadError::AuthorConflict(_)),
+            "got {err:?}"
+        );
+        assert!(
+            authors.get_authors().is_empty(),
+            "rejected named identity was not inserted"
+        );
+    }
+
     #[test]
     fn remove_ancestors() {
         let mut builder = TestGraphBuilder::new();
@@ -3350,7 +3395,7 @@ mod tests {
 
         // the actor already has an author
         let mut authors = Authors::with_actors(2);
-        authors.assign_author(x.clone(), 0);
+        authors.assign_author(x.clone(), 0).unwrap();
         let err = <ChangeGraph>::member_authors([(0, 2, &fy[..])].into_iter(), &authors, &actors)
             .unwrap_err();
         assert!(
@@ -3362,6 +3407,25 @@ mod tests {
         let twice = [(1, 1, &fx[..]), (1, 2, &fy[..])];
         let err = <ChangeGraph>::member_authors(twice.into_iter(), &authors, &actors).unwrap_err();
         assert!(matches!(err, AutomergeError::DuplicateAuthor(_, actor, 2) if actor == actors[1]));
+
+        // a first change without a footer binds its actor anonymously, which
+        // conflicts with a named actor, and a named one with an anonymous actor
+        let mut authors = Authors::with_actors(2);
+        authors.assign_author(x.clone(), 0).unwrap();
+        authors.assign_identity(None, 1).unwrap();
+        let err = <ChangeGraph>::member_authors([(0, 1, &[][..])].into_iter(), &authors, &actors)
+            .unwrap_err();
+        assert!(matches!(err, AutomergeError::DuplicateAuthor(_, actor, 1) if actor == actors[0]));
+        let err = <ChangeGraph>::member_authors([(1, 1, &fy[..])].into_iter(), &authors, &actors)
+            .unwrap_err();
+        assert!(
+            matches!(err, AutomergeError::DuplicateAuthor(a, actor, 1) if a == y && actor == actors[1])
+        );
+        let matching = [(0, 1, &fx[..]), (1, 1, &[][..])];
+        assert_eq!(
+            <ChangeGraph>::member_authors(matching.into_iter(), &authors, &actors).unwrap(),
+            vec![(0, Some(x.clone())), (1, None)]
+        );
     }
 
     fn member_hash(hash_of: &BTreeMap<(ActorId, u64), ChangeHash>, id: &ChangeId) -> ChangeHash {

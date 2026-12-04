@@ -615,8 +615,10 @@ impl<H: HashRetention> Automerge<H> {
         }
         let mut registered = false;
         for (actor, author) in authors {
-            if self.authors.get_author_for_actor(actor).is_none() {
-                self.authors.assign_author(author, actor);
+            if !self.authors.is_bound(actor) {
+                self.authors
+                    .assign_author(author, actor)
+                    .expect("an unbound actor accepts any author");
                 registered = true;
             }
         }
@@ -721,7 +723,9 @@ impl<H: HashRetention> Automerge<H> {
     /// author is entered into the mask before the transaction opens.
     fn register_actor(&mut self, author: Author<'static>, actor: usize) {
         debug_assert_eq!(self.change_graph.seq_for_actor(actor), 0);
-        self.authors.assign_author(author, actor);
+        self.authors
+            .assign_author(author, actor)
+            .expect("a new actor must have a compatible author association");
         self.rederive_visibility();
     }
 

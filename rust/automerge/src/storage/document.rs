@@ -361,6 +361,7 @@ impl<'a> Document<'a> {
                 GraphLoadError::AuthorOnNonInitialSeq { seq, actor } => {
                     ReconstructError::AuthorOnNonInitialSeq(seq, op_set.actors[actor].clone())
                 }
+                GraphLoadError::AuthorConflict(conflict) => conflict.into(),
             })?;
 
         debug_assert!(op_set.validate_top_index());
@@ -428,6 +429,8 @@ pub(crate) enum ReconstructError {
     InvalidDepIndex,
     #[error("author provided for change with non-initial sequence number: {0}")]
     AuthorOnNonInitialSeq(u64, ActorId),
+    #[error(transparent)]
+    AuthorConflict(#[from] crate::author::AuthorConflict),
     #[error("invalid mark operation order: {error_message}")]
     InvalidMarkOrderDoc { error_message: String },
     #[error("invalid mark operation order: {error_message}")]
