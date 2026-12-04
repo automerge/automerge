@@ -91,6 +91,7 @@ fn history(seed: u64, rounds: usize) -> Vec<AuditedAutoCommit> {
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut first = AutoCommit::new()
         .with_actor(actor(1))
+        .unwrap()
         .enable_audit_mode()
         .unwrap();
     setup(&mut first);
@@ -99,6 +100,7 @@ fn history(seed: u64, rounds: usize) -> Vec<AuditedAutoCommit> {
     for a in 2..=3u8 {
         let mut p = AutoCommit::new()
             .with_actor(actor(a))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         p.merge(&mut peers[0]).unwrap();
@@ -239,12 +241,12 @@ macro_rules! step {
 
 fn cluster_parity(seed: u64, steps: usize) {
     let mut rng = SmallRng::seed_from_u64(seed);
-    let mut first = AutoCommit::new().with_actor(actor(1));
+    let mut first = AutoCommit::new().with_actor(actor(1)).unwrap();
     setup(&mut first);
     first.commit_with(t0());
     let mut next: Vec<AutoCommit> = vec![first];
     for a in 2..=3u8 {
-        let mut p = AutoCommit::new().with_actor(actor(a));
+        let mut p = AutoCommit::new().with_actor(actor(a)).unwrap();
         p.merge(&mut next[0]).unwrap();
         next.push(p);
     }
@@ -299,9 +301,10 @@ fn audited_and_next_clusters_agree_on_patches_values_and_saves_seed_2() {
 /// Every history query on a `next` document, at heads whose hashes were
 /// freed, returns a result or an error; none panics.
 #[test]
+#[allow(deprecated)]
 fn history_queries_at_freed_heads_never_panic() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    let mut doc = AutoCommit::new().with_actor(actor(1));
+    let mut doc = AutoCommit::new().with_actor(actor(1)).unwrap();
     let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
     doc.commit_with(t0());
     for i in 0..1500 {
@@ -378,7 +381,7 @@ fn history_queries_at_freed_heads_never_panic() {
         d.hash_for_opid(&id).map(|_| ())
     });
     probe!("set_actor existing then commit", |d: &mut AutoCommit| {
-        d.set_actor(actor(1));
+        d.set_actor(actor(1)).unwrap();
         d.put(ROOT, "z", 1).unwrap();
         d.commit_with(t0());
     });
@@ -442,7 +445,7 @@ fn masked_author_history_matches_audit_mode_across_gc() {
     let mut w = AutoCommit::from_config(automerge::Config::default().author(Some(al.clone())));
     let text = w.put_object(ROOT, "text", ObjType::Text).unwrap();
     w.commit_with(t0());
-    let mut next = AutoCommit::new().with_actor(actor(9));
+    let mut next = AutoCommit::new().with_actor(actor(9)).unwrap();
     next.merge(&mut w).unwrap();
     let mut audit = next.clone().enable_audit_mode().unwrap();
     let boundary = next.get_heads();
@@ -510,11 +513,12 @@ fn mixed_mode_peers_agree_with_audited_peers() {
     let mut rng = SmallRng::seed_from_u64(11);
     let mut a = AutoCommit::new()
         .with_actor(actor(1))
+        .unwrap()
         .enable_audit_mode()
         .unwrap();
     setup(&mut a);
     a.commit_with(t0());
-    let mut n = AutoCommit::new().with_actor(actor(2));
+    let mut n = AutoCommit::new().with_actor(actor(2)).unwrap();
     n.merge(&mut a).unwrap();
     let mut ra = a.clone();
     let mut rn = n.clone().enable_audit_mode().unwrap();
@@ -637,6 +641,7 @@ fn head_and_boundary_tell_whole_fragments_from_partial() {
 /// Two peers exchanging `sync_fragments` converge, sending the same bytes in
 /// both modes.
 #[test]
+#[allow(deprecated)]
 fn sync_fragments_converge_and_match_audit_mode() {
     let base = history(22, 900).swap_remove(0).save();
     let mut audited = [
@@ -649,7 +654,7 @@ fn sync_fragments_converge_and_match_audit_mode() {
     ];
     for (i, seed) in [(0, 1u64), (1, 2), (0, 3), (1, 4)] {
         let before = next[i].get_heads();
-        next[i].set_actor(actor(i as u8 + 5));
+        next[i].set_actor(actor(i as u8 + 5)).unwrap();
         for s in 0..700 {
             edit(&mut next[i], seed * 1000 + s);
             next[i].commit_with(t0());
@@ -788,10 +793,12 @@ fn a_long_lived_next_document_holds_what_a_fresh_load_holds() {
     let mut peers = history(5, 300);
     let mut doc = AutoCommit::load(&peers[0].save())
         .unwrap()
-        .with_actor(actor(1));
+        .with_actor(actor(1))
+        .unwrap();
     let mut other = AutoCommit::load(&peers[1].save())
         .unwrap()
-        .with_actor(actor(2));
+        .with_actor(actor(2))
+        .unwrap();
     let mut rng = SmallRng::seed_from_u64(3);
     for round in 0..40 {
         for _ in 0..50 {

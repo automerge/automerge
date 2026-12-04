@@ -20,10 +20,10 @@ fn cases() -> Vec<(String, Automerge, Vec<u8>)> {
     let mut out = Vec::new();
 
     // two actors, concurrent, merged
-    let mut w = Automerge::new().with_actor(actor(1));
+    let mut w = Automerge::new().with_actor(actor(1)).unwrap();
     commit(&mut w, "a", 1);
     let r1 = w.clone();
-    let mut b = w.clone().with_actor(actor(2));
+    let mut b = w.clone().with_actor(actor(2)).unwrap();
     commit(&mut w, "a", 2);
     commit(&mut w, "a", 3);
     commit(&mut b, "b", 1);
@@ -46,7 +46,7 @@ fn cases() -> Vec<(String, Automerge, Vec<u8>)> {
         b.clone(),
         w.save_after(&b.get_heads()).unwrap(),
     ));
-    let mut big = Automerge::new().with_actor(actor(3));
+    let mut big = Automerge::new().with_actor(actor(3)).unwrap();
     for i in 0..600 {
         commit(&mut big, "x", i);
     }
@@ -57,8 +57,8 @@ fn cases() -> Vec<(String, Automerge, Vec<u8>)> {
     ));
 
     // fragments
-    let mut f = Automerge::new().with_actor(actor(1));
-    let mut g = Automerge::new().with_actor(actor(2));
+    let mut f = Automerge::new().with_actor(actor(1)).unwrap();
+    let mut g = Automerge::new().with_actor(actor(2)).unwrap();
     for i in 0..1700 {
         commit(&mut f, "f", i);
         if i % 97 == 0 {
@@ -259,10 +259,10 @@ fn postconditions(doc: &mut Automerge, honest: &Automerge) -> Vec<String> {
             )) if forged => {}
             Err(e) => bad.push(format!("own save does not reload: {e}")),
         }
-        let mut c = doc.clone().with_actor(actor(9));
+        let mut c = doc.clone().with_actor(actor(9)).unwrap();
         commit(&mut c, "z", 1);
         for a in [1u8, 2, 3] {
-            let mut c = doc.clone().with_actor(actor(a));
+            let mut c = doc.clone().with_actor(actor(a)).unwrap();
             if c.has_change_id(&id(a, 1)) {
                 commit(&mut c, "z", 2);
             }
@@ -374,7 +374,7 @@ fn structured_hostile_bundles_are_rejected_or_harmless() {
 /// `(writer, receiver)`: one actor, 1700 changes; the receiver loaded
 /// the first 1600 from a save, so its interior hashes are freed.
 fn long_history() -> (Automerge, Automerge) {
-    let mut w = Automerge::new().with_actor(actor(1));
+    let mut w = Automerge::new().with_actor(actor(1)).unwrap();
     for i in 0..1600 {
         commit(&mut w, "k", i);
     }

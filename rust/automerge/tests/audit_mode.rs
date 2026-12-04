@@ -14,6 +14,7 @@ fn load_audited(bytes: &[u8]) -> Result<AuditedAutoCommit, AutomergeError> {
 fn saved_doc() -> (Vec<u8>, AuditedAutoCommit) {
     let mut doc = AutoCommit::new()
         .with_actor(ActorId::from(&b"aaaa"[..]))
+        .unwrap()
         .enable_audit_mode()
         .unwrap();
     for i in 0..3 {
@@ -43,6 +44,7 @@ fn saved_big_doc_with_unknown_hash() -> (Vec<u8>, ChangeHash) {
     let (bytes, unknown) = FIXTURE.get_or_init(|| {
         let mut doc = AutoCommit::new()
             .with_actor(ActorId::from(&b"aaaa"[..]))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         for i in 0..4000 {
@@ -78,11 +80,12 @@ fn big_doc_in_audit_mode() -> AuditedAutoCommit {
 fn saved_multi_head_doc() -> (Vec<u8>, AuditedAutoCommit) {
     let mut doc1 = AutoCommit::new()
         .with_actor(ActorId::from(&b"aaaa"[..]))
+        .unwrap()
         .enable_audit_mode()
         .unwrap();
     doc1.put(ROOT, "base", 0).unwrap();
     doc1.commit();
-    let mut doc2 = doc1.fork().with_actor(ActorId::from(&b"bbbb"[..]));
+    let mut doc2 = doc1.fork().with_actor(ActorId::from(&b"bbbb"[..])).unwrap();
     doc1.put(ROOT, "left", 1).unwrap();
     doc1.commit();
     doc2.put(ROOT, "right", 2).unwrap();
@@ -264,30 +267,33 @@ fn diff_rejects_foreign_change_ids() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn set_actor_accepts_any_actor() {
     let (bytes, _) = saved_doc();
     let mut doc = AutoCommit::load(&bytes).unwrap();
 
     // aaaa's last change is the head
-    doc.set_actor(ActorId::from(&b"aaaa"[..]));
+    doc.set_actor(ActorId::from(&b"aaaa"[..])).unwrap();
     doc.put(ROOT, "k", 100).unwrap();
     assert!(doc.commit().is_some());
 
-    doc.set_actor(ActorId::random());
+    doc.set_actor(ActorId::random()).unwrap();
 }
 
 /// An actor whose tip is buried under another's history must stay resumable.
 #[test]
+#[allow(deprecated)]
 fn set_actor_resurrects_an_actor_whose_tip_is_buried() {
     let mut doc = AutoCommit::new()
         .with_actor(ActorId::from(&b"aaaa"[..]))
+        .unwrap()
         .enable_audit_mode()
         .unwrap();
     for i in 0..2000 {
         doc.put(ROOT, "k", i as i64).unwrap();
         doc.commit();
     }
-    doc.set_actor(ActorId::from(&b"bbbb"[..]));
+    doc.set_actor(ActorId::from(&b"bbbb"[..])).unwrap();
     for i in 0..2000 {
         doc.put(ROOT, "k", 10_000 + i as i64).unwrap();
         doc.commit();
@@ -296,12 +302,12 @@ fn set_actor_resurrects_an_actor_whose_tip_is_buried() {
 
     let mut doc = AutoCommit::load(&bytes).unwrap();
     assert_eq!(doc.audit_mode(), AuditMode::Disabled);
-    doc.set_actor(ActorId::from(&b"aaaa"[..]));
+    doc.set_actor(ActorId::from(&b"aaaa"[..])).unwrap();
     doc.put(ROOT, "k", 1).unwrap();
     // the commit's dep on aaaa's old tip needs that hash
     assert!(doc.commit().is_some());
 
-    doc.set_actor(ActorId::from(&b"bbbb"[..]));
+    doc.set_actor(ActorId::from(&b"bbbb"[..])).unwrap();
     doc.put(ROOT, "k", 2).unwrap();
     assert!(doc.commit().is_some());
 }
@@ -371,9 +377,10 @@ fn enable_audit_mode_unlocks_everything() {
 fn usurped_fragment_hashes_are_freed_on_live_docs() {
     // plain `Automerge`: `AutoCommit` defers its GC
     let actor = ActorId::from(&b"aaaa"[..]);
-    let mut plain = Automerge::new().with_actor(actor.clone());
+    let mut plain = Automerge::new().with_actor(actor.clone()).unwrap();
     let mut audit = Automerge::new()
         .with_actor(actor)
+        .unwrap()
         .enable_audit_mode()
         .unwrap();
     // same actor and edits give identical hashes
@@ -501,6 +508,7 @@ fn disabled_diff_works() {
 /// Load outside audit mode, append changes, check which fallible APIs work,
 /// then enable audit mode.
 #[test]
+#[allow(deprecated)]
 fn disabled_lifecycle_all_fallible_functions() {
     use automerge_sync::{AutoCommitSync, SyncDoc};
 
@@ -508,7 +516,7 @@ fn disabled_lifecycle_all_fallible_functions() {
     let mut doc = AutoCommit::load(&bytes).unwrap();
     // pinned actor and time keep both commits loose;
     // `unlucky_commit_frees_loose_hashes` covers the other case
-    doc.set_actor(ActorId::from(&b"lifecycle"[..]));
+    doc.set_actor(ActorId::from(&b"lifecycle"[..])).unwrap();
     let load_heads = doc.get_heads();
     assert_eq!(doc.audit_mode(), AuditMode::Disabled);
 
@@ -773,11 +781,13 @@ fn audit_fragment_apply_queues_missing_deps() {
 /// the hashes it covers, so emitting those changes errors. The actor is pinned
 /// to trigger it.
 #[test]
+#[allow(deprecated)]
 fn unlucky_commit_frees_loose_hashes() {
     let (bytes, _unknown) = saved_big_doc_with_unknown_hash();
     // plain `Automerge`: `AutoCommit` defers its GC
     let mut doc = Automerge::load(&bytes).unwrap();
-    doc.set_actor(ActorId::from(&63u32.to_be_bytes()[..]));
+    doc.set_actor(ActorId::from(&63u32.to_be_bytes()[..]))
+        .unwrap();
     let load_heads = doc.get_heads();
 
     let commit = |doc: &mut Automerge, v: i64| {
@@ -816,13 +826,16 @@ fn unlucky_commit_frees_loose_hashes() {
 /// `Automerge` because `AutoCommit` defers its GC; actors are swept since the
 /// trigger is a 1/256 hash.
 #[test]
+#[allow(deprecated)]
 fn merge_outside_audit_mode_survives_a_freed_boundary() {
     let encoding = TextEncoding::UnicodeCodePoint;
     let pin = || CommitOptions::default().with_time(0);
 
     for a in 0..300u32 {
         let mut target = Automerge::new_with_encoding(encoding);
-        target.set_actor(ActorId::from(&a.to_be_bytes()[..]));
+        target
+            .set_actor(ActorId::from(&a.to_be_bytes()[..]))
+            .unwrap();
         let object = target
             .transact_with::<_, _, AutomergeError, _>(
                 |_| pin(),
@@ -832,7 +845,8 @@ fn merge_outside_audit_mode_survives_a_freed_boundary() {
             .result;
 
         let mut left = target.fork();
-        left.set_actor(ActorId::from(&(a ^ 0xa5a5_a5a5).to_be_bytes()[..]));
+        left.set_actor(ActorId::from(&(a ^ 0xa5a5_a5a5).to_be_bytes()[..]))
+            .unwrap();
         left.transact_with::<_, _, AutomergeError, _>(
             |_| pin(),
             |tx| tx.splice_text(&object, 0, 0, "left"),
@@ -840,7 +854,9 @@ fn merge_outside_audit_mode_survives_a_freed_boundary() {
         .unwrap();
 
         let mut right = target.fork();
-        right.set_actor(ActorId::from(&(a ^ 0x5a5a_5a5a).to_be_bytes()[..]));
+        right
+            .set_actor(ActorId::from(&(a ^ 0x5a5a_5a5a).to_be_bytes()[..]))
+            .unwrap();
         right
             .transact_with::<_, _, AutomergeError, _>(
                 |_| pin(),

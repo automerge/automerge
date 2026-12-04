@@ -804,6 +804,7 @@ mod tests {
         let actor = |b: u8| crate::ActorId::from(vec![b]);
         let mut doc = AutoCommit::new()
             .with_actor(actor(1))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         doc.put(&ROOT, "base", "x").unwrap();
@@ -811,15 +812,15 @@ mod tests {
         let heads = doc.get_heads();
 
         // the list and its element are created inside the fragment
-        let mut src = doc.fork().with_actor(actor(3));
+        let mut src = doc.fork().with_actor(actor(3)).unwrap();
         let list = src.put_object(&ROOT, "list", ObjType::List).unwrap();
         src.insert(&list, 0, "a").unwrap();
         src.commit();
 
         // concurrent put and delete of that element, also in the fragment
-        let mut fa = src.fork().with_actor(actor(2));
+        let mut fa = src.fork().with_actor(actor(2)).unwrap();
         fa.put(&list, 0, "put").unwrap();
-        let mut fb = src.fork().with_actor(actor(9));
+        let mut fb = src.fork().with_actor(actor(9)).unwrap();
         fb.delete(&list, 0).unwrap();
         src.merge(&mut fa).unwrap();
         src.merge(&mut fb).unwrap();
@@ -835,18 +836,19 @@ mod tests {
         let actor = |b: u8| crate::ActorId::from(vec![b]);
         let mut doc = AutoCommit::new()
             .with_actor(actor(1))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         doc.put(&ROOT, "k", "v").unwrap();
         doc.commit();
         let heads = doc.get_heads();
 
-        let mut fa = doc.fork().with_actor(actor(2));
+        let mut fa = doc.fork().with_actor(actor(2)).unwrap();
         fa.put(&ROOT, "k", "a").unwrap();
-        let mut fb = doc.fork().with_actor(actor(9));
+        let mut fb = doc.fork().with_actor(actor(9)).unwrap();
         fb.delete(&ROOT, "k").unwrap();
 
-        let mut src = doc.fork().with_actor(actor(3));
+        let mut src = doc.fork().with_actor(actor(3)).unwrap();
         src.merge(&mut fa).unwrap();
         src.merge(&mut fb).unwrap();
 
@@ -861,6 +863,7 @@ mod tests {
         let actor = |b: u8| crate::ActorId::from(vec![b]);
         let mut doc = AutoCommit::new()
             .with_actor(actor(1))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
@@ -868,7 +871,7 @@ mod tests {
         doc.insert(&list, 1, "b").unwrap();
         let heads = doc.get_heads();
 
-        let mut f = doc.fork().with_actor(actor(2));
+        let mut f = doc.fork().with_actor(actor(2)).unwrap();
         f.insert(&list, 0, "x").unwrap();
         f.put(&list, 1, "a2").unwrap();
 
@@ -888,16 +891,17 @@ mod tests {
         let mut rng = make_rng();
         let mut doc = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         doc.put(&ROOT, "c", ScalarValue::counter(10)).unwrap();
         let heads = doc.get_heads();
 
-        let mut f1 = doc.fork().with_actor(rng.random());
-        let mut f2 = doc.fork().with_actor(rng.random());
+        let mut f1 = doc.fork().with_actor(rng.random()).unwrap();
+        let mut f2 = doc.fork().with_actor(rng.random()).unwrap();
         f1.increment(&ROOT, "c", 5).unwrap();
         f2.increment(&ROOT, "c", 7).unwrap();
-        let mut src = doc.fork().with_actor(rng.random());
+        let mut src = doc.fork().with_actor(rng.random()).unwrap();
         src.merge(&mut f1).unwrap();
         src.merge(&mut f2).unwrap();
 
@@ -912,6 +916,7 @@ mod tests {
         let mut rng = make_rng();
         let mut doc = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
@@ -921,12 +926,12 @@ mod tests {
         doc.put(&list, 0, "a3").unwrap();
         let heads = doc.get_heads();
 
-        let mut f1 = doc.fork().with_actor(rng.random());
-        let mut f2 = doc.fork().with_actor(rng.random());
+        let mut f1 = doc.fork().with_actor(rng.random()).unwrap();
+        let mut f2 = doc.fork().with_actor(rng.random()).unwrap();
         f1.insert(&list, 1, "x").unwrap(); // after a, competing with b
         f2.insert(&list, 1, "y").unwrap();
         f2.insert(&list, 2, "z").unwrap(); // chained after y
-        let mut src = doc.fork().with_actor(rng.random());
+        let mut src = doc.fork().with_actor(rng.random()).unwrap();
         src.merge(&mut f1).unwrap();
         src.merge(&mut f2).unwrap();
 
@@ -939,6 +944,7 @@ mod tests {
         let mut rng = make_rng();
         let mut doc = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let l1 = doc.put_object(&ROOT, "l1", ObjType::List).unwrap();
@@ -947,10 +953,10 @@ mod tests {
         doc.insert(&l2, 0, 2).unwrap();
         let heads = doc.get_heads();
 
-        let mut f = doc.fork().with_actor(rng.random());
+        let mut f = doc.fork().with_actor(rng.random()).unwrap();
         f.insert(&l1, 0, 10).unwrap();
         f.insert(&l2, 0, 20).unwrap();
-        let mut src = doc.fork().with_actor(rng.random());
+        let mut src = doc.fork().with_actor(rng.random()).unwrap();
         src.merge(&mut f).unwrap();
 
         let changes = changes_since(&mut src, &heads);
@@ -963,17 +969,18 @@ mod tests {
         let mut rng = make_rng();
         let mut doc = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let text = doc.put_object(&ROOT, "text", ObjType::Text).unwrap();
         doc.splice_text(&text, 0, 0, "base").unwrap();
         let heads = doc.get_heads();
 
-        let mut f1 = doc.fork().with_actor(rng.random());
-        let mut f2 = doc.fork().with_actor(rng.random());
+        let mut f1 = doc.fork().with_actor(rng.random()).unwrap();
+        let mut f2 = doc.fork().with_actor(rng.random()).unwrap();
         f1.splice_text(&text, 2, 0, "hello world").unwrap();
         f2.splice_text(&text, 4, 0, "concurrent!").unwrap();
-        let mut src = doc.fork().with_actor(rng.random());
+        let mut src = doc.fork().with_actor(rng.random()).unwrap();
         src.merge(&mut f1).unwrap();
         src.merge(&mut f2).unwrap();
 
@@ -988,6 +995,7 @@ mod tests {
         let actor = |b: u8| crate::ActorId::from(vec![b]);
         let mut doc = AutoCommit::new()
             .with_actor(actor(1))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let text = doc.put_object(&ROOT, "text", ObjType::Text).unwrap();
@@ -995,20 +1003,20 @@ mod tests {
 
         // concurrent head typing by the LARGER actor: its subtree
         // leads the list once merged
-        let mut f_c = doc.fork().with_actor(actor(3));
+        let mut f_c = doc.fork().with_actor(actor(3)).unwrap();
         f_c.splice_text(&text, 0, 0, "cd").unwrap();
 
         // concurrent head typing by the SMALLER actor (lands after
         // actor 3's subtree), plus an insert after 'a' and a delete of
         // 'b' — the covered-anchor ops downstream of the head chain
-        let mut f_b = doc.fork().with_actor(actor(2));
+        let mut f_b = doc.fork().with_actor(actor(2)).unwrap();
         f_b.splice_text(&text, 0, 0, "hij").unwrap();
         f_b.splice_text(&text, 4, 0, "k").unwrap();
         f_b.splice_text(&text, 5, 1, "").unwrap();
 
         // deletes of c,d are causally after f_c: in the batch they are
         // update groups on doc rows, resolved first in document order
-        let mut src = doc.fork().with_actor(actor(4));
+        let mut src = doc.fork().with_actor(actor(4)).unwrap();
         src.merge(&mut f_c).unwrap();
         src.splice_text(&text, 0, 2, "").unwrap();
         src.merge(&mut f_b).unwrap();
@@ -1027,6 +1035,7 @@ mod tests {
         for _ in 0..20 {
             let mut doc = AutoCommit::new()
                 .with_actor(rng.random())
+                .unwrap()
                 .enable_audit_mode()
                 .unwrap();
             let map = doc.put_object(&ROOT, "map", ObjType::Map).unwrap();
@@ -1040,9 +1049,9 @@ mod tests {
             doc.put(&list, 3, "u2").unwrap();
             let heads = doc.get_heads();
 
-            let mut src = doc.fork().with_actor(rng.random());
+            let mut src = doc.fork().with_actor(rng.random()).unwrap();
             for _ in 0..6 {
-                let mut f = doc.fork().with_actor(rng.random());
+                let mut f = doc.fork().with_actor(rng.random()).unwrap();
                 for _ in 0..rng.random_range(1..8u32) {
                     match rng.random_range(0..7u32) {
                         0 => {
@@ -1096,6 +1105,7 @@ mod tests {
         let mut rng = make_rng();
         let mut doc = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let l1 = doc.put_object(&ROOT, "a", ObjType::List).unwrap();
@@ -1106,7 +1116,7 @@ mod tests {
         }
         let heads = doc.get_heads();
 
-        let mut f = doc.fork().with_actor(rng.random());
+        let mut f = doc.fork().with_actor(rng.random()).unwrap();
         // update the LAST element of l1: its group-end scan misses
         // inside l1 (no later insert row in the object)
         f.put(&l1, 3, "tail").unwrap();
@@ -1127,6 +1137,7 @@ mod tests {
         let mut rng = make_rng();
         let mut doc = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
@@ -1135,13 +1146,13 @@ mod tests {
         }
         let heads = doc.get_heads();
 
-        let mut f1 = doc.fork().with_actor(rng.random());
+        let mut f1 = doc.fork().with_actor(rng.random()).unwrap();
         // insert after elem 1: slot scan stops on elem 2's row
         f1.insert(&list, 2, 50i64).unwrap();
-        let mut f2 = doc.fork().with_actor(rng.random());
+        let mut f2 = doc.fork().with_actor(rng.random()).unwrap();
         // update elem 2: arrives after the insert in document order
         f2.put(&list, 2, "upd").unwrap();
-        let mut src = doc.fork().with_actor(rng.random());
+        let mut src = doc.fork().with_actor(rng.random()).unwrap();
         src.merge(&mut f1).unwrap();
         src.merge(&mut f2).unwrap();
 
@@ -1155,11 +1166,12 @@ mod tests {
         // stays visible
         let mut doc = AutoCommit::new()
             .with_actor("aa".try_into().unwrap())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         doc.put(&ROOT, "k", "old").unwrap();
         doc.commit();
-        let mut f = doc.fork().with_actor("bb".try_into().unwrap());
+        let mut f = doc.fork().with_actor("bb".try_into().unwrap()).unwrap();
         let heads = doc.get_heads();
         f.put(&ROOT, "k", "fork1").unwrap();
         f.commit();
@@ -1174,11 +1186,12 @@ mod tests {
         // mirror image: the local put has the higher ctr
         let mut doc = AutoCommit::new()
             .with_actor("aa".try_into().unwrap())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         doc.put(&ROOT, "k", "old").unwrap();
         doc.commit();
-        let mut f = doc.fork().with_actor("bb".try_into().unwrap());
+        let mut f = doc.fork().with_actor("bb".try_into().unwrap()).unwrap();
         let heads = doc.get_heads();
         f.put(&ROOT, "k", "fork").unwrap(); // ctr 3
         doc.put(&ROOT, "k", "l1").unwrap();
@@ -1195,11 +1208,12 @@ mod tests {
         for other in ["0b", "fb"] {
             let mut doc = AutoCommit::new()
                 .with_actor("aa".try_into().unwrap())
+                .unwrap()
                 .enable_audit_mode()
                 .unwrap();
             doc.put(&ROOT, "k", "old").unwrap();
             doc.commit();
-            let mut fa = doc.fork().with_actor(other.try_into().unwrap());
+            let mut fa = doc.fork().with_actor(other.try_into().unwrap()).unwrap();
             fa.put(&ROOT, "k", "a").unwrap();
             fa.commit();
             doc.put(&ROOT, "k", "b").unwrap();
@@ -1219,18 +1233,19 @@ mod tests {
         let mut rng = make_rng();
         let mut doc = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc.insert(&list, 0, 1i64).unwrap();
         let heads = doc.get_heads();
 
-        let mut f1 = doc.fork().with_actor(rng.random());
+        let mut f1 = doc.fork().with_actor(rng.random()).unwrap();
         f1.insert(&list, 1, 100i64).unwrap();
         f1.commit();
-        let mut f2 = f1.fork().with_actor(rng.random());
+        let mut f2 = f1.fork().with_actor(rng.random()).unwrap();
         f2.put(&list, 1, "x").unwrap();
-        let mut f3 = f1.fork().with_actor(rng.random());
+        let mut f3 = f1.fork().with_actor(rng.random()).unwrap();
         f3.put(&list, 1, "y").unwrap();
         f1.merge(&mut f2).unwrap();
         f1.merge(&mut f3).unwrap();
@@ -1243,11 +1258,12 @@ mod tests {
         // increments keep the counter visible and on top
         let mut doc = AutoCommit::new()
             .with_actor("aa".try_into().unwrap())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         doc.put(&ROOT, "c", ScalarValue::counter(5)).unwrap();
         let heads = doc.get_heads();
-        let mut f = doc.fork().with_actor("bb".try_into().unwrap());
+        let mut f = doc.fork().with_actor("bb".try_into().unwrap()).unwrap();
         f.increment(&ROOT, "c", 2).unwrap();
         f.commit();
         f.increment(&ROOT, "c", 3).unwrap();
@@ -1261,33 +1277,34 @@ mod tests {
         let mut rng = make_rng();
         let mut doc = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         doc.put(&ROOT, "k", "seed").unwrap();
         let heads = doc.get_heads();
 
-        let mut fa = doc.fork().with_actor(rng.random());
+        let mut fa = doc.fork().with_actor(rng.random()).unwrap();
         fa.put(&ROOT, "k", ScalarValue::counter(0)).unwrap();
         fa.commit();
         for i in 0..4 {
             fa.increment(&ROOT, "k", i + 1).unwrap();
             fa.commit();
         }
-        let mut fb = doc.fork().with_actor(rng.random());
+        let mut fb = doc.fork().with_actor(rng.random()).unwrap();
         fb.put(&ROOT, "k", ScalarValue::counter(10)).unwrap();
         fb.commit();
         for i in 0..3 {
             fb.increment(&ROOT, "k", 10 * (i + 1)).unwrap();
             fb.commit();
         }
-        let mut fc = fa.fork().with_actor(rng.random());
+        let mut fc = fa.fork().with_actor(rng.random()).unwrap();
         fc.merge(&mut fb).unwrap();
         for i in 0..3 {
             fc.increment(&ROOT, "k", 100 * (i + 1)).unwrap();
             fc.commit();
         }
 
-        let mut src = doc.fork().with_actor(rng.random());
+        let mut src = doc.fork().with_actor(rng.random()).unwrap();
         src.merge(&mut fa).unwrap();
         src.merge(&mut fb).unwrap();
         src.merge(&mut fc).unwrap();
@@ -1297,17 +1314,18 @@ mod tests {
         // same, with the counters already in the doc
         let mut doc2 = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         doc2.put(&ROOT, "k", "seed").unwrap();
-        let mut ga = doc2.fork().with_actor(rng.random());
+        let mut ga = doc2.fork().with_actor(rng.random()).unwrap();
         ga.put(&ROOT, "k", ScalarValue::counter(0)).unwrap();
-        let mut gb = doc2.fork().with_actor(rng.random());
+        let mut gb = doc2.fork().with_actor(rng.random()).unwrap();
         gb.put(&ROOT, "k", ScalarValue::counter(10)).unwrap();
         doc2.merge(&mut ga).unwrap();
         doc2.merge(&mut gb).unwrap(); // doc2: conflicted counter pair
         let heads2 = doc2.get_heads();
-        let mut gc = doc2.fork().with_actor(rng.random());
+        let mut gc = doc2.fork().with_actor(rng.random()).unwrap();
         for i in 0..4 {
             gc.increment(&ROOT, "k", i + 1).unwrap();
             gc.commit();
@@ -1329,6 +1347,7 @@ mod tests {
         for _ in 0..50 {
             let mut doc = AutoCommit::new()
                 .with_actor(rng.random())
+                .unwrap()
                 .enable_audit_mode()
                 .unwrap();
             let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
@@ -1338,9 +1357,9 @@ mod tests {
             doc.put(&list, 1, "u1").unwrap();
             let heads = doc.get_heads();
 
-            let mut src = doc.fork().with_actor(rng.random());
+            let mut src = doc.fork().with_actor(rng.random()).unwrap();
             for _ in 0..4 {
-                let mut f1 = doc.fork().with_actor(rng.random());
+                let mut f1 = doc.fork().with_actor(rng.random()).unwrap();
                 let at = rng.random_range(0..=f1.length(&list) as u32) as usize;
                 f1.insert(&list, at, 100i64).unwrap();
                 let at2 = rng.random_range(0..=f1.length(&list) as u32) as usize;
@@ -1348,7 +1367,7 @@ mod tests {
                 let at3 = rng.random_range(0..=f1.length(&list) as u32) as usize;
                 let nested = f1.insert_object(&list, at3, ObjType::Map).unwrap();
                 f1.commit();
-                let mut f2 = f1.fork().with_actor(rng.random());
+                let mut f2 = f1.fork().with_actor(rng.random()).unwrap();
                 for _ in 0..rng.random_range(1..8u32) {
                     let len = f2.length(&list) as u32;
                     match rng.random_range(0..5u32) {

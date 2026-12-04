@@ -333,11 +333,13 @@ fn hydrate_inside_isolated_transaction_sees_isolated_view() {
 #[test]
 fn masked_increment_over_a_conflict_keeps_one_winner() {
     let alice = Author::try_from("aaaa").unwrap();
-    let mut doc = AutoCommit::new().with_actor(ActorId::from(vec![0x01]));
+    let mut doc = AutoCommit::new()
+        .with_actor(ActorId::from(vec![0x01]))
+        .unwrap();
     let list = doc.put_object(ROOT, "list", ObjType::List).unwrap();
     doc.insert(&list, 0, ScalarValue::counter(1)).unwrap();
     doc.commit();
-    let mut other = doc.fork().with_actor(ActorId::from(vec![0x02]));
+    let mut other = doc.fork().with_actor(ActorId::from(vec![0x02])).unwrap();
     other.put(&list, 0, "v").unwrap();
     other.commit();
     doc.put(&list, 0, ScalarValue::counter(2)).unwrap();

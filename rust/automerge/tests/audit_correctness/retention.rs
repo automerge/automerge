@@ -16,7 +16,7 @@ fn freed(doc: &AutoCommit, id: &ChangeId) -> bool {
 
 /// An AutoCommit with `n` changes by actor 1 and fragments, never saved.
 fn unsaved_history(n: u64) -> AutoCommit {
-    let mut doc = AutoCommit::new().with_actor(actor(1));
+    let mut doc = AutoCommit::new().with_actor(actor(1)).unwrap();
     for i in 0..n {
         doc.put(ROOT, "k", i as i64).unwrap();
         doc.commit_with(t0());
@@ -64,13 +64,16 @@ fn fork_at_current_heads_works_after_a_save() {
 /// cleanly and the document keeps loading its own save.
 #[test]
 fn a_legacy_change_ahead_of_its_dep_is_rejected_and_the_dep_bundle_applies() {
-    let mut base = AutoCommit::new().with_actor(actor(9));
+    let mut base = AutoCommit::new().with_actor(actor(9)).unwrap();
     base.put(ROOT, "base", 1).unwrap();
     base.commit_with(t0());
     let base_bytes = base.save();
     let base_heads = base.get_heads();
 
-    let mut w = AutoCommit::load(&base_bytes).unwrap().with_actor(actor(1));
+    let mut w = AutoCommit::load(&base_bytes)
+        .unwrap()
+        .with_actor(actor(1))
+        .unwrap();
     let mut prefix = None;
     for i in 0..1500 {
         w.put(ROOT, "k", i as i64).unwrap();
@@ -85,12 +88,16 @@ fn a_legacy_change_ahead_of_its_dep_is_rejected_and_the_dep_bundle_applies() {
     );
     let mut c = AutoCommit::load(&prefix.unwrap())
         .unwrap()
-        .with_actor(actor(3));
+        .with_actor(actor(3))
+        .unwrap();
     c.put(ROOT, "c", 1).unwrap();
     c.commit_with(t0());
     let legacy = c.get_last_local_change_legacy().unwrap().unwrap();
 
-    let mut r = AutoCommit::load(&base_bytes).unwrap().with_actor(actor(2));
+    let mut r = AutoCommit::load(&base_bytes)
+        .unwrap()
+        .with_actor(actor(2))
+        .unwrap();
     assert_eq!(
         r.apply_changes([legacy.clone()]),
         Err(AutomergeError::MissingDeps)
@@ -114,7 +121,7 @@ fn a_legacy_change_ahead_of_its_dep_is_rejected_and_the_dep_bundle_applies() {
 /// when it is a fragment head whose parent's hash was freed.
 #[test]
 fn get_last_local_change_works_when_it_is_a_fragment_head() {
-    let mut doc = AutoCommit::new().with_actor(actor(1));
+    let mut doc = AutoCommit::new().with_actor(actor(1)).unwrap();
     let mut i = 0i64;
     let mut parent_level = usize::MAX;
     loop {
@@ -256,11 +263,12 @@ fn no(what: &str) -> bool {
 /// A randomized cluster of plain `next::Automerge` peers (GC runs inside
 /// commits and applies), each switching between two actors of its own,
 /// syncing by every route, converting through audit mode and back.
+#[allow(deprecated)]
 fn cluster_fuzz(seed: u64, rounds: usize) {
     const N: usize = 3;
     let mut rng = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1);
     let mut peers: Vec<Automerge> = (0..N)
-        .map(|p| Automerge::new().with_actor(peer_actor(p, 0)))
+        .map(|p| Automerge::new().with_actor(peer_actor(p, 0)).unwrap())
         .collect();
     let mut log = vec![format!("seed {seed}")];
     for round in 0..rounds {
@@ -274,7 +282,7 @@ fn cluster_fuzz(seed: u64, rounds: usize) {
                 if rng.below(4) == 0 && !no("SETACTOR") {
                     let k = rng.below(2);
                     log.push(format!("{round}: {p} set_actor {k}"));
-                    peers[p].set_actor(peer_actor(p, k));
+                    peers[p].set_actor(peer_actor(p, k)).unwrap();
                 }
                 commit(&mut peers[p], &mut rng);
             }
@@ -295,7 +303,7 @@ fn cluster_fuzz(seed: u64, rounds: usize) {
                     .enable_audit_mode()
                     .map_err(|e| format!("{:?}", e.error))
                     .unwrap();
-                peers[p] = audited.disable_audit_mode().with_actor(actor);
+                peers[p] = audited.disable_audit_mode().with_actor(actor).unwrap();
             }
             _ => {
                 log.push(format!("{round}: {p} gc"));
@@ -352,7 +360,7 @@ fn cluster_fuzz(seed: u64, rounds: usize) {
             missing
         );
         for k in 0..2 {
-            peer.set_actor(peer_actor(p, k));
+            peer.set_actor(peer_actor(p, k)).unwrap();
             commit(peer, &mut rng);
         }
     }
@@ -383,15 +391,16 @@ enum Step {
 }
 
 #[cfg(feature = "small_fragments")]
+#[allow(deprecated)]
 fn replay(steps: &[Step]) -> Result<(), String> {
     let mut peers: Vec<Automerge> = (0..3)
-        .map(|p| Automerge::new().with_actor(peer_actor(p, 0)))
+        .map(|p| Automerge::new().with_actor(peer_actor(p, 0)).unwrap())
         .collect();
     for (i, s) in steps.iter().enumerate() {
         match *s {
             Step::Commit { p, actor, seed } => {
                 if let Some(k) = actor {
-                    peers[p].set_actor(peer_actor(p, k));
+                    peers[p].set_actor(peer_actor(p, k)).unwrap();
                 }
                 commit(&mut peers[p], &mut Rng(seed | 1));
             }
@@ -421,15 +430,16 @@ fn peers_switching_between_their_own_actors_can_always_sync() {
 
 /// [`replay`], choosing each commit's content so that exactly the changes
 /// in `heads` are fragment heads, whatever the fragment level function.
+#[allow(deprecated)]
 fn replay_mined(steps: &[Step], heads: &[ChangeId]) -> Result<(), String> {
     let mut peers: Vec<Automerge> = (0..3)
-        .map(|p| Automerge::new().with_actor(peer_actor(p, 0)))
+        .map(|p| Automerge::new().with_actor(peer_actor(p, 0)).unwrap())
         .collect();
     for (i, s) in steps.iter().enumerate() {
         match *s {
             Step::Commit { p, actor, seed } => {
                 if let Some(k) = actor {
-                    peers[p].set_actor(peer_actor(p, k));
+                    peers[p].set_actor(peer_actor(p, k)).unwrap();
                 }
                 for attempt in 0u64.. {
                     let mut trial = peers[p].clone();

@@ -241,7 +241,9 @@ mod tests {
             (3, true, false),
             (1, true, false),
         ] {
-            let mut doc1 = AutoCommit::new().with_actor(crate::ActorId::from(vec![1]));
+            let mut doc1 = AutoCommit::new()
+                .with_actor(crate::ActorId::from(vec![1]))
+                .unwrap();
             let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
             doc1.insert(&list, 0, "base").unwrap();
             doc1.commit();
@@ -249,6 +251,7 @@ mod tests {
             let mut src = doc1
                 .fork()
                 .with_actor(crate::ActorId::from(vec![2]))
+                .unwrap()
                 .enable_audit_mode()
                 .unwrap();
             for i in 0..n {
@@ -270,7 +273,7 @@ mod tests {
     #[test]
     fn bundle_map_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let map1 = doc1.put_object(&ROOT, "map", ObjType::Map).unwrap();
         doc1.put(&map1, "key1", "val1").unwrap();
         doc1.put(&map1, "key2", "val2").unwrap();
@@ -279,10 +282,11 @@ mod tests {
         let mut src = doc1
             .fork()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         for i in 0..5 {
-            let tmp = doc1.fork().with_actor(rng.random());
+            let tmp = doc1.fork().with_actor(rng.random()).unwrap();
             // merging from tmp needs its hashes
             let mut tmp = tmp.enable_audit_mode().unwrap();
             tmp.put(&map1, "key1", format!("conflict{}", i)).unwrap();
@@ -302,7 +306,7 @@ mod tests {
     #[test]
     fn bundle_fuzz_list_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "a").unwrap();
         doc1.insert(&list, 1, "b").unwrap();
@@ -317,12 +321,13 @@ mod tests {
         let mut src = doc1
             .fork()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
 
         for _ in 0..3 {
             for _ in 0..20 {
-                let mut tmp = src.fork().with_actor(rng.random());
+                let mut tmp = src.fork().with_actor(rng.random()).unwrap();
                 let num_inserts = rng.random::<u32>() % 10 + 1;
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
@@ -353,7 +358,7 @@ mod tests {
     #[test]
     fn bundle_fuzz_text_marks_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let text1 = doc1.put_object(&ROOT, "text1", ObjType::Text).unwrap();
         doc1.splice_text(&text1, 0, 0, "---------------------")
             .unwrap();
@@ -367,12 +372,13 @@ mod tests {
         let mut src = doc1
             .fork()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
 
         for _ in 0..5 {
             for _ in 0..10 {
-                let mut tmp = src.fork().with_actor(rng.random());
+                let mut tmp = src.fork().with_actor(rng.random()).unwrap();
                 let num_splices = rng.random::<u32>() % 10 + 1;
                 for _ in 0..num_splices {
                     let len = tmp.length(&text1) as u32;
@@ -414,7 +420,7 @@ mod tests {
     #[test]
     fn bundle_fuzz_map_counter_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let map1 = doc1.put_object(&ROOT, "map1", ObjType::Map).unwrap();
         doc1.put(&map1, "key1", ScalarValue::counter(10)).unwrap();
         doc1.increment(&map1, "key1", 15).unwrap();
@@ -428,11 +434,12 @@ mod tests {
         let mut src = doc1
             .fork()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
 
         for _ in 0..30 {
-            let mut tmp = src.fork().with_actor(rng.random());
+            let mut tmp = src.fork().with_actor(rng.random()).unwrap();
             let num_updates = rng.random::<u32>() % 5 + 1;
             for _ in 0..num_updates {
                 let key = format!("key{}", rng.random::<u32>() % 8);
@@ -463,6 +470,7 @@ mod tests {
         let mut rng = make_rng();
         let mut src = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let text = src.put_object(&ROOT, "text", ObjType::Text).unwrap();
@@ -500,6 +508,7 @@ mod tests {
         let mut rng = make_rng();
         let mut src = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         for i in 0..9 {
@@ -546,6 +555,7 @@ mod tests {
     fn audited_src(rng: &mut impl Rng, n: usize) -> AutoCommit<crate::hash_retention::Full> {
         let mut src = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         for i in 0..n as i64 {
@@ -565,7 +575,7 @@ mod tests {
             .flat_map(|b| b.bytes())
             .collect();
 
-        let mut dst = AutoCommit::new().with_actor(rng.random());
+        let mut dst = AutoCommit::new().with_actor(rng.random()).unwrap();
         dst.put(&ROOT, "seed", 0).unwrap();
         dst.commit();
         dst.load_incremental(&bytes).unwrap();
@@ -574,6 +584,7 @@ mod tests {
 
         let mut audit = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         audit.put(&ROOT, "seed", 0).unwrap();
@@ -706,7 +717,9 @@ mod tests {
         let bundles = bundles_of_three(&src);
 
         // the same actor, so the queued bundle's seqs are about to be reused
-        let mut dst = AutoCommit::new().with_actor(src.get_actor().clone());
+        let mut dst = AutoCommit::new()
+            .with_actor(src.get_actor().clone())
+            .unwrap();
         dst.doc.apply_bundle(bundles[1].clone()).unwrap();
         assert!(!dst.doc.staged_bundles.is_empty());
         dst.put(&ROOT, "mine", 1).unwrap();
@@ -720,6 +733,7 @@ mod tests {
         let mut rng = make_rng();
         let mut src = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let text = src.put_object(&ROOT, "text", ObjType::Text).unwrap();
@@ -748,6 +762,7 @@ mod tests {
         let mut rng = make_rng();
         let mut src = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let list = src.put_object(&ROOT, "list", ObjType::List).unwrap();
@@ -767,7 +782,7 @@ mod tests {
         let mut cuts = vec![src.get_changes(&[]).unwrap().len()];
         for round in 0..8 {
             for _ in 0..3 {
-                let mut tmp = src.fork().with_actor(rng.random());
+                let mut tmp = src.fork().with_actor(rng.random()).unwrap();
                 for _ in 0..(rng.random::<u32>() % 6 + 1) {
                     let key = format!("key{}", rng.random::<u32>() % 5);
                     match rng.random::<u32>() % 8 {
@@ -855,12 +870,13 @@ mod tests {
             let mut rng = make_rng();
             let mut src = AutoCommit::new()
                 .with_actor(rng.random())
+                .unwrap()
                 .enable_audit_mode()
                 .unwrap();
             src.put(&ROOT, "seed", 0).unwrap();
             src.commit();
 
-            let mut tmp = src.fork().with_actor(rng.random());
+            let mut tmp = src.fork().with_actor(rng.random()).unwrap();
             tmp.put(&ROOT, "x", 2).unwrap();
             tmp.commit();
             src.put(&ROOT, "x", 1).unwrap();
@@ -901,6 +917,7 @@ mod tests {
         let mut rng = make_rng();
         let mut src = AutoCommit::new()
             .with_actor(rng.random())
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         src.put(&ROOT, "x", 1).unwrap();

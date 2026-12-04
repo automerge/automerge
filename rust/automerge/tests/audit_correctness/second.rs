@@ -5,7 +5,7 @@ use automerge::{Bundle, ROOT};
 use crate::common::{actor, id, panic_msg, t0, Prefix};
 
 fn linear(a: u8, n: usize) -> Automerge {
-    let mut doc = Automerge::new().with_actor(actor(a));
+    let mut doc = Automerge::new().with_actor(actor(a)).unwrap();
     for i in 0..n {
         let mut tx = doc.transaction();
         tx.put(ROOT, "k", i as i64).unwrap();
@@ -67,7 +67,7 @@ fn a_bundle_declaring_an_interior_member_as_its_only_head_is_rejected() {
 #[test]
 fn a_bundle_leaving_out_a_receiver_tip_is_rejected() {
     let mut a = linear(1, 2);
-    let mut b = Automerge::new().with_actor(actor(2));
+    let mut b = Automerge::new().with_actor(actor(2)).unwrap();
     b.merge(&mut a).unwrap();
     {
         let mut tx = b.transaction();
@@ -114,7 +114,7 @@ fn change_inserting_into_the_root_map(base: &automerge::Automerge) -> automerge:
 
 fn root_map_base() -> automerge::Automerge {
     use automerge::transaction::Transactable as _;
-    let mut doc = automerge::Automerge::new().with_actor(actor(1));
+    let mut doc = automerge::Automerge::new().with_actor(actor(1)).unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "a", 1).unwrap();
     tx.put(ROOT, "b", 2).unwrap();
@@ -161,7 +161,7 @@ fn a_change_inserting_into_a_map_is_rejected_next() {
 
 #[test]
 fn load_incremental_into_an_empty_autocommit_keeps_manual_gc() {
-    let mut src = AutoCommit::new().with_actor(actor(1));
+    let mut src = AutoCommit::new().with_actor(actor(1)).unwrap();
     src.put(ROOT, "k", 0).unwrap();
     src.commit_with(t0());
     let mut doc = AutoCommit::new();
@@ -184,11 +184,11 @@ fn load_incremental_into_an_empty_manual_gc_document_keeps_manual_gc() {
 
 #[test]
 fn an_autocommit_started_by_load_incremental_frees_no_hash_before_saving() {
-    let mut src = AutoCommit::new().with_actor(actor(1));
+    let mut src = AutoCommit::new().with_actor(actor(1)).unwrap();
     src.put(ROOT, "k", 0).unwrap();
     src.commit_with(t0());
     let first = src.save();
-    let mut doc = AutoCommit::new().with_actor(actor(2));
+    let mut doc = AutoCommit::new().with_actor(actor(2)).unwrap();
     doc.load_incremental(&first).unwrap();
     for i in 0..1500 {
         doc.put(ROOT, "k", i as i64).unwrap();
@@ -207,7 +207,7 @@ fn an_autocommit_started_by_load_incremental_frees_no_hash_before_saving() {
 
 #[test]
 fn fork_at_of_an_autocommit_keeps_manual_gc() {
-    let mut doc = AutoCommit::new().with_actor(actor(1));
+    let mut doc = AutoCommit::new().with_actor(actor(1)).unwrap();
     doc.put(ROOT, "k", 0).unwrap();
     doc.commit_with(t0());
     let heads = doc.get_heads();

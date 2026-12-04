@@ -31,12 +31,12 @@ struct SharedHead {
 }
 
 fn writer_sharing_a_head() -> SharedHead {
-    let mut writer = AutoCommit::new().with_actor(actor(1));
+    let mut writer = AutoCommit::new().with_actor(actor(1)).unwrap();
     writer.put(ROOT, "a", 1).unwrap();
     writer.commit_with(t0());
     let first = writer.save();
     let first_legacy = writer.save_with_options(legacy_format());
-    let mut c = AutoCommit::new().with_actor(actor(3));
+    let mut c = AutoCommit::new().with_actor(actor(3)).unwrap();
     c.put(ROOT, "c", 1).unwrap();
     c.commit_with(t0());
     let c1 = c.get_head_hashes()[0];
@@ -65,7 +65,10 @@ fn legacy_format() -> automerge::next::SaveOptions {
 #[test]
 fn load_incremental_of_a_save_sharing_a_head_keeps_heads_minimal_next() {
     let mut s = writer_sharing_a_head();
-    let mut r = AutoCommit::load(&s.first).unwrap().with_actor(actor(2));
+    let mut r = AutoCommit::load(&s.first)
+        .unwrap()
+        .with_actor(actor(2))
+        .unwrap();
     r.put(ROOT, "b", 1).unwrap();
     r.commit_with(t0());
     let b1 = r.get_head_hashes()[0];
@@ -92,7 +95,8 @@ fn load_incremental_of_a_save_sharing_a_head_keeps_heads_minimal_audit() {
     for (first, whole) in saves {
         let mut r = automerge::AutoCommit::load(&first)
             .unwrap()
-            .with_actor(actor(2));
+            .with_actor(actor(2))
+            .unwrap();
         r.put(ROOT, "b", 1).unwrap();
         r.commit();
         let expected = sorted(vec![r.get_heads()[0], s.c1]);
@@ -110,7 +114,10 @@ fn load_incremental_of_a_save_sharing_a_head_keeps_heads_minimal_audit() {
 #[test]
 fn apply_bundle_of_a_document_sharing_a_head_keeps_heads_minimal() {
     let mut s = writer_sharing_a_head();
-    let mut r = Automerge::load(&s.first).unwrap().with_actor(actor(2));
+    let mut r = Automerge::load(&s.first)
+        .unwrap()
+        .with_actor(actor(2))
+        .unwrap();
     let mut tx = r.transaction();
     tx.put(ROOT, "b", 1).unwrap();
     tx.commit_with(t0());
@@ -125,7 +132,7 @@ fn corpus() -> Vec<(Vec<u8>, Automerge)> {
     let mut out = Vec::new();
 
     // map puts by one actor
-    let mut d = AutoCommit::new().with_actor(actor(1));
+    let mut d = AutoCommit::new().with_actor(actor(1)).unwrap();
     for i in 0..5 {
         d.put(ROOT, format!("k{i}"), i as i64).unwrap();
         d.commit_with(t0());
@@ -138,7 +145,7 @@ fn corpus() -> Vec<(Vec<u8>, Automerge)> {
     out.push((d.save_after(&heads).unwrap(), base));
 
     // text, marks, list, counter, two actors
-    let mut d = AutoCommit::new().with_actor(actor(2));
+    let mut d = AutoCommit::new().with_actor(actor(2)).unwrap();
     let text = d
         .put_object(ROOT, "text", automerge::ObjType::Text)
         .unwrap();
@@ -152,7 +159,7 @@ fn corpus() -> Vec<(Vec<u8>, Automerge)> {
     d.put(ROOT, "ctr", automerge::ScalarValue::counter(1))
         .unwrap();
     d.commit_with(t0());
-    let mut e = d.fork().with_actor(actor(3));
+    let mut e = d.fork().with_actor(actor(3)).unwrap();
     e.splice_text(&text, 5, 1, "_").unwrap();
     e.increment(ROOT, "ctr", 2).unwrap();
     e.mark(
@@ -399,7 +406,7 @@ const NUM_OPS_SPEC: u64 = (1 << 4) | 2;
 
 /// A one-change bundle whose `num_ops` column is a null run.
 fn bundle_with_undecodable_change_meta() -> Vec<u8> {
-    let mut w = AutoCommit::new().with_actor(actor(9));
+    let mut w = AutoCommit::new().with_actor(actor(9)).unwrap();
     w.put(ROOT, "a", 1).unwrap();
     w.commit_with(t0());
     let bytes = w.document_mut().bundle_document().unwrap().bytes();
@@ -434,7 +441,7 @@ fn undecodable_change_metadata_is_rejected_when_parsed() {
 fn a_bundle_rejected_after_its_actors_are_added_leaves_no_stray_actor() {
     let bytes = include_bytes!("../fixtures/audit_hostile/c3_i682.bundle");
     let bundle = Bundle::try_from(&bytes[..]).unwrap();
-    let mut r = fixture_base(3).with_actor(actor(1));
+    let mut r = fixture_base(3).with_actor(actor(1)).unwrap();
     let heads = r.get_heads();
     let err = r
         .apply_bundle(bundle)
@@ -447,7 +454,7 @@ fn a_bundle_rejected_after_its_actors_are_added_leaves_no_stray_actor() {
 /// Two bundles: a whole-document save and a dependent delta that inserts
 /// into a list and text.
 fn two_bundle_stack() -> (Vec<u8>, Vec<u8>) {
-    let mut d = AutoCommit::new().with_actor(actor(4));
+    let mut d = AutoCommit::new().with_actor(actor(4)).unwrap();
     let list = d
         .put_object(ROOT, "list", automerge::ObjType::List)
         .unwrap();
@@ -461,7 +468,7 @@ fn two_bundle_stack() -> (Vec<u8>, Vec<u8>) {
     d.commit_with(t0());
     let first = d.save_nocompress();
     let heads = d.get_heads();
-    let mut e = d.fork().with_actor(actor(5));
+    let mut e = d.fork().with_actor(actor(5)).unwrap();
     e.insert(&list, 2, "x").unwrap();
     e.splice_text(&text, 2, 0, "Y").unwrap();
     e.commit_with(t0());
@@ -672,7 +679,7 @@ fn retention_fuzz(seed: u64, n_peers: usize, rounds: usize, burst: usize) {
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut peers: Vec<Peer> = (0..n_peers)
         .map(|i| Peer {
-            doc: AutoCommit::new().with_actor(actor(10 + i as u8)),
+            doc: AutoCommit::new().with_actor(actor(10 + i as u8)).unwrap(),
             outbox: Vec::new(),
         })
         .collect();
@@ -758,7 +765,7 @@ fn retention_survives_random_multi_peer_exchange_seed_3() {
 #[test]
 fn save_nocompress_output_parses_as_a_bundle() {
     for n in [1, 50] {
-        let mut w = AutoCommit::new().with_actor(actor(9));
+        let mut w = AutoCommit::new().with_actor(actor(9)).unwrap();
         for i in 0..n {
             w.put(ROOT, format!("k{i}"), i as i64).unwrap();
             w.commit_with(t0());
@@ -773,7 +780,7 @@ fn save_nocompress_output_parses_as_a_bundle() {
 #[test]
 fn audit_save_nocompress_loads() {
     use automerge::transaction::Transactable as _;
-    let mut w = automerge::AutoCommit::new().with_actor(actor(9));
+    let mut w = automerge::AutoCommit::new().with_actor(actor(9)).unwrap();
     w.put(ROOT, "a", 1).unwrap();
     w.commit();
     let plain = w.save_nocompress();
@@ -782,7 +789,7 @@ fn audit_save_nocompress_loads() {
 
 #[test]
 fn bytes_uncompressed_of_a_bundle_parses() {
-    let mut w = Automerge::new().with_actor(actor(9));
+    let mut w = Automerge::new().with_actor(actor(9)).unwrap();
     {
         let mut tx = w.transaction();
         tx.put(ROOT, "a", 1).unwrap();
@@ -801,7 +808,7 @@ fn bytes_uncompressed_of_a_bundle_parses() {
 /// history with fragments (interior hashes freed); the writer forked at
 /// a's 10th change and committed one change on top of it.
 fn overlapping_peer_with_freed_parent() -> (AutoCommit, AutoCommit) {
-    let mut a = AutoCommit::new().with_actor(actor(1));
+    let mut a = AutoCommit::new().with_actor(actor(1)).unwrap();
     let mut prefix = None;
     for i in 0..1500 {
         a.put(ROOT, "k", i as i64).unwrap();
@@ -824,7 +831,10 @@ fn overlapping_peer_with_freed_parent() -> (AutoCommit, AutoCommit) {
         ),
         "fixture needs the 10th change's hash freed in the receiver"
     );
-    let mut w = AutoCommit::load(&prefix).unwrap().with_actor(actor(2));
+    let mut w = AutoCommit::load(&prefix)
+        .unwrap()
+        .with_actor(actor(2))
+        .unwrap();
     w.put(ROOT, "w", 1).unwrap();
     w.commit_with(t0());
     (a, w)
@@ -852,7 +862,7 @@ fn merging_a_peer_over_a_freed_interior_parent_does_not_panic() {
 
 #[test]
 fn compressed_and_uncompressed_bytes_of_a_tiny_bundle_differ_only_in_compression() {
-    let mut w = Automerge::new().with_actor(actor(9));
+    let mut w = Automerge::new().with_actor(actor(9)).unwrap();
     {
         let mut tx = w.transaction();
         tx.put(ROOT, "a", 1).unwrap();
@@ -869,12 +879,15 @@ fn compressed_and_uncompressed_bytes_of_a_tiny_bundle_differ_only_in_compression
 /// `(a, b)`: b has a long history with fragments; a holds b's first five
 /// changes plus a concurrent change c2 that b holds loose.
 fn peers_sharing_a_loose_change_above_a_fragment() -> (AutoCommit, AutoCommit) {
-    let mut b = AutoCommit::new().with_actor(actor(2));
+    let mut b = AutoCommit::new().with_actor(actor(2)).unwrap();
     for i in 0..3 {
         b.put(ROOT, "b", i).unwrap();
         b.commit_with(t0());
     }
-    let mut c = AutoCommit::load(&b.save()).unwrap().with_actor(actor(3));
+    let mut c = AutoCommit::load(&b.save())
+        .unwrap()
+        .with_actor(actor(3))
+        .unwrap();
     c.put(ROOT, "c", 1).unwrap();
     c.commit_with(t0());
     b.merge(&mut c).unwrap();
@@ -882,7 +895,10 @@ fn peers_sharing_a_loose_change_above_a_fragment() -> (AutoCommit, AutoCommit) {
         b.put(ROOT, "b", i).unwrap();
         b.commit_with(t0());
     }
-    let mut a = AutoCommit::load(&b.save()).unwrap().with_actor(actor(1));
+    let mut a = AutoCommit::load(&b.save())
+        .unwrap()
+        .with_actor(actor(1))
+        .unwrap();
     for i in 5..1500 {
         b.put(ROOT, "b", i).unwrap();
         b.commit_with(t0());
@@ -930,14 +946,14 @@ fn save_after_from_a_next_document_whose_fragment_the_receivers_frontier_cuts() 
 #[test]
 fn a_next_document_rejects_a_change_whose_deps_are_missing() {
     use automerge::transaction::Transactable as _;
-    let mut legacy = automerge::AutoCommit::new().with_actor(actor(5));
+    let mut legacy = automerge::AutoCommit::new().with_actor(actor(5)).unwrap();
     legacy.put(ROOT, "x", 1).unwrap();
     legacy.commit();
     legacy.put(ROOT, "x", 2).unwrap();
     legacy.commit();
     let changes = legacy.get_changes(&[]);
 
-    let mut next = AutoCommit::new().with_actor(actor(1));
+    let mut next = AutoCommit::new().with_actor(actor(1)).unwrap();
     next.put(ROOT, "a", 1).unwrap();
     next.commit_with(t0());
     let heads = next.get_heads();
@@ -959,7 +975,7 @@ fn a_next_document_rejects_a_change_whose_deps_are_missing() {
 /// the same document as loading them one after the other.
 #[test]
 fn loading_overlapping_saves_in_one_stack_equals_loading_them_in_turn() {
-    let mut a = AutoCommit::new().with_actor(actor(1));
+    let mut a = AutoCommit::new().with_actor(actor(1)).unwrap();
     let list = a
         .put_object(ROOT, "list", automerge::ObjType::List)
         .unwrap();
@@ -968,7 +984,10 @@ fn loading_overlapping_saves_in_one_stack_equals_loading_them_in_turn() {
         a.commit_with(t0());
     }
     let first = a.save();
-    let mut b = AutoCommit::load(&first).unwrap().with_actor(actor(2));
+    let mut b = AutoCommit::load(&first)
+        .unwrap()
+        .with_actor(actor(2))
+        .unwrap();
     b.insert(&list, 2, "b").unwrap();
     b.commit_with(t0());
     a.insert(&list, 3, "a").unwrap();
@@ -1002,13 +1021,16 @@ fn loading_overlapping_saves_in_one_stack_equals_loading_them_in_turn() {
 /// like applying them in turn.
 #[test]
 fn loading_a_mixed_fragment_stack_equals_loading_it_in_turn() {
-    let mut a = AutoCommit::new().with_actor(actor(1));
+    let mut a = AutoCommit::new().with_actor(actor(1)).unwrap();
     let text = a
         .put_object(ROOT, "text", automerge::ObjType::Text)
         .unwrap();
     a.splice_text(&text, 0, 0, "hello").unwrap();
     a.commit_with(t0());
-    let mut b = AutoCommit::load(&a.save()).unwrap().with_actor(actor(2));
+    let mut b = AutoCommit::load(&a.save())
+        .unwrap()
+        .with_actor(actor(2))
+        .unwrap();
     let mut rng = SmallRng::seed_from_u64(9);
     for round in 0..300 {
         for (p, tag) in [(&mut a, "a"), (&mut b, "b")] {

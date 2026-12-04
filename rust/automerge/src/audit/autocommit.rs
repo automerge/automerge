@@ -274,14 +274,35 @@ impl AutoCommit {
         Automerge::from_next_ref(self.0.document())
     }
 
-    pub fn with_actor(mut self, actor: ActorId) -> Self {
-        self.0.set_actor(actor);
-        self
+    /// Choose an actor, consuming this document. See [`Self::set_actor`].
+    pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
+        self.0 = self.0.with_actor(actor)?;
+        Ok(self)
     }
 
-    pub fn set_actor(&mut self, actor: ActorId) -> &mut Self {
-        self.0.set_actor(actor);
-        self
+    /// Choose an actor, checking its identity before committing pending edits.
+    ///
+    /// Prefer automatic actor management. If later imports bind a previously
+    /// unused selected actor to a different identity, the next local edit
+    /// panics.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an actor established under a different named or anonymous
+    /// identity, leaving the transaction open and the current actor unchanged.
+    #[deprecated(
+        since = "0.12.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
+    #[allow(deprecated)]
+    pub fn set_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
+        self.0.set_actor(actor)?;
+        Ok(self)
+    }
+
+    /// Check actor identity without closing pending edits.
+    pub fn check_actor_binding(&self, actor: &ActorId) -> Result<(), AutomergeError> {
+        self.0.check_actor_binding(actor)
     }
 
     pub fn get_actor(&self) -> &ActorId {

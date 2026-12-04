@@ -10,7 +10,9 @@ use crate::{ActorId, ChangeHash, ROOT};
 
 /// One change per entry of `sizes`, with that many ops.
 fn build(sizes: &[usize]) -> AutoCommit {
-    let mut doc = AutoCommit::new().with_actor(ActorId::from(&b"save"[..]));
+    let mut doc = AutoCommit::new()
+        .with_actor(ActorId::from(&b"save"[..]))
+        .unwrap();
     for (c, n) in sizes.iter().enumerate() {
         for o in 0..*n {
             doc.put(&ROOT, format!("k{}", o % 64), (c * 100_000 + o) as i64)
@@ -149,8 +151,12 @@ fn a_bundle_missing_retained_hashes_is_rebuilt_in_release() {
 
 #[test]
 fn a_lone_fragment_head_bundle_names_only_its_deps() {
-    let mut doc = AutoCommit::new().with_actor(ActorId::from(&b"save"[..]));
-    let mut other = AutoCommit::new().with_actor(ActorId::from(&b"other"[..]));
+    let mut doc = AutoCommit::new()
+        .with_actor(ActorId::from(&b"save"[..]))
+        .unwrap();
+    let mut other = AutoCommit::new()
+        .with_actor(ActorId::from(&b"other"[..]))
+        .unwrap();
     let mut i = 0i64;
     let parents = loop {
         i += 1;
@@ -184,7 +190,9 @@ fn a_lone_fragment_head_bundle_names_only_its_deps() {
 fn load_incremental_skips_fragments_the_save_already_holds() {
     use crate::next;
 
-    let mut doc = next::AutoCommit::new().with_actor(ActorId::from(&b"skip"[..]));
+    let mut doc = next::AutoCommit::new()
+        .with_actor(ActorId::from(&b"skip"[..]))
+        .unwrap();
     let mut stale_save = vec![];
     for i in 0..600 {
         doc.put(&ROOT, "k", i as i64).unwrap();

@@ -352,16 +352,38 @@ impl Automerge {
         self.0.is_empty()
     }
 
-    /// Set the actor id for this document.
-    pub fn with_actor(mut self, actor: ActorId) -> Self {
-        self.0.set_actor(actor);
-        self
+    /// Choose an actor for this document, consuming it. See [`Self::set_actor`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the actor's established identity differs from the local author.
+    pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
+        self.0.select_actor(actor)?;
+        Ok(self)
     }
 
-    /// Set the actor id for this document.
-    pub fn set_actor(&mut self, actor: ActorId) -> &mut Self {
-        self.0.set_actor(actor);
-        self
+    /// Choose an actor without changing its established author association.
+    ///
+    /// Prefer automatic actor management. If later imports bind a previously
+    /// unused selected actor to a different identity, starting a local
+    /// transaction panics rather than continuing that identity's chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if named or anonymous actor history belongs to a
+    /// different local identity. Rejection leaves the selected actor unchanged.
+    #[deprecated(
+        since = "0.12.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
+    pub fn set_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
+        self.0.select_actor(actor)?;
+        Ok(self)
+    }
+
+    /// Check actor identity without selecting it.
+    pub fn check_actor_binding(&self, actor: &ActorId) -> Result<(), AutomergeError> {
+        self.0.check_actor_binding(actor)
     }
 
     /// Get the current author of this document.

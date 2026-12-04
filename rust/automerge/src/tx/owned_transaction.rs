@@ -232,11 +232,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn owned_transaction_at() {
         let mut doc = Automerge::new();
         // Deterministic hashes: a fragment-head second commit would free
         // `heads_v1`'s hash and make isolating at it fail.
-        doc.set_actor(crate::ActorId::from(&b"otx"[..]));
+        doc.set_actor(crate::ActorId::from(&b"otx"[..])).unwrap();
         let t0 = || crate::tx::CommitOptions::default().with_time(0);
 
         // Make a first change

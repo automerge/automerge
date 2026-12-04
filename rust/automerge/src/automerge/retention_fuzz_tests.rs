@@ -183,7 +183,11 @@ fn stack<H: HashRetention>(doc: &AutoCommit<H>) -> Vec<Vec<u8>> {
 
 fn cluster<H: HashRetention>(make: impl Fn() -> AutoCommit<H>) -> Vec<AutoCommit<H>> {
     let mut docs: Vec<AutoCommit<H>> = (0..ACTORS)
-        .map(|i| make().with_actor(ActorId::from(vec![i as u8 + 1; 4])))
+        .map(|i| {
+            make()
+                .with_actor(ActorId::from(vec![i as u8 + 1; 4]))
+                .unwrap()
+        })
         .collect();
     let first = &mut docs[0];
     first.put_object(ROOT, "map", ObjType::Map).unwrap();
@@ -417,6 +421,7 @@ fn check_archives(audit: &mut [AutoCommit<Full>], archives: &Archives, at: &str)
     }
 }
 
+#[allow(deprecated)]
 fn deep_check(audit: &mut [AutoCommit<Full>], next: &mut [AutoCommit<Retained>], at: &str) {
     for i in 0..ACTORS {
         let a = &mut audit[i];
@@ -470,7 +475,8 @@ fn deep_check(audit: &mut [AutoCommit<Full>], next: &mut [AutoCommit<Retained>],
 
         let mut doc = AutoCommit::load(&save).unwrap();
         for actor in 0..ACTORS {
-            doc.set_actor(ActorId::from(vec![actor as u8 + 1; 4]));
+            doc.set_actor(ActorId::from(vec![actor as u8 + 1; 4]))
+                .unwrap();
             doc.put(ROOT, "probe", actor as i64).unwrap();
             doc.commit_with(CommitOptions::default().with_time(0));
         }

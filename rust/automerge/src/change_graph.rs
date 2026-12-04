@@ -3549,7 +3549,9 @@ mod tests {
     #[test]
     fn fragment_checkpoints_exclude_head_and_boundary() {
         // Fix the actor and change contents so fragment levels are deterministic.
-        let mut doc = AutoCommit::new().with_actor(ActorId::from(&[1][..]));
+        let mut doc = AutoCommit::new()
+            .with_actor(ActorId::from(&[1][..]))
+            .unwrap();
         for value in 0..1500 {
             doc.put(ROOT, "counter", value).unwrap();
             doc.commit();
@@ -3922,7 +3924,9 @@ mod tests {
 
     fn single_actor_history(changes: usize, cuts: &[usize]) -> (Automerge, Vec<Snapshot>) {
         let mut rng = <rand::rngs::SmallRng as rand::SeedableRng>::seed_from_u64(7);
-        let mut doc = Automerge::new().with_actor(crate::ActorId::from(&[7u8][..]));
+        let mut doc = Automerge::new()
+            .with_actor(crate::ActorId::from(&[7u8][..]))
+            .unwrap();
         let mut snapshots = vec![(vec![], vec![])];
         for i in 1..=changes {
             let key = format!("k{}", rng.random::<u32>() % 32);
@@ -3991,7 +3995,11 @@ mod tests {
         use rand::seq::SliceRandom;
         let mut rng = <rand::rngs::SmallRng as rand::SeedableRng>::seed_from_u64(5);
         let mut docs: Vec<Automerge> = (0..3u8)
-            .map(|a| Automerge::new().with_actor(crate::ActorId::from(&[a][..])))
+            .map(|a| {
+                Automerge::new()
+                    .with_actor(crate::ActorId::from(&[a][..]))
+                    .unwrap()
+            })
             .collect();
         let mut loose = vec![];
         for _ in 0..3_000 {
@@ -4053,7 +4061,9 @@ mod tests {
     #[test]
     fn sync_fragments_completes_partial_fragments() {
         let mut rng = <rand::rngs::SmallRng as rand::SeedableRng>::seed_from_u64(7);
-        let mut peer = Automerge::new().with_actor(crate::ActorId::from(&[7u8][..]));
+        let mut peer = Automerge::new()
+            .with_actor(crate::ActorId::from(&[7u8][..]))
+            .unwrap();
         let mut sent = vec![];
         for _ in 0..2_000 {
             let before = peer.get_heads();
@@ -4073,7 +4083,9 @@ mod tests {
                 bytes: peer.save_after(&before).unwrap(),
             });
         }
-        let mut doc = AutoCommit::new().with_actor(crate::ActorId::from(&[1u8][..]));
+        let mut doc = AutoCommit::new()
+            .with_actor(crate::ActorId::from(&[1u8][..]))
+            .unwrap();
         let reply = doc.sync_fragments(&sent).unwrap();
         assert_eq!(doc.get_heads(), peer.get_heads());
 
@@ -4144,10 +4156,15 @@ mod tests {
     /// its ancestor must still be listed after that fragment.
     #[test]
     fn fragments_after_applies_one_at_a_time() {
-        let mut b = AutoCommit::new().with_actor(crate::ActorId::from(&[1u8][..]));
+        let mut b = AutoCommit::new()
+            .with_actor(crate::ActorId::from(&[1u8][..]))
+            .unwrap();
         b.put(ROOT, "p", 0).unwrap();
         b.commit();
-        let mut a = b.fork().with_actor(crate::ActorId::from(&[2u8][..]));
+        let mut a = b
+            .fork()
+            .with_actor(crate::ActorId::from(&[2u8][..]))
+            .unwrap();
         let mut i = 0;
         while a.document().get_head_hashes()[0].fragment_level() == 0 {
             a.put(ROOT, "a", i).unwrap();
@@ -4179,14 +4196,20 @@ mod tests {
     #[test]
     fn exports_do_not_depend_on_arrival_order() {
         let mut rng = make_rng();
-        let mut base = AutoCommit::new().with_actor(crate::ActorId::from(&[0u8][..]));
+        let mut base = AutoCommit::new()
+            .with_actor(crate::ActorId::from(&[0u8][..]))
+            .unwrap();
         let text = base.put_object(ROOT, "text", crate::ObjType::Text).unwrap();
         for _ in 0..50 {
             base.splice_text(&text, 0, 0, "ab").unwrap();
             base.commit();
         }
         let mut branches: Vec<AutoCommit> = (1..=3u8)
-            .map(|a| base.fork().with_actor(crate::ActorId::from(&[a][..])))
+            .map(|a| {
+                base.fork()
+                    .with_actor(crate::ActorId::from(&[a][..]))
+                    .unwrap()
+            })
             .collect();
         let (mut x, mut y) = (base.fork(), base.fork());
         for round in 0..4 {

@@ -17,7 +17,7 @@ fn legacy(deflate: bool) -> SaveOptions {
 
 fn corpus() -> Vec<(Vec<u8>, Automerge)> {
     let mut out = Vec::new();
-    let mut d = AutoCommit::new().with_actor(actor(2));
+    let mut d = AutoCommit::new().with_actor(actor(2)).unwrap();
     let text = d
         .put_object(ROOT, "text", automerge::ObjType::Text)
         .unwrap();
@@ -31,7 +31,7 @@ fn corpus() -> Vec<(Vec<u8>, Automerge)> {
     d.put(ROOT, "ctr", automerge::ScalarValue::counter(1))
         .unwrap();
     d.commit_with(t0());
-    let mut e = d.fork().with_actor(actor(3));
+    let mut e = d.fork().with_actor(actor(3)).unwrap();
     e.splice_text(&text, 5, 1, "_").unwrap();
     e.increment(ROOT, "ctr", 2).unwrap();
     e.mark(

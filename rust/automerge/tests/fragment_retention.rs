@@ -8,8 +8,9 @@ use automerge::next::transaction::CommitOptions;
 use automerge::next::{transaction::Transactable, AuditMode, Automerge};
 
 fn build(n: usize) -> automerge::next::AutoCommit {
-    let mut doc =
-        automerge::next::AutoCommit::new().with_actor(automerge::ActorId::from(&[7u8; 16][..]));
+    let mut doc = automerge::next::AutoCommit::new()
+        .with_actor(automerge::ActorId::from(&[7u8; 16][..]))
+        .unwrap();
     for i in 0..n {
         doc.put(&ROOT, format!("k{i}"), i as i64).unwrap();
         doc.commit_with(CommitOptions::default().with_time(0));
@@ -123,16 +124,17 @@ fn merge_keeps_the_loose_band() {
 
 /// Plain `Automerge` so the hash GC runs.
 #[test]
+#[allow(deprecated)]
 fn an_actor_tip_keeps_its_hash_once_a_fragment_covers_it() {
     use automerge::ActorId;
     let mut doc = Automerge::new();
-    doc.set_actor(ActorId::from(&b"aaaa"[..]));
+    doc.set_actor(ActorId::from(&b"aaaa"[..])).unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "a", 1).unwrap();
     tx.commit();
     let tip = doc.get_head_hashes()[0];
 
-    doc.set_actor(ActorId::from(&b"bbbb"[..]));
+    doc.set_actor(ActorId::from(&b"bbbb"[..])).unwrap();
     for i in 0..2000 {
         let mut tx = doc.transaction();
         tx.put(ROOT, "b", i as i64).unwrap();
@@ -175,6 +177,7 @@ fn mesh(actors: usize, rounds: usize, burst: usize) -> automerge::next::AutoComm
         .map(|i| {
             automerge::next::AutoCommit::new()
                 .with_actor(automerge::ActorId::from(&[i as u8, 1, 2, 3][..]))
+                .unwrap()
         })
         .collect();
     for r in 0..rounds {

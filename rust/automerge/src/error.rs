@@ -9,6 +9,8 @@ pub use crate::change_graph::{MissingDep, UnretainedHashes};
 
 #[derive(Error, Debug)]
 pub enum AutomergeError {
+    #[error("actor {actor} is associated with a different author identity")]
+    ActorAuthorMismatch { actor: ActorId },
     #[error(transparent)]
     ChangeGraph(#[from] MissingDep),
     /// Writing a bundle needs hashes this document has freed.

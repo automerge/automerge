@@ -477,22 +477,69 @@ impl<H: HashRetention> Automerge<H> {
         }
     }
 
-    /// Set the actor id for this document.
-    pub fn with_actor(mut self, actor: ActorId) -> Self {
-        self.set_actor(actor);
-        self
+    /// Choose an actor for this document, consuming it. See [`Self::set_actor`]
+    /// for the consequences of manually selecting an actor before imports.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the actor's established identity differs from the local author.
+    pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
+        self.select_actor(actor)?;
+        Ok(self)
     }
 
-    /// Set the actor id for this document.
-    pub fn set_actor(&mut self, actor: ActorId) -> &mut Self {
+    /// Choose an actor without changing its established author association.
+    ///
+    /// Prefer automatic actor management. If later imports bind a previously
+    /// unused selected actor to a different identity, starting a local
+    /// transaction panics rather than continuing that identity's chain.
+    /// Choose a fresh compatible actor before editing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if named or anonymous actor history belongs to a
+    /// different local identity. Rejection leaves the selected actor unchanged.
+    #[deprecated(
+        since = "0.12.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
+    pub fn set_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
+        self.select_actor(actor)
+    }
+
+    pub(crate) fn select_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
         match self.ops.lookup_actor(&actor) {
             Some(idx) => {
+                self.check_actor_author(idx)?;
                 self.ensure_actor_tip_hash(idx);
                 self.actor = Actor::Cached(idx)
             }
             None => self.actor = Actor::Unused(actor),
         }
-        self
+        Ok(self)
+    }
+
+    /// Check actor identity without selecting it, before other side effects
+    /// such as committing pending edits.
+    pub fn check_actor_binding(&self, actor: &ActorId) -> Result<(), AutomergeError> {
+        match self.ops.lookup_actor(actor) {
+            Some(index) => self.check_actor_author(index),
+            None => Ok(()),
+        }
+    }
+
+    /// An established named or anonymous actor may only continue under the
+    /// same identity. Unbound slots have no history to attribute yet.
+    fn check_actor_author(&self, index: usize) -> Result<(), AutomergeError> {
+        let bound = self.authors.get_author_for_actor(index);
+        if self.authors.is_bound(index)
+            && bound.as_ref().map(Author::as_bytes) != self.author.as_ref().map(Author::as_bytes)
+        {
+            return Err(AutomergeError::ActorAuthorMismatch {
+                actor: self.ops.actors[index].clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Replace the write-frontier: hide each author's changes past their heads.
@@ -864,6 +911,9 @@ impl<H: HashRetention> Automerge<H> {
         }
         // a change depends directly on its actor's previous change, which
         // isolation keeps within the requested heads' history
+        self.check_actor_author(actor_index)
+            .expect("local actor identity must match the document author");
+
         if seq > 1 {
             let last_hash = self
                 .get_hash(&self.change_id_at(actor_index, seq - 1))
@@ -973,7 +1023,7 @@ impl<H: HashRetention> Automerge<H> {
     /// Fork this document at the current point with a fresh actor and the same author.
     pub fn fork(&self) -> Self {
         let mut f = self.clone();
-        f.set_actor(ActorId::random());
+        f.actor = Actor::Unused(ActorId::random());
         f
     }
 
@@ -1226,7 +1276,7 @@ impl<H: HashRetention> Automerge<H> {
             // carried over for an empty document.
             doc.set_gc_mode(self.gc_mode());
             doc.author = self.author.clone();
-            doc = doc.with_actor(self.actor_id().clone());
+            doc.select_actor(self.actor_id().clone())?;
             doc.set_write_frontier_boundaries(self.write_frontier.clone());
             doc.ops_mut().mark_all_dirty();
             *self = doc;
@@ -4358,6 +4408,7 @@ mod dirty_diff_tests {
         (doc, obj)
     }
 
+    #[allow(deprecated)]
     fn assert_remote_edit_matches_full<H: HashRetention, T>(
         mut doc1: Automerge<H>,
         remote_actor: Option<ActorId>,
@@ -4371,7 +4422,7 @@ mod dirty_diff_tests {
         tx.commit();
         let mut doc2 = doc1.fork();
         if let Some(actor) = remote_actor {
-            doc2.set_actor(actor);
+            doc2.set_actor(actor).unwrap();
         }
 
         let mut tx = doc1.transaction();
@@ -4767,7 +4818,7 @@ mod dirty_diff_tests {
     #[test]
     fn batch_remote_adjacent_list_update_and_conflict_dirty_register_ranges() {
         let (doc1, list) = assert_remote_edit_matches_full(
-            Automerge::new().with_actor(ActorId::from([1])),
+            Automerge::new().with_actor(ActorId::from([1])).unwrap(),
             Some(ActorId::from([2])),
             |tx| put_list(tx, &["a", "b", "c"]),
             |tx, list| tx.put(list, 1, "local-b").unwrap(),
@@ -4819,7 +4870,7 @@ mod dirty_diff_tests {
     #[test]
     fn batch_remote_insert_before_conflicting_list_element_matches_full_diff() {
         let (doc1, list) = assert_remote_edit_matches_full(
-            Automerge::new().with_actor(ActorId::from([1])),
+            Automerge::new().with_actor(ActorId::from([1])).unwrap(),
             Some(ActorId::from([2])),
             |tx| put_list(tx, &["a", "b", "c"]),
             |tx, list| tx.put(list, 1, "local-b").unwrap(),
@@ -5035,13 +5086,13 @@ mod dirty_diff_tests {
     fn concurrent_child_mutation_and_parent_delete_matches_full_diff() {
         // pinned time: a random hash could land on a fragment head and free
         // hashes this test needs
-        let mut doc1 = Automerge::new().with_actor(ActorId::from([1]));
+        let mut doc1 = Automerge::new().with_actor(ActorId::from([1])).unwrap();
         let mut tx = doc1.transaction();
         let map = tx.put_object(ROOT, "map", ObjType::Map).unwrap();
         tx.put(&map, "key", 1).unwrap();
         tx.commit_with(crate::tx::CommitOptions::default().with_time(0));
         let before = doc1.get_heads();
-        let mut doc2 = doc1.fork().with_actor(ActorId::from([2]));
+        let mut doc2 = doc1.fork().with_actor(ActorId::from([2])).unwrap();
 
         doc1.ops_mut().clear_dirty();
         let mut tx = doc1.transaction();
@@ -5084,6 +5135,7 @@ mod dirty_diff_tests {
             let (doc1, _) = assert_remote_edit_matches_full(
                 Automerge::new()
                     .with_actor(local.try_into().unwrap())
+                    .unwrap()
                     .enable_audit_mode()
                     .unwrap(),
                 Some("aa".try_into().unwrap()),
@@ -5110,8 +5162,8 @@ mod dirty_diff_tests {
     #[test]
     fn batched_remote_map_conflict_dirties_whole_new_key_register() {
         let mut doc1 = audit_doc();
-        let mut doc2 = doc1.fork().with_actor(ActorId::from([2]));
-        let mut doc3 = doc1.fork().with_actor(ActorId::from([3]));
+        let mut doc2 = doc1.fork().with_actor(ActorId::from([2])).unwrap();
+        let mut doc3 = doc1.fork().with_actor(ActorId::from([3])).unwrap();
 
         let mut tx = doc2.transaction();
         tx.put(ROOT, "key", "a").unwrap();
@@ -5153,6 +5205,7 @@ mod dirty_diff_tests {
             let (doc1, list) = assert_remote_edit_matches_full(
                 Automerge::new()
                     .with_actor(local.try_into().unwrap())
+                    .unwrap()
                     .enable_audit_mode()
                     .unwrap(),
                 Some("aa".try_into().unwrap()),
@@ -5203,11 +5256,11 @@ mod dirty_diff_tests {
     #[test]
     fn dirty_diff_matches_full_diff_for_remote_map_conflict_resolution_exposes_value() {
         // `get_changes` needs every hash it names
-        let mut doc1 = audit_doc().with_actor(ActorId::from([1]));
+        let mut doc1 = audit_doc().with_actor(ActorId::from([1])).unwrap();
         let mut tx = doc1.transaction();
         tx.put(ROOT, "key", "base").unwrap();
         tx.commit_with(crate::tx::CommitOptions::default().with_time(0));
-        let mut doc2 = doc1.fork().with_actor(ActorId::from([2]));
+        let mut doc2 = doc1.fork().with_actor(ActorId::from([2])).unwrap();
 
         let mut tx = doc1.transaction();
         tx.put(ROOT, "key", "a").unwrap();
@@ -5234,11 +5287,11 @@ mod dirty_diff_tests {
 
     #[test]
     fn dirty_diff_matches_full_diff_for_remote_list_conflict_resolution_exposes_value() {
-        let mut doc1 = Automerge::new().with_actor(ActorId::from([1]));
+        let mut doc1 = Automerge::new().with_actor(ActorId::from([1])).unwrap();
         let mut tx = doc1.transaction();
         let list = put_list(&mut tx, &["base"]);
         tx.commit();
-        let mut doc2 = doc1.fork().with_actor(ActorId::from([2]));
+        let mut doc2 = doc1.fork().with_actor(ActorId::from([2])).unwrap();
 
         let mut tx = doc1.transaction();
         tx.put(&list, 0, "a").unwrap();
@@ -5548,9 +5601,10 @@ mod actor_hygiene_tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn rolled_back_transaction_leaves_no_actor() {
         let mut doc = Automerge::new();
-        doc.set_actor(actor(1));
+        doc.set_actor(actor(1)).unwrap();
         let mut tx = doc.transaction();
         tx.put(ROOT, "k", 1).unwrap();
         tx.rollback();
@@ -5565,9 +5619,10 @@ mod actor_hygiene_tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn empty_transaction_leaves_no_actor() {
         let mut doc = Automerge::new();
-        doc.set_actor(actor(1));
+        doc.set_actor(actor(1)).unwrap();
         let tx = doc.transaction();
         assert!(tx.commit().is_none());
         assert_clean(&doc, "empty commit by a new actor");
@@ -5577,6 +5632,7 @@ mod actor_hygiene_tests {
     fn queued_bundle_changes_nothing() {
         let mut src = AutoCommit::new()
             .with_actor(actor(7))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         src.put(ROOT, "a", 1).unwrap();
@@ -5601,7 +5657,7 @@ mod actor_hygiene_tests {
             members: vec![changes[1].id(), changes[0].id()],
         };
 
-        let mut dst = AutoCommit::new().with_actor(actor(1));
+        let mut dst = AutoCommit::new().with_actor(actor(1)).unwrap();
         dst.put(ROOT, "seed", 0).unwrap();
         dst.commit();
         let before = snapshot(&mut dst);
@@ -5618,9 +5674,10 @@ mod actor_hygiene_tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn only_the_legacy_chunk_carries_a_stray_actor() {
         let mut doc = Automerge::new();
-        doc.set_actor(actor(1));
+        doc.set_actor(actor(1)).unwrap();
         doc.transact::<_, _, AutomergeError>(|tx| tx.put(ROOT, "k", 1))
             .unwrap();
         let clean = doc.ops.actors.len();
@@ -5648,6 +5705,7 @@ mod actor_hygiene_tests {
     fn failed_change_batch_changes_nothing() {
         let mut src = AutoCommit::new()
             .with_actor(actor(7))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         src.put(ROOT, "a", 1).unwrap();
@@ -5674,6 +5732,7 @@ mod actor_hygiene_tests {
 
         let mut dst = AutoCommit::new()
             .with_actor(actor(1))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         dst.put(ROOT, "seed", 0).unwrap();
@@ -5693,9 +5752,10 @@ mod actor_hygiene_tests {
     fn failed_change_apply_leaves_no_actor() {
         let mut a = AutoCommit::new()
             .with_actor(actor(3))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
-        let mut b = a.fork().with_actor(actor(3));
+        let mut b = a.fork().with_actor(actor(3)).unwrap();
         a.put(ROOT, "x", 1).unwrap();
         a.commit();
         b.put(ROOT, "x", 2).unwrap();
@@ -5720,7 +5780,9 @@ mod retained_hash_tests {
     /// Otherwise the receiver must rehash the whole document.
     #[test]
     fn bundles_name_every_retained_hash() {
-        let mut doc = AutoCommit::new().with_actor(ActorId::from(&b"aaaa"[..]));
+        let mut doc = AutoCommit::new()
+            .with_actor(ActorId::from(&b"aaaa"[..]))
+            .unwrap();
         for i in 0..2000 {
             doc.put(ROOT, "k", i as i64).unwrap();
             doc.commit_with(CommitOptions::default().with_time(0));

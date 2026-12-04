@@ -763,8 +763,9 @@ impl Doc {
         with_doc!(self, d => d.object_type(obj))
     }
 
-    pub(crate) fn set_actor(&mut self, actor: am::ActorId) {
-        with_doc!(self, d => { d.set_actor(actor); })
+    #[allow(deprecated)]
+    pub(crate) fn set_actor(&mut self, actor: am::ActorId) -> Result<(), AutomergeError> {
+        with_doc!(self, d => d.set_actor(actor).map(|_| ()))
     }
 
     pub(crate) fn get_actor(&self) -> &am::ActorId {

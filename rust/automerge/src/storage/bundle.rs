@@ -959,7 +959,9 @@ mod tests {
         use crate::tx::{CommitOptions, Transactable};
         use crate::{ActorId, ROOT};
 
-        let mut doc = AutoCommit::new().with_actor(ActorId::from(&b"aaaa"[..]));
+        let mut doc = AutoCommit::new()
+            .with_actor(ActorId::from(&b"aaaa"[..]))
+            .unwrap();
         for i in 0..2000 {
             doc.put(ROOT, "k", i as i64).unwrap();
             doc.commit_with(CommitOptions::default().with_time(0));
@@ -1006,6 +1008,7 @@ mod tests {
         // the same key group
         let mut doc = AutoCommit::new()
             .with_actor(crate::ActorId::from(&[0u8][..]))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
@@ -1017,7 +1020,8 @@ mod tests {
             for a in 1..=6u8 {
                 let mut fork = doc
                     .fork()
-                    .with_actor(crate::ActorId::from(&[round * 16 + a][..]));
+                    .with_actor(crate::ActorId::from(&[round * 16 + a][..]))
+                    .unwrap();
                 let _ = fork.splice_text(&text, 0, 4, "");
                 let _ = fork.splice_text(&text, 2, 3, "X");
                 fork.commit();
@@ -1126,6 +1130,7 @@ mod tests {
         // pinned actor and timestamp fix which commits are fragment heads
         let mut src = Automerge::new()
             .with_actor(crate::ActorId::from(&b"zsn"[..]))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         for i in 0..6 {
@@ -1193,6 +1198,7 @@ mod tests {
     fn audited(actor: &[u8]) -> crate::automerge::Automerge<crate::hash_retention::Full> {
         crate::automerge::Automerge::new()
             .with_actor(crate::ActorId::from(actor))
+            .unwrap()
             .enable_audit_mode()
             .unwrap()
     }
@@ -1236,7 +1242,10 @@ mod tests {
         let mut base = audited(b"aaa");
         put(&mut base, 1);
         put(&mut base, 2);
-        let mut src = base.fork().with_actor(crate::ActorId::from(&b"bbb"[..]));
+        let mut src = base
+            .fork()
+            .with_actor(crate::ActorId::from(&b"bbb"[..]))
+            .unwrap();
         put(&mut src, 3);
         let at = |seq| {
             crate::ChangeId::from_parts(
@@ -1286,6 +1295,7 @@ mod tests {
         // pinned actors and timestamps fix which commits are fragment heads
         let mut doc = Automerge::new()
             .with_actor(crate::ActorId::from(&b"zsn"[..]))
+            .unwrap()
             .enable_audit_mode()
             .unwrap();
         let commit = |doc: &mut Automerge<_>, k: &str, i: i64| {
@@ -1296,7 +1306,10 @@ mod tests {
         for i in 0..300 {
             commit(&mut doc, "k", i);
         }
-        let mut fork = doc.fork().with_actor(crate::ActorId::from(&b"other"[..]));
+        let mut fork = doc
+            .fork()
+            .with_actor(crate::ActorId::from(&b"other"[..]))
+            .unwrap();
         for i in 0..4 {
             commit(&mut doc, "k", 10 + i);
             commit(&mut fork, "j", 20 + i);
