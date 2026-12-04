@@ -8,6 +8,13 @@ pub(crate) mod columns;
 pub(crate) mod document;
 pub(crate) mod load;
 pub(crate) mod parse;
+// Encoding and reading entries are used once signing mode is ported; drop
+// this then.
+#[allow(dead_code)]
+pub(crate) mod signatures;
+
+#[cfg(test)]
+mod signatures_tests;
 
 pub use bundle::{AuditedMember, Bundle, BundleChange, InvalidBundle, MalformedBundle};
 pub use load::VerificationMode;

@@ -8,7 +8,10 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use super::bundle_v0::BundleV0Storage;
-use super::{change::Unverified, parse, Change, Compressed, Document, MAGIC_BYTES};
+use super::{
+    change::Unverified, parse, signatures::SignaturesChunk, Change, Compressed, Document,
+    MAGIC_BYTES,
+};
 use crate::{columnar::encoding::leb128::ulebsize, ChangeHash};
 
 pub(crate) enum Chunk<'a> {
@@ -17,11 +20,12 @@ pub(crate) enum Chunk<'a> {
     BundleV0(Box<BundleV0Storage<'a>>),
     Bundle(Box<crate::storage::Bundle>, Header),
     CompressedChange(Change<'static, Unverified>, Compressed<'a>),
+    Signatures(SignaturesChunk<'a>),
 }
 
 pub(crate) mod error {
     use super::parse;
-    use crate::storage::{bundle, change, document};
+    use crate::storage::{bundle, change, document, signatures};
 
     #[derive(thiserror::Error, Debug)]
     pub(crate) enum Chunk {
@@ -39,6 +43,8 @@ pub(crate) mod error {
         Change(#[from] change::ParseError),
         #[error("bad document chunk: {0}")]
         Document(#[from] document::ParseError),
+        #[error("bad signatures chunk: {0}")]
+        Signatures(#[from] signatures::ParseError),
         #[error("unable to decompresse compressed chunk")]
         Deflate,
     }
@@ -72,6 +78,12 @@ impl<'a> Chunk<'a> {
         // hashed last: a chunk that is not skipped is hashed when it is parsed
         (!heads.is_empty() && heads.iter().all(known) && raw.hashed(data).checksum_valid())
             .then_some(remaining)
+    }
+
+    /// Whether `input` opens with a signatures chunk header.
+    pub(crate) fn opens_with_signatures(input: parse::Input<'_>) -> bool {
+        RawHeader::parse::<error::Chunk>(input)
+            .is_ok_and(|(_, raw)| raw.chunk_type == ChunkType::Signatures)
     }
 
     /// The length of the chunk `data` opens with, when that chunk is a
@@ -162,6 +174,15 @@ impl<'a> Chunk<'a> {
                     .map_err(|e| parse::ParseError::Error(error::Chunk::Bundle(e)))?;
                 Chunk::Bundle(Box::new(bundle), header)
             }
+            ChunkType::Signatures => {
+                let (remaining, signatures) =
+                    SignaturesChunk::parse_following_header(chunk_input, header)
+                        .map_err(|e| e.lift())?;
+                if !remaining.is_empty() {
+                    return Err(parse::ParseError::Error(error::Chunk::LeftoverData));
+                }
+                Chunk::Signatures(signatures)
+            }
         };
         Ok((remaining, chunk))
     }
@@ -175,6 +196,7 @@ impl<'a> Chunk<'a> {
             }
             Self::BundleV0(b) => b.checksum_valid(),
             Self::Bundle(_, header) => header.checksum_valid(),
+            Self::Signatures(s) => s.checksum_valid(),
         }
     }
 }
@@ -188,6 +210,8 @@ pub(crate) enum ChunkType {
     BundleV0,
     /// A [`crate::storage::Bundle`].
     Bundle,
+    /// Signatures for the content chunk before it.
+    Signatures,
 }
 
 impl TryFrom<u8> for ChunkType {
@@ -199,6 +223,7 @@ impl TryFrom<u8> for ChunkType {
             1 => Ok(Self::Change),
             2 => Ok(Self::Compressed),
             3 => Ok(Self::BundleV0),
+            4 => Ok(Self::Signatures),
             5 => Ok(Self::Bundle),
             other => Err(other),
         }
@@ -212,6 +237,7 @@ impl From<ChunkType> for u8 {
             ChunkType::Change => 1,
             ChunkType::Compressed => 2,
             ChunkType::BundleV0 => 3,
+            ChunkType::Signatures => 4,
             ChunkType::Bundle => 5,
         }
     }
@@ -409,4 +435,25 @@ pub(crate) fn hash_parts(typ: ChunkType, parts: &[&[u8]]) -> ChangeHash {
     let hash_result = hasher.finalize();
     let array: [u8; 32] = hash_result.into();
     ChangeHash(array)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChunkType;
+
+    #[test]
+    fn chunk_types_keep_their_wire_tags() {
+        for (chunk_type, byte) in [
+            (ChunkType::Document, 0u8),
+            (ChunkType::Change, 1),
+            (ChunkType::Compressed, 2),
+            (ChunkType::BundleV0, 3),
+            (ChunkType::Signatures, 4),
+            (ChunkType::Bundle, 5),
+        ] {
+            assert_eq!(u8::from(chunk_type), byte);
+            assert_eq!(ChunkType::try_from(byte), Ok(chunk_type));
+        }
+        assert_eq!(ChunkType::try_from(6), Err(6));
+    }
 }

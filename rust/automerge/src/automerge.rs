@@ -1244,6 +1244,12 @@ impl<H: HashRetention> Automerge<H> {
             VerificationMode::Check,
         ) {
             LoadedChanges::Complete(c) => c,
+            // Signed content is a deliberate rejection, not a damaged tail to
+            // recover from: nothing in the delivery is applied.
+            LoadedChanges::Partial {
+                error: error @ crate::storage::load::Error::SignedContent,
+                ..
+            } => return Err(error.into()),
             LoadedChanges::Partial { error, loaded, .. } => {
                 tracing::warn!(successful_chunks=loaded.len(), err=?error, "partial load");
                 loaded

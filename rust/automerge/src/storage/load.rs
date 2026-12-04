@@ -39,6 +39,10 @@ pub enum Error {
     InflateDocument(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("bad checksum")]
     BadChecksum,
+    #[error("a signatures chunk has no preceding change, bundle, or document")]
+    OrphanSignatures,
+    #[error("attached signatures require loading in signing mode")]
+    SignedContent,
 }
 
 /// Bundles are kept whole: expanding them into changes needs dep hashes
@@ -81,7 +85,8 @@ pub struct LoadData<'a> {
 impl<'a> LoadData<'a> {
     /// Parses every chunk in `data`. With `allow_partial`, a chunk that
     /// fails ends the parse, keeping the chunks before it, unless it is
-    /// the first.
+    /// the first or signed: signed content is a mode mismatch, not a
+    /// damaged tail, so nothing around it is kept.
     pub(crate) fn parse(data: &'a [u8], allow_partial: bool) -> Result<Self, Error> {
         let mut data = parse::Input::new(data);
         let mut docs = vec![];
@@ -91,7 +96,9 @@ impl<'a> LoadData<'a> {
         while !data.is_empty() {
             match parse_chunk(data, &mut docs, &mut changes, &mut bundles) {
                 Ok(rest) => data = rest.reset(),
-                Err(e) if first || !allow_partial => return Err(e),
+                Err(e) if first || !allow_partial || matches!(e, Error::SignedContent) => {
+                    return Err(e)
+                }
                 Err(e) => {
                     tracing::warn!(err=?e, "partial load");
                     break;
@@ -121,10 +128,7 @@ fn parse_chunk<'a>(
     changes: &mut Vec<Change>,
     bundles: &mut Vec<Box<Bundle>>,
 ) -> Result<parse::Input<'a>, Error> {
-    let (remaining, chunk) = storage::Chunk::parse(data).map_err(|e| Error::Parse(Box::new(e)))?;
-    if !chunk.checksum_valid() {
-        return Err(Error::BadChecksum);
-    }
+    let (remaining, chunk) = parse_unsigned(data)?;
     match chunk {
         storage::Chunk::Document(d) => docs.push(d),
         storage::Chunk::Change(change) => changes.push(
@@ -141,8 +145,25 @@ fn parse_chunk<'a>(
                 .map_err(|e| Error::InvalidBundleV0(Box::new(e)))?,
         ),
         storage::Chunk::Bundle(bundle, _) => bundles.push(bundle),
+        storage::Chunk::Signatures(_) => unreachable!("parse_unsigned rejects signatures"),
     }
     Ok(remaining)
+}
+
+/// Parses the chunk `data` opens with, for a load without signing: a
+/// content chunk followed by signatures is [`Error::SignedContent`].
+fn parse_unsigned(data: parse::Input<'_>) -> Result<(parse::Input<'_>, storage::Chunk<'_>), Error> {
+    let (remaining, chunk) = storage::Chunk::parse(data).map_err(|e| Error::Parse(Box::new(e)))?;
+    if !chunk.checksum_valid() {
+        return Err(Error::BadChecksum);
+    }
+    if matches!(chunk, storage::Chunk::Signatures(_)) {
+        return Err(Error::OrphanSignatures);
+    }
+    if storage::Chunk::opens_with_signatures(remaining) {
+        return Err(Error::SignedContent);
+    }
+    Ok((remaining, chunk))
 }
 
 /// Attempt to Load all the chunks in `data`.
@@ -191,13 +212,13 @@ fn load_next_change<'a, H: crate::hash_retention::HashRetention>(
     if let Some(remaining) =
         storage::Chunk::skip_known_bundle(data, |h| current.has_change(h).unwrap_or(false))
     {
+        if storage::Chunk::opens_with_signatures(remaining) {
+            return Err(Error::SignedContent);
+        }
         tracing::trace!("skipping bundle chunk already in the document");
         return Ok(remaining);
     }
-    let (remaining, chunk) = storage::Chunk::parse(data).map_err(|e| Error::Parse(Box::new(e)))?;
-    if !chunk.checksum_valid() {
-        return Err(Error::BadChecksum);
-    }
+    let (remaining, chunk) = parse_unsigned(data)?;
     match chunk {
         storage::Chunk::Document(d) => {
             tracing::trace!("loading document chunk");
@@ -257,6 +278,116 @@ fn load_next_change<'a, H: crate::hash_retention::HashRetention>(
                     .map_err(|e| Error::InvalidChangeColumns(Box::new(e)))?;
             changes.push(LoadedChunk::Change(Box::new(change)));
         }
+        storage::Chunk::Signatures(_) => unreachable!("parse_unsigned rejects signatures"),
     };
     Ok(remaining)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use crate::storage::signatures::{HashEntries, SignaturesChunk};
+    use crate::transaction::Transactable;
+    use crate::{
+        AutoCommit, AutomergeError, ChangeHash, LoadOptions, OnPartialLoad, Signature,
+        SignatureBytes, SignatureTag, ROOT,
+    };
+
+    fn signatures() -> Vec<u8> {
+        let signature = Signature::new(
+            SignatureTag::new(200),
+            SignatureBytes::new(vec![1, 2, 3]).unwrap(),
+        );
+        let entries = HashEntries::canonicalize([(ChangeHash([1; 32]), signature)]).unwrap();
+        SignaturesChunk::encode(entries).bytes().to_vec()
+    }
+
+    fn two_changes() -> (Vec<u8>, Vec<u8>) {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "n", 1).unwrap();
+        let first = doc.get_last_local_change().unwrap().raw_bytes().to_vec();
+        doc.put(ROOT, "n", 2).unwrap();
+        let second = doc.get_last_local_change().unwrap().raw_bytes().to_vec();
+        (first, second)
+    }
+
+    fn load_error(result: Result<impl Sized, AutomergeError>) -> Error {
+        match result {
+            Err(AutomergeError::Load(e)) => e,
+            Err(e) => panic!("expected a load error, got {e}"),
+            Ok(_) => panic!("expected a load error"),
+        }
+    }
+
+    #[test]
+    fn a_signed_document_does_not_load() {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "n", 1).unwrap();
+        let data = [doc.save(), signatures()].concat();
+        for partial in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
+            let options = LoadOptions::new().on_partial_load(partial);
+            let e = load_error(AutoCommit::load_with_options(&data, options));
+            assert!(matches!(e, Error::SignedContent), "{e}");
+        }
+        let e = load_error(crate::next::AutoCommit::load(&data));
+        assert!(matches!(e, Error::SignedContent), "{e}");
+    }
+
+    #[test]
+    fn a_partial_load_keeps_nothing_around_a_signed_group() {
+        let (first, second) = two_changes();
+        let data = [first, second, signatures()].concat();
+        for partial in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
+            let options = LoadOptions::new().on_partial_load(partial);
+            let e = load_error(AutoCommit::load_with_options(&data, options));
+            assert!(matches!(e, Error::SignedContent), "{e}");
+        }
+    }
+
+    #[test]
+    fn signatures_without_content_are_orphans() {
+        let (first, _) = two_changes();
+        for partial in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
+            for (data, signed) in [
+                (signatures(), false),
+                ([signatures(), first.clone()].concat(), false),
+                ([first.clone(), signatures(), signatures()].concat(), true),
+            ] {
+                let options = LoadOptions::new().on_partial_load(partial);
+                let e = load_error(AutoCommit::load_with_options(&data, options));
+                if signed {
+                    assert!(matches!(e, Error::SignedContent), "{e}");
+                } else {
+                    assert!(matches!(e, Error::OrphanSignatures), "{e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn load_incremental_applies_nothing_of_a_signed_delivery() {
+        let (first, second) = two_changes();
+        let mut doc = AutoCommit::load(&first).unwrap();
+        let heads = doc.get_heads();
+        let e = load_error(doc.load_incremental(&[second.clone(), signatures()].concat()));
+        assert!(matches!(e, Error::SignedContent), "{e}");
+        assert_eq!(doc.get_heads(), heads);
+
+        let mut empty = AutoCommit::new();
+        let e = load_error(empty.load_incremental(&[first, second, signatures()].concat()));
+        assert!(matches!(e, Error::SignedContent), "{e}");
+        assert!(empty.get_heads().is_empty());
+    }
+
+    #[test]
+    fn a_known_bundle_is_not_skipped_past_its_signatures() {
+        use crate::next::transaction::Transactable;
+
+        let mut source = crate::next::AutoCommit::new();
+        source.put(ROOT, "n", 1).unwrap();
+        let save = source.save();
+        let mut doc = crate::next::AutoCommit::load(&save).unwrap();
+        let e = load_error(doc.load_incremental(&[save, signatures()].concat()));
+        assert!(matches!(e, Error::SignedContent), "{e}");
+    }
 }
