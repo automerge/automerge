@@ -7,7 +7,7 @@ const HASH = /^[0-9a-f]{64}$/;
 
 const DOCUMENT_CHUNK = 0;
 const CHANGE_CHUNK = 1;
-const BUNDLE_CHUNK = 4;
+const BUNDLE_CHUNK = 5;
 
 function chunkType(bytes: Uint8Array): number {
   // magic bytes, then a four byte checksum, then the chunk type
