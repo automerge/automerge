@@ -48,6 +48,7 @@ use wasm_bindgen::JsCast;
 mod doc;
 mod export_cache;
 mod interop;
+mod signing;
 mod sync;
 mod value;
 
@@ -188,6 +189,49 @@ export type FragmentMeta = {
 export type Fragment = FragmentMeta & {
   bytes: Uint8Array;
 };
+
+// One signature the fixed local author should produce. `message` is the
+// exact domain-separated byte string to sign with Ed25519; `hash` is the
+// applied change it covers.
+export type SigningRequest = {
+  hash: Hash;
+  message: Uint8Array;
+};
+
+// One `{message, signature}` entry for `insertSignatures`.
+export type SignatureInput = {
+  message: Uint8Array;
+  signature: Uint8Array;
+};
+
+// How a verified signature was retained.
+export type SignatureInsert =
+  | "stored"
+  | "duplicate"
+  | "droppedOverflow";
+
+// Owned result for one batch entry (duplicates included), in input order.
+export type SignatureInsertion = {
+  hash: Hash;
+  message: Uint8Array;
+  signature: Uint8Array;
+  result: { ok: true; insert: SignatureInsert } | { ok: false; error: string };
+};
+
+// `rejected`: nothing was processed and nothing changed (wrong mode or a
+// malformed batch; `reason` names the offending index). `completed`: every
+// entry has a result and publication settled; this does not mean every
+// change is published. `publicationFailed`: entries were processed and local
+// publication kept, but applying causally enabled incoming groups hit a
+// recoverable conflict described by `error`.
+export type SignatureBatchOutcome =
+  | { status: "rejected"; reason: string }
+  | { status: "completed"; insertions: SignatureInsertion[] }
+  | {
+      status: "publicationFailed";
+      insertions: SignatureInsertion[];
+      error: string;
+    };
 
 type PartialBy<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 export type ChangeToEncode = PartialBy<DecodedChange, "hash">;
@@ -357,6 +401,16 @@ interface Automerge {
     applyFragments(fragments: Fragment[]): void;
     syncFragments(fragments: Fragment[]): Fragment[];
 
+    // Owned snapshot of the signatures the fixed author should produce next.
+    // Commits any pending transaction first (after the signing-mode check).
+    signingRequests(): SigningRequest[];
+    // Verify and attach signatures, then complete publication once. The whole
+    // batch is parsed before anything is committed or mutated.
+    insertSignatures(inputs: SignatureInput[]): SignatureBatchOutcome;
+    // Whether any local history is still unpublished (always false when
+    // unsigned). Read-only: never commits a pending transaction.
+    hasUnpublishedChanges(): boolean;
+
     getBlock(obj: ObjID, index: number, heads?: Heads): { [key: string]: MaterializeValue } | null;
 
     getMissingDeps(heads?: Heads): Heads;
@@ -373,6 +427,8 @@ export type LoadOptions = {
   unchecked?: boolean;
   allowMissingDeps?: boolean;
   convertImmutableStringsToText?: boolean;
+  // Load in required signing mode. Requires `author` and audit mode.
+  signing?: boolean;
   // The fixed local author of the loaded document.
   author?: Author;
 };
@@ -385,6 +441,8 @@ export type DiffOptions = {
 export type InitOptions = {
   actor?: Actor;
   auditMode?: boolean;
+  // Create in required signing mode. Requires `author` and audit mode.
+  signing?: boolean;
   // The fixed local author of the new document.
   author?: Author;
 };
@@ -461,17 +519,22 @@ pub struct Automerge {
 #[wasm_bindgen]
 impl Automerge {
     pub fn new(actor: Option<String>) -> Result<Automerge, error::Create> {
-        Self::new_in_mode(actor, None, true)
+        Self::new_in_mode(actor, DocumentAuthor::Unsigned(None), true)
     }
 
     fn new_in_mode(
         actor: Option<String>,
-        author: Option<Author<'static>>,
+        author: DocumentAuthor,
         audit_mode: bool,
     ) -> Result<Automerge, error::Create> {
-        let config = am::Config::default()
-            .text_encoding(TextEncoding::Utf16CodeUnit)
-            .author(author);
+        let config = am::Config::default().text_encoding(TextEncoding::Utf16CodeUnit);
+        let config = match author {
+            DocumentAuthor::Signing(_) if !audit_mode => {
+                return Err(error::SigningAuthor::NeedsAuditMode.into())
+            }
+            DocumentAuthor::Signing(author) => config.signing(author)?,
+            DocumentAuthor::Unsigned(author) => config.author(author),
+        };
         let mut doc = if audit_mode {
             Doc::Audit(AutoCommit::from_config(config))
         } else {
@@ -1599,6 +1662,40 @@ impl Automerge {
         Ok(())
     }
 
+    /// Owned snapshot of the signatures the fixed local author should
+    /// produce next. Typed in the `interface Automerge` custom section.
+    ///
+    /// The signing-mode check runs before the pending transaction is
+    /// committed, so an unsigned document keeps its open transaction.
+    #[wasm_bindgen(js_name = signingRequests, skip_typescript)]
+    pub fn signing_requests(&mut self) -> Result<Array, error::SigningMode> {
+        let requests = with_doc!(&mut self.doc, d => d.signing_requests())?;
+        Ok(requests.iter().map(signing::request_to_js).collect())
+    }
+
+    /// Verify and attach a batch of `{message, signature}` entries, then run
+    /// one completion pass. Typed in the `interface Automerge` custom section.
+    ///
+    /// The entire batch is parsed first; any malformed entry yields a
+    /// `rejected` outcome before any entry is processed.
+    #[wasm_bindgen(js_name = insertSignatures, skip_typescript)]
+    pub fn insert_signatures(&mut self, inputs: JsValue) -> JsValue {
+        let inputs = match signing::parse_batch(&inputs) {
+            Ok(inputs) => inputs,
+            Err(error) => return signing::rejected_to_js(&error),
+        };
+        let pairs = inputs.iter().map(|input| input.pair());
+        let outcome = with_doc!(&mut self.doc, d => d.insert_signatures(pairs));
+        signing::outcome_to_js(outcome)
+    }
+
+    /// Whether any local history is still unpublished. Read-only: never
+    /// commits a pending transaction. Always `false` when unsigned.
+    #[wasm_bindgen(js_name = hasUnpublishedChanges, skip_typescript)]
+    pub fn has_unpublished_changes(&self) -> bool {
+        with_doc!(&self.doc, d => d.has_unpublished_changes())
+    }
+
     /// Applies `fragments` from a peer and returns the fragments to send it
     /// back: what this document gained since the last call, load or fork,
     /// and the whole fragment for each of `fragments` that is only part of
@@ -1736,7 +1833,7 @@ impl Automerge {
         let message = automerge_sync::Message::decode(message.as_slice())?;
         self.doc
             .audited()?
-            .sync()
+            .sync()?
             .receive_sync_message(&mut state.0, message)?;
         Ok(())
     }
@@ -1744,7 +1841,10 @@ impl Automerge {
     #[wasm_bindgen(js_name = generateSyncMessage, unchecked_return_type = "SyncMessage | null")]
     pub fn generate_sync_message(&mut self, state: &mut SyncState) -> Result<JsValue, JsValue> {
         let doc = self.doc.audited().map_err(to_js_err)?;
-        Ok(match doc.sync().generate_sync_message(&mut state.0) {
+        let sync = doc
+            .sync()
+            .map_err(|e| JsValue::from(js_sys::RangeError::new(&e.to_string())))?;
+        Ok(match sync.generate_sync_message(&mut state.0) {
             Some(message) => Uint8Array::from(message.encode().as_slice()).into(),
             None => JsValue::null(),
         })
@@ -2004,14 +2104,44 @@ pub fn init(options: JsValue) -> Result<Automerge, error::Create> {
     Automerge::new_in_mode(actor, author, audit_mode_option(&options))
 }
 
-/// The fixed author requested by `create`/`load` options.
-fn document_author(options: &JsValue) -> Result<Option<Author<'static>>, error::BadAuthor> {
-    js_get(options, "author")
+fn signing_option(options: &JsValue) -> Result<bool, error::BadSigningOption> {
+    if options.is_null() || options.is_undefined() {
+        return Ok(false);
+    }
+    let Ok(value) = js_get(options, "signing") else {
+        return Ok(false);
+    };
+    if value.0.is_undefined() {
+        return Ok(false);
+    }
+    value.0.as_bool().ok_or(error::BadSigningOption)
+}
+
+/// The fixed author and signing mode requested by `create`/`load` options.
+enum DocumentAuthor {
+    Unsigned(Option<Author<'static>>),
+    Signing(Author<'static>),
+}
+
+/// Resolve the author a document is created or loaded with.
+///
+/// Unsigned documents take any `author` option, or none. In signing mode an
+/// `author` option is required, and the author's bytes must form a usable
+/// Ed25519 key.
+fn document_author(options: &JsValue) -> Result<DocumentAuthor, error::SigningAuthor> {
+    let signing = signing_option(options)?;
+    let author = js_get(options, "author")
         .ok()
         .and_then(|a| a.as_string())
         .map(Author::try_from)
         .transpose()
-        .map_err(error::BadAuthor::from)
+        .map_err(error::BadAuthor::from)?;
+    if !signing {
+        return Ok(DocumentAuthor::Unsigned(author));
+    }
+    Ok(DocumentAuthor::Signing(
+        author.ok_or(error::SigningAuthor::Missing)?,
+    ))
 }
 
 fn parse_actor(actor: Option<String>) -> Result<Option<am::ActorId>, error::BadActorId> {
@@ -2028,6 +2158,7 @@ fn audit_mode_option(options: &JsValue) -> bool {
 // skip_typescript as the options argument is optional which can only be typed
 // in the typescript custom section
 #[wasm_bindgen(js_name = load, skip_typescript)]
+#[allow(deprecated)]
 pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load> {
     let data = data.to_vec();
     let actor = parse_actor(js_get(&options, "actor").ok().and_then(|a| a.as_string()))?;
@@ -2060,14 +2191,18 @@ pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load
         StringMigration::NoMigration
     };
     let mut doc = if audit_mode_option(&options) {
-        let mut load_options = am::LoadOptions::new()
+        let load_options = am::LoadOptions::new()
             .on_partial_load(on_partial_load)
             .verification_mode(verification_mode)
             .migrate_strings(string_migration)
             .text_encoding(TextEncoding::Utf16CodeUnit);
-        if let Some(author) = author {
-            load_options = load_options.author(author);
-        }
+        let load_options = match author {
+            DocumentAuthor::Signing(author) => load_options
+                .signing(author)
+                .map_err(error::SigningAuthor::from)?,
+            DocumentAuthor::Unsigned(Some(author)) => load_options.author(author),
+            DocumentAuthor::Unsigned(None) => load_options,
+        };
         Doc::Audit(am::AutoCommit::load_with_options(&data, load_options)?)
     } else {
         let mut load_options = am::next::LoadOptions::new()
@@ -2075,8 +2210,10 @@ pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load
             .verification_mode(verification_mode)
             .migrate_strings(string_migration)
             .text_encoding(TextEncoding::Utf16CodeUnit);
-        if let Some(author) = author {
-            load_options = load_options.author(author);
+        match author {
+            DocumentAuthor::Signing(_) => return Err(error::SigningAuthor::NeedsAuditMode.into()),
+            DocumentAuthor::Unsigned(Some(author)) => load_options = load_options.author(author),
+            DocumentAuthor::Unsigned(None) => {}
         }
         Doc::Next(am::next::AutoCommit::load_with_options(
             &data,
@@ -2514,6 +2651,41 @@ pub fn read_bundle(bundle: Uint8Array) -> Result<JsValue, error::ReadBundle> {
 }
 
 pub mod error {
+    #[derive(Debug, thiserror::Error)]
+    #[error("signing option must be a boolean")]
+    pub struct BadSigningOption;
+
+    /// A signing document was created or loaded without a usable author.
+    #[derive(Debug, thiserror::Error)]
+    pub enum SigningAuthor {
+        #[error(transparent)]
+        BadSigning(#[from] BadSigningOption),
+        #[error(transparent)]
+        BadAuthor(#[from] BadAuthor),
+        #[error("signing documents require an author option")]
+        Missing,
+        #[error("signing documents require audit mode")]
+        NeedsAuditMode,
+        #[error(transparent)]
+        Invalid(#[from] automerge::SigningAuthorError),
+    }
+
+    impl From<SigningAuthor> for JsValue {
+        fn from(e: SigningAuthor) -> Self {
+            RangeError::new(&e.to_string()).into()
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error(transparent)]
+    pub struct SigningMode(#[from] automerge::signing::error::SigningMode);
+
+    impl From<SigningMode> for JsValue {
+        fn from(e: SigningMode) -> Self {
+            RangeError::new(&e.to_string()).into()
+        }
+    }
+
     use automerge::{AnonymizeError, AutomergeError, ObjType};
     use js_sys::RangeError;
     use wasm_bindgen::JsValue;
@@ -2658,10 +2830,16 @@ pub mod error {
         #[error(transparent)]
         BadActor(#[from] BadActorId),
         #[error(transparent)]
-        BadAuthor(#[from] BadAuthor),
+        SigningAuthor(#[from] SigningAuthor),
         /// The requested actor is bound to another author.
         #[error(transparent)]
         Actor(#[from] AutomergeError),
+    }
+
+    impl From<automerge::SigningAuthorError> for Create {
+        fn from(e: automerge::SigningAuthorError) -> Self {
+            Self::SigningAuthor(SigningAuthor::Invalid(e))
+        }
     }
 
     impl From<Create> for JsValue {
@@ -3053,7 +3231,7 @@ pub mod error {
         #[error(transparent)]
         BadActor(#[from] BadActorId),
         #[error(transparent)]
-        BadAuthor(#[from] BadAuthor),
+        SigningAuthor(#[from] SigningAuthor),
     }
 
     impl From<Load> for JsValue {

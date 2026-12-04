@@ -2,7 +2,7 @@ use super::{Benchmark, SampledBenchmark, SeriesBenchmark};
 use benchmark_battery::automerge::{
     transaction::Transactable, Automerge, ReadDoc, ScalarValue, ROOT,
 };
-use benchmark_battery::sync::{self, Message, SyncDoc};
+use benchmark_battery::sync::{self, AutomergeSync, Message, SyncDoc};
 use benchmark_battery::{list_splice_100, rand, text_splice_100};
 
 const FULL_SYNC_SIZE: u64 = 10_000;
@@ -67,13 +67,27 @@ struct DocWithSync {
 
 impl DocWithSync {
     fn sync(&mut self, other: &mut DocWithSync) {
-        while let Some(message1) = self.doc.generate_sync_message(&mut self.peer_state) {
+        while let Some(message1) = self
+            .doc
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut self.peer_state)
+        {
             other
                 .doc
+                .sync()
+                .unwrap()
                 .receive_sync_message(&mut other.peer_state, message1)
                 .unwrap();
-            if let Some(message2) = other.doc.generate_sync_message(&mut other.peer_state) {
+            if let Some(message2) = other
+                .doc
+                .sync()
+                .unwrap()
+                .generate_sync_message(&mut other.peer_state)
+            {
                 self.doc
+                    .sync()
+                    .unwrap()
                     .receive_sync_message(&mut self.peer_state, message2)
                     .unwrap()
             }
@@ -170,7 +184,10 @@ fn big_chunky_sync_message() -> Box<dyn FnMut()> {
         let mut peer_state = sync::State::default();
         let mut doc = Automerge::new();
         let message = Message::decode(&data).unwrap();
-        doc.receive_sync_message(&mut peer_state, message).unwrap();
+        doc.sync()
+            .unwrap()
+            .receive_sync_message(&mut peer_state, message)
+            .unwrap();
     })
 }
 

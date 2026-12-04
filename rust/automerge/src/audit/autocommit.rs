@@ -433,18 +433,65 @@ impl AutoCommit {
         Ok(self.__document().audited_fragments(out))
     }
 
-    pub fn apply_changes(
-        &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
-        self.0.apply_changes(changes)
+    /// Apply changes, or groups of changes each with its attached proof.
+    ///
+    /// Accepts anything convertible into a [`LoadedGroup`](crate::LoadedGroup):
+    /// a [`Change`], or the bytes of one encoded group. In signing mode each
+    /// group must carry its own complete proof; bare changes fail with
+    /// [`SigningError::UnauthenticatedChanges`]. Unsigned documents reject
+    /// signed input whole rather than strip its proof.
+    ///
+    /// [`SigningError::UnauthenticatedChanges`]: crate::signature::error::SigningError::UnauthenticatedChanges
+    pub fn apply_changes<I>(&mut self, changes: I) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
+        let groups = changes
+            .into_iter()
+            .map(|item| item.try_into().map_err(AutomergeError::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.0.apply_groups(groups)
     }
 
-    pub fn apply_changes_batch(
+    /// Verify and insert signatures for applied changes, then complete
+    /// publication once. See [`crate::signing`].
+    pub fn insert_signatures(
         &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
-        self.0.apply_changes_batch(changes)
+        inputs: impl IntoIterator<Item = (ChangeHash, crate::signature::ed25519::Signature)>,
+    ) -> crate::SignatureBatchOutcome {
+        self.0.insert_signatures(inputs)
+    }
+
+    /// Owned messages for every unsigned local draft. See [`crate::signing`].
+    ///
+    /// # Errors
+    /// Returns a mode error for unsigned documents.
+    pub fn signing_requests(
+        &mut self,
+    ) -> Result<crate::SigningRequests, crate::signing::error::SigningMode> {
+        self.0.signing_requests()
+    }
+
+    /// Whether locally committed history still awaits publication.
+    pub fn has_unpublished_changes(&self) -> bool {
+        self.0.has_unpublished_changes()
+    }
+
+    /// Whether the document is in required signing mode.
+    pub fn is_signing(&self) -> bool {
+        self.0.is_signing()
+    }
+
+    /// [`Self::apply_changes`].
+    pub fn apply_changes_batch<I>(&mut self, changes: I) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
+        self.apply_changes(changes)
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
@@ -465,7 +512,7 @@ impl AutoCommit {
     /// Save the document and attempt to load it before returning - slow!
     pub fn save_and_verify(&mut self) -> Result<Vec<u8>, AutomergeError> {
         let bytes = self.save();
-        Self::load(&bytes)?;
+        self.0.doc.verify_saved(&bytes)?;
         Ok(bytes)
     }
 

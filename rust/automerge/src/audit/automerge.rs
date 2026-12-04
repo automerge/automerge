@@ -22,6 +22,7 @@ pub struct LoadOptions {
     text_encoding: TextEncoding,
     author: Option<Author<'static>>,
     write_frontier: std::collections::HashMap<Author<'static>, Vec<ChangeHash>>,
+    signing: Option<crate::signature::ed25519::VerifyingAuthor<'static>>,
 }
 
 impl LoadOptions {
@@ -66,6 +67,15 @@ impl LoadOptions {
     /// library for convenience. The way this works is that after loading the document we iterate
     /// through all visible [`ScalarValue::Str`](crate::ScalarValue::Str) values and emit a change which creates a new
     /// [`ObjType::Text`] at the same path with the same content.
+    ///
+    /// Under [`LoadOptions::signing`] the migration change is ordinary new
+    /// local work authored by the configured author: an unpublished draft
+    /// with a signing request, omitted from saves until signed, while the
+    /// loaded history remains published.
+    #[deprecated(
+        since = "0.13.0",
+        note = "migrate legacy scalar strings explicitly in application code"
+    )]
     pub fn migrate_strings(self, migration: StringMigration) -> Self {
         Self {
             string_migration: migration,
@@ -83,8 +93,29 @@ impl LoadOptions {
     pub fn author(self, author: Author<'static>) -> Self {
         Self {
             author: Some(author),
+            signing: None,
             ..self
         }
+    }
+
+    /// Load in required signing mode with `author` as the local author,
+    /// admitting only canonical groups with complete proof. Replaces a
+    /// previous [`Self::author`] choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SigningAuthorError`] if `author` is not a usable
+    /// Ed25519 key.
+    pub fn signing(self, author: Author<'static>) -> Result<Self, crate::SigningAuthorError> {
+        let verifier =
+            crate::signature::ed25519::VerifyingAuthor::new(author.clone()).map_err(|e| {
+                crate::SigningAuthorError(crate::error::SigningAuthorErrorInner::InvalidKey(e))
+            })?;
+        Ok(Self {
+            author: Some(author),
+            signing: Some(verifier),
+            ..self
+        })
     }
 
     /// The write-frontier to apply to the loaded document. See
@@ -101,6 +132,7 @@ impl LoadOptions {
 }
 
 impl LoadOptions {
+    #[allow(deprecated)]
     pub(crate) fn into_next(self) -> crate::automerge::LoadOptions {
         let options = crate::automerge::LoadOptions::new()
             .on_partial_load(self.on_partial_load)
@@ -110,10 +142,12 @@ impl LoadOptions {
             .write_frontier_boundaries(crate::write_frontier::WriteFrontier::from(
                 self.write_frontier,
             ));
-        match self.author {
+        let mut options = match self.author {
             Some(author) => options.author(author),
             None => options,
-        }
+        };
+        options.signing = self.signing;
+        options
     }
 }
 
@@ -126,6 +160,7 @@ impl std::default::Default for LoadOptions {
             text_encoding: TextEncoding::platform_default(),
             author: None,
             write_frontier: std::collections::HashMap::new(),
+            signing: None,
         }
     }
 }
@@ -678,11 +713,55 @@ impl Automerge {
     ///
     /// This is idempotent in the sense that if a change has already been applied it will be
     /// ignored.
-    pub fn apply_changes(
+    /// Apply changes, or groups of changes each with its attached proof.
+    ///
+    /// Accepts anything convertible into a [`LoadedGroup`](crate::LoadedGroup):
+    /// a [`Change`], or the bytes of one encoded group. In signing mode each
+    /// group must carry its own complete proof; bare changes fail with
+    /// [`SigningError::UnauthenticatedChanges`]. Unsigned documents reject
+    /// signed input whole rather than strip its proof.
+    ///
+    /// [`SigningError::UnauthenticatedChanges`]: crate::signature::error::SigningError::UnauthenticatedChanges
+    pub fn apply_changes<I>(&mut self, changes: I) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
+        let groups = changes
+            .into_iter()
+            .map(|item| item.try_into().map_err(AutomergeError::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.0.apply_groups(groups)
+    }
+
+    /// Verify and insert signatures for applied changes, then complete
+    /// publication once. See [`crate::signing`].
+    pub fn insert_signatures(
         &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
-        self.0.apply_changes(changes)
+        inputs: impl IntoIterator<Item = (ChangeHash, crate::signature::ed25519::Signature)>,
+    ) -> crate::SignatureBatchOutcome {
+        self.0.insert_signatures(inputs)
+    }
+
+    /// Owned messages for every unsigned local draft. See [`crate::signing`].
+    ///
+    /// # Errors
+    /// Returns a mode error for unsigned documents.
+    pub fn signing_requests(
+        &mut self,
+    ) -> Result<crate::SigningRequests, crate::signing::error::SigningMode> {
+        self.0.signing_requests()
+    }
+
+    /// Whether locally committed history still awaits publication.
+    pub fn has_unpublished_changes(&self) -> bool {
+        self.0.has_unpublished_changes()
+    }
+
+    /// Whether the document is in required signing mode.
+    pub fn is_signing(&self) -> bool {
+        self.0.is_signing()
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
@@ -709,7 +788,7 @@ impl Automerge {
     /// Save the document and attempt to load it before returning - slow!
     pub fn save_and_verify(&self) -> Result<Vec<u8>, AutomergeError> {
         let bytes = self.save();
-        Self::load(&bytes)?;
+        self.0.verify_saved(&bytes)?;
         Ok(bytes)
     }
 
@@ -933,11 +1012,14 @@ impl Automerge {
     }
 
     /// Apply a batch of changes to this document. See [`Self::apply_changes()`].
-    pub fn apply_changes_batch(
-        &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
-        self.0.apply_changes_batch(changes)
+    /// [`Self::apply_changes`].
+    pub fn apply_changes_batch<I>(&mut self, changes: I) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
+        self.apply_changes(changes)
     }
 
     /// Convert to the [`next`](crate::next) API, which keeps only the hashes a

@@ -2,7 +2,29 @@
 
 ## Unreleased
 
+### Changed
+
+* The local author is fixed at creation or load. Use an authored `clone` to
+  write with another identity; historical author metadata is preserved.
+
 ### Added
+
+* Experimental required signing mode (`init`/`load` with
+  `{ signing: true, author }`; it needs audit mode, the default):
+  `signingRequests` returns owned `{ hash, message }` entries for every
+  unsigned local draft, even while causal publication is blocked. The
+  application routes messages to the fixed author's signer.
+  `insertSignatures(doc, inputOrArray, opts?)` returns `{ doc, outcome }` where
+  `outcome` is a `rejected` / `completed` / `publicationFailed` union with an
+  owned result per entry, and `hasUnpublishedChanges` reports publication
+  status. `save` writes only published history with its proofs, and fragment
+  exports list only proved fragments; `merge` between signing documents moves
+  published history only and mixed-mode merges throw. Signed documents reject
+  `generateSyncMessage`/`receiveSyncMessage` and historical clones. A document
+  in either mode never writes through an actor bound to another identity:
+  `load`/`clone` reject conflicting actor choices. Signature insertion and
+  merge reject active change callbacks. `anonymize` of a signing document is a
+  new unsigned diagnostic copy with no proofs, drafts or publication state.
 
 * `Automerge.maskAuthor(doc, author, heads)`, `Automerge.revealAuthor(doc,
   author)` and `Automerge.isAuthorMasked(doc, author)` hide and restore an

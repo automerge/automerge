@@ -25,7 +25,7 @@
   saved in 0.8 to 0.12 (chunk type 3, now called BundleV0) still load.
 * `AutomergeError` has new variants (`ActorAuthorMismatch`,
   `AuditModeRequired`, `InvalidChangeId`, `DecodeBundle`, `InvalidFragment`,
-  `MalformedBundle`, `Signing`, `UnretainedHashes`).
+  `MalformedBundle`, `Signing`, `SigningAuthor`, `UnretainedHashes`).
   The payloads `automerge::error::MissingDep` and
   `automerge::error::UnretainedHashes` can now be named.
 * `Automerge::load_with` (deprecated since 0.5.2) is removed; use
@@ -50,12 +50,26 @@
   callers stop managing `ActorId`s themselves. They fail, leaving the selected
   actor unchanged, when the actor is bound to a different author than the
   document's (`AutomergeError::ActorAuthorMismatch`).
+* `apply_changes` and `apply_changes_batch` on the default types take anything
+  convertible into a `LoadedGroup`, so a `Change` still works but inference
+  over `.into()` may need a type annotation.
+* `automerge::Automerge` no longer implements `automerge_sync::SyncDoc`:
+  acquire sync access with `AutomergeSync::sync()`, and `AutoCommitSync::sync()`
+  now returns a `Result`. Both fail with `SigningError::SyncNotSupported` for
+  signing documents.
 * Loading without signing rejects signed input rather than discarding its
   signatures: a change, bundle or document followed by a signatures chunk
   fails with `SignedContent`, and nothing of it is applied. A damaged or
   repeated signatures chunk fails the content it follows, and `rescue` refuses
   signed data with `SigningError::RescueNotSupported`. An unknown chunk type is
   reported as `UnknownChunkType`.
+
+### Deprecated
+
+* `LoadOptions::migrate_strings` is deprecated. Applications should migrate
+  legacy scalar strings explicitly. The option still performs the same
+  conversion; in signing mode that local migration remains an unpublished
+  draft until proved and published.
 
 ### Added
 
@@ -73,9 +87,21 @@
   author. `ForkOptions` and `fork_with_options` choose a fork's author and
   actor, and are checked before the source's pending edits commit.
 * `automerge::signature`: signature domain types (`Signature`, `SignatureTag`,
-  `SignatureBytes`, `signing_message`, `verify_signature`). The signatures
-  chunk (type 4) is recognised, so signed input is refused rather than
-  misread; loading it needs signing mode, which has not been ported yet.
+  `SignatureBytes`, `signing_message`, `verify_signature`) and the signatures
+  chunk (type 4).
+* Required signing mode, for the default document types (the `next` types
+  keep too few hashes to sign and reject signing configurations):
+  `Config::signing(author)` and `LoadOptions::signing(author)` take an Ed25519
+  public key as the author. Local commits are unpublished drafts until
+  signed: `signing_requests` lists the messages to sign outside Automerge,
+  `insert_signatures` verifies and stores signatures and publishes the
+  history they prove (`SignatureBatchOutcome`), and `has_unpublished_changes`
+  reports drafts still waiting. A signing document saves, exports and merges
+  only published history, each canonical fragment followed by its proof, and
+  admits only signed groups with complete proof (`apply_changes` takes
+  `LoadedGroup`s, including the bytes of one encoded group). It refuses
+  `fork_at`, the sync protocol, bare changes and bundles, merging with an
+  unsigned document, and changing author while drafts are unpublished.
 * Write-frontiers: `mask_author(author, heads)` hides an author's changes
   outside the history of `heads` from every read, diff and patch, without
   removing them from the history; `reveal_author`, `set_write_frontier`,

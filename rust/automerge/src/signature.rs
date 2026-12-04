@@ -11,8 +11,11 @@ use crate::{Author, ChangeHash};
 pub mod custom;
 pub mod ed25519;
 pub mod error;
+mod fragment;
 mod store;
 
+pub(crate) use fragment::{verify_frontier_entry, FragmentRequirements};
+pub(crate) use store::SignatureStore;
 pub use store::{Insert, InsertError};
 
 /// Exact length in bytes of a message produced by [`signing_message`]: the

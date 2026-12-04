@@ -17,16 +17,24 @@ fn readme_example() -> Result<(), automerge::AutomergeError> {
     let mut peer2_state = State::new();
 
     loop {
-        let one_to_two = peer1.sync().generate_sync_message(&mut peer1_state);
+        let one_to_two = peer1
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut peer1_state);
         if let Some(message) = one_to_two.clone() {
             peer2
                 .sync()
+                .unwrap()
                 .receive_sync_message(&mut peer2_state, message)?;
         }
-        let two_to_one = peer2.sync().generate_sync_message(&mut peer2_state);
+        let two_to_one = peer2
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut peer2_state);
         if let Some(message) = two_to_one.clone() {
             peer1
                 .sync()
+                .unwrap()
                 .receive_sync_message(&mut peer1_state, message)?;
         }
         if one_to_two.is_none() && two_to_one.is_none() {
@@ -68,13 +76,13 @@ fn sync_state_round_trips_and_loss_is_recoverable() -> Result<(), automerge::Aut
 
 fn sync(a: &mut AutoCommit, a_state: &mut State, b: &mut AutoCommit, b_state: &mut State) {
     loop {
-        let a_to_b = a.sync().generate_sync_message(a_state);
+        let a_to_b = a.sync().unwrap().generate_sync_message(a_state);
         if let Some(m) = a_to_b.clone() {
-            b.sync().receive_sync_message(b_state, m).unwrap();
+            b.sync().unwrap().receive_sync_message(b_state, m).unwrap();
         }
-        let b_to_a = b.sync().generate_sync_message(b_state);
+        let b_to_a = b.sync().unwrap().generate_sync_message(b_state);
         if let Some(m) = b_to_a.clone() {
-            a.sync().receive_sync_message(a_state, m).unwrap();
+            a.sync().unwrap().receive_sync_message(a_state, m).unwrap();
         }
         if a_to_b.is_none() && b_to_a.is_none() {
             return;

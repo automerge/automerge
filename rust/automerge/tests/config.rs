@@ -63,6 +63,7 @@ fn fork_with_author_keeps_history_and_writes_as_the_new_author() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn a_loaded_documents_author_writes_its_string_migration() {
     let mut source = AutoCommit::new();
     source.put(ROOT, "s", "text").unwrap();

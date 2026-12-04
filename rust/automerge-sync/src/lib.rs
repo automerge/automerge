@@ -33,7 +33,7 @@
 //! // Create a state to track our sync with peer2
 //! let mut peer1_state = sync::State::new();
 //! // Generate the initial message to send to peer2, unwrap for brevity
-//! let message1to2 = peer1.sync().generate_sync_message(&mut peer1_state).unwrap();
+//! let message1to2 = peer1.sync().unwrap().generate_sync_message(&mut peer1_state).unwrap();
 //!
 //! // We receive the message on peer2. We don't have a document at all yet
 //! // so we create one
@@ -41,21 +41,21 @@
 //! // We don't have a state for peer1 (it's a new connection), so we create one
 //! let mut peer2_state = sync::State::new();
 //! // Now receive the message from peer 1
-//! peer2.sync().receive_sync_message(&mut peer2_state, message1to2)?;
+//! peer2.sync().unwrap().receive_sync_message(&mut peer2_state, message1to2)?;
 //!
 //! // Now we loop, sending messages from one to two and two to one until
 //! // neither has anything new to send
 //!
 //! loop {
-//!     let two_to_one = peer2.sync().generate_sync_message(&mut peer2_state);
+//!     let two_to_one = peer2.sync().unwrap().generate_sync_message(&mut peer2_state);
 //!     if let Some(message) = two_to_one.as_ref() {
 //!         println!("two to one");
-//!         peer1.sync().receive_sync_message(&mut peer1_state, message.clone())?;
+//!         peer1.sync().unwrap().receive_sync_message(&mut peer1_state, message.clone())?;
 //!     }
-//!     let one_to_two = peer1.sync().generate_sync_message(&mut peer1_state);
+//!     let one_to_two = peer1.sync().unwrap().generate_sync_message(&mut peer1_state);
 //!     if let Some(message) = one_to_two.as_ref() {
 //!         println!("one to two");
-//!         peer2.sync().receive_sync_message(&mut peer2_state, message.clone())?;
+//!         peer2.sync().unwrap().receive_sync_message(&mut peer2_state, message.clone())?;
 //!     }
 //!     if two_to_one.is_none() && one_to_two.is_none() {
 //!         break;
@@ -114,9 +114,42 @@ pub trait SyncDoc {
     fn has_our_changes(&self, sync_state: &State) -> bool;
 }
 
-impl SyncDoc for automerge::Automerge {
+/// Sync for an [`automerge::Automerge`].
+pub trait AutomergeSync {
+    /// Acquire borrowed access to the sync protocol.
+    ///
+    /// # Errors
+    ///
+    /// Signing documents return [`SigningError::SyncNotSupported`]; transfer
+    /// their published history with save/load or merge instead.
+    ///
+    /// [`SigningError::SyncNotSupported`]: automerge::signature::error::SigningError::SyncNotSupported
+    fn sync(&mut self) -> Result<AutomergeSyncWrapper<'_>, AutomergeError>;
+}
+
+impl AutomergeSync for automerge::Automerge {
+    fn sync(&mut self) -> Result<AutomergeSyncWrapper<'_>, AutomergeError> {
+        refuse_signing(self.is_signing())?;
+        Ok(AutomergeSyncWrapper { inner: self })
+    }
+}
+
+fn refuse_signing(signing: bool) -> Result<(), AutomergeError> {
+    if signing {
+        return Err(automerge::signature::error::SigningError::SyncNotSupported.into());
+    }
+    Ok(())
+}
+
+/// The [`SyncDoc`] returned by [`AutomergeSync::sync()`].
+#[derive(Debug)]
+pub struct AutomergeSyncWrapper<'a> {
+    inner: &'a mut automerge::Automerge,
+}
+
+impl SyncDoc for AutomergeSyncWrapper<'_> {
     fn generate_sync_message(&self, sync_state: &mut State) -> Option<Message> {
-        Sync::generate_sync_message(self.__next(), sync_state).expect(AUDITED)
+        Sync::generate_sync_message(self.inner.__next(), sync_state).expect(AUDITED)
     }
 
     fn receive_sync_message(
@@ -124,32 +157,41 @@ impl SyncDoc for automerge::Automerge {
         sync_state: &mut State,
         message: Message,
     ) -> Result<(), AutomergeError> {
-        Sync::receive_sync_message(self.__next_mut(), sync_state, message)
+        Sync::receive_sync_message(self.inner.__next_mut(), sync_state, message)
     }
 
     fn has_our_changes(&self, sync_state: &State) -> bool {
-        Sync::peer_has_our_changes(self.__next(), sync_state)
+        Sync::peer_has_our_changes(self.inner.__next(), sync_state)
     }
 }
 
 /// Sync for an [`AutoCommit`].
 pub trait AutoCommitSync {
-    /// Get a [`SyncDoc`] for this document. Any open transaction is committed first.
-    fn sync(&mut self) -> SyncWrapper<'_>;
+    /// Get a [`SyncDoc`] for this document. Any open transaction is committed
+    /// first, unless the document is signing.
+    ///
+    /// # Errors
+    ///
+    /// Signing documents return [`SigningError::SyncNotSupported`] before
+    /// anything changes.
+    ///
+    /// [`SigningError::SyncNotSupported`]: automerge::signature::error::SigningError::SyncNotSupported
+    fn sync(&mut self) -> Result<SyncWrapper<'_>, AutomergeError>;
 
     /// Whether the peer represented by `sync_state` has every change this document has.
     fn has_our_changes(&mut self, sync_state: &State) -> bool;
 }
 
 impl AutoCommitSync for AutoCommit {
-    fn sync(&mut self) -> SyncWrapper<'_> {
+    fn sync(&mut self) -> Result<SyncWrapper<'_>, AutomergeError> {
+        refuse_signing(self.is_signing())?;
         // closes any open transaction
         self.__document_mut();
-        SyncWrapper { inner: self }
+        Ok(SyncWrapper { inner: self })
     }
 
     fn has_our_changes(&mut self, sync_state: &State) -> bool {
-        self.document().has_our_changes(sync_state)
+        Sync::peer_has_our_changes(self.document().__next(), sync_state)
     }
 }
 
@@ -169,9 +211,11 @@ impl SyncDoc for SyncWrapper<'_> {
         sync_state: &mut State,
         message: Message,
     ) -> Result<(), AutomergeError> {
-        self.inner
-            .__document_mut()
-            .receive_sync_message(sync_state, message)
+        Sync::receive_sync_message(
+            self.inner.__document_mut().__next_mut(),
+            sync_state,
+            message,
+        )
     }
 
     fn has_our_changes(&self, sync_state: &State) -> bool {
@@ -1018,8 +1062,16 @@ mod tests {
         doc.put(ROOT, "key", "value").unwrap();
         let mut sync_state = State::new();
 
-        assert!(doc.sync().generate_sync_message(&mut sync_state).is_some());
-        assert!(doc.sync().generate_sync_message(&mut sync_state).is_none());
+        assert!(doc
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut sync_state)
+            .is_some());
+        assert!(doc
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut sync_state)
+            .is_none());
     }
 
     #[test]
@@ -1036,13 +1088,18 @@ mod tests {
 
         let m1 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("message was none");
 
-        doc2.sync().receive_sync_message(&mut s2, m1).unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, m1)
+            .unwrap();
 
         let _m2 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("response was none");
     }
@@ -1055,19 +1112,24 @@ mod tests {
         let mut s2 = State::new();
         let m1 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("message was none");
 
-        doc2.sync().receive_sync_message(&mut s2, m1).unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, m1)
+            .unwrap();
         let _m2 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("first round message was none");
 
-        let m1 = doc1.sync().generate_sync_message(&mut s1);
+        let m1 = doc1.sync().unwrap().generate_sync_message(&mut s1);
         assert!(m1.is_none());
 
-        let m2 = doc2.sync().generate_sync_message(&mut s2);
+        let m2 = doc2.sync().unwrap().generate_sync_message(&mut s2);
         assert!(m2.is_none());
     }
 
@@ -1096,10 +1158,12 @@ mod tests {
         //// both sides report what they have but have no shared peer state
         let msg1to2 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("initial sync from 1 to 2 was None");
         let msg2to1 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("initial sync message from 2 to 1 was None");
         let Message {
@@ -1116,13 +1180,20 @@ mod tests {
         assert_eq!(msg2to1.have[0].last_sync.len(), 0);
 
         //// doc1 and doc2 receive that message and update sync state
-        doc1.sync().receive_sync_message(&mut s1, msg2to1).unwrap();
-        doc2.sync().receive_sync_message(&mut s2, msg1to2).unwrap();
+        doc1.sync()
+            .unwrap()
+            .receive_sync_message(&mut s1, msg2to1)
+            .unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, msg1to2)
+            .unwrap();
 
         //// now both reply with their local changes the other lacks
         //// (standard warning that 1% of the time this will result in a "need" message)
         let msg1to2 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("first reply from 1 to 2 was None");
         let Message {
@@ -1133,6 +1204,7 @@ mod tests {
 
         let msg2to1 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("first reply from 2 to 1 was None");
         let Message {
@@ -1142,15 +1214,22 @@ mod tests {
         assert!(!changes2to1.is_empty());
 
         //// both should now apply the changes
-        doc1.sync().receive_sync_message(&mut s1, msg2to1).unwrap();
+        doc1.sync()
+            .unwrap()
+            .receive_sync_message(&mut s1, msg2to1)
+            .unwrap();
         assert_eq!(doc1.get_missing_deps(&[]), Vec::new());
 
-        doc2.sync().receive_sync_message(&mut s2, msg1to2).unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, msg1to2)
+            .unwrap();
         assert_eq!(doc2.get_missing_deps(&[]), Vec::new());
 
         //// The response acknowledges the changes received and sends no further changes
         let msg1to2 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("second reply from 1 to 2 was None");
         let Message {
@@ -1160,6 +1239,7 @@ mod tests {
         assert_eq!(changes1to2.len(), 0);
         let msg2to1 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("second reply from 2 to 1 was None");
         let Message {
@@ -1169,20 +1249,35 @@ mod tests {
         assert_eq!(changes2to1.len(), 0);
 
         //// After receiving acknowledgements, their shared heads should be equal
-        doc1.sync().receive_sync_message(&mut s1, msg2to1).unwrap();
-        doc2.sync().receive_sync_message(&mut s2, msg1to2).unwrap();
+        doc1.sync()
+            .unwrap()
+            .receive_sync_message(&mut s1, msg2to1)
+            .unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, msg1to2)
+            .unwrap();
 
         assert_eq!(s1.shared_heads, s2.shared_heads);
 
         //// We're in sync, no more messages required
-        assert!(doc1.sync().generate_sync_message(&mut s1).is_none());
-        assert!(doc2.sync().generate_sync_message(&mut s2).is_none());
+        assert!(doc1
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s1)
+            .is_none());
+        assert!(doc2
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s2)
+            .is_none());
 
         //// If we make one more change and start another sync then its lastSync should be updated
         doc1.put(ROOT, "x", 5).unwrap();
         doc1.commit();
         let msg1to2 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("third reply from 1 to 2 was None");
         let mut expected_heads = vec![head1, head2];
@@ -1401,9 +1496,12 @@ mod tests {
 
             // generate a sync message containing the change (this should
             // alwasy be Some because we have generated new local changes)
-            let msg = doc2.sync().generate_sync_message(&mut s2).unwrap();
+            let msg = doc2.sync().unwrap().generate_sync_message(&mut s2).unwrap();
             // Receive that sync message on doc1
-            doc1.sync().receive_sync_message(&mut s1, msg).unwrap();
+            doc1.sync()
+                .unwrap()
+                .receive_sync_message(&mut s1, msg)
+                .unwrap();
 
             // now before sending any messages back to doc2, make a change on
             // doc1
@@ -1428,8 +1526,8 @@ mod tests {
         let mut iterations = 0;
 
         loop {
-            let a_to_b = a.sync().generate_sync_message(a_sync_state);
-            let b_to_a = b.sync().generate_sync_message(b_sync_state);
+            let a_to_b = a.sync().unwrap().generate_sync_message(a_sync_state);
+            let b_to_a = b.sync().unwrap().generate_sync_message(b_sync_state);
             if a_to_b.is_none() && b_to_a.is_none() {
                 break;
             }
@@ -1437,10 +1535,16 @@ mod tests {
                 panic!("failed to sync in {} iterations", MAX_ITER);
             }
             if let Some(msg) = a_to_b {
-                b.sync().receive_sync_message(b_sync_state, msg).unwrap()
+                b.sync()
+                    .unwrap()
+                    .receive_sync_message(b_sync_state, msg)
+                    .unwrap()
             }
             if let Some(msg) = b_to_a {
-                a.sync().receive_sync_message(a_sync_state, msg).unwrap()
+                a.sync()
+                    .unwrap()
+                    .receive_sync_message(a_sync_state, msg)
+                    .unwrap()
             }
             iterations += 1;
         }
@@ -1457,13 +1561,18 @@ mod tests {
 
         let outgoing = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("message was none");
 
-        doc2.sync().receive_sync_message(&mut s2, outgoing).unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, outgoing)
+            .unwrap();
 
         let response = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("response was none");
 
@@ -1593,8 +1702,16 @@ mod tests {
         sync(&mut doc1, &mut doc2, &mut s1, &mut s2);
 
         // After sync, both must return None — no infinite loop
-        assert!(doc1.sync().generate_sync_message(&mut s1).is_none());
-        assert!(doc2.sync().generate_sync_message(&mut s2).is_none());
+        assert!(doc1
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s1)
+            .is_none());
+        assert!(doc2
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s2)
+            .is_none());
 
         // Both discover the other is read-only
         assert!(s1.is_peer_read_only());
@@ -1644,8 +1761,16 @@ mod tests {
         assert!(doc2.get(ROOT, "key").unwrap().is_none());
 
         // Must converge
-        assert!(doc1.sync().generate_sync_message(&mut s1).is_none());
-        assert!(doc2.sync().generate_sync_message(&mut s2).is_none());
+        assert!(doc1
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s1)
+            .is_none());
+        assert!(doc2
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s2)
+            .is_none());
     }
 
     #[test]
@@ -1699,11 +1824,17 @@ mod tests {
 
             // Must be fully converged
             assert!(
-                doc1.sync().generate_sync_message(&mut s1).is_none(),
+                doc1.sync()
+                    .unwrap()
+                    .generate_sync_message(&mut s1)
+                    .is_none(),
                 "round {round}: doc1 should have nothing more to send"
             );
             assert!(
-                doc2.sync().generate_sync_message(&mut s2).is_none(),
+                doc2.sync()
+                    .unwrap()
+                    .generate_sync_message(&mut s2)
+                    .is_none(),
                 "round {round}: doc2 should have nothing more to send"
             );
         }
@@ -1743,8 +1874,16 @@ mod tests {
             sync(&mut doc1, &mut doc2, &mut s1, &mut s2);
 
             // Must be fully converged
-            assert!(doc1.sync().generate_sync_message(&mut s1).is_none());
-            assert!(doc2.sync().generate_sync_message(&mut s2).is_none());
+            assert!(doc1
+                .sync()
+                .unwrap()
+                .generate_sync_message(&mut s1)
+                .is_none());
+            assert!(doc2
+                .sync()
+                .unwrap()
+                .generate_sync_message(&mut s2)
+                .is_none());
 
             // Neither has the other's data
             assert!(doc1.get(ROOT, "y").unwrap().is_none());
@@ -1838,8 +1977,11 @@ mod tests {
             doc2.put(ROOT, "x", 0).unwrap();
 
             // generate + receive one message from doc2 to doc1
-            let msg = doc2.sync().generate_sync_message(&mut s2).unwrap();
-            doc1.sync().receive_sync_message(&mut s1, msg).unwrap();
+            let msg = doc2.sync().unwrap().generate_sync_message(&mut s2).unwrap();
+            doc1.sync()
+                .unwrap()
+                .receive_sync_message(&mut s1, msg)
+                .unwrap();
 
             // before sending anything back, doc1 (read-only) makes a local change
             doc1.put(ROOT, "y", 1).unwrap();
@@ -2324,10 +2466,13 @@ mod tests {
         assert!(!sb.is_peer_read_only());
 
         // A generates a message (includes ReadOnly capability)
-        let msg = a.sync().generate_sync_message(&mut sa).unwrap();
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa).unwrap();
 
         // B receives it and discovers A is read-only
-        b.sync().receive_sync_message(&mut sb, msg).unwrap();
+        b.sync()
+            .unwrap()
+            .receive_sync_message(&mut sb, msg)
+            .unwrap();
         assert!(sb.is_peer_read_only());
 
         // Complete the sync
@@ -2338,8 +2483,11 @@ mod tests {
         sa.set_read_only(false);
 
         // After exchanging messages, B discovers A is no longer read-only
-        let msg = a.sync().generate_sync_message(&mut sa).unwrap();
-        b.sync().receive_sync_message(&mut sb, msg).unwrap();
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa).unwrap();
+        b.sync()
+            .unwrap()
+            .receive_sync_message(&mut sb, msg)
+            .unwrap();
         assert!(!sb.is_peer_read_only());
     }
 
@@ -2361,16 +2509,22 @@ mod tests {
         let mut sb = State::new();
 
         // Exchange initial messages so B discovers A is read-only
-        let msg_a = a.sync().generate_sync_message(&mut sa).unwrap();
-        b.sync().receive_sync_message(&mut sb, msg_a).unwrap();
+        let msg_a = a.sync().unwrap().generate_sync_message(&mut sa).unwrap();
+        b.sync()
+            .unwrap()
+            .receive_sync_message(&mut sb, msg_a)
+            .unwrap();
         assert!(sb.is_peer_read_only());
 
         // B generates a response — should have no changes since A is read-only
-        let msg_b = b.sync().generate_sync_message(&mut sb).unwrap();
+        let msg_b = b.sync().unwrap().generate_sync_message(&mut sb).unwrap();
         assert!(msg_b.changes.is_empty());
 
         // Complete the sync
-        a.sync().receive_sync_message(&mut sa, msg_b).unwrap();
+        a.sync()
+            .unwrap()
+            .receive_sync_message(&mut sa, msg_b)
+            .unwrap();
         sync(&mut a, &mut b, &mut sa, &mut sb);
 
         // A still doesn't have B's changes (read-only + B didn't even send them)
@@ -2411,11 +2565,14 @@ mod tests {
         // B makes a new change and sends it to A
         b.put(ROOT, "new_from_b", "secret").unwrap();
         b.commit();
-        let msg_b = b.sync().generate_sync_message(&mut sb).unwrap();
-        a.sync().receive_sync_message(&mut sa, msg_b).unwrap();
+        let msg_b = b.sync().unwrap().generate_sync_message(&mut sb).unwrap();
+        a.sync()
+            .unwrap()
+            .receive_sync_message(&mut sa, msg_b)
+            .unwrap();
 
         // A generates a response (sets in_flight=true)
-        let msg = a.sync().generate_sync_message(&mut sa);
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa);
         assert!(msg.is_some());
         assert!(sa.in_flight);
 
@@ -2423,7 +2580,7 @@ mod tests {
         sa.set_read_only(true);
 
         // A must be able to generate another message to advertise ReadOnly
-        let msg = a.sync().generate_sync_message(&mut sa);
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa);
         assert!(
             msg.is_some(),
             "should generate message after set_read_only even with prior in_flight"
@@ -2458,17 +2615,20 @@ mod tests {
         b.commit();
 
         // A generates (sets in_flight)
-        let _msg = a.sync().generate_sync_message(&mut sa);
+        let _msg = a.sync().unwrap().generate_sync_message(&mut sa);
         // Force some state by receiving a message
-        let msg_b = b.sync().generate_sync_message(&mut sb).unwrap();
-        a.sync().receive_sync_message(&mut sa, msg_b).unwrap();
-        let _ = a.sync().generate_sync_message(&mut sa);
+        let msg_b = b.sync().unwrap().generate_sync_message(&mut sb).unwrap();
+        a.sync()
+            .unwrap()
+            .receive_sync_message(&mut sa, msg_b)
+            .unwrap();
+        let _ = a.sync().unwrap().generate_sync_message(&mut sa);
 
         // Now switch to read-write
         sa.set_read_only(false);
 
         // Must generate a message with SyncReset
-        let msg = a.sync().generate_sync_message(&mut sa);
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa);
         assert!(
             msg.is_some(),
             "should generate message after switching to read-write"
@@ -2640,7 +2800,7 @@ mod tests {
         sa.their_capabilities = None;
 
         // The first message should have empty heads (old peer fallback)
-        let msg = a.sync().generate_sync_message(&mut sa).unwrap();
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa).unwrap();
         assert!(msg.heads.is_empty(), "should send empty heads for old peer");
         assert!(
             !msg.flags.unwrap().contains(MessageFlags::SYNC_RESET),
@@ -2648,7 +2808,10 @@ mod tests {
         );
 
         // Complete the sync — old peer sees empty heads, clears sent_hashes
-        b.sync().receive_sync_message(&mut sb, msg).unwrap();
+        b.sync()
+            .unwrap()
+            .receive_sync_message(&mut sb, msg)
+            .unwrap();
         sync(&mut a, &mut b, &mut sa, &mut sb);
 
         // A should now have B's changes

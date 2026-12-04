@@ -403,6 +403,10 @@ impl<H: HashRetention> AutoCommit<H> {
     }
 
     pub fn fork_at(&mut self, heads: &[ChangeId]) -> Result<Self, AutomergeError> {
+        // refused before the pending edits commit
+        if self.doc.is_signing() {
+            return Err(crate::signature::error::SigningError::ForkAtNotSupported.into());
+        }
         self.ensure_transaction_closed();
         let doc = self.doc.fork_at(heads)?;
         Ok(Self {
@@ -580,9 +584,70 @@ impl<H: HashRetention> AutoCommit<H> {
         &mut self,
         other: &mut AutoCommit<H2>,
     ) -> Result<Vec<ChangeId>, AutomergeError> {
+        // decided before either open transaction closes
+        self.doc.try_guard_mode(&other.doc.signing)?;
         self.ensure_transaction_closed();
         other.ensure_transaction_closed();
         self.doc.merge(&mut other.doc)
+    }
+
+    /// Apply groups of changes, each with its optional proof. See
+    /// [`Automerge::apply_changes`](crate::Automerge::apply_changes).
+    pub(crate) fn apply_groups(
+        &mut self,
+        groups: Vec<crate::LoadedGroup>,
+    ) -> Result<(), AutomergeError> {
+        self.ensure_transaction_closed();
+        self.doc.apply_groups(groups)
+    }
+
+    /// Verify and insert signatures for applied changes, then complete
+    /// publication once. See [`crate::Automerge::insert_signatures`].
+    ///
+    /// The mode check runs first: an unsigned document rejects the batch with
+    /// its pending transaction left open. In signing mode the pending
+    /// transaction commits before the batch.
+    pub fn insert_signatures(
+        &mut self,
+        inputs: impl IntoIterator<Item = (ChangeHash, crate::signature::ed25519::Signature)>,
+    ) -> crate::SignatureBatchOutcome {
+        if !self.doc.is_signing() {
+            return crate::SignatureBatchOutcome::Rejected {
+                error: crate::signing::error::SigningMode::Required.into(),
+            };
+        }
+        self.ensure_transaction_closed();
+        self.doc.insert_signatures(inputs)
+    }
+
+    /// Discover the signatures the fixed local author should produce next.
+    /// See [`crate::Automerge::signing_requests`].
+    ///
+    /// The required-mode check runs first: an unsigned document fails with its
+    /// pending transaction left open. In required mode the pending
+    /// transaction is committed so its change can be requested.
+    pub fn signing_requests(
+        &mut self,
+    ) -> Result<crate::SigningRequests, crate::signing::error::SigningMode> {
+        if !self.doc.is_signing() {
+            return Err(crate::signing::error::SigningMode::Required);
+        }
+        self.ensure_transaction_closed();
+        self.doc.signing_requests()
+    }
+
+    /// Whether locally committed drafts remain unpublished. See
+    /// [`crate::Automerge::has_unpublished_changes`].
+    ///
+    /// Read-only: an open transaction is neither closed nor counted, since
+    /// its operations are not applied history yet.
+    pub fn has_unpublished_changes(&self) -> bool {
+        self.doc.has_unpublished_changes()
+    }
+
+    /// Whether the document is in required signing mode.
+    pub fn is_signing(&self) -> bool {
+        self.doc.is_signing()
     }
 
     /// Save the entirety of this document in a compact form.
@@ -598,7 +663,7 @@ impl<H: HashRetention> AutoCommit<H> {
         }
         let bytes = self.doc.save_with_options(options);
         if !bytes.is_empty() {
-            self.save_cursor = self.doc.get_heads()
+            self.save_cursor = self.doc.saved_heads()
         }
         self.collect_garbage();
         bytes
@@ -607,7 +672,7 @@ impl<H: HashRetention> AutoCommit<H> {
     /// Save the document and attempt to load it before returning - slow!
     pub fn save_and_verify(&mut self) -> Result<Vec<u8>, AutomergeError> {
         let bytes = self.save();
-        Self::load_as(&bytes, LoadOptions::new())?;
+        self.doc.verify_saved(&bytes)?;
         Ok(bytes)
     }
 
@@ -642,7 +707,7 @@ impl<H: HashRetention> AutoCommit<H> {
             .save_after_with_options(&self.save_cursor, options)
             .expect("the save cursor names changes this document has");
         if !bytes.is_empty() {
-            self.save_cursor = self.doc.get_heads()
+            self.save_cursor = self.doc.saved_heads()
         }
         self.collect_garbage();
         bytes

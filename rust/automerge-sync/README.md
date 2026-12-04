@@ -33,13 +33,13 @@ let mut peer1_state = State::new();
 let mut peer2_state = State::new();
 
 loop {
-    let one_to_two = peer1.sync().generate_sync_message(&mut peer1_state);
+    let one_to_two = peer1.sync().unwrap().generate_sync_message(&mut peer1_state);
     if let Some(message) = one_to_two.clone() {
-        peer2.sync().receive_sync_message(&mut peer2_state, message)?;
+        peer2.sync().unwrap().receive_sync_message(&mut peer2_state, message)?;
     }
-    let two_to_one = peer2.sync().generate_sync_message(&mut peer2_state);
+    let two_to_one = peer2.sync().unwrap().generate_sync_message(&mut peer2_state);
     if let Some(message) = two_to_one.clone() {
-        peer1.sync().receive_sync_message(&mut peer1_state, message)?;
+        peer1.sync().unwrap().receive_sync_message(&mut peer1_state, message)?;
     }
     if one_to_two.is_none() && two_to_one.is_none() {
         break;

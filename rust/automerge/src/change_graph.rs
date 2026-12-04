@@ -1,3 +1,5 @@
+mod proof;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
@@ -4529,6 +4531,16 @@ pub struct FragmentMeta {
 }
 
 impl FragmentMeta {
+    /// With its member list, a set, in a fixed order.
+    pub(crate) fn normalized(&self) -> FragmentMeta {
+        let mut meta = self.clone();
+        meta.members
+            .sort_unstable_by(|a, b| (a.actor(), a.seq()).cmp(&(b.actor(), b.seq())));
+        meta.checkpoints.sort_unstable();
+        meta.boundary.sort_unstable();
+        meta
+    }
+
     /// The number of changes in the fragment.
     pub fn len(&self) -> usize {
         self.members.len()

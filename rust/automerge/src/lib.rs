@@ -266,6 +266,7 @@ macro_rules! __log {
  }
 
 mod actor;
+mod admission;
 pub mod anonymize;
 mod author;
 mod autocommit;
@@ -314,8 +315,12 @@ pub use crate::anonymize::AnonymizeError;
 pub use crate::audit::{
     AutoCommit, Automerge, HeadsOrViewpoint, LoadOptions, ReadDoc, SaveOptions,
 };
+pub use crate::automerge::signing::{
+    PublicationError, SignatureBatchOutcome, SignatureInsertError, SignatureInsertOutcome,
+    SignatureRejection, SigningRequest, SigningRequests,
+};
 pub use crate::automerge::view::Viewpoint;
-pub use crate::automerge::{OnPartialLoad, StringMigration};
+pub use crate::automerge::{signing, OnPartialLoad, StringMigration};
 #[doc(hidden)]
 pub use audit::{Fragment, FragmentMeta};
 pub use author::Author;
@@ -324,9 +329,9 @@ pub use change::{Change, LoadError as LoadChangeError};
 pub use change_id::{ChangeId, ParseChangeIdError};
 pub use config::{Config, ForkOptions};
 pub use cursor::{Cursor, CursorPosition, MoveCursor, OpCursor};
-pub use error::AutomergeError;
 pub use error::InvalidActorId;
 pub use error::InvalidChangeHashSlice;
+pub use error::{AutomergeError, SigningAuthorError};
 pub use exid::{ExId as ObjId, ObjIdFromBytesError};
 pub use legacy::Change as ExpandedChange;
 pub use op_set2::{ChangeMetadata, Parent, Parents, ScalarValue as ScalarValueRef, ValueRef};
@@ -336,6 +341,7 @@ pub use sequence_tree::SequenceTree;
 pub use signature::{
     signing_message, verify_signature, Signature, SignatureBytes, SignatureTag, Verification,
 };
+pub use storage::load::LoadedGroup;
 pub use storage::{
     AuditedMember, Bundle, BundleChange, InvalidBundle, MalformedBundle, VerificationMode,
 };

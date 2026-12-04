@@ -17,6 +17,7 @@ thiserror = "^2.0.12"
 
 [dev-dependencies]
 automerge-test = { path = "../automerge-test" }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["alloc"] }
 rand = "^0.10"
 tracing = "^0.1.29"
 test-log = { version = "0.2.10", features = ["trace"], default-features = false }

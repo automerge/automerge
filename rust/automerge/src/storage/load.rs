@@ -5,6 +5,7 @@ use tracing::instrument;
 use crate::{
     change::Change,
     change_graph::ChangeGraph,
+    storage::signatures::HashEntries,
     storage::{self, document::ReconstructError, parse, Bundle, Document},
     types::TextEncoding,
 };
@@ -45,8 +46,196 @@ pub enum Error {
     OrphanSignatures,
     #[error("a change, bundle, or document must only have one attached signatures chunk")]
     DuplicateSignatures,
+    #[error("a bundle contained an invalid change")]
+    InvalidBundleChange(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("attached signatures require loading in signing mode")]
     SignedContent,
+}
+
+/// Content of a decoded chunk group prior to authentication or staging.
+///
+/// A snapshot keeps its chunk bytes so that signing-mode loading can
+/// reconstruct and validate its history before adopting it.
+#[derive(Clone, Debug)]
+pub(crate) enum LoadedGroupBody {
+    Document(Vec<u8>),
+    Changes(Vec<Change>),
+}
+
+/// A decoded change or bundle chunk together with its own optional trailing
+/// signatures chunk.
+///
+/// Convert a [`Change`] into an unsigned group, or parse one encoded group with
+/// [`TryFrom<&[u8]>`] or [`TryFrom<Vec<u8>>`]. Parsing checks framing and
+/// checksums; cryptographic proofs are checked when applying in signing mode.
+#[derive(Clone, Debug)]
+pub struct LoadedGroup {
+    pub(crate) body: LoadedGroupBody,
+    pub(crate) signatures: Option<HashEntries>,
+}
+
+impl LoadedGroup {
+    /// Borrow the decoded changes without discarding their attached proof.
+    pub fn changes(&self) -> &[Change] {
+        match &self.body {
+            LoadedGroupBody::Changes(changes) => changes,
+            LoadedGroupBody::Document(_) => &[],
+        }
+    }
+
+    /// Whether a signatures chunk follows the content.
+    pub fn is_signed(&self) -> bool {
+        self.signatures.is_some()
+    }
+}
+
+impl From<Change> for LoadedGroup {
+    fn from(change: Change) -> Self {
+        Self {
+            body: LoadedGroupBody::Changes(vec![change]),
+            signatures: None,
+        }
+    }
+}
+
+impl TryFrom<&[u8]> for LoadedGroup {
+    type Error = crate::AutomergeError;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let (rest, group) = parse_group(parse::Input::new(bytes))?;
+        if !rest.is_empty() {
+            return Err(Error::LeftoverData.into());
+        }
+        if matches!(group.body, LoadedGroupBody::Document(_)) {
+            return Err(crate::LoadChangeError::WrongChunkType.into());
+        }
+        Ok(group)
+    }
+}
+
+impl TryFrom<Vec<u8>> for LoadedGroup {
+    type Error = crate::AutomergeError;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::try_from(bytes.as_slice())
+    }
+}
+
+/// Parses the group `data` opens with: one content chunk and the signatures
+/// chunk after it, if any.
+pub(crate) fn parse_group(
+    data: parse::Input<'_>,
+) -> Result<(parse::Input<'_>, LoadedGroup), Error> {
+    let (remaining, chunk) = parse_checked(data)?;
+    let body = match chunk {
+        storage::Chunk::Signatures(_) => return Err(Error::OrphanSignatures),
+        storage::Chunk::Document(_) => {
+            let len = data.bytes().len() - remaining.bytes().len();
+            LoadedGroupBody::Document(data.bytes()[..len].to_vec())
+        }
+        storage::Chunk::Change(change) => {
+            LoadedGroupBody::Changes(vec![Change::new_from_unverified(change.into_owned(), None)
+                .map_err(|e| Error::InvalidChangeColumns(Box::new(e)))?])
+        }
+        storage::Chunk::CompressedChange(change, compressed) => {
+            LoadedGroupBody::Changes(vec![Change::new_from_unverified(
+                change.into_owned(),
+                Some(compressed.into_owned()),
+            )
+            .map_err(|e| Error::InvalidChangeColumns(Box::new(e)))?])
+        }
+        storage::Chunk::BundleV0(bundle) => LoadedGroupBody::Changes(
+            bundle
+                .to_changes()
+                .map_err(|e| Error::InvalidBundleV0(Box::new(e)))?,
+        ),
+        storage::Chunk::Bundle(bundle, _) => LoadedGroupBody::Changes(
+            bundle
+                .to_changes()
+                .map_err(|e| Error::InvalidBundleChange(Box::new(e)))?,
+        ),
+    };
+    let remaining = remaining.reset();
+    let (remaining, signatures) = match storage::Chunk::peek_type(remaining) {
+        Ok(storage::ChunkType::Signatures) => {
+            let (rest, chunk) = parse_checked(remaining)?;
+            let storage::Chunk::Signatures(signatures) = chunk else {
+                unreachable!("peeked a signatures chunk")
+            };
+            let rest = rest.reset();
+            if storage::Chunk::peek_type(rest).is_ok_and(|t| t == storage::ChunkType::Signatures) {
+                parse_checked(rest)?;
+                return Err(Error::DuplicateSignatures);
+            }
+            (rest, Some(signatures.into_entries()))
+        }
+        _ => (remaining, None),
+    };
+    Ok((remaining, LoadedGroup { body, signatures }))
+}
+
+/// Why a signed stream stopped parsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    /// A signatures chunk was damaged, repeated or had nothing before it.
+    Signatures,
+    /// Fewer bytes than a chunk's type remained.
+    IncompletePrefix,
+    UnknownChunkType,
+    /// A content chunk was damaged.
+    Body,
+}
+
+/// Every group in `data` up to the first that fails, and why it failed.
+pub(crate) fn parse_groups_signed(data: &[u8]) -> (Vec<LoadedGroup>, Option<(Error, FailureKind)>) {
+    let mut data = parse::Input::new(data);
+    let mut groups = Vec::new();
+    while !data.is_empty() {
+        match parse_group(data) {
+            Ok((rest, group)) => {
+                groups.push(group);
+                data = rest.reset();
+            }
+            Err(e) => {
+                let kind = match storage::Chunk::peek_type(data) {
+                    Err(storage::chunk::error::Header::Incomplete) => FailureKind::IncompletePrefix,
+                    Err(storage::chunk::error::Header::UnknownChunkType(_)) => {
+                        FailureKind::UnknownChunkType
+                    }
+                    Ok(storage::ChunkType::Signatures) => FailureKind::Signatures,
+                    _ if matches!(e, Error::DuplicateSignatures | Error::OrphanSignatures) => {
+                        FailureKind::Signatures
+                    }
+                    // the content parsed, so its trailing signatures failed
+                    Ok(_) if parse_checked(data).is_ok() => FailureKind::Signatures,
+                    _ => FailureKind::Body,
+                };
+                return (groups, Some((e, kind)));
+            }
+        }
+    }
+    (groups, None)
+}
+
+/// Parses every group in `data`. With `allow_partial`, a group that fails
+/// ends the parse, keeping the groups before it, unless it is the first.
+pub(crate) fn parse_groups(data: &[u8], allow_partial: bool) -> Result<Vec<LoadedGroup>, Error> {
+    let mut data = parse::Input::new(data);
+    let mut groups = Vec::new();
+    while !data.is_empty() {
+        match parse_group(data) {
+            Ok((rest, group)) => {
+                groups.push(group);
+                data = rest.reset();
+            }
+            Err(e) if groups.is_empty() || !allow_partial => return Err(e),
+            Err(e) => {
+                tracing::warn!(err=?e, "partial load");
+                break;
+            }
+        }
+    }
+    Ok(groups)
 }
 
 /// Bundles are kept whole: expanding them into changes needs dep hashes

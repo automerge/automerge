@@ -475,6 +475,9 @@ impl<H: crate::hash_retention::HashRetention> Automerge<H> {
         &mut self,
         changes: I,
     ) -> Result<(), AutomergeError> {
+        // bare changes carry no proof
+        self.signing
+            .with_required(|| Err(crate::signature::error::SigningError::UnauthenticatedChanges))?;
         self.apply_changes_batch_with(changes, false)?;
         self.apply_ready_staged_bundles()
     }

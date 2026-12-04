@@ -174,6 +174,7 @@ impl TransactionInner {
         }
         doc.pin_incoming_boundaries(&[&change]);
         doc.update_history(&change);
+        doc.record_local_commit(hash);
         doc.remove_unused_actors(true);
         doc.debug_assert_mask_indexes();
         // a local change can be the pending boundary of a write-frontier

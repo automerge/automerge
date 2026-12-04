@@ -7,6 +7,22 @@ use thiserror::Error;
 
 pub use crate::change_graph::{MissingDep, UnretainedHashes};
 
+/// A signing-mode current author is absent or cannot supply a usable Ed25519 key.
+///
+/// Returned by signing-mode construction, loading and forking. Rejection
+/// leaves the source document unchanged. No signing key is required.
+#[derive(Error, Debug)]
+#[error("{0}")]
+pub struct SigningAuthorError(#[source] pub(crate) SigningAuthorErrorInner);
+
+#[derive(Error, Debug)]
+pub(crate) enum SigningAuthorErrorInner {
+    #[error("signing mode needs an author")]
+    MissingAuthor,
+    #[error("signing author is unusable: {0}")]
+    InvalidKey(#[source] crate::signature::ed25519::error::VerifyingAuthor),
+}
+
 #[derive(Error, Debug)]
 pub enum AutomergeError {
     #[error("actor {actor} is associated with a different author identity")]
@@ -92,6 +108,8 @@ pub enum AutomergeError {
     MalformedBundle(#[from] crate::MalformedBundle),
     #[error(transparent)]
     Signing(#[from] crate::signature::error::SigningError),
+    #[error(transparent)]
+    SigningAuthor(#[from] SigningAuthorError),
 }
 
 impl AutomergeError {
@@ -201,4 +219,10 @@ pub enum UpdateObjectError {
     ChangeType,
     #[error(transparent)]
     Automerge(#[from] AutomergeError),
+}
+
+impl From<std::convert::Infallible> for AutomergeError {
+    fn from(error: std::convert::Infallible) -> Self {
+        match error {}
+    }
 }

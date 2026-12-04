@@ -144,6 +144,15 @@ impl From<Option<automerge_sync::Message>> for AMresult {
     }
 }
 
+impl From<Result<Option<automerge_sync::Message>, am::AutomergeError>> for AMresult {
+    fn from(maybe: Result<Option<automerge_sync::Message>, am::AutomergeError>) -> Self {
+        match maybe {
+            Ok(maybe) => maybe.into(),
+            Err(e) => Self::error(&e.to_string()),
+        }
+    }
+}
+
 impl From<Result<(), am::AutomergeError>> for AMresult {
     fn from(maybe: Result<(), am::AutomergeError>) -> Self {
         match maybe {

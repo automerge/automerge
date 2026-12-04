@@ -620,7 +620,11 @@ fn disabled_lifecycle_all_fallible_functions() {
     assert!(!doc.save_after(&[unknown_id]).unwrap().is_empty());
     let mut audited = doc.clone().into_audit();
     let mut state = automerge_sync::State::new();
-    assert!(audited.sync().generate_sync_message(&mut state).is_some());
+    assert!(audited
+        .sync()
+        .unwrap()
+        .generate_sync_message(&mut state)
+        .is_some());
     assert!(doc.get_changes_added(&mut other).unwrap().is_some());
     doc.merge(&mut other).unwrap();
     let (v, _) = doc.get(ROOT, "x").unwrap().unwrap();
