@@ -67,8 +67,11 @@ pub(crate) struct MarkAccumulator {
 impl MarkAccumulator {
     pub(crate) fn into_iter(self) -> impl Iterator<Item = Mark> {
         self.marks.into_iter().flat_map(|(name, items)| {
-            items.into_iter().map(move |i| {
-                Mark::new(name.to_string(), i.value.clone(), i.index, i.index + i.len)
+            items.into_iter().map(move |i| Mark {
+                name: name.clone(),
+                value: i.value,
+                start: i.index,
+                end: i.index + i.len,
             })
         })
     }
@@ -78,8 +81,11 @@ impl MarkAccumulator {
             items
                 .into_iter()
                 .filter(|i| !i.value.is_null())
-                .map(move |i| {
-                    Mark::new(name.to_string(), i.value.clone(), i.index, i.index + i.len)
+                .map(move |i| Mark {
+                    name: name.clone(),
+                    value: i.value,
+                    start: i.index,
+                    end: i.index + i.len,
                 })
         })
     }
@@ -154,7 +160,7 @@ impl MarkSet {
         self.marks.insert(name, value);
     }
 
-    fn remove(&mut self, name: &SmolStr) {
+    fn remove(&mut self, name: &str) {
         self.marks.remove(name);
     }
 
@@ -165,11 +171,14 @@ impl MarkSet {
     pub(crate) fn from_query_state(q: &RichTextQueryState<'_>) -> Option<Arc<Self>> {
         let mut marks = MarkStateMachine::default();
         for (id, mark_data) in q.iter() {
-            marks.mark_begin(*id, mark_data.clone());
+            marks.mark_begin(*id, mark_data.as_borrowed());
         }
         // A mark that resolves to a null value is an *unmark* (removal) tombstone
         // If all we have is tombstones then there are no marks at all.
-        let current = marks.current()?.as_ref().clone().without_unmarks();
+        if marks.current.is_empty() {
+            return None;
+        }
+        let current = Arc::unwrap_or_clone(marks.current).without_unmarks();
         if current.is_empty() {
             None
         } else {
@@ -179,11 +188,10 @@ impl MarkSet {
 
     /// Return this MarkSet without any marks which have a value of Null, i.e.
     /// marks which have been removed.
-    pub(crate) fn without_unmarks(self) -> Self {
-        // FIXME - do I need this clone?
-        let mut marks = self.marks.clone();
-        marks.retain(|_, value| !matches!(value, ScalarValue::Null));
-        MarkSet { marks }
+    pub(crate) fn without_unmarks(mut self) -> Self {
+        self.marks
+            .retain(|_, value| !matches!(value, ScalarValue::Null));
+        self
     }
 
     // Returns a wrapper for comparing two MarkSets while ignoring marks that have been deleted.
@@ -271,18 +279,15 @@ impl<'a> MarkStateMachine<'a> {
             None => return false,
         };
 
-        if Self::mark_above(&self.state, index, mark.clone()).is_none() {
-            if let Some(below) = Self::mark_below(&mut self.state, index, mark.clone()) {
-                if below.value != mark.value {
-                    Arc::make_mut(&mut self.current)
-                        .insert(SmolStr::from(mark.name.as_ref()), mark.value.to_owned());
-                    result = true
-                }
-            } else {
-                // nothing above or below
+        if Self::mark_above(&self.state, index, &mark.name).is_none() {
+            let should_update = match Self::mark_below(&self.state, index, &mark.name) {
+                Some(below) => below.value != mark.value,
+                None => true,
+            };
+            if should_update {
                 Arc::make_mut(&mut self.current)
                     .insert(SmolStr::from(mark.name.as_ref()), mark.value.to_owned());
-                result = true
+                result = true;
             }
         }
 
@@ -292,24 +297,29 @@ impl<'a> MarkStateMachine<'a> {
     }
 
     pub(crate) fn mark_end(&mut self, id: OpId) -> bool {
+        self.mark_end_by_begin(id.prev())
+    }
+
+    pub(crate) fn mark_end_by_begin(&mut self, begin_id: OpId) -> bool {
         let mut result = false;
-        let index = match self.find(id.prev()).ok() {
+        let index = match self.find(begin_id).ok() {
             Some(index) => index,
             None => return false,
         };
 
         let mark = self.state.remove(index).1;
 
-        if Self::mark_above(&self.state, index, mark.clone()).is_none() {
-            match Self::mark_below(&mut self.state, index, mark.clone()) {
+        if Self::mark_above(&self.state, index, &mark.name).is_none() {
+            match Self::mark_below(&self.state, index, &mark.name) {
                 Some(below) if below.value == mark.value => {}
                 Some(below) => {
-                    Arc::make_mut(&mut self.current)
-                        .insert(SmolStr::from(below.name), below.value.into());
+                    let name = SmolStr::from(below.name.as_ref());
+                    let value = below.value.to_owned();
+                    Arc::make_mut(&mut self.current).insert(name, value);
                     result = true;
                 }
                 None => {
-                    Arc::make_mut(&mut self.current).remove(&SmolStr::from(mark.name.as_ref()));
+                    Arc::make_mut(&mut self.current).remove(mark.name.as_ref());
                     result = true;
                 }
             }
@@ -322,33 +332,27 @@ impl<'a> MarkStateMachine<'a> {
         self.state.binary_search_by(|probe| probe.0.cmp(&target))
     }
 
-    fn mark_above(
-        state: &[(OpId, MarkData<'a>)],
+    fn mark_above<'s>(
+        state: &'s [(OpId, MarkData<'a>)],
         index: usize,
-        mark: MarkData<'a>,
-    ) -> Option<MarkData<'a>> {
-        Some(
-            state[index..]
-                .iter()
-                .find(|(_, m)| m.name == mark.name)?
-                .1
-                .clone(),
-        )
+        name: &str,
+    ) -> Option<&'s MarkData<'a>> {
+        state[index..]
+            .iter()
+            .find(|(_, m)| m.name == name)
+            .map(|(_, m)| m)
     }
 
-    fn mark_below(
-        state: &mut [(OpId, MarkData<'a>)],
+    fn mark_below<'s>(
+        state: &'s [(OpId, MarkData<'a>)],
         index: usize,
-        mark: MarkData<'a>,
-    ) -> Option<MarkData<'a>> {
-        Some(
-            state[0..index]
-                .iter_mut()
-                .filter(|(_, m)| m.name == mark.name)
-                .next_back()?
-                .1
-                .clone(),
-        )
+        name: &str,
+    ) -> Option<&'s MarkData<'a>> {
+        state[0..index]
+            .iter()
+            .rev()
+            .find(|(_, m)| m.name == name)
+            .map(|(_, m)| m)
     }
 }
 
