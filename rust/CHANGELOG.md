@@ -90,7 +90,10 @@
   `SignatureBytes`, `signing_message`, `verify_signature`) and the signatures
   chunk (type 4).
 * Required signing mode, for the default document types (the `next` types
-  keep too few hashes to sign and reject signing configurations):
+  keep too few hashes to sign: their `from_config` returns
+  `SigningError::AuditModeRequired` for a signing configuration, and
+  `into_next` of a signing document returns it unchanged inside a
+  `DisableAuditModeError`):
   `Config::signing(author)` and `LoadOptions::signing(author)` take an Ed25519
   public key as the author. Local commits are unpublished drafts until
   signed: `signing_requests` lists the messages to sign outside Automerge,
@@ -102,6 +105,10 @@
   `LoadedGroup`s, including the bytes of one encoded group). It refuses
   `fork_at`, the sync protocol, bare changes and bundles, merging with an
   unsigned document, and changing author while drafts are unpublished.
+  `anonymize` of a signing document returns an unsigned diagnostic copy.
+  Documents created without signing keep working as before but cannot be
+  upgraded to signing: that would need authors and signatures for their
+  existing changes.
 * Write-frontiers: `mask_author(author, heads)` hides an author's changes
   outside the history of `heads` from every read, diff and patch, without
   removing them from the history; `reveal_author`, `set_write_frontier`,

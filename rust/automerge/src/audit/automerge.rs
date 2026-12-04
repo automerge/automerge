@@ -1,6 +1,6 @@
 use std::ops::RangeBounds;
 
-use crate::automerge::EnableAuditModeError;
+use crate::automerge::{DisableAuditModeError, EnableAuditModeError};
 use crate::exid::ExId;
 use crate::hash_retention::{Full, Retained};
 use crate::op_set2::ChangeMetadata;
@@ -361,6 +361,10 @@ impl Automerge {
         ))
     }
 
+    /// Return a copy of this document with its data anonymized.
+    ///
+    /// A signing document's copy is unsigned: a diagnostic without proofs or
+    /// drafts.
     pub fn anonymize(&self) -> Result<Self, crate::AnonymizeError> {
         Ok(Self(self.0.anonymize()?))
     }
@@ -581,7 +585,25 @@ impl Automerge {
         super::hashes_of(&self.0, &[id])[0]
     }
 
-    /// Fork with another local author and a fresh actor, preserving history.
+    /// Fork this document at the current point for use by `author`.
+    ///
+    /// The fork is a full copy with a fresh actor, like `fork`, whose local
+    /// author is `author` instead of this document's. Unsigned documents
+    /// accept any author, including `None`. Historical authors, proofs and the
+    /// source document are never changed. Requesting this document's own
+    /// author behaves exactly like `fork`.
+    ///
+    /// # Errors
+    ///
+    /// In required signing mode the new author must be a usable Ed25519 key
+    /// ([`SigningAuthorError`]), and switching to a *different* author is only
+    /// allowed once no local draft remains unpublished
+    /// ([`SigningError::UnpublishedLocalChanges`]); retained incoming groups
+    /// do not block. Publish the drafts first (see `signing_requests`) or keep
+    /// the current author.
+    ///
+    /// [`SigningAuthorError`]: crate::SigningAuthorError
+    /// [`SigningError::UnpublishedLocalChanges`]: crate::signature::error::SigningError::UnpublishedLocalChanges
     pub fn fork_with_author(
         &self,
         author: Option<Author<'static>>,
@@ -606,7 +628,15 @@ impl Automerge {
 
     /// Fork this document at the given heads
     ///
-    /// This will create a new actor ID for the forked document
+    /// This will create a new actor ID for the forked document.
+    ///
+    /// # Errors
+    ///
+    /// Fails in required signing mode
+    /// ([`SigningError::ForkAtNotSupported`]): a historical view can't be
+    /// signed.
+    ///
+    /// [`SigningError::ForkAtNotSupported`]: crate::signature::error::SigningError::ForkAtNotSupported
     pub fn fork_at(&self, heads: &[ChangeHash]) -> Result<Self, AutomergeError> {
         let ids = super::strict_ids(&self.0, heads)?;
         Ok(Self(self.0.fork_at(&ids)?))
@@ -709,11 +739,9 @@ impl Automerge {
         Ok(self.audited_fragments(out))
     }
 
-    /// Apply changes to this document.
-    ///
-    /// This is idempotent in the sense that if a change has already been applied it will be
-    /// ignored.
     /// Apply changes, or groups of changes each with its attached proof.
+    ///
+    /// Idempotent: changes already applied are ignored.
     ///
     /// Accepts anything convertible into a [`LoadedGroup`](crate::LoadedGroup):
     /// a [`Change`], or the bytes of one encoded group. In signing mode each
@@ -765,12 +793,29 @@ impl Automerge {
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
+    ///
+    /// Both documents must share a signing mode
+    /// ([`SigningError::MergeModeMismatch`] otherwise). Between signing
+    /// documents only `other`'s published history moves, with its proof;
+    /// its local drafts stay with it.
+    ///
+    /// [`SigningError::MergeModeMismatch`]: crate::signature::error::SigningError::MergeModeMismatch
     pub fn merge(&mut self, other: &mut Self) -> Result<Vec<ChangeHash>, AutomergeError> {
         self.0.merge(&mut other.0)?;
         Ok(self.get_heads())
     }
 
     /// Save the entirety of this document in a compact form.
+    ///
+    /// In required signing mode only *published* history is saved: its
+    /// fragments, oldest first, each followed by the signatures chunk proving
+    /// it (no bytes for an empty document). Local drafts and pending incoming
+    /// groups are not saved and remain in the live document; check
+    /// [`Self::has_unpublished_changes`] before shutdown. Neither the signing
+    /// mode nor the published clock is saved: load with
+    /// [`LoadOptions::signing`](crate::LoadOptions::signing) and the loader
+    /// re-derives publication from the proofs. Unsigned loaders reject signed
+    /// bytes.
     pub fn save_with_options(&self, options: SaveOptions) -> Vec<u8> {
         self.0.save_with_options(options.into_next())
     }
@@ -780,7 +825,8 @@ impl Automerge {
         self.0.debug_cmp(&other.0)
     }
 
-    /// Save the entirety of this document in a compact form.
+    /// Save the entirety of this document in a compact form; see
+    /// [`Self::save_with_options`].
     pub fn save(&self) -> Vec<u8> {
         self.save_with_options(SaveOptions::default())
     }
@@ -800,12 +846,14 @@ impl Automerge {
         })
     }
 
-    /// Save the changes since the given heads
+    /// Save the changes since the given heads, as one bundle: cheap to send
+    /// right after a small edit.
     ///
-    /// The output of this will not be a compressed document format, but a series of individual
-    /// changes. This is useful if you know you have only made a small change since the last
-    /// [`Self::save()`] and you want to immediately send it somewhere (e.g. you've inserted a
-    /// single character in a text object).
+    /// In required signing mode the output holds only *published* history, as
+    /// whole fragments each followed by its signatures chunk. A fragment is
+    /// sent whole whenever any of its members lies outside the causal past of
+    /// `heads`, so already-known changes and proofs may be resent; receivers
+    /// ignore duplicates. Unpublished drafts are never sent.
     pub fn save_after(&self, heads: &[ChangeHash]) -> Vec<u8> {
         let ids = super::known_ids(&self.0, heads);
         self.0
@@ -958,6 +1006,13 @@ impl Automerge {
         self.0.get_head_hashes()
     }
 
+    /// Get every applied change that is not a transitive dependency of
+    /// `have_deps`.
+    ///
+    /// An inspector: in required signing mode it includes unpublished drafts
+    /// and carries no proof, and a signing receiver rejects the bare changes.
+    /// Transfer published history with [`Self::save`], [`Self::save_after`],
+    /// [`Self::merge`] or fragments instead.
     pub fn get_changes(&self, have_deps: &[ChangeHash]) -> Vec<Change> {
         let ids = super::known_ids(&self.0, have_deps);
         self.0.get_changes(&ids).unwrap_or_default()
@@ -1024,8 +1079,18 @@ impl Automerge {
 
     /// Convert to the [`next`](crate::next) API, which keeps only the hashes a
     /// document needs and names history by [`ChangeId`](crate::ChangeId).
-    pub fn into_next(self) -> crate::next::Automerge {
-        self.0.disable_audit_mode()
+    ///
+    /// # Errors
+    ///
+    /// [`SigningError::AuditModeRequired`](crate::signature::error::SigningError::AuditModeRequired)
+    /// for a signing document, which comes back unchanged inside the error.
+    pub fn into_next(self) -> Result<crate::next::Automerge, DisableAuditModeError<Self>> {
+        self.0
+            .disable_audit_mode()
+            .map_err(|e| DisableAuditModeError {
+                error: e.error,
+                doc: Box::new(Automerge(*e.doc)),
+            })
     }
 
     /// The next document behind this one, for the `automerge-sync` crate.

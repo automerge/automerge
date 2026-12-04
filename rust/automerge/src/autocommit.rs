@@ -6,7 +6,7 @@ use crate::automerge::view::ReadAt;
 use crate::automerge::view::Viewpoint;
 use crate::automerge::LoadOptions;
 use crate::automerge::SaveOptions;
-use crate::automerge::{Automerge, EnableAuditModeError};
+use crate::automerge::{Automerge, DisableAuditModeError, EnableAuditModeError};
 use crate::change_graph::{Fragment, FragmentMeta};
 use crate::cursor::{CursorPosition, MoveCursor};
 use crate::exid::ExId;
@@ -17,6 +17,7 @@ use crate::marks::{ExpandMark, Mark, MarkSet};
 use crate::op_set2::{ChangeMetadata, Parents};
 use crate::patches::PatchAccumulator;
 use crate::read::ReadDoc;
+use crate::signature::error::SigningError;
 use crate::tx::{CommitOptions, Transactable};
 use crate::types::{ObjId, ObjMeta};
 use crate::VerificationMode;
@@ -1072,13 +1073,20 @@ impl AutoCommit<Retained> {
     }
 
     pub fn new_with_encoding(encoding: TextEncoding) -> Self {
-        Self::from_config(crate::Config::default().text_encoding(encoding))
+        Self::from_doc(
+            Automerge::new_with_encoding(encoding).with_manual_gc(),
+            Vec::new(),
+        )
     }
 
-    /// Create a document from construction-time choices.
+    /// Create a document from construction-time choices; see
+    /// [`Automerge::from_config`].
     /// See [`Automerge::from_config`].
-    pub fn from_config(config: crate::Config) -> Self {
-        Self::from_doc(Automerge::from_config(config).with_manual_gc(), Vec::new())
+    pub fn from_config(config: crate::Config) -> Result<Self, SigningError> {
+        Ok(Self::from_doc(
+            Automerge::from_config(config)?.with_manual_gc(),
+            Vec::new(),
+        ))
     }
 
     pub fn load(data: &[u8]) -> Result<Self, AutomergeError> {
@@ -1125,10 +1133,17 @@ impl AutoCommit<Retained> {
 }
 
 impl AutoCommit<Full> {
-    /// See [`Automerge::disable_audit_mode`].
+    /// See [`Automerge::disable_audit_mode`]. A refused conversion leaves
+    /// the open transaction open.
     #[doc(hidden)]
-    pub fn disable_audit_mode(self) -> AutoCommit<Retained> {
-        self.map_doc(Automerge::disable_audit_mode)
+    pub fn disable_audit_mode(self) -> Result<AutoCommit<Retained>, DisableAuditModeError<Self>> {
+        if self.doc.is_signing() {
+            return Err(DisableAuditModeError {
+                error: SigningError::AuditModeRequired.into(),
+                doc: Box::new(self),
+            });
+        }
+        Ok(self.map_doc(Automerge::into_retained))
     }
 }
 

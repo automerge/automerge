@@ -4665,3 +4665,64 @@ fn historical_cursor_on_trailing_deleted_element() {
         assert_eq!(doc.get_cursor_position(&list, &before, at), Ok(0));
     }
 }
+
+// main: src/op_set2/change/batch.rs
+#[test]
+fn batch_multiple_changes_same_author() {
+    let author = Author::try_from("aabbccdd").unwrap();
+    let mut doc1 = AutoCommit::from_config(automerge::Config::default().author(Some(author)));
+    doc1.put(&ROOT, "key1", "value1").unwrap();
+    doc1.commit();
+    doc1.put(&ROOT, "key2", "value2").unwrap();
+    doc1.commit();
+    let changes = doc1.get_changes(&[]);
+    assert_eq!(changes.len(), 2);
+    let mut doc2 = AutoCommit::new();
+    doc2.apply_changes_batch(changes).unwrap();
+    assert_eq!(doc2.get_heads(), doc1.get_heads());
+}
+
+#[test]
+fn bundle_with_mark_columns_decodes_from_fuzz_trace() {
+    // main: doc.bundle(all hashes); hashless has no arbitrary bundle(), so use
+    // the whole-document bundle of the next form.
+    let mut doc = AutoCommit::new();
+    let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+    doc.splice_text(&text, 0, 0, "a").unwrap();
+    doc.mark(
+        &text,
+        Mark::new("bold".to_string(), true, 0, 1),
+        ExpandMark::Both,
+    )
+    .unwrap();
+    doc.commit();
+
+    let mut next = doc.into_next().unwrap();
+    let bundle = next.document().bundle_document().unwrap();
+    automerge::Bundle::try_from(bundle.bytes().as_slice()).unwrap();
+}
+
+#[test]
+fn incremental_load_bundle_preserves_text_encoding() {
+    let encoding = TextEncoding::Utf16CodeUnit;
+    let mut doc = AutoCommit::new_with_encoding(encoding);
+    doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+    doc.put(ROOT, "padding", ScalarValue::Bytes(vec![0; 300]))
+        .unwrap();
+    doc.commit();
+    let expected_heads = doc.get_heads();
+    let expected = doc.hydrate(&ROOT, None).unwrap();
+    let bundle = doc
+        .clone()
+        .into_next()
+        .unwrap()
+        .document()
+        .bundle_document()
+        .unwrap()
+        .bytes();
+    let mut reconstructed = AutoCommit::new_with_encoding(encoding);
+    reconstructed.load_incremental(&bundle).unwrap();
+    assert_eq!(reconstructed.text_encoding(), encoding);
+    assert_eq!(reconstructed.get_heads(), expected_heads);
+    assert_eq!(reconstructed.hydrate(&ROOT, None).unwrap(), expected);
+}

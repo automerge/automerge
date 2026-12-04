@@ -303,7 +303,11 @@ fn cluster_fuzz(seed: u64, rounds: usize) {
                     .enable_audit_mode()
                     .map_err(|e| format!("{:?}", e.error))
                     .unwrap();
-                peers[p] = audited.disable_audit_mode().with_actor(actor).unwrap();
+                peers[p] = audited
+                    .disable_audit_mode()
+                    .unwrap()
+                    .with_actor(actor)
+                    .unwrap();
             }
             _ => {
                 log.push(format!("{round}: {p} gc"));

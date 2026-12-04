@@ -111,14 +111,21 @@ impl Doc {
     }
 
     /// Fails if a hash the document already held does not match the change
-    /// it names, leaving the document as it was.
+    /// it names, or when leaving audit mode in signing mode, leaving the
+    /// document as it was.
     pub(crate) fn set_audit_mode(&mut self, enable: bool) -> Result<(), AutomergeError> {
         if enable == self.audit_mode() {
             return Ok(());
         }
         let placeholder = Doc::Next(am::next::AutoCommit::new());
         match std::mem::replace(self, placeholder) {
-            Doc::Audit(doc) => *self = Doc::Next(doc.into_next()),
+            Doc::Audit(doc) => match doc.into_next() {
+                Ok(doc) => *self = Doc::Next(doc),
+                Err(e) => {
+                    *self = Doc::Audit(*e.doc);
+                    return Err(e.error);
+                }
+            },
             Doc::Next(doc) => match doc.into_audit() {
                 Ok(doc) => *self = Doc::Audit(doc),
                 Err(e) => {

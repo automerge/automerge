@@ -432,7 +432,7 @@ fn enable_disable_enable_cycle() {
     assert!(doc.get_change_by_hash(&unknown).unwrap().is_some());
     assert_eq!(doc.get_changes(&[]).unwrap().len(), 4000);
 
-    let mut doc = doc.disable_audit_mode();
+    let mut doc = doc.disable_audit_mode().unwrap();
     assert_eq!(doc.audit_mode(), AuditMode::Disabled);
     assert!(matches!(
         doc.get_change_by_hash(&unknown),

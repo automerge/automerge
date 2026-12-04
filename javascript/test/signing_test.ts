@@ -187,6 +187,12 @@ describe("fragment signing API", () => {
       )
     })
 
+    it("refuses to clone a signing document out of audit mode", async () => {
+      const { doc } = await draftDoc()
+      assert.throws(() => Automerge.clone(doc, { auditMode: false }))
+      assert.deepEqual(Automerge.clone(doc).title, "v1")
+    })
+
     it("rejects load in signing mode without an author", () => {
       assert.throws(
         () => Automerge.load<CounterDoc>(new Uint8Array(0), { signing: true }),

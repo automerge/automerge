@@ -1546,26 +1546,26 @@ impl<H: HashRetention> ChangeGraph<H> {
     fn cached_fragment(&self, f: &FragmentNode, actors: &ActorTable) -> FragmentMeta {
         let expect = "fragment index requires the fragment-hashes state";
         let head = self.hashes.get(f.head).expect(expect);
-        let mut boundary: Vec<ChangeHash> = f
+        let boundary: Vec<ChangeHash> = f
             .deps
             .iter()
             .map(|d| self.hashes.get(*d).expect(expect))
             .collect();
-        // node order depends on arrival order
-        boundary.sort_unstable();
         let clock = self.calculate_clock(f.deps.clone());
         let nodes = self.members_between([f.head], &clock);
         self.export_fragment(head, f.level, boundary, &nodes, actors)
     }
 
-    fn export_fragment(
+    pub(crate) fn export_fragment(
         &self,
         head: ChangeHash,
         level: usize,
-        boundary: Vec<ChangeHash>,
+        mut boundary: Vec<ChangeHash>,
         nodes: &[NodeIdx],
         actors: &ActorTable,
     ) -> FragmentMeta {
+        // node and parent order depend on arrival order; the metadata must not
+        boundary.sort_unstable();
         // interior hashes may be freed; checkpoint hashes never are
         let mut checkpoints: Vec<ChangeHash> = nodes
             .iter()
@@ -1573,6 +1573,8 @@ impl<H: HashRetention> ChangeGraph<H> {
             .filter(|h| *h != head && h.fragment_level() > 0)
             .collect();
         checkpoints.sort_unstable();
+        let mut nodes = nodes.to_vec();
+        nodes.sort_unstable_by_key(|n| self.actor_seq(*n));
         let members = nodes.iter().map(|n| self.change_id(*n, actors)).collect();
         FragmentMeta {
             head,
@@ -4525,8 +4527,8 @@ pub struct FragmentMeta {
     pub boundary: Vec<ChangeHash>,
     /// Non-zero-level members of the fragment, excluding its head, sorted.
     pub checkpoints: Vec<ChangeHash>,
-    /// By [`ChangeId`], since interior change hashes may have been freed.
-    /// A set: their order depends on the order the changes arrived in.
+    /// By [`ChangeId`], since interior change hashes may have been freed;
+    /// sorted by actor, then sequence number.
     pub members: Vec<ChangeId>,
 }
 

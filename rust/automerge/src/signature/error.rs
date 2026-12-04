@@ -77,6 +77,8 @@ pub enum SigningError {
     RescueNotSupported,
     #[error("local changes are still unpublished; publish or keep the current author before forking with a different author")]
     UnpublishedLocalChanges,
+    #[error("signing mode needs a document that keeps every change hash")]
+    AuditModeRequired,
     #[error("incoming group is not a canonical fragment: {0}")]
     InvalidFragment(#[from] InvalidFragment),
     #[error("incoming group has an invalid or incomplete proof: {0}")]

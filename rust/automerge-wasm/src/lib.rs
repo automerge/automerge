@@ -426,6 +426,7 @@ export type LoadOptions = {
   auditMode?: boolean;
   unchecked?: boolean;
   allowMissingDeps?: boolean;
+  /** @deprecated Migrate legacy scalar strings explicitly in application code. */
   convertImmutableStringsToText?: boolean;
   // Load in required signing mode. Requires `author` and audit mode.
   signing?: boolean;
@@ -538,7 +539,7 @@ impl Automerge {
         let mut doc = if audit_mode {
             Doc::Audit(AutoCommit::from_config(config))
         } else {
-            Doc::Next(am::next::AutoCommit::from_config(config))
+            Doc::Next(am::next::AutoCommit::from_config(config).expect("signing was refused above"))
         };
         if let Some(a) = parse_actor(actor)? {
             doc.set_actor(a)?;

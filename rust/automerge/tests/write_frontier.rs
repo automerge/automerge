@@ -1309,7 +1309,8 @@ fn loaded_hash_boundary_survives_into_next() {
         .write_frontier(std::collections::HashMap::from([(alice.clone(), boundary)]));
     let mut next = Automerge::load_with_options(&saved, options)
         .unwrap()
-        .into_next();
+        .into_next()
+        .unwrap();
     assert_eq!(next.get_write_frontier()[&alice].len(), 1);
 
     let mut other = AutoCommit::new();
@@ -1352,7 +1353,8 @@ fn view_new_counts_boundaries_outside_its_heads_as_pending() {
     use automerge::next::{transaction::Transactable as _, AutoCommit as Next};
     use automerge::Viewpoint;
     let alice = Author::try_from("aaaa").unwrap();
-    let mut doc = Next::from_config(automerge::Config::default().author(Some(alice.clone())));
+    let mut doc =
+        Next::from_config(automerge::Config::default().author(Some(alice.clone()))).unwrap();
     doc.put(ROOT, "a1", 1).unwrap();
     doc.commit();
     let early = doc.get_heads();

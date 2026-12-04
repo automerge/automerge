@@ -1,6 +1,6 @@
 use std::ops::RangeBounds;
 
-use crate::automerge::EnableAuditModeError;
+use crate::automerge::{DisableAuditModeError, EnableAuditModeError};
 use crate::exid::ExId;
 use crate::hash_retention::{Full, Retained};
 use crate::op_set2::ChangeMetadata;
@@ -101,6 +101,9 @@ impl AutoCommit {
     }
 
     /// Return a copy of this document with its data anonymized.
+    ///
+    /// A signing document's copy is unsigned: a diagnostic without proofs or
+    /// drafts.
     pub fn anonymize(&mut self) -> Result<Self, AnonymizeError> {
         Ok(Self::wrap(self.0.anonymize()?))
     }
@@ -251,7 +254,25 @@ impl AutoCommit {
         self.0.diff_incremental()
     }
 
-    /// Fork with another local author and a fresh actor, preserving history.
+    /// Fork this document at the current point for use by `author`.
+    ///
+    /// The fork is a full copy with a fresh actor, like `fork`, whose local
+    /// author is `author` instead of this document's. Unsigned documents
+    /// accept any author, including `None`. Historical authors, proofs and the
+    /// source document are never changed. Requesting this document's own
+    /// author behaves exactly like `fork`.
+    ///
+    /// # Errors
+    ///
+    /// In required signing mode the new author must be a usable Ed25519 key
+    /// ([`SigningAuthorError`]), and switching to a *different* author is only
+    /// allowed once no local draft remains unpublished
+    /// ([`SigningError::UnpublishedLocalChanges`]); retained incoming groups
+    /// do not block. Publish the drafts first (see `signing_requests`) or keep
+    /// the current author.
+    ///
+    /// [`SigningAuthorError`]: crate::SigningAuthorError
+    /// [`SigningError::UnpublishedLocalChanges`]: crate::signature::error::SigningError::UnpublishedLocalChanges
     pub fn fork_with_author(
         &mut self,
         author: Option<Author<'static>>,
@@ -272,6 +293,15 @@ impl AutoCommit {
         Self::wrap(self.0.fork())
     }
 
+    /// Fork this document at the given heads, with a new actor ID.
+    ///
+    /// # Errors
+    ///
+    /// Fails in required signing mode
+    /// ([`SigningError::ForkAtNotSupported`]): a historical view can't be
+    /// signed.
+    ///
+    /// [`SigningError::ForkAtNotSupported`]: crate::signature::error::SigningError::ForkAtNotSupported
     pub fn fork_at(&mut self, heads: &[ChangeHash]) -> Result<Self, AutomergeError> {
         let ids = super::strict_ids(&self.0.doc, heads)?;
         Ok(Self::wrap(self.0.fork_at(&ids)?))
@@ -495,16 +525,35 @@ impl AutoCommit {
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
+    ///
+    /// Both documents must share a signing mode
+    /// ([`SigningError::MergeModeMismatch`] otherwise). Between signing
+    /// documents only `other`'s published history moves, with its proof;
+    /// its local drafts stay with it.
+    ///
+    /// [`SigningError::MergeModeMismatch`]: crate::signature::error::SigningError::MergeModeMismatch
     pub fn merge(&mut self, other: &mut AutoCommit) -> Result<Vec<ChangeHash>, AutomergeError> {
         self.0.merge(&mut other.0)?;
         Ok(self.get_heads())
     }
 
-    /// Save the entirety of this document in a compact form.
+    /// Save the entirety of this document in a compact form; see
+    /// [`Self::save_with_options`].
     pub fn save(&mut self) -> Vec<u8> {
         self.save_with_options(SaveOptions::default())
     }
 
+    /// Save the entirety of this document in a compact form.
+    ///
+    /// In required signing mode only *published* history is saved: its
+    /// fragments, oldest first, each followed by the signatures chunk proving
+    /// it (no bytes for an empty document). Local drafts and pending incoming
+    /// groups are not saved and remain in the live document; check
+    /// [`Self::has_unpublished_changes`] before shutdown. Neither the signing
+    /// mode nor the published clock is saved: load with
+    /// [`LoadOptions::signing`](crate::LoadOptions::signing) and the loader
+    /// re-derives publication from the proofs. Unsigned loaders reject signed
+    /// bytes.
     pub fn save_with_options(&mut self, options: SaveOptions) -> Vec<u8> {
         self.0.save_with_options(options.into_next())
     }
@@ -529,12 +578,9 @@ impl AutoCommit {
         })
     }
 
-    /// Save the changes since the last call to [`Self::save()`]
-    ///
-    /// The output of this will not be a compressed document format, but a series of individual
-    /// changes. This is useful if you know you have only made a small change since the last [`Self::save()`]
-    /// and you want to immediately send it somewhere (e.g. you've inserted a single character in a
-    /// text object).
+    /// Save the changes since the last call to [`Self::save()`] or this, as
+    /// one bundle: cheap to send right after a small edit. In required
+    /// signing mode, as [`Self::save_after`].
     pub fn save_incremental(&mut self) -> Vec<u8> {
         self.0
             .save_incremental_with_options(SaveOptions::default().into_next())
@@ -544,7 +590,14 @@ impl AutoCommit {
         self.0.is_empty()
     }
 
-    /// Save everything which is not a (transitive) dependency of `heads`
+    /// Save everything which is not a (transitive) dependency of `heads`, as
+    /// one bundle.
+    ///
+    /// In required signing mode the output holds only *published* history, as
+    /// whole fragments each followed by its signatures chunk. A fragment is
+    /// sent whole whenever any of its members lies outside the causal past of
+    /// `heads`, so already-known changes and proofs may be resent; receivers
+    /// ignore duplicates. Unpublished drafts are never sent.
     pub fn save_after(&mut self, heads: &[ChangeHash]) -> Vec<u8> {
         self.document().save_after(heads)
     }
@@ -561,6 +614,13 @@ impl AutoCommit {
         self.0.get_last_local_change_legacy().ok().flatten()
     }
 
+    /// Get every applied change that is not a transitive dependency of
+    /// `have_deps`.
+    ///
+    /// An inspector: in required signing mode it includes unpublished drafts
+    /// and carries no proof, and a signing receiver rejects the bare changes.
+    /// Transfer published history with [`Self::save`], [`Self::save_after`],
+    /// [`Self::merge`] or fragments instead.
     pub fn get_changes(&mut self, have_deps: &[ChangeHash]) -> Vec<Change> {
         self.document().get_changes(have_deps)
     }
@@ -763,8 +823,18 @@ impl AutoCommit {
 
     /// Convert to the [`next`](crate::next) API, which keeps only the hashes a
     /// document needs and names history by [`ChangeId`].
-    pub fn into_next(self) -> crate::next::AutoCommit {
-        self.0.disable_audit_mode()
+    ///
+    /// # Errors
+    ///
+    /// [`SigningError::AuditModeRequired`](crate::signature::error::SigningError::AuditModeRequired)
+    /// for a signing document, which comes back unchanged inside the error.
+    pub fn into_next(self) -> Result<crate::next::AutoCommit, DisableAuditModeError<Self>> {
+        self.0
+            .disable_audit_mode()
+            .map_err(|e| DisableAuditModeError {
+                error: e.error,
+                doc: Box::new(AutoCommit::wrap(*e.doc)),
+            })
     }
 
     /// The document as it stands, without committing an open transaction,

@@ -439,7 +439,7 @@ fn deep_check(audit: &mut [AutoCommit<Full>], next: &mut [AutoCommit<Retained>],
         let save = n.document().save();
         assert!(a.document().save() == save, "{at}: actor {i} saves differ");
 
-        let expected = a.document().clone().disable_audit_mode();
+        let expected = a.document().clone().disable_audit_mode().unwrap();
         assert_same_held(
             n.document(),
             &expected,
@@ -543,7 +543,7 @@ fn audited_and_next_clusters_agree_byte_for_byte() {
         archives.widened, archives.extra_changes
     );
     for (mut a, mut n) in audit.into_iter().zip(next) {
-        let converted = a.document().clone().disable_audit_mode();
+        let converted = a.document().clone().disable_audit_mode().unwrap();
         assert_same_held(
             &converted,
             n.document(),

@@ -177,7 +177,7 @@ impl HashRetention for Retained {
     }
 
     fn from_full(doc: Automerge<Full>) -> Automerge<Self> {
-        doc.disable_audit_mode()
+        doc.into_retained()
     }
 
     fn apply_bundle(doc: &mut Automerge<Self>, bundle: Bundle) -> Result<(), AutomergeError> {

@@ -432,7 +432,7 @@ fn legacy_save_of_a_next_document_matches_audit_mode() {
     // round trips through modes
     let mut back = next.clone().enable_audit_mode().expect("into audit");
     assert!(back.save() == audited.save(), "audit round trip save");
-    let mut again = back.disable_audit_mode();
+    let mut again = back.disable_audit_mode().unwrap();
     assert!(again.save() == next.save(), "next round trip save");
 }
 
@@ -442,7 +442,8 @@ fn legacy_save_of_a_next_document_matches_audit_mode() {
 #[test]
 fn masked_author_history_matches_audit_mode_across_gc() {
     let al: automerge::Author<'static> = automerge::Author::from(b"al".to_vec());
-    let mut w = AutoCommit::from_config(automerge::Config::default().author(Some(al.clone())));
+    let mut w =
+        AutoCommit::from_config(automerge::Config::default().author(Some(al.clone()))).unwrap();
     let text = w.put_object(ROOT, "text", ObjType::Text).unwrap();
     w.commit_with(t0());
     let mut next = AutoCommit::new().with_actor(actor(9)).unwrap();
@@ -624,7 +625,7 @@ fn head_and_boundary_tell_whole_fragments_from_partial() {
     for cut in (1..changes.len()).step_by(37) {
         let mut r = AutoCommit::new().enable_audit_mode().unwrap();
         r.apply_changes(changes[..cut].to_vec()).unwrap();
-        let heads = r.disable_audit_mode().get_heads();
+        let heads = r.disable_audit_mode().unwrap().get_heads();
         for f in doc.fragments_after(&heads, true).unwrap() {
             let labelled_whole = f.meta.level == f.meta.head.fragment_level();
             assert_eq!(whole(&f), labelled_whole, "cut {cut}: {:?}", f.meta);
@@ -692,7 +693,7 @@ fn bundle_after_applies_one_at_a_time_and_matches_audit_mode() {
         let mut r = AutoCommit::new().enable_audit_mode().unwrap();
         r.apply_changes(prefix).unwrap();
         let heads = r.get_heads();
-        let mut r = r.disable_audit_mode();
+        let mut r = r.disable_audit_mode().unwrap();
         let _ = r.save();
         let sent = sender
             .fragments_after(&heads, false)

@@ -322,7 +322,8 @@ pub(crate) struct PreparedFork {
 /// # use automerge::{Author, AutomergeError, ROOT};
 /// # use automerge::next::{transaction::Transactable, Automerge};
 /// let author = Author::from(vec![1,2,3]);
-/// let mut doc = Automerge::from_config(automerge::Config::default().author(Some(author.clone())));
+/// let mut doc =
+///     Automerge::from_config(automerge::Config::default().author(Some(author.clone()))).unwrap();
 /// doc.transact(|tx| {
 ///     tx.put(ROOT, "foo", "bar")?;
 ///     Ok::<_, AutomergeError>(())
@@ -2669,22 +2670,22 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     fn hash_fragment_meta(&self, f: &crate::admission::HashFragment) -> FragmentMeta {
-        let id = |h: &ChangeHash| {
-            let node = self
-                .change_graph
-                .node_by_hash(h)
-                .expect("fragment member is in the graph");
-            self.change_graph.change_id(node, &self.ops.actors)
-        };
-        let mut checkpoints = f.checkpoints.clone();
-        checkpoints.sort_unstable();
-        FragmentMeta {
-            head: f.head,
-            level: f.level,
-            boundary: f.boundary.clone(),
-            checkpoints,
-            members: f.members.iter().map(id).collect(),
-        }
+        let nodes: Vec<_> = f
+            .members
+            .iter()
+            .map(|h| {
+                self.change_graph
+                    .node_by_hash(h)
+                    .expect("fragment member is in the graph")
+            })
+            .collect();
+        self.change_graph.export_fragment(
+            f.head,
+            f.level,
+            f.boundary.clone(),
+            &nodes,
+            &self.ops.actors,
+        )
     }
 
     /// In a signing document, each fragment's bytes followed by its proof;
@@ -4463,8 +4464,15 @@ impl Automerge<Retained> {
     }
 
     /// Create a document from construction-time choices.
-    pub fn from_config(config: crate::Config) -> Self {
-        Self::with_config(config)
+    ///
+    /// # Errors
+    ///
+    /// [`SigningError::AuditModeRequired`] if `config` selects signing mode.
+    pub fn from_config(config: crate::Config) -> Result<Self, SigningError> {
+        if config.author.is_signing() {
+            return Err(SigningError::AuditModeRequired);
+        }
+        Ok(Self::with_config(config))
     }
 
     /// Load a document.
@@ -4544,8 +4552,25 @@ impl Automerge<Retained> {
 
 impl Automerge<Full> {
     /// Convert to a document that keeps only the hashes it needs.
+    ///
+    /// Fails with [`SigningError::AuditModeRequired`] for a signing
+    /// document, which comes back unchanged inside the error.
     #[doc(hidden)]
-    pub fn disable_audit_mode(mut self) -> Automerge<Retained> {
+    pub fn disable_audit_mode(self) -> Result<Automerge<Retained>, DisableAuditModeError<Self>> {
+        if self.is_signing() {
+            return Err(DisableAuditModeError {
+                error: SigningError::AuditModeRequired.into(),
+                doc: Box::new(self),
+            });
+        }
+        Ok(self.into_retained())
+    }
+
+    /// # Panics
+    ///
+    /// For a signing document.
+    pub(crate) fn into_retained(mut self) -> Automerge<Retained> {
+        assert!(!self.is_signing(), "signing documents keep every hash");
         // before interior hashes are freed
         self.pin_resolved_boundaries();
         self.staged = StagedChanges::new();
@@ -4679,6 +4704,25 @@ impl<D> std::fmt::Display for EnableAuditModeError<D> {
 }
 
 impl<D: std::fmt::Debug> std::error::Error for EnableAuditModeError<D> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// A failed `disable_audit_mode` or `into_next`, with the document unchanged.
+#[derive(Debug)]
+pub struct DisableAuditModeError<D> {
+    pub error: AutomergeError,
+    pub doc: Box<D>,
+}
+
+impl<D> std::fmt::Display for DisableAuditModeError<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl<D: std::fmt::Debug> std::error::Error for DisableAuditModeError<D> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }

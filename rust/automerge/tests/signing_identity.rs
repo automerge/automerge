@@ -238,3 +238,22 @@ fn changed_author_fork_after_empty_transaction_keeps_aligned_publication() {
     );
     assert!(!fork.has_unpublished_changes());
 }
+
+// main: src/autocommit/author_tests.rs
+#[test]
+fn unsigned_constructors_and_forks_remain_permissive() {
+    let arbitrary = Author::from(vec![1, 2, 3]);
+    let mut doc =
+        AutoCommit::from_config(automerge::Config::default().author(Some(arbitrary.clone())));
+    doc.put(ROOT, "pending", 1).unwrap();
+    let mut fork = doc.fork_with_author(None).unwrap();
+    assert_eq!(doc.pending_ops(), 0);
+    assert_eq!(fork.get_heads(), doc.get_heads(), "pending edits committed");
+    assert_eq!(doc.get_changes(&[])[0].author(), Some(arbitrary.clone()));
+    assert_eq!(doc.get_author(), Some(&arbitrary));
+    assert!(fork.get_author().is_none());
+    let replaced = doc.fork_with_author(Some(Author::from(vec![2]))).unwrap();
+    assert_eq!(replaced.get_author(), Some(&Author::from(vec![2])));
+    let doc = AutoCommit::from_config(automerge::Config::default().author(None));
+    assert!(doc.get_author().is_none());
+}

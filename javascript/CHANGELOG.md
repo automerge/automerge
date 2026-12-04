@@ -6,39 +6,6 @@
 
 * The local author is fixed at creation or load. Use an authored `clone` to
   write with another identity; historical author metadata is preserved.
-
-### Added
-
-* Experimental required signing mode (`init`/`load` with
-  `{ signing: true, author }`; it needs audit mode, the default):
-  `signingRequests` returns owned `{ hash, message }` entries for every
-  unsigned local draft, even while causal publication is blocked. The
-  application routes messages to the fixed author's signer.
-  `insertSignatures(doc, inputOrArray, opts?)` returns `{ doc, outcome }` where
-  `outcome` is a `rejected` / `completed` / `publicationFailed` union with an
-  owned result per entry, and `hasUnpublishedChanges` reports publication
-  status. `save` writes only published history with its proofs, and fragment
-  exports list only proved fragments; `merge` between signing documents moves
-  published history only and mixed-mode merges throw. Signed documents reject
-  `generateSyncMessage`/`receiveSyncMessage` and historical clones. A document
-  in either mode never writes through an actor bound to another identity:
-  `load`/`clone` reject conflicting actor choices. Signature insertion and
-  merge reject active change callbacks. `anonymize` of a signing document is a
-  new unsigned diagnostic copy with no proofs, drafts or publication state.
-
-* `Automerge.maskAuthor(doc, author, heads)`, `Automerge.revealAuthor(doc,
-  author)` and `Automerge.isAuthorMasked(doc, author)` hide and restore an
-  author's changes beyond a set of heads; the patch callback receives the
-  resulting patches.
-* The `auditMode` option to `init`, `from`, `load` and `clone`, and
-  `isAuditMode(doc)`. It defaults to `true`, which behaves as before. With
-  `false` a document does not keep change hashes: its heads are change IDs
-  (`"seq@actor"`, the new `ChangeId` type), `save` and `saveIncremental` write
-  the bundle format, and the sync functions throw. `Heads` is now
-  `(Hash | ChangeId)[]`, and `inspectChange` also takes a change ID.
-
-### Changed
-
 * Patches describe the net change between two states of the document. Their
   order and grouping can differ from before (for example several splices
   arrive in final-position order, and a conflict may arrive as a put marked
@@ -65,6 +32,41 @@
   one made with `changeAt` on older heads.
 * In `@automerge/automerge-wasm`, `npm run build` builds only the Node target;
   `npm run build-all-targets` builds the rest.
+
+### Added
+
+* Experimental required signing mode (`init`/`load` with
+  `{ signing: true, author }`; it needs audit mode, the default):
+  `signingRequests` returns owned `{ hash, message }` entries for every
+  unsigned local draft, even while causal publication is blocked. The
+  application routes messages to the fixed author's signer.
+  `insertSignatures(doc, inputOrArray, opts?)` returns `{ doc, outcome }` where
+  `outcome` is a `rejected` / `completed` / `publicationFailed` union with an
+  owned result per entry, and `hasUnpublishedChanges` reports publication
+  status. `save` writes only published history with its proofs, and fragment
+  exports list only proved fragments; `merge` between signing documents moves
+  published history only and mixed-mode merges throw. Signed documents reject
+  `generateSyncMessage`/`receiveSyncMessage` and historical clones. A document
+  in either mode never writes through an actor bound to another identity:
+  `load`/`clone` reject conflicting actor choices. If later imports bind a
+  manually selected actor to another identity, a subsequent local change
+  raises an invariant panic rather than continuing that identity's chain.
+  Signature insertion and merge reject active change callbacks, including
+  captured outer documents and either merge handle. `anonymize` of a signing
+  document is a new unsigned diagnostic copy with no proofs, drafts or
+  publication state. Malformed `insertSignatures` entries are rejected by
+  length before their bytes are copied.
+
+* `Automerge.maskAuthor(doc, author, heads)`, `Automerge.revealAuthor(doc,
+  author)` and `Automerge.isAuthorMasked(doc, author)` hide and restore an
+  author's changes beyond a set of heads; the patch callback receives the
+  resulting patches.
+* The `auditMode` option to `init`, `from`, `load` and `clone`, and
+  `isAuditMode(doc)`. It defaults to `true`, which behaves as before. With
+  `false` a document does not keep change hashes: its heads are change IDs
+  (`"seq@actor"`, the new `ChangeId` type), `save` and `saveIncremental` write
+  the bundle format, and the sync functions throw. `Heads` is now
+  `(Hash | ChangeId)[]`, and `inspectChange` also takes a change ID.
 
 ### Removed
 

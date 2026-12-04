@@ -1,12 +1,16 @@
 //! Document-owned signing state and access to required-mode operations.
 //!
 //! Create an empty required-mode document with [`crate::Config::signing`] and
-//! `from_config`. Discover signing work with [`crate::Automerge::signing_requests`],
-//! sign each request's message externally, and submit the results through
+//! `from_config` (or load a signed fragment stream with
+//! [`crate::LoadOptions::signing`]). Discover signing work with
+//! [`crate::Automerge::signing_requests`], sign each request's message
+//! externally, and submit the results through
 //! [`crate::Automerge::insert_signatures`];
 //! [`crate::Automerge::has_unpublished_changes`] reports whether local drafts
 //! are still waiting on publication. The document retains its published
-//! clock, pending groups, and required signatures across those calls.
+//! clock, pending groups, and required signatures across those calls; the
+//! internal `SigningDocument` handle that implements them is not part of the
+//! public API.
 //!
 //! A required-mode document always has a current [`Author`] whose bytes form a
 //! usable Ed25519 verifying key. The author is fixed at construction and
@@ -21,7 +25,8 @@
 //!
 //! 1. Configure with [`crate::Config::signing`], then construct with
 //!    `from_config`, using the public key bytes as the author; the private
-//!    key never enters Automerge.
+//!    key never enters Automerge. Load published bytes with
+//!    [`crate::LoadOptions::signing`].
 //! 2. Commit locally as usual. Local commits are immediately readable and
 //!    become *drafts*: unpublished history only this author can prove.
 //! 3. Call `signing_requests` for an owned [`SigningRequests`] snapshot of
@@ -39,19 +44,30 @@
 //! 5. To shut down: stop editing, commit, process signing, then wait for
 //!    `has_unpublished_changes` to return `false` with the application's own
 //!    timeout. The library has no worker or timer, and a timeout never
-//!    relaxes proof requirements.
+//!    relaxes proof requirements. Empty requests with unpublished history
+//!    means publication is blocked on peers. `save` returns bytes only
+//!    (durability is the caller's job) and contains published history with
+//!    its proofs; drafts stay live in the document but are not recoverable
+//!    from the bytes after exit.
 //!
 //! # Limits
 //!
 //! - Unsupported in required mode, with checked errors: `fork_at` (signed
-//!   historical views), the sync protocol, and merging with an unsigned
-//!   document in either direction.
+//!   historical views), building bundles (`make_bundle`, `bundle_document`),
+//!   the sync protocol, and merging with an unsigned document in either
+//!   direction. Transfer published history with save/load, incremental saves,
+//!   fragments or merge between signing documents.
 //! - Raw inspectors (`get_changes`, `get_change_by_hash`) show applied
 //!   drafts and are not authenticated transport. `fragments` exports
 //!   proof-ready fragments whose bytes carry their proof; only signed groups
 //!   with complete proof are admitted on ingress.
+//! - Published saves name only the actors their published changes
+//!   reference: no draft operations, change bodies or draft-only actor IDs.
 //! - Ingress enforces the existing per-hash byte and signature-entry limits
-//!   on the wire; these do not cap a group's contents or total memory.
+//!   on the wire; these do not cap a group's contents or total memory. Each
+//!   retained incoming group owns its own copy of duplicated data, and there
+//!   is no document-wide pending budget: a resource limitation, not a
+//!   security bound. There is no state recovery after panic or crash.
 //! - `anonymize` of a signing document is a new unsigned diagnostic copy
 //!   without proofs or drafts.
 //! - Signing state is keyed by change hash, so only documents that retain

@@ -14,7 +14,8 @@
 pub use crate::autocommit::AutoCommit;
 pub use crate::automerge::view::Viewpoint;
 pub use crate::automerge::{
-    Automerge, EnableAuditModeError, GcMode, LoadOptions, SaveFormat, SaveOptions,
+    Automerge, DisableAuditModeError, EnableAuditModeError, GcMode, LoadOptions, SaveFormat,
+    SaveOptions,
 };
 pub use crate::read::ReadDoc;
 pub use crate::{Config, ForkOptions};
