@@ -23,8 +23,9 @@
   `BundleChangeIter` and `AutomergeError::Unbundle`) is gone, and `Bundle` and
   `BundleChange` now name the new bundle format (see Added). Bundles that API
   saved in 0.8 to 0.12 (chunk type 3, now called BundleV0) still load.
-* `AutomergeError` has new variants (`AuditModeRequired`, `InvalidChangeId`,
-  `DecodeBundle`, `InvalidFragment`, `MalformedBundle`, `UnretainedHashes`).
+* `AutomergeError` has new variants (`ActorAuthorMismatch`,
+  `AuditModeRequired`, `InvalidChangeId`, `DecodeBundle`, `InvalidFragment`,
+  `MalformedBundle`, `Signing`, `UnretainedHashes`).
   The payloads `automerge::error::MissingDep` and
   `automerge::error::UnretainedHashes` can now be named.
 * `Automerge::load_with` (deprecated since 0.5.2) is removed; use
@@ -38,6 +39,23 @@
   no longer coerces.
 * `automerge-c` is 0.3.0, needs Rust 1.90 and links against `automerge-sync`.
   Its C API is unchanged.
+* `set_author` and `with_author` are removed. A document's author is fixed at
+  construction with `Config` and `from_config`, or chosen for a copy with
+  `fork_with_options` or `fork_with_author`. In wasm and JS, `create` and
+  `load` take an `author` option and `forkWithAuthor` replaces `setAuthor`.
+* An actor's first author association is permanent, including an anonymous
+  one: a change, bundle or document naming a different author for a bound
+  actor is rejected.
+* `set_actor` and `with_actor` return `Result` and are deprecated, so that
+  callers stop managing `ActorId`s themselves. They fail, leaving the selected
+  actor unchanged, when the actor is bound to a different author than the
+  document's (`AutomergeError::ActorAuthorMismatch`).
+* Loading without signing rejects signed input rather than discarding its
+  signatures: a change, bundle or document followed by a signatures chunk
+  fails with `SignedContent`, and nothing of it is applied. A damaged or
+  repeated signatures chunk fails the content it follows, and `rescue` refuses
+  signed data with `SigningError::RescueNotSupported`. An unknown chunk type is
+  reported as `UnknownChunkType`.
 
 ### Added
 
@@ -51,6 +69,13 @@
   documents back with `into_audit()`, which recomputes every hash.
 * `ChangeId`, `Bundle` and the bundle loader: every type loads bundles
   (chunk type 5) as well as everything earlier versions saved.
+* `Config` and `from_config` construct documents with a text encoding and an
+  author. `ForkOptions` and `fork_with_options` choose a fork's author and
+  actor, and are checked before the source's pending edits commit.
+* `automerge::signature`: signature domain types (`Signature`, `SignatureTag`,
+  `SignatureBytes`, `signing_message`, `verify_signature`). The signatures
+  chunk (type 4) is recognised, so signed input is refused rather than
+  misread; loading it needs signing mode, which has not been ported yet.
 * Write-frontiers: `mask_author(author, heads)` hides an author's changes
   outside the history of `heads` from every read, diff and patch, without
   removing them from the history; `reveal_author`, `set_write_frontier`,

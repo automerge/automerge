@@ -373,7 +373,7 @@ impl Automerge {
     /// Returns an error if named or anonymous actor history belongs to a
     /// different local identity. Rejection leaves the selected actor unchanged.
     #[deprecated(
-        since = "0.12.0",
+        since = "0.13.0",
         note = "configure an Author and let Automerge manage actors"
     )]
     pub fn set_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
@@ -613,6 +613,10 @@ impl Automerge {
     /// Best-effort rescue for documents which fail strict loading.
     ///
     /// This returns only the current hydrated value and does not preserve the original change graph.
+    /// Signed data fails with [`SigningError::RescueNotSupported`] rather than being presented as
+    /// if it had loaded without its guarantees.
+    ///
+    /// [`SigningError::RescueNotSupported`]: crate::signature::error::SigningError::RescueNotSupported
     pub fn rescue(data: &[u8]) -> Result<hydrate::Value, AutomergeError> {
         crate::automerge::Automerge::rescue(data)
     }

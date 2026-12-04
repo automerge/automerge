@@ -300,7 +300,7 @@ impl AutoCommit {
     /// Rejects an actor established under a different named or anonymous
     /// identity, leaving the transaction open and the current actor unchanged.
     #[deprecated(
-        since = "0.12.0",
+        since = "0.13.0",
         note = "configure an Author and let Automerge manage actors"
     )]
     #[allow(deprecated)]

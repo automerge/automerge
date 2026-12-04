@@ -477,9 +477,7 @@ impl Automerge {
         } else {
             Doc::Next(am::next::AutoCommit::from_config(config))
         };
-        if let Some(a) = actor {
-            let a =
-                automerge::ActorId::from(hex::decode(a).map_err(error::BadActorId::from)?.to_vec());
+        if let Some(a) = parse_actor(actor)? {
             doc.set_actor(a)?;
         }
         Ok(Automerge {
@@ -517,14 +515,13 @@ impl Automerge {
 
     #[allow(clippy::should_implement_trait)]
     pub fn clone(&mut self, actor: Option<String>) -> Result<Automerge, error::Fork> {
+        let actor = parse_actor(actor)?;
         let mut automerge = Automerge {
             doc: self.doc.clone(),
             freeze: self.freeze,
             external_types: self.external_types.clone(),
         };
-        if let Some(s) = actor {
-            let actor =
-                automerge::ActorId::from(hex::decode(s).map_err(error::BadActorId::from)?.to_vec());
+        if let Some(actor) = actor {
             automerge.doc.set_actor(actor)?;
         }
         Ok(automerge)
@@ -545,18 +542,26 @@ impl Automerge {
             Err(_) if self.doc.audit_mode() => None,
             Err(e) => return Err(e.into()),
         };
-        let doc = self.doc.fork(heads.as_ref())?;
-        let mut automerge = Automerge {
+        // Both inputs are parsed, and a full fork's actor checked, before
+        // the fork commits the source's pending transaction.
+        let actor = parse_actor(actor)?;
+        let doc = match (heads, actor) {
+            (None, Some(actor)) => self
+                .doc
+                .fork_with_options(am::ForkOptions::default().actor(actor))?,
+            (heads, actor) => {
+                let mut doc = self.doc.fork(heads.as_ref())?;
+                if let Some(actor) = actor {
+                    doc.set_actor(actor)?;
+                }
+                doc
+            }
+        };
+        Ok(Automerge {
             doc,
             freeze: self.freeze,
             external_types: self.external_types.clone(),
-        };
-        if let Some(s) = actor {
-            let actor =
-                automerge::ActorId::from(hex::decode(s).map_err(error::BadActorId::from)?.to_vec());
-            automerge.doc.set_actor(actor)?;
-        }
-        Ok(automerge)
+        })
     }
 
     // Typed in the `interface Automerge` custom section above.
@@ -572,10 +577,7 @@ impl Automerge {
             .map(Author::try_from)
             .transpose()
             .map_err(error::BadAuthor::from)?;
-        let actor = actor
-            .map(|s| hex::decode(s).map(automerge::ActorId::from))
-            .transpose()
-            .map_err(error::BadActorId::from)?;
+        let actor = parse_actor(actor)?;
         let mut options = am::ForkOptions::default().author(author);
         if let Some(actor) = actor {
             options = options.actor(actor);
@@ -2012,6 +2014,10 @@ fn document_author(options: &JsValue) -> Result<Option<Author<'static>>, error::
         .map_err(error::BadAuthor::from)
 }
 
+fn parse_actor(actor: Option<String>) -> Result<Option<am::ActorId>, error::BadActorId> {
+    Ok(actor.map(hex::decode).transpose()?.map(am::ActorId::from))
+}
+
 fn audit_mode_option(options: &JsValue) -> bool {
     js_get(options, "auditMode")
         .ok()
@@ -2024,7 +2030,7 @@ fn audit_mode_option(options: &JsValue) -> bool {
 #[wasm_bindgen(js_name = load, skip_typescript)]
 pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load> {
     let data = data.to_vec();
-    let actor = js_get(&options, "actor").ok().and_then(|a| a.as_string());
+    let actor = parse_actor(js_get(&options, "actor").ok().and_then(|a| a.as_string()))?;
     let author = document_author(&options)?;
     let unchecked = js_get(&options, "unchecked")
         .ok()
@@ -2077,9 +2083,7 @@ pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load
             load_options,
         )?)
     };
-    if let Some(s) = actor {
-        let actor =
-            automerge::ActorId::from(hex::decode(s).map_err(error::BadActorId::from)?.to_vec());
+    if let Some(actor) = actor {
         doc.set_actor(actor)?;
     }
     Ok(Automerge {

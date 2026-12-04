@@ -888,7 +888,9 @@ impl<H: HashRetention> ChangeGraph<H> {
 
     /// The identities `members` (`(actor index, seq, extra bytes)`) assign:
     /// each first change binds its actor, anonymously without a footer.
-    /// Errors if a member names a second author for an actor.
+    /// Errors as the change path does: a footer on a later change, a second
+    /// first change, or a first change naming a different identity than the
+    /// actor's.
     fn member_authors<'b>(
         members: impl Iterator<Item = (usize, u64, &'b [u8])>,
         authors: &Authors,
@@ -898,22 +900,28 @@ impl<H: HashRetention> ChangeGraph<H> {
         let mut assigned = Vec::new();
         for (actor, seq, extra) in members {
             let author = crate::change::decode_author_footer(extra);
-            if author.is_none() && seq != 1 {
+            if seq != 1 {
+                if author.is_some() {
+                    return Err(AutomergeError::AuthorOnNonInitialSeq(
+                        seq,
+                        actor_ids[actor].clone(),
+                    ));
+                }
                 continue;
             }
-            let conflicts = authors.is_bound(actor)
-                && authors.get_author_for_actor(actor).as_ref() != author.as_ref();
-            if conflicts || !claimed.insert(actor) {
+            if !claimed.insert(actor) {
+                return Err(AutomergeError::DuplicateSeqNumber(
+                    seq,
+                    actor_ids[actor].clone(),
+                ));
+            }
+            if authors.is_bound(actor)
+                && authors.get_author_for_actor(actor).as_ref() != author.as_ref()
+            {
                 return Err(AutomergeError::DuplicateAuthor(
                     author.map_or(crate::Author::from(vec![]), crate::Author::into_owned),
                     actor_ids[actor].clone(),
                     seq,
-                ));
-            }
-            if seq != 1 {
-                return Err(AutomergeError::AuthorOnNonInitialSeq(
-                    seq,
-                    actor_ids[actor].clone(),
                 ));
             }
             assigned.push((actor, author));
@@ -3379,7 +3387,7 @@ mod tests {
     }
 
     #[test]
-    fn member_authors_rejects_a_second_author() {
+    fn member_authors_errors_match_the_change_path() {
         let actors = ActorTable::from_actors([ActorId::from(&[1][..]), ActorId::from(&[2][..])]);
         let x = crate::Author::from(vec![1, 1]);
         let y = crate::Author::from(vec![2, 2]);
@@ -3393,20 +3401,30 @@ mod tests {
         let ok = [(0, 1, &fx[..]), (1, 1, &fy[..]), (0, 2, &[9, 9][..])];
         <ChangeGraph>::member_authors(ok.into_iter(), &authors, &actors).unwrap();
 
-        // the actor already has an author
-        let mut authors = Authors::with_actors(2);
-        authors.assign_author(x.clone(), 0).unwrap();
-        let err = <ChangeGraph>::member_authors([(0, 2, &fy[..])].into_iter(), &authors, &actors)
-            .unwrap_err();
+        // a footer on a later change is misplaced whatever the actor's
+        // identity, as on the change path
+        for bound in [Some(x.clone()), Some(y.clone()), None] {
+            let mut authors = Authors::with_actors(2);
+            authors.assign_identity(bound, 0).unwrap();
+            let err =
+                <ChangeGraph>::member_authors([(0, 2, &fy[..])].into_iter(), &authors, &actors)
+                    .unwrap_err();
+            assert!(
+                matches!(err, AutomergeError::AuthorOnNonInitialSeq(2, ref actor) if *actor == actors[0]),
+                "{err:?}"
+            );
+        }
+        let authors = Authors::with_actors(2);
+        let twice = [(1, 1, &[][..]), (1, 2, &fx[..])];
+        let err = <ChangeGraph>::member_authors(twice.into_iter(), &authors, &actors).unwrap_err();
         assert!(
-            matches!(err, AutomergeError::DuplicateAuthor(a, actor, 2) if a == y && actor == actors[0])
+            matches!(err, AutomergeError::AuthorOnNonInitialSeq(2, actor) if actor == actors[1])
         );
 
-        // two members of the bundle claim the same actor
-        let authors = Authors::with_actors(2);
-        let twice = [(1, 1, &fx[..]), (1, 2, &fy[..])];
+        // two first changes for one actor
+        let twice = [(1, 1, &fx[..]), (1, 1, &fy[..])];
         let err = <ChangeGraph>::member_authors(twice.into_iter(), &authors, &actors).unwrap_err();
-        assert!(matches!(err, AutomergeError::DuplicateAuthor(_, actor, 2) if actor == actors[1]));
+        assert!(matches!(err, AutomergeError::DuplicateSeqNumber(1, actor) if actor == actors[1]));
 
         // a first change without a footer binds its actor anonymously, which
         // conflicts with a named actor, and a named one with an anonymous actor

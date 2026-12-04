@@ -2713,6 +2713,22 @@ describe("Automerge", () => {
     });
   });
   describe("author", () => {
+    it("fork checks its actor before committing the source's pending edits", () => {
+      for (const auditMode of [true, false]) {
+        const other = create({ author: "bbbb", actor: "01", auditMode });
+        other.put("/", "theirs", 1);
+        other.commit();
+        const source = create({ author: "aaaa", auditMode });
+        source.merge(other);
+        source.put("/", "pending", 1);
+        assert.throws(() => source.fork("zz"));
+        assert.throws(() => source.fork("01"));
+        assert.equal(source.pendingOps(), 1);
+        assert.throws(() => source.clone("zz"));
+        assert.equal(source.pendingOps(), 1);
+      }
+    });
+
     it("author is fixed at creation and changed by forking", () => {
       const source = create();
       source.put("/", "key", "val1");

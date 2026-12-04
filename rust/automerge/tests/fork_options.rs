@@ -36,6 +36,40 @@ fn changed_author_cannot_take_the_actor_of_pending_source_edits() {
 
 #[test]
 #[allow(deprecated)]
+fn changed_author_fork_after_empty_transaction_keeps_actor_indices_aligned() {
+    let mut peer = AutoCommit::from_config(Config::default().author(Some(author(1))));
+    peer.set_actor(ActorId::from([0xff; 16])).unwrap();
+    peer.put(ROOT, "peer", 1).unwrap();
+    let bytes = peer.save();
+    let mut source = AutoCommit::from_config(Config::default().author(Some(author(2))));
+    // sorts before the peer's actor, so dropping it shifts the peer's index
+    source.set_actor(ActorId::from([0; 16])).unwrap();
+    source.load_incremental(&bytes).unwrap();
+    let _ = source.delete(ROOT, "missing");
+    assert_eq!(source.pending_ops(), 0);
+    let mut fork = source
+        .fork_with_options(ForkOptions::default().author(Some(author(3))))
+        .unwrap();
+    assert_eq!(
+        fork.get_author_for_actor(&ActorId::from([0xff; 16])),
+        Some(author(1))
+    );
+    fork.put(ROOT, "fork", 1).unwrap();
+    fork.commit();
+    let mut loaded = AutoCommit::load(&fork.save()).unwrap();
+    assert_eq!(loaded.get_changes(&[]).len(), 2);
+    assert_eq!(
+        loaded.get_author_for_actor(&ActorId::from([0xff; 16])),
+        Some(author(1))
+    );
+    assert_eq!(
+        loaded.get_author_for_actor(fork.get_actor()),
+        Some(author(3))
+    );
+}
+
+#[test]
+#[allow(deprecated)]
 fn changed_author_cannot_take_isolated_pending_actor() {
     let mut source = AutoCommit::from_config(Config::default().author(Some(author(1))));
     source.set_actor(ActorId::from([1])).unwrap();
@@ -93,4 +127,40 @@ fn fork_options_can_explicitly_drop_the_author() {
         .unwrap();
     assert!(anonymous.get_author().is_none());
     assert!(source.get_author().is_some());
+}
+
+#[test]
+#[allow(deprecated)]
+fn isolation_skips_a_derived_actor_bound_to_another_author() {
+    let mut source = AutoCommit::from_config(Config::default().author(Some(author(1))));
+    source.put(ROOT, "v", 1).unwrap();
+    let first = source.commit().unwrap();
+    let first_bytes = source.save();
+    source.put(ROOT, "v", 2).unwrap();
+    source.commit();
+
+    let mut probe = source.clone();
+    probe.isolate(&[first]);
+    probe.put(ROOT, "probe", 1).unwrap();
+    let probed = probe.commit().unwrap();
+    let derived = probe
+        .get_change_by_hash(&probed)
+        .unwrap()
+        .actor_id()
+        .clone();
+
+    // another author takes the derived actor for a change on `first`
+    let mut other = AutoCommit::from_config(Config::default().author(Some(author(2))));
+    other.load_incremental(&first_bytes).unwrap();
+    other.set_actor(derived.clone()).unwrap();
+    other.put(ROOT, "other", 1).unwrap();
+    let theirs = other.commit().unwrap();
+    source.merge(&mut other).unwrap();
+
+    source.isolate(&[theirs]);
+    source.put(ROOT, "isolated", 1).unwrap();
+    let ours = source.commit().unwrap();
+    let actor = source.get_change_by_hash(&ours).unwrap().actor_id().clone();
+    assert_ne!(actor, derived);
+    assert_eq!(source.get_author_for_actor(&actor), Some(author(1)));
 }

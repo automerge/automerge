@@ -15,7 +15,7 @@ pub(crate) use crate::op_set2::{
 };
 
 use crate::actor::{ActorInsert, ActorRemoval, ActorShift, HasActorIndices};
-use crate::change_graph::{BundleDep, BundleMember, ChangeGraph};
+use crate::change_graph::{ApplyLookup, BundleDep, BundleMember, ChangeGraph};
 use crate::clock::{Clock, SeqClock};
 use crate::cursor::{CursorPosition, MoveCursor, OpCursor};
 use crate::exid::ExId;
@@ -241,6 +241,12 @@ impl std::default::Default for LoadOptions {
     }
 }
 
+/// Validated full-fork identity choices, consumed after pending edits commit.
+pub(crate) struct PreparedFork {
+    author: Option<Author<'static>>,
+    actor: ActorId,
+}
+
 /// An automerge document which does not manage transactions for you.
 ///
 /// ## Creating, loading, merging and forking documents
@@ -325,12 +331,6 @@ impl std::default::Default for LoadOptions {
 /// Prior to the introduction of author IDs, actor IDs were often used in applications to determine
 /// authorship. New code should migrate to using author IDs. If you do need to map from an actor ID
 /// to an author ID you can use [`Automerge::get_author_for_actor`].
-/// Validated full-fork identity choices, consumed after pending edits commit.
-pub(crate) struct PreparedFork {
-    author: Option<Author<'static>>,
-    actor: ActorId,
-}
-
 #[derive(Debug, Clone)]
 pub struct Automerge<H: HashRetention = Retained> {
     /// Unapplied change contents held for possible application.
@@ -506,7 +506,7 @@ impl<H: HashRetention> Automerge<H> {
     /// Returns an error if named or anonymous actor history belongs to a
     /// different local identity. Rejection leaves the selected actor unchanged.
     #[deprecated(
-        since = "0.12.0",
+        since = "0.13.0",
         note = "configure an Author and let Automerge manage actors"
     )]
     pub fn set_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
@@ -1974,8 +1974,9 @@ impl<H: HashRetention> Automerge<H> {
 
     /// The actor for a transaction isolated at the heads `seq_clock` was
     /// built from: `base_index` or the first actor derived from it whose
-    /// every change `seq_clock` covers. An empty change advances an actor's
-    /// seq without adding ops, so coverage is by seq, not op.
+    /// every change `seq_clock` covers and whose identity is the document's.
+    /// An empty change advances an actor's seq without adding ops, so
+    /// coverage is by seq, not op.
     fn choose_isolation_actor(&self, base_index: usize, seq_clock: &SeqClock) -> IsolationActor {
         if self
             .change_graph
@@ -1989,7 +1990,10 @@ impl<H: HashRetention> Automerge<H> {
                 let derived = base.with_concurrency(level);
                 match self.ops.lookup_actor(&derived) {
                     None => Some(IsolationActor::Fresh(derived)),
-                    Some(idx) if self.change_graph.is_actor_chain_within(idx, seq_clock) => {
+                    Some(idx)
+                        if self.change_graph.is_actor_chain_within(idx, seq_clock)
+                            && self.check_actor_author(idx).is_ok() =>
+                    {
                         Some(IsolationActor::Existing(idx))
                     }
                     Some(_) => None,
@@ -2673,13 +2677,25 @@ impl<H: HashRetention> Automerge<H> {
         if self.staged.is_empty() {
             return Ok(());
         }
-        // a queued change the bundle delivered would otherwise apply twice
+        // A queued change the bundle delivered would otherwise apply twice,
+        // and one whose slot the bundle filled differently can never apply:
+        // evicting it gives the same state as the bundle arriving first.
         let graph = &self.change_graph;
         let actors = &self.ops.actors;
+        let mut conflicts = Vec::new();
         self.staged.remove_present(|c| {
-            graph.lookup_change_for_apply(&c.hash(), &c.id(), actors)
-                == crate::change_graph::ApplyLookup::Present
+            match graph.lookup_change_for_apply(&c.hash(), &c.id(), actors) {
+                ApplyLookup::Present => true,
+                ApplyLookup::Equivocation => {
+                    conflicts.push((c.actor_id().clone(), c.seq()));
+                    false
+                }
+                ApplyLookup::Absent => false,
+            }
         });
+        for (actor, seq) in conflicts {
+            self.staged.remove_actor_branch_from(&actor, seq);
+        }
         self.apply_changes_batch_with(std::iter::empty(), false)
     }
 
@@ -4144,8 +4160,18 @@ impl Automerge<Retained> {
     /// Best-effort rescue for documents which fail strict loading.
     ///
     /// This returns only the current hydrated value and does not preserve the original change graph.
+    /// Signed data fails with [`SigningError::RescueNotSupported`] rather than being presented as
+    /// if it had loaded without its guarantees.
+    ///
+    /// [`SigningError::RescueNotSupported`]: crate::signature::error::SigningError::RescueNotSupported
     pub fn rescue(data: &[u8]) -> Result<hydrate::Value, AutomergeError> {
-        Self::load_unverified_heads(data)?.hydrate(None)
+        match Self::load_unverified_heads(data) {
+            Ok(doc) => doc.hydrate(None),
+            Err(AutomergeError::Load(crate::storage::load::Error::SignedContent)) => {
+                Err(crate::signature::error::SigningError::RescueNotSupported.into())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Convert to a document that keeps every change hash.

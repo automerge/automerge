@@ -18,3 +18,10 @@ pub enum SigningMessage {
     #[error("signing message hash suffix must be 32 bytes, found {actual}")]
     InvalidHashLength { actual: usize },
 }
+
+/// Failure to handle signed history outside signing mode.
+#[derive(Debug, thiserror::Error)]
+pub enum SigningError {
+    #[error("rescue cannot evaluate signed data; load it in signing mode instead")]
+    RescueNotSupported,
+}

@@ -148,12 +148,25 @@ impl Authors {
         self.actor_to_author.insert(shift, ActorAuthor::Unbound);
     }
 
-    /// Forget an actor just removed from the document's actor table.
-    ///
-    /// Rollback can discard a tentative actor association. Its author may
-    /// remain in the sorted author set after its final actor is removed.
+    /// Forget an actor just removed from the document's actor table, and its
+    /// author if no other actor has it, so a rolled-back association leaves
+    /// nothing behind.
     pub(crate) fn remove_actor(&mut self, removal: &ActorRemoval) {
-        self.actor_to_author.remove(removal);
+        let ActorAuthor::Named(removed) = self.actor_to_author.remove(removal) else {
+            return;
+        };
+        let bindings = self.actor_to_author.as_mut_slice();
+        if bindings.contains(&ActorAuthor::Named(removed)) {
+            return;
+        }
+        self.authors.remove(removed.as_usize());
+        for binding in bindings {
+            if let ActorAuthor::Named(author) = binding {
+                if author.0 > removed.0 {
+                    author.0 -= 1;
+                }
+            }
+        }
     }
 
     /// [`Author`] is inserted into the set of authors, and the [`Author`] is

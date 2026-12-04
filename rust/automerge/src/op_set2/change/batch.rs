@@ -512,14 +512,14 @@ impl<H: crate::hash_retention::HashRetention> Automerge<H> {
             if self.staged.has_actor_seq(&c) {
                 return Err(AutomergeError::duplicate_seq(&c));
             }
+            if c.author().is_some() && c.seq() != 1 {
+                return Err(AutomergeError::author_on_non_initial_seq(&c));
+            }
             if c.author().is_some()
                 && (self.get_author_for_actor(c.actor_id()).is_some()
                     || !actors_with_author.insert(c.actor_id().clone()))
             {
                 return Err(AutomergeError::duplicate_author(&c));
-            }
-            if c.author().is_some() && c.seq() != 1 {
-                return Err(AutomergeError::author_on_non_initial_seq(&c));
             }
             batch.push(c)?;
         }

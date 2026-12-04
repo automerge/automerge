@@ -57,6 +57,8 @@ pub(crate) mod error {
         UnknownChunkType(u8),
         #[error("Invalid magic bytes")]
         InvalidMagicBytes,
+        #[error("chunk header is incomplete")]
+        Incomplete,
     }
 }
 
@@ -80,10 +82,14 @@ impl<'a> Chunk<'a> {
             .then_some(remaining)
     }
 
-    /// Whether `input` opens with a signatures chunk header.
-    pub(crate) fn opens_with_signatures(input: parse::Input<'_>) -> bool {
-        RawHeader::parse::<error::Chunk>(input)
-            .is_ok_and(|(_, raw)| raw.chunk_type == ChunkType::Signatures)
+    /// The type of the chunk `input` opens with, read from its magic bytes,
+    /// checksum and type alone, so a chunk cut off after them still counts.
+    pub(crate) fn peek_type(input: parse::Input<'_>) -> Result<ChunkType, error::Header> {
+        match parse_prefix::<error::Header>(input) {
+            Ok((_, (_, chunk_type))) => Ok(chunk_type),
+            Err(parse::ParseError::Error(e)) => Err(e),
+            Err(parse::ParseError::Incomplete(_)) => Err(error::Header::Incomplete),
+        }
     }
 
     /// The length of the chunk `data` opens with, when that chunk is a
@@ -376,19 +382,7 @@ impl RawHeader {
             },
         ) = parse::range_of(
             |i| {
-                let (i, magic) = parse::take4(i)?;
-                if magic != MAGIC_BYTES {
-                    return Err(parse::ParseError::Error(E::from(
-                        error::Header::InvalidMagicBytes,
-                    )));
-                }
-                let (i, checksum_bytes) = parse::take4(i)?;
-                let (i, raw_chunk_type) = parse::take1(i)?;
-                let chunk_type: ChunkType = raw_chunk_type.try_into().map_err(|_| {
-                    parse::ParseError::Error(E::from(error::Header::UnknownChunkType(
-                        raw_chunk_type,
-                    )))
-                })?;
+                let (i, (checksum_bytes, chunk_type)) = parse_prefix(i)?;
                 let (i, chunk_len) = parse::leb128_u64(i).map_err(|e| e.lift())?;
                 Ok((i, (checksum_bytes, chunk_type, chunk_len)))
             },
@@ -415,6 +409,24 @@ impl RawHeader {
             hash: hash(self.chunk_type, data),
         }
     }
+}
+
+fn parse_prefix<E>(input: parse::Input<'_>) -> parse::ParseResult<'_, ([u8; 4], ChunkType), E>
+where
+    E: From<error::Header>,
+{
+    let (i, magic) = parse::take4(input)?;
+    if magic != MAGIC_BYTES {
+        return Err(parse::ParseError::Error(E::from(
+            error::Header::InvalidMagicBytes,
+        )));
+    }
+    let (i, checksum_bytes) = parse::take4(i)?;
+    let (i, raw_chunk_type) = parse::take1(i)?;
+    let chunk_type: ChunkType = raw_chunk_type.try_into().map_err(|_| {
+        parse::ParseError::Error(E::from(error::Header::UnknownChunkType(raw_chunk_type)))
+    })?;
+    Ok((i, (checksum_bytes, chunk_type)))
 }
 
 fn hash(typ: ChunkType, data: &[u8]) -> ChangeHash {

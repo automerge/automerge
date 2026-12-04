@@ -90,6 +90,8 @@ pub enum AutomergeError {
     /// A bundle is malformed or its metadata contradicts its contents.
     #[error(transparent)]
     MalformedBundle(#[from] crate::MalformedBundle),
+    #[error(transparent)]
+    Signing(#[from] crate::signature::error::SigningError),
 }
 
 impl AutomergeError {

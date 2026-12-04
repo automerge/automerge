@@ -39,8 +39,12 @@ pub enum Error {
     InflateDocument(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("bad checksum")]
     BadChecksum,
+    #[error("unknown chunk type: {0}")]
+    UnknownChunkType(u8),
     #[error("a signatures chunk has no preceding change, bundle, or document")]
     OrphanSignatures,
+    #[error("a change, bundle, or document must only have one attached signatures chunk")]
+    DuplicateSignatures,
     #[error("attached signatures require loading in signing mode")]
     SignedContent,
 }
@@ -150,20 +154,48 @@ fn parse_chunk<'a>(
     Ok(remaining)
 }
 
-/// Parses the chunk `data` opens with, for a load without signing: a
-/// content chunk followed by signatures is [`Error::SignedContent`].
+/// Parses the chunk `data` opens with, for a load without signing, failing
+/// as [`reject_signatures`] does when signatures follow it.
 fn parse_unsigned(data: parse::Input<'_>) -> Result<(parse::Input<'_>, storage::Chunk<'_>), Error> {
-    let (remaining, chunk) = storage::Chunk::parse(data).map_err(|e| Error::Parse(Box::new(e)))?;
-    if !chunk.checksum_valid() {
-        return Err(Error::BadChecksum);
-    }
+    let (remaining, chunk) = parse_checked(data)?;
     if matches!(chunk, storage::Chunk::Signatures(_)) {
         return Err(Error::OrphanSignatures);
     }
-    if storage::Chunk::opens_with_signatures(remaining) {
-        return Err(Error::SignedContent);
+    reject_signatures(remaining)?;
+    Ok((remaining, chunk))
+}
+
+fn parse_checked(data: parse::Input<'_>) -> Result<(parse::Input<'_>, storage::Chunk<'_>), Error> {
+    let (remaining, chunk) =
+        storage::Chunk::parse(data).map_err(|e| match storage::Chunk::peek_type(data) {
+            Err(storage::chunk::error::Header::UnknownChunkType(tag)) => {
+                Error::UnknownChunkType(tag)
+            }
+            _ => Error::Parse(Box::new(e)),
+        })?;
+    if !chunk.checksum_valid() {
+        return Err(Error::BadChecksum);
     }
     Ok((remaining, chunk))
+}
+
+/// Fails when `after`, the data after a content chunk, opens with a
+/// signatures chunk: that content is signed, and a load without signing
+/// must not strip its proof. A chunk whose first nine bytes say it is
+/// signatures counts however damaged the rest, and the damage is the error.
+fn reject_signatures(after: parse::Input<'_>) -> Result<(), Error> {
+    let opens_with_signatures =
+        |i| storage::Chunk::peek_type(i).is_ok_and(|t| t == storage::ChunkType::Signatures);
+    if !opens_with_signatures(after) {
+        return Ok(());
+    }
+    let (rest, _) = parse_checked(after.reset())?;
+    let rest = rest.reset();
+    if opens_with_signatures(rest) {
+        parse_checked(rest)?;
+        return Err(Error::DuplicateSignatures);
+    }
+    Err(Error::SignedContent)
 }
 
 /// Attempt to Load all the chunks in `data`.
@@ -212,9 +244,7 @@ fn load_next_change<'a, H: crate::hash_retention::HashRetention>(
     if let Some(remaining) =
         storage::Chunk::skip_known_bundle(data, |h| current.has_change(h).unwrap_or(false))
     {
-        if storage::Chunk::opens_with_signatures(remaining) {
-            return Err(Error::SignedContent);
-        }
+        reject_signatures(remaining)?;
         tracing::trace!("skipping bundle chunk already in the document");
         return Ok(remaining);
     }
@@ -348,20 +378,82 @@ mod tests {
     fn signatures_without_content_are_orphans() {
         let (first, _) = two_changes();
         for partial in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
-            for (data, signed) in [
-                (signatures(), false),
-                ([signatures(), first.clone()].concat(), false),
-                ([first.clone(), signatures(), signatures()].concat(), true),
-            ] {
+            for data in [signatures(), [signatures(), first.clone()].concat()] {
                 let options = LoadOptions::new().on_partial_load(partial);
                 let e = load_error(AutoCommit::load_with_options(&data, options));
-                if signed {
-                    assert!(matches!(e, Error::SignedContent), "{e}");
-                } else {
-                    assert!(matches!(e, Error::OrphanSignatures), "{e}");
-                }
+                assert!(matches!(e, Error::OrphanSignatures), "{e}");
             }
         }
+    }
+
+    /// `signatures()` with its last byte cut off, and with a corrupt checksum.
+    fn damaged_signatures() -> [Vec<u8>; 2] {
+        let whole = signatures();
+        let mut corrupt = whole.clone();
+        corrupt[4] ^= 1;
+        [whole[..whole.len() - 1].to_vec(), corrupt]
+    }
+
+    #[test]
+    fn a_second_signatures_chunk_is_a_duplicate() {
+        let (first, second) = two_changes();
+        let data = [first.clone(), signatures(), signatures()].concat();
+        let e = load_error(AutoCommit::load(&data));
+        assert!(matches!(e, Error::DuplicateSignatures), "{e}");
+
+        // a damaged group is not signed content, so the unsigned prefix is kept
+        let data = [first.clone(), second, signatures(), signatures()].concat();
+        let options = LoadOptions::new().on_partial_load(OnPartialLoad::Ignore);
+        let mut doc = AutoCommit::load_with_options(&data, options).unwrap();
+        assert_eq!(
+            doc.get_heads(),
+            AutoCommit::load(&first).unwrap().get_heads()
+        );
+    }
+
+    #[test]
+    fn damaged_signatures_drop_the_content_they_follow() {
+        let (first, second) = two_changes();
+        for damaged in damaged_signatures() {
+            let data = [first.clone(), second.clone(), damaged.clone()].concat();
+            let e = load_error(AutoCommit::load(&data));
+            assert!(matches!(e, Error::Parse(_) | Error::BadChecksum), "{e}");
+            let options = LoadOptions::new().on_partial_load(OnPartialLoad::Ignore);
+            let mut doc = AutoCommit::load_with_options(&data, options).unwrap();
+            assert_eq!(
+                doc.get_heads(),
+                AutoCommit::load(&first).unwrap().get_heads()
+            );
+
+            let mut doc = AutoCommit::load(&first).unwrap();
+            let heads = doc.get_heads();
+            let data = [second.clone(), damaged].concat();
+            assert_eq!(doc.load_incremental(&data).unwrap(), 0);
+            assert_eq!(doc.get_heads(), heads);
+        }
+    }
+
+    #[test]
+    fn an_unknown_chunk_type_is_named() {
+        let (first, _) = two_changes();
+        let mut unknown = signatures();
+        unknown[8] = 200;
+        let data = [first, unknown].concat();
+        let e = load_error(AutoCommit::load(&data));
+        assert!(matches!(e, Error::UnknownChunkType(200)), "{e}");
+    }
+
+    #[test]
+    fn rescue_refuses_signed_data() {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "n", 1).unwrap();
+        let data = [doc.save(), signatures()].concat();
+        assert!(matches!(
+            crate::Automerge::rescue(&data),
+            Err(AutomergeError::Signing(
+                crate::signature::error::SigningError::RescueNotSupported
+            ))
+        ));
     }
 
     #[test]

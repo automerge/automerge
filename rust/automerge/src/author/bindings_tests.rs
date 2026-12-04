@@ -27,6 +27,7 @@ fn rollback_discards_a_tentative_masked_author_binding() {
     tx.put(ROOT, "v", 1).unwrap();
     tx.rollback();
     assert_eq!(doc.get_author_for_actor(&actor), None);
+    assert!(doc.get_authors().is_empty());
     assert!(doc.ops.actors.lookup(&actor).is_none());
     let mut tx = doc.transaction();
     tx.put(ROOT, "v", 2).unwrap();
@@ -82,6 +83,16 @@ proptest! {
                     }
                 }
             }
+            let mut named: Vec<_> = model
+                .iter()
+                .filter_map(|b| match b {
+                    Binding::Established(Some(author)) => Some(author.clone()),
+                    _ => None,
+                })
+                .collect();
+            named.sort();
+            named.dedup();
+            prop_assert_eq!(actual.get_authors(), &named[..]);
         }
     }
 }
