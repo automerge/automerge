@@ -360,6 +360,16 @@ impl<H: HashRetention> AutoCommit<H> {
         patches
     }
 
+    /// Fork with another local author and a fresh actor, preserving history.
+    pub fn fork_with_author(
+        &mut self,
+        author: Option<Author<'static>>,
+    ) -> Result<Self, AutomergeError> {
+        let mut fork = self.fork();
+        fork.doc = fork.doc.fork_with_author(author)?;
+        Ok(fork)
+    }
+
     pub fn fork(&mut self) -> Self {
         self.ensure_transaction_closed();
         let doc = self.doc.fork();
@@ -413,18 +423,6 @@ impl<H: HashRetention> AutoCommit<H> {
     pub fn set_actor(&mut self, actor: ActorId) -> &mut Self {
         self.ensure_transaction_closed();
         self.doc.set_actor(actor);
-        self
-    }
-
-    pub fn with_author(mut self, author: Option<Author<'static>>) -> Self {
-        self.ensure_transaction_closed();
-        self.doc.set_author(author);
-        self
-    }
-
-    pub fn set_author(&mut self, author: Option<Author<'static>>) -> &mut Self {
-        self.ensure_transaction_closed();
-        self.doc.set_author(author);
         self
     }
 
@@ -969,10 +967,13 @@ impl AutoCommit<Retained> {
     }
 
     pub fn new_with_encoding(encoding: TextEncoding) -> Self {
-        Self::from_doc(
-            Automerge::new_with_encoding(encoding).with_manual_gc(),
-            Vec::new(),
-        )
+        Self::from_config(crate::Config::default().text_encoding(encoding))
+    }
+
+    /// Create a document from construction-time choices.
+    /// See [`Automerge::from_config`].
+    pub fn from_config(config: crate::Config) -> Self {
+        Self::from_doc(Automerge::from_config(config).with_manual_gc(), Vec::new())
     }
 
     pub fn load(data: &[u8]) -> Result<Self, AutomergeError> {

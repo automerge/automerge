@@ -88,8 +88,14 @@ impl AutoCommit {
     }
 
     pub fn new_with_encoding(encoding: TextEncoding) -> AutoCommit {
+        Self::from_config(crate::Config::default().text_encoding(encoding))
+    }
+
+    /// Create a document from construction-time choices.
+    /// See [`Automerge::from_config`].
+    pub fn from_config(config: crate::Config) -> AutoCommit {
         Self::wrap(crate::autocommit::AutoCommit::<Full>::from_doc(
-            crate::automerge::Automerge::<Full>::empty(encoding).with_manual_gc(),
+            crate::automerge::Automerge::<Full>::with_config(config).with_manual_gc(),
             Vec::new(),
         ))
     }
@@ -245,6 +251,14 @@ impl AutoCommit {
         self.0.diff_incremental()
     }
 
+    /// Fork with another local author and a fresh actor, preserving history.
+    pub fn fork_with_author(
+        &mut self,
+        author: Option<Author<'static>>,
+    ) -> Result<Self, AutomergeError> {
+        Ok(Self::wrap(self.0.fork_with_author(author)?))
+    }
+
     pub fn fork(&mut self) -> Self {
         Self::wrap(self.0.fork())
     }
@@ -267,16 +281,6 @@ impl AutoCommit {
 
     pub fn set_actor(&mut self, actor: ActorId) -> &mut Self {
         self.0.set_actor(actor);
-        self
-    }
-
-    pub fn with_author(mut self, author: Option<Author<'static>>) -> Self {
-        self.0.set_author(author);
-        self
-    }
-
-    pub fn set_author(&mut self, author: Option<Author<'static>>) -> &mut Self {
-        self.0.set_author(author);
         self
     }
 

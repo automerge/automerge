@@ -17,6 +17,7 @@ pub use crate::automerge::{
     Automerge, EnableAuditModeError, GcMode, LoadOptions, SaveFormat, SaveOptions,
 };
 pub use crate::read::ReadDoc;
+pub use crate::Config;
 
 #[doc(hidden)]
 pub use crate::change_graph::{Fragment, FragmentMeta};

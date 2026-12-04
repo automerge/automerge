@@ -296,7 +296,7 @@ impl Fragment {
 /// ```rust
 /// # use automerge::{Author, Automerge, AutomergeError, ROOT, transaction::Transactable};
 /// let author = Author::from(vec![1,2,3]);
-/// let mut doc = Automerge::new().with_author(Some(author.clone()));
+/// let mut doc = Automerge::from_config(automerge::Config::default().author(Some(author.clone())));
 /// doc.transact(|tx| {
 ///     tx.put(ROOT, "foo", "bar")?;
 ///     Ok::<_, AutomergeError>(())
@@ -342,6 +342,11 @@ impl Automerge {
         Self(crate::automerge::Automerge::<Full>::empty(encoding))
     }
 
+    /// Create a document from construction-time choices.
+    pub fn from_config(config: crate::Config) -> Self {
+        Self(crate::automerge::Automerge::<Full>::with_config(config))
+    }
+
     /// Whether this document has any operations
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -356,25 +361,6 @@ impl Automerge {
     /// Set the actor id for this document.
     pub fn set_actor(&mut self, actor: ActorId) -> &mut Self {
         self.0.set_actor(actor);
-        self
-    }
-
-    /// Set the actor id for this document.
-    pub fn with_author(mut self, author: Option<Author<'static>>) -> Self {
-        self.0.set_author(author);
-        self
-    }
-
-    /// Set the author for this document.
-    ///
-    /// The [`Author`] is only changed, if `author` differs from
-    /// [`Automerge::get_author`]. If the author does change then a new
-    /// [`ActorId`] is generated for that author. Notably, this could be a
-    /// different [`ActorId`] compared to previous edits for the same author.
-    ///
-    /// If you are using authors *never* manually manage the [`ActorId`].
-    pub fn set_author(&mut self, author: Option<Author<'static>>) -> &mut Self {
-        self.0.set_author(author);
         self
     }
 
@@ -538,9 +524,15 @@ impl Automerge {
         super::hashes_of(&self.0, &[id])[0]
     }
 
-    /// Fork this document at the current point for use by a different actor.
-    ///
-    /// This will create a new actor ID for the forked document
+    /// Fork with another local author and a fresh actor, preserving history.
+    pub fn fork_with_author(
+        &self,
+        author: Option<Author<'static>>,
+    ) -> Result<Self, AutomergeError> {
+        Ok(Self(self.0.fork_with_author(author)?))
+    }
+
+    /// Fork this document at the current point with a fresh actor and the same author.
     pub fn fork(&self) -> Self {
         Self(self.0.fork())
     }

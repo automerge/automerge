@@ -297,6 +297,8 @@ export type Mark = {
 interface Automerge {
 
     fork(actor?: string, heads?: Heads): Automerge;
+    // Full fork writing as `author` (null removes the author).
+    forkWithAuthor(author: string | null, actor?: string): Automerge;
 
     put(obj: ObjID, prop: Prop, value: Value, datatype?: Datatype): void;
     get(obj: ObjID, prop: Prop, heads?: Heads): Value | undefined;
@@ -371,6 +373,8 @@ export type LoadOptions = {
   unchecked?: boolean;
   allowMissingDeps?: boolean;
   convertImmutableStringsToText?: boolean;
+  // The fixed local author of the loaded document.
+  author?: Author;
 };
 
 // if recursive is false do not diff child objects
@@ -381,6 +385,8 @@ export type DiffOptions = {
 export type InitOptions = {
   actor?: Actor;
   auditMode?: boolean;
+  // The fixed local author of the new document.
+  author?: Author;
 };
 
 export function create(options?: InitOptions): Automerge;
@@ -455,19 +461,21 @@ pub struct Automerge {
 #[wasm_bindgen]
 impl Automerge {
     pub fn new(actor: Option<String>) -> Result<Automerge, error::BadActorId> {
-        Self::new_in_mode(actor, true)
+        Self::new_in_mode(actor, None, true)
     }
 
     fn new_in_mode(
         actor: Option<String>,
+        author: Option<Author<'static>>,
         audit_mode: bool,
     ) -> Result<Automerge, error::BadActorId> {
+        let config = am::Config::default()
+            .text_encoding(TextEncoding::Utf16CodeUnit)
+            .author(author);
         let mut doc = if audit_mode {
-            Doc::Audit(AutoCommit::new_with_encoding(TextEncoding::Utf16CodeUnit))
+            Doc::Audit(AutoCommit::from_config(config))
         } else {
-            Doc::Next(am::next::AutoCommit::new_with_encoding(
-                TextEncoding::Utf16CodeUnit,
-            ))
+            Doc::Next(am::next::AutoCommit::from_config(config))
         };
         if let Some(a) = actor {
             let a = automerge::ActorId::from(hex::decode(a)?.to_vec());
@@ -538,6 +546,30 @@ impl Automerge {
         let doc = self.doc.fork(heads.as_ref())?;
         let mut automerge = Automerge {
             doc,
+            freeze: self.freeze,
+            external_types: self.external_types.clone(),
+        };
+        if let Some(s) = actor {
+            let actor =
+                automerge::ActorId::from(hex::decode(s).map_err(error::BadActorId::from)?.to_vec());
+            automerge.doc.set_actor(actor);
+        }
+        Ok(automerge)
+    }
+
+    // Typed in the `interface Automerge` custom section above.
+    #[wasm_bindgen(js_name = forkWithAuthor, skip_typescript)]
+    pub fn fork_with_author(
+        &mut self,
+        author: Option<String>,
+        actor: Option<String>,
+    ) -> Result<Automerge, error::Fork> {
+        let author = author
+            .map(Author::try_from)
+            .transpose()
+            .map_err(error::BadAuthor::from)?;
+        let mut automerge = Automerge {
+            doc: self.doc.fork_with_author(author)?,
             freeze: self.freeze,
             external_types: self.external_types.clone(),
         };
@@ -1661,18 +1693,6 @@ impl Automerge {
             .collect()))
     }
 
-    #[wasm_bindgen(js_name = setAuthor)]
-    pub fn set_author(&mut self, author: Option<String>) -> Result<(), JsValue> {
-        let author = author
-            .map(Author::try_from)
-            .transpose()
-            .map_err(error::BadAuthor::from)?;
-        with_doc!(&mut self.doc, d => {
-            d.set_author(author);
-        });
-        Ok(())
-    }
-
     #[wasm_bindgen(js_name = getLastLocalChange, unchecked_return_type="Change | null")]
     pub fn get_last_local_change(&mut self) -> Result<JsValue, JsValue> {
         Ok(match self.doc.get_last_local_change().map_err(to_js_err)? {
@@ -1970,9 +1990,24 @@ fn on_start() {
 // skip_typescript as the definition requires an optional argument so we define
 // the function in the typescript custom section at the top of the file
 #[wasm_bindgen(js_name = create, skip_typescript)]
-pub fn init(options: JsValue) -> Result<Automerge, error::BadActorId> {
+pub fn init(options: JsValue) -> Result<Automerge, error::Create> {
     let actor = js_get(&options, "actor").ok().and_then(|a| a.as_string());
-    Automerge::new_in_mode(actor, audit_mode_option(&options))
+    let author = document_author(&options)?;
+    Ok(Automerge::new_in_mode(
+        actor,
+        author,
+        audit_mode_option(&options),
+    )?)
+}
+
+/// The fixed author requested by `create`/`load` options.
+fn document_author(options: &JsValue) -> Result<Option<Author<'static>>, error::BadAuthor> {
+    js_get(options, "author")
+        .ok()
+        .and_then(|a| a.as_string())
+        .map(Author::try_from)
+        .transpose()
+        .map_err(error::BadAuthor::from)
 }
 
 fn audit_mode_option(options: &JsValue) -> bool {
@@ -1988,6 +2023,7 @@ fn audit_mode_option(options: &JsValue) -> bool {
 pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load> {
     let data = data.to_vec();
     let actor = js_get(&options, "actor").ok().and_then(|a| a.as_string());
+    let author = document_author(&options)?;
     let unchecked = js_get(&options, "unchecked")
         .ok()
         .and_then(|v1| v1.as_bool())
@@ -2016,22 +2052,27 @@ pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load
         StringMigration::NoMigration
     };
     let mut doc = if audit_mode_option(&options) {
-        Doc::Audit(am::AutoCommit::load_with_options(
-            &data,
-            am::LoadOptions::new()
-                .on_partial_load(on_partial_load)
-                .verification_mode(verification_mode)
-                .migrate_strings(string_migration)
-                .text_encoding(TextEncoding::Utf16CodeUnit),
-        )?)
+        let mut load_options = am::LoadOptions::new()
+            .on_partial_load(on_partial_load)
+            .verification_mode(verification_mode)
+            .migrate_strings(string_migration)
+            .text_encoding(TextEncoding::Utf16CodeUnit);
+        if let Some(author) = author {
+            load_options = load_options.author(author);
+        }
+        Doc::Audit(am::AutoCommit::load_with_options(&data, load_options)?)
     } else {
+        let mut load_options = am::next::LoadOptions::new()
+            .on_partial_load(on_partial_load)
+            .verification_mode(verification_mode)
+            .migrate_strings(string_migration)
+            .text_encoding(TextEncoding::Utf16CodeUnit);
+        if let Some(author) = author {
+            load_options = load_options.author(author);
+        }
         Doc::Next(am::next::AutoCommit::load_with_options(
             &data,
-            am::next::LoadOptions::new()
-                .on_partial_load(on_partial_load)
-                .verification_mode(verification_mode)
-                .migrate_strings(string_migration)
-                .text_encoding(TextEncoding::Utf16CodeUnit),
+            load_options,
         )?)
     };
     if let Some(s) = actor {
@@ -2607,9 +2648,25 @@ pub mod error {
     }
 
     #[derive(Debug, thiserror::Error)]
+    pub enum Create {
+        #[error(transparent)]
+        BadActor(#[from] BadActorId),
+        #[error(transparent)]
+        BadAuthor(#[from] BadAuthor),
+    }
+
+    impl From<Create> for JsValue {
+        fn from(e: Create) -> Self {
+            RangeError::new(&e.to_string()).into()
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
     pub enum Fork {
         #[error(transparent)]
         BadActor(#[from] BadActorId),
+        #[error(transparent)]
+        BadAuthor(#[from] BadAuthor),
         #[error(transparent)]
         Automerge(#[from] AutomergeError),
         #[error(transparent)]
@@ -2986,6 +3043,8 @@ pub mod error {
         Automerge(#[from] AutomergeError),
         #[error(transparent)]
         BadActor(#[from] BadActorId),
+        #[error(transparent)]
+        BadAuthor(#[from] BadAuthor),
     }
 
     impl From<Load> for JsValue {

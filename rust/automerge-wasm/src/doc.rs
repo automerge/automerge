@@ -199,6 +199,16 @@ impl Doc {
         })
     }
 
+    pub(crate) fn fork_with_author(
+        &mut self,
+        author: Option<am::Author<'static>>,
+    ) -> Result<Doc, AutomergeError> {
+        Ok(match self {
+            Doc::Audit(d) => Doc::Audit(d.fork_with_author(author)?),
+            Doc::Next(d) => Doc::Next(d.fork_with_author(author)?),
+        })
+    }
+
     pub(crate) fn anonymize(&mut self) -> Result<Doc, am::AnonymizeError> {
         Ok(match self {
             Doc::Audit(d) => Doc::Audit(d.anonymize()?),

@@ -307,7 +307,7 @@ impl std::default::Default for LoadOptions {
 /// # use automerge::{Author, AutomergeError, ROOT};
 /// # use automerge::next::{transaction::Transactable, Automerge};
 /// let author = Author::from(vec![1,2,3]);
-/// let mut doc = Automerge::new().with_author(Some(author.clone()));
+/// let mut doc = Automerge::from_config(automerge::Config::default().author(Some(author.clone())));
 /// doc.transact(|tx| {
 ///     tx.put(ROOT, "foo", "bar")?;
 ///     Ok::<_, AutomergeError>(())
@@ -354,7 +354,11 @@ pub struct Automerge<H: HashRetention = Retained> {
 
 impl<H: HashRetention> Automerge<H> {
     pub(crate) fn empty(encoding: TextEncoding) -> Self {
-        let ops = OpSet::new(encoding);
+        Self::with_config(crate::Config::default().text_encoding(encoding))
+    }
+
+    pub(crate) fn with_config(config: crate::Config) -> Self {
+        let ops = OpSet::new(config.text_encoding);
         Automerge {
             staged: StagedChanges::new(),
             staged_bundles: StagedBundles::default(),
@@ -367,7 +371,7 @@ impl<H: HashRetention> Automerge<H> {
             ops,
             actor: Actor::Unused(ActorId::random()),
             diff_cursor: Viewpoint::default(),
-            author: None,
+            author: config.author,
         }
     }
 
@@ -525,29 +529,6 @@ impl<H: HashRetention> Automerge<H> {
                 self.change_graph.gc_after_batch();
             }
         }
-    }
-
-    /// Set the actor id for this document.
-    pub fn with_author(mut self, author: Option<Author<'static>>) -> Self {
-        self.set_author(author);
-        self
-    }
-
-    /// Set the author for this document.
-    ///
-    /// The [`Author`] is only changed, if `author` differs from
-    /// [`Automerge::get_author`]. If the author does change then a new
-    /// [`ActorId`] is generated for that author. Notably, this could be a
-    /// different [`ActorId`] compared to previous edits for the same author.
-    ///
-    /// If you are using authors *never* manually manage the [`ActorId`].
-    pub fn set_author(&mut self, author: Option<Author<'static>>) -> &mut Self {
-        if author.as_ref() != self.get_author() {
-            self.author = author;
-            // TODO: re-use old actors
-            self.actor = Actor::Unused(ActorId::random());
-        }
-        self
     }
 
     /// Get the current author of this document.
@@ -975,9 +956,17 @@ impl<H: HashRetention> Automerge<H> {
             .expect("newly created change must be in the document")
     }
 
-    /// Fork this document at the current point for use by a different actor.
-    ///
-    /// This will create a new actor ID for the forked document
+    /// Fork with another local author and a fresh actor, preserving history.
+    pub fn fork_with_author(
+        &self,
+        author: Option<Author<'static>>,
+    ) -> Result<Self, AutomergeError> {
+        let mut fork = self.fork();
+        fork.author = author;
+        Ok(fork)
+    }
+
+    /// Fork this document at the current point with a fresh actor and the same author.
     pub fn fork(&self) -> Self {
         let mut f = self.clone();
         f.set_actor(ActorId::random());
@@ -1109,9 +1098,12 @@ impl<H: HashRetention> Automerge<H> {
         let parse = LoadData::parse(data, options.partial_load_ok())?;
         if parse.is_empty() {
             tracing::trace!("no data, initializing empty document");
-            return Ok(Self::empty(options.text_encoding)
-                .with_author(options.author)
-                .with_write_frontier_boundaries(options.write_frontier));
+            return Ok(Self::with_config(
+                crate::Config::default()
+                    .text_encoding(options.text_encoding)
+                    .author(options.author),
+            )
+            .with_write_frontier_boundaries(options.write_frontier));
         }
         H::load(parse, options)
     }
@@ -1178,13 +1170,15 @@ impl<H: HashRetention> Automerge<H> {
         if !am.staged.is_empty() && !may_lack_deps && !partial_load_ok {
             return Err(AutomergeError::MissingDeps);
         }
+        // before migrating, so the migration change is the author's
+        am.author = options.author;
         if let StringMigration::ConvertToText = options.string_migration {
             am.convert_scalar_strings_to_text()?;
         }
         if let Some(write_frontier) = write_frontier.filter(|w| !w.is_empty()) {
             am.set_write_frontier_boundaries(write_frontier);
         }
-        Ok(am.with_author(options.author))
+        Ok(am)
     }
 
     /// Get a set of [`Patch`]es which materialize the current state of the document
@@ -1227,7 +1221,7 @@ impl<H: HashRetention> Automerge<H> {
             // Ensure that the author, actor, write-frontier and GC mode are
             // carried over for an empty document.
             doc.set_gc_mode(self.gc_mode());
-            doc.set_author(self.get_author().cloned());
+            doc.author = self.author.clone();
             doc = doc.with_actor(self.actor_id().clone());
             doc.set_write_frontier_boundaries(self.write_frontier.clone());
             doc.ops_mut().mark_all_dirty();
@@ -4001,6 +3995,11 @@ impl Automerge<Retained> {
 
     pub fn new_with_encoding(encoding: TextEncoding) -> Self {
         Self::empty(encoding)
+    }
+
+    /// Create a document from construction-time choices.
+    pub fn from_config(config: crate::Config) -> Self {
+        Self::with_config(config)
     }
 
     /// Load a document.

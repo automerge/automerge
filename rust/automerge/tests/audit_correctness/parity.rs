@@ -439,7 +439,7 @@ fn legacy_save_of_a_next_document_matches_audit_mode() {
 #[test]
 fn masked_author_history_matches_audit_mode_across_gc() {
     let al: automerge::Author<'static> = automerge::Author::from(b"al".to_vec());
-    let mut w = AutoCommit::new().with_author(Some(al.clone()));
+    let mut w = AutoCommit::from_config(automerge::Config::default().author(Some(al.clone())));
     let text = w.put_object(ROOT, "text", ObjType::Text).unwrap();
     w.commit_with(t0());
     let mut next = AutoCommit::new().with_actor(actor(9));
