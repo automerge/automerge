@@ -199,13 +199,13 @@ impl Doc {
         })
     }
 
-    pub(crate) fn fork_with_author(
+    pub(crate) fn fork_with_options(
         &mut self,
-        author: Option<am::Author<'static>>,
+        options: am::ForkOptions,
     ) -> Result<Doc, AutomergeError> {
         Ok(match self {
-            Doc::Audit(d) => Doc::Audit(d.fork_with_author(author)?),
-            Doc::Next(d) => Doc::Next(d.fork_with_author(author)?),
+            Doc::Audit(d) => Doc::Audit(d.fork_with_options(options)?),
+            Doc::Next(d) => Doc::Next(d.fork_with_options(options)?),
         })
     }
 

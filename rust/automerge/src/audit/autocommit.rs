@@ -259,6 +259,15 @@ impl AutoCommit {
         Ok(Self::wrap(self.0.fork_with_author(author)?))
     }
 
+    /// Create a full fork after validating all choices before closing pending
+    /// edits. Rejection leaves the source and its pending edits unchanged.
+    pub fn fork_with_options(
+        &mut self,
+        options: crate::ForkOptions,
+    ) -> Result<Self, AutomergeError> {
+        Ok(Self::wrap(self.0.fork_with_options(options)?))
+    }
+
     pub fn fork(&mut self) -> Self {
         Self::wrap(self.0.fork())
     }

@@ -63,6 +63,10 @@ struct InsertedOp {
 }
 
 impl TransactionInner {
+    pub(crate) fn actor_index(&self) -> usize {
+        self.actor
+    }
+
     fn exid_to_obj_in_scope<H: crate::hash_retention::HashRetention>(
         &self,
         doc: &Automerge<H>,

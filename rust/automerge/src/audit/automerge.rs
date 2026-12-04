@@ -554,6 +554,16 @@ impl Automerge {
         Ok(Self(self.0.fork_with_author(author)?))
     }
 
+    /// Create a full writable fork after checking author and actor choices.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an actor whose established identity differs from the fork's
+    /// author. Rejection leaves the source unchanged.
+    pub fn fork_with_options(&self, options: crate::ForkOptions) -> Result<Self, AutomergeError> {
+        Ok(Self(self.0.fork_with_options(options)?))
+    }
+
     /// Fork this document at the current point with a fresh actor and the same author.
     pub fn fork(&self) -> Self {
         Self(self.0.fork())

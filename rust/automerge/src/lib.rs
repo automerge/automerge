@@ -322,7 +322,7 @@ pub use author::Author;
 pub use autoserde::AutoSerde;
 pub use change::{Change, LoadError as LoadChangeError};
 pub use change_id::{ChangeId, ParseChangeIdError};
-pub use config::Config;
+pub use config::{Config, ForkOptions};
 pub use cursor::{Cursor, CursorPosition, MoveCursor, OpCursor};
 pub use error::AutomergeError;
 pub use error::InvalidActorId;

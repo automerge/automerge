@@ -1,6 +1,6 @@
 //! Options for creating a document, independent of loading policy.
 
-use crate::{Author, TextEncoding};
+use crate::{ActorId, Author, TextEncoding};
 
 /// Configure a new document before passing it to `from_config`.
 ///
@@ -34,5 +34,32 @@ impl Config {
     /// Select the document's local author, or none.
     pub fn author(self, author: Option<Author<'static>>) -> Self {
         Self { author, ..self }
+    }
+}
+
+/// Choices for a full writable fork. Omitted values inherit the local author
+/// and generate a fresh actor; explicit `author(None)` chooses anonymous
+/// identity.
+#[derive(Clone, Debug, Default)]
+pub struct ForkOptions {
+    pub(crate) author: Option<Option<Author<'static>>>,
+    pub(crate) actor: Option<ActorId>,
+}
+
+impl ForkOptions {
+    /// Replace the fork's local author without rewriting historical bindings.
+    pub fn author(self, author: Option<Author<'static>>) -> Self {
+        Self {
+            author: Some(author),
+            ..self
+        }
+    }
+
+    /// Choose an actor compatible with the fork's local author.
+    pub fn actor(self, actor: ActorId) -> Self {
+        Self {
+            actor: Some(actor),
+            ..self
+        }
     }
 }

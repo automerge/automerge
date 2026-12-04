@@ -325,6 +325,12 @@ impl std::default::Default for LoadOptions {
 /// Prior to the introduction of author IDs, actor IDs were often used in applications to determine
 /// authorship. New code should migrate to using author IDs. If you do need to map from an actor ID
 /// to an author ID you can use [`Automerge::get_author_for_actor`].
+/// Validated full-fork identity choices, consumed after pending edits commit.
+pub(crate) struct PreparedFork {
+    author: Option<Author<'static>>,
+    actor: ActorId,
+}
+
 #[derive(Debug, Clone)]
 pub struct Automerge<H: HashRetention = Retained> {
     /// Unapplied change contents held for possible application.
@@ -1015,9 +1021,59 @@ impl<H: HashRetention> Automerge<H> {
         &self,
         author: Option<Author<'static>>,
     ) -> Result<Self, AutomergeError> {
-        let mut fork = self.fork();
-        fork.author = author;
-        Ok(fork)
+        self.fork_with_options(crate::ForkOptions::default().author(author))
+    }
+
+    /// Create a full writable fork after checking author and actor choices.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an actor whose established identity differs from the fork's
+    /// author. Rejection leaves the source unchanged.
+    pub fn fork_with_options(&self, options: crate::ForkOptions) -> Result<Self, AutomergeError> {
+        let prepared = self.prepare_fork(options, None)?;
+        Ok(self.fork_prepared(prepared))
+    }
+
+    /// `pending_actor` is the actor of uncommitted edits that will commit,
+    /// under the source's author, before the fork is taken.
+    pub(crate) fn prepare_fork(
+        &self,
+        options: crate::ForkOptions,
+        pending_actor: Option<&ActorId>,
+    ) -> Result<PreparedFork, AutomergeError> {
+        let author = options.author.unwrap_or_else(|| self.author.clone());
+        if let Some(actor) = &options.actor {
+            let bound_elsewhere = self.ops.lookup_actor(actor).is_some_and(|index| {
+                self.authors.is_bound(index)
+                    && self
+                        .authors
+                        .get_author_for_actor(index)
+                        .as_ref()
+                        .map(Author::as_bytes)
+                        != author.as_ref().map(Author::as_bytes)
+            });
+            let pending_elsewhere = author != self.author && pending_actor == Some(actor);
+            if bound_elsewhere || pending_elsewhere {
+                return Err(AutomergeError::ActorAuthorMismatch {
+                    actor: actor.clone(),
+                });
+            }
+        }
+        Ok(PreparedFork {
+            author,
+            actor: options.actor.unwrap_or_else(ActorId::random),
+        })
+    }
+
+    pub(crate) fn fork_prepared(&self, prepared: PreparedFork) -> Self {
+        let mut fork = self.clone();
+        fork.author = prepared.author;
+        fork.actor = Actor::Unused(prepared.actor.clone());
+        // a chosen actor with history continues its chain
+        fork.select_actor(prepared.actor)
+            .expect("prepare_fork checked the actor's identity");
+        fork
     }
 
     /// Fork this document at the current point with a fresh actor and the same author.

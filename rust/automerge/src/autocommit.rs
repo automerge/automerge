@@ -365,18 +365,36 @@ impl<H: HashRetention> AutoCommit<H> {
         &mut self,
         author: Option<Author<'static>>,
     ) -> Result<Self, AutomergeError> {
-        let mut fork = self.fork();
-        fork.doc = fork.doc.fork_with_author(author)?;
-        Ok(fork)
+        self.fork_with_options(crate::ForkOptions::default().author(author))
+    }
+
+    /// Create a full fork after validating all choices before closing pending
+    /// edits. See [`Automerge::fork_with_options`].
+    pub fn fork_with_options(
+        &mut self,
+        options: crate::ForkOptions,
+    ) -> Result<Self, AutomergeError> {
+        let pending_actor = self
+            .transaction
+            .as_ref()
+            .filter(|_| self.pending_ops() > 0)
+            .map(|tx| &self.doc.ops.actors[tx.actor_index()]);
+        let prepared = self.doc.prepare_fork(options, pending_actor)?;
+        self.ensure_transaction_closed();
+        Ok(self.forked(self.doc.fork_prepared(prepared)))
     }
 
     pub fn fork(&mut self) -> Self {
         self.ensure_transaction_closed();
-        let doc = self.doc.fork();
+        self.forked(self.doc.fork())
+    }
+
+    fn forked(&self, doc: Automerge<H>) -> Self {
+        debug_assert!(self.transaction.is_none());
         Self {
             sync_heads: doc.get_heads(),
             doc,
-            transaction: self.transaction.clone(),
+            transaction: None,
             diff_cursor: Viewpoint::default(),
             diff_cache: None,
             save_cursor: vec![],
