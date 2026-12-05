@@ -1163,6 +1163,50 @@ pub(crate) fn import_scalar(
     .ok_or_else(|| error::ImportValue::Invalid(value.clone()))
 }
 
+fn decode_path_component(component: &str) -> Cow<'_, str> {
+    if !component.contains('%') {
+        return Cow::Borrowed(component);
+    }
+
+    let chars: Vec<char> = component.chars().collect();
+    let mut decoded = String::with_capacity(component.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 2 < chars.len() && chars[i + 1] == '2' {
+            match chars[i + 2] {
+                '5' => {
+                    decoded.push('%');
+                    i += 3;
+                    continue;
+                }
+                'F' | 'f' => {
+                    decoded.push('/');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        decoded.push(chars[i]);
+        i += 1;
+    }
+    Cow::Owned(decoded)
+}
+
+#[cfg(test)]
+mod path_component_tests {
+    use super::decode_path_component;
+
+    #[test]
+    fn decodes_only_escaped_percent_and_slash() {
+        assert_eq!(decode_path_component("a%2Fb"), "a/b");
+        assert_eq!(decode_path_component("a%2fb"), "a/b");
+        assert_eq!(decode_path_component("a%252Fb"), "a%2Fb");
+        assert_eq!(decode_path_component("a%20b"), "a%20b");
+        assert_eq!(decode_path_component("plain"), "plain");
+    }
+}
+
 impl Automerge {
     pub(crate) fn export_value(
         &self,
@@ -1528,7 +1572,11 @@ impl Automerge {
         // 123@aabbcc
         // 123@aabccc/prop1/prop2/prop3
         // /prop1/prop2/prop3
-        let mut components = s.split('/');
+        let (encoded, path) = match s.strip_prefix("encoded:") {
+            Some(path) => (true, path),
+            None => (false, s),
+        };
+        let mut components = path.split('/');
         let obj = components.next();
         let (id, obj_type) = if obj == Some("") {
             (ROOT, am::ObjType::Map)
@@ -1537,7 +1585,7 @@ impl Automerge {
                 .import(obj.unwrap_or_default())
                 .map_err(error::ImportObj::BadImport)?
         };
-        self.import_path(id, obj_type, components)
+        self.import_path(id, obj_type, components, encoded)
             .map_err(|e| error::ImportObj::InvalidPath(s.to_string(), Box::new(e)))
     }
 
@@ -1546,8 +1594,15 @@ impl Automerge {
         mut obj: ObjId,
         mut obj_type: am::ObjType,
         components: I,
+        encoded: bool,
     ) -> Result<(ObjId, am::ObjType), error::ImportPath> {
         for (i, prop) in components.enumerate() {
+            let decoded = if encoded {
+                decode_path_component(prop)
+            } else {
+                Cow::Borrowed(prop)
+            };
+            let prop = decoded.as_ref();
             if prop.is_empty() {
                 break;
             }

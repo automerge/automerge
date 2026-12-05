@@ -145,6 +145,25 @@ describe("Automerge.Text", () => {
       assert.strictEqual(merged.text, "Goodbye friends!")
     })
 
+    it("should support map keys containing slashes", () => {
+      let doc = Automerge.from({
+        "a/b": "hello",
+        a: { b: "neighbor" },
+      })
+
+      doc = Automerge.change(doc, d => {
+        Automerge.updateText(d, ["a/b"], "world")
+      })
+      assert.strictEqual(doc["a/b"], "world")
+      assert.strictEqual(doc.a.b, "neighbor")
+
+      doc = Automerge.change(doc, d => {
+        Automerge.splice(d, ["a/b"], 0, 0, "X")
+      })
+      assert.strictEqual(doc["a/b"], "Xworld")
+      assert.strictEqual(doc.a.b, "neighbor")
+    })
+
     it("should handle multi character grapheme clusters", () => {
       let doc1 = Automerge.from({ text: "left👨‍👩‍👦right" }, { actor: "aaaaaa" })
 
