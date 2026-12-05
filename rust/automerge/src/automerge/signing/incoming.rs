@@ -20,15 +20,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::admission::{select_fragments, PublishedHistory};
+use crate::admission::{select_fragments, HashFragment, PublishedHistory};
 use crate::change_graph::ChangeGraph;
+use crate::hash_retention::HashRetention;
 use crate::signature::error::{InvalidFragment, ProofError, SigningError};
 use crate::signature::{
     ed25519, verify_frontier_entry, FragmentRequirements, Signature, SignatureStore,
 };
 use crate::storage::load::{LoadedGroup, LoadedGroupBody};
 use crate::storage::signatures::HashEntries;
-use crate::{ActorId, Author, AutomergeError, Change, ChangeHash, Fragment};
+use crate::{ActorId, Author, AutomergeError, Change, ChangeHash};
 
 use super::{has_signature, SigningDocument};
 
@@ -121,14 +122,14 @@ struct BoundaryPastMemo {
 enum GroupEvaluation {
     WaitingForAncestry,
     Verified {
-        fragment: Fragment,
+        fragment: HashFragment,
         proof: SignatureStore,
     },
 }
 
 struct VerifiedGroup {
     candidate_index: usize,
-    fragment: Fragment,
+    fragment: HashFragment,
     proof: SignatureStore,
 }
 
@@ -144,12 +145,12 @@ struct AdmissionPlan {
     remaining_candidate_indices: HashSet<usize>,
 }
 
-struct PublishedGraph<'a> {
-    graph: &'a ChangeGraph,
+struct PublishedGraph<'a, H: HashRetention> {
+    graph: &'a ChangeGraph<H>,
     signing: &'a super::RequiredSigning,
 }
 
-impl PublishedHistory for PublishedGraph<'_> {
+impl<H: HashRetention> PublishedHistory for PublishedGraph<'_, H> {
     fn contains(&self, hash: &ChangeHash) -> bool {
         self.graph
             .actor_seq_for_hash(hash)
@@ -158,14 +159,14 @@ impl PublishedHistory for PublishedGraph<'_> {
 }
 
 /// Required-mode view for incoming validation and causal planning.
-pub(super) struct Incoming<'a> {
-    pub(super) graph: &'a ChangeGraph,
+pub(super) struct Incoming<'a, H: HashRetention> {
+    pub(super) graph: &'a ChangeGraph<H>,
     pub(super) ops: &'a crate::op_set2::OpSet,
     pub(super) authors: &'a crate::author::Authors,
     pub(super) state: &'a super::RequiredSigning,
 }
 
-impl Incoming<'_> {
+impl<H: HashRetention> Incoming<'_, H> {
     fn has_actor_seq(&self, change: &Change) -> bool {
         self.ops
             .lookup_actor(change.actor_id())
@@ -206,7 +207,7 @@ impl Incoming<'_> {
         for group in &groups {
             if let LoadedGroupBody::Changes(changes) = &group.body {
                 for change in changes {
-                    if change.seq() == 1 && !self.graph.has_change(&change.hash()) {
+                    if change.seq() == 1 && !self.graph.contains_hash(&change.hash()) {
                         incoming_actor_authors
                             .entry(change.actor_id().clone())
                             .or_insert_with(|| change.author().map(Author::into_owned));
@@ -292,7 +293,7 @@ impl Incoming<'_> {
             if in_group.insert(hash, change).is_some() {
                 return Err(SigningError::from(InvalidFragment::DuplicateMember(hash)).into());
             }
-            if !self.graph.has_change(&hash) && self.has_actor_seq(change) {
+            if !self.graph.contains_hash(&hash) && self.has_actor_seq(change) {
                 return Err(AutomergeError::duplicate_seq(change));
             }
             let key = (change.actor_id().clone(), seq);
@@ -482,7 +483,7 @@ impl Incoming<'_> {
         for candidate in candidates {
             for change in &candidate.group.changes {
                 let hash = change.hash();
-                if self.graph.has_change(&hash) {
+                if self.graph.contains_hash(&hash) {
                     continue;
                 }
                 if self.has_actor_seq(change) {
@@ -523,7 +524,7 @@ impl Incoming<'_> {
         for (&hash, &change) in changes_by_hash {
             let mut missing_deps = 0usize;
             for dep in change.deps() {
-                if !self.graph.has_change(dep) {
+                if !self.graph.contains_hash(dep) {
                     missing_deps += 1;
                     if changes_by_hash.contains_key(dep) {
                         dependents.entry(*dep).or_default().push(hash);
@@ -685,7 +686,7 @@ impl Incoming<'_> {
 
         let all_resolved = group.changes.iter().all(|change| {
             let hash = change.hash();
-            self.graph.has_change(&hash) || ancestry.valid_authors.contains_key(&hash)
+            self.graph.contains_hash(&hash) || ancestry.valid_authors.contains_key(&hash)
         });
         if !all_resolved {
             return Ok(GroupEvaluation::WaitingForAncestry);
@@ -763,7 +764,7 @@ impl Incoming<'_> {
         let mut actor_seqs: HashMap<(&ActorId, u64), ChangeHash> = HashMap::new();
         let mut stack = vec![*head];
         while let Some(hash) = stack.pop() {
-            if self.graph.has_change(&hash) || !seen.insert(hash) {
+            if self.graph.contains_hash(&hash) || !seen.insert(hash) {
                 continue;
             }
             let change = changes_by_hash[&hash];
@@ -788,10 +789,10 @@ impl Incoming<'_> {
         head: ChangeHash,
         changes_by_hash: &HashMap<ChangeHash, &Change>,
         memo: &mut BoundaryPastMemo,
-    ) -> Fragment {
+    ) -> HashFragment {
         let parents_of = |hash: &ChangeHash| -> Vec<ChangeHash> {
-            if self.graph.has_change(hash) {
-                self.graph.deps(hash).collect()
+            if self.graph.contains_hash(hash) {
+                self.graph.dep_hashes(hash)
             } else {
                 changes_by_hash[hash].deps().to_vec()
             }
@@ -799,7 +800,7 @@ impl Incoming<'_> {
 
         let level = head.fragment_level();
         if level == 0 {
-            return Fragment {
+            return HashFragment {
                 head,
                 level: 0,
                 boundary: parents_of(&head),
@@ -835,7 +836,10 @@ impl Incoming<'_> {
             graph_boundary_seeds.extend(b_seeds);
         }
         let seeds_vec: Vec<ChangeHash> = graph_boundary_seeds.into_iter().collect();
-        let graph_boundary_clock = self.graph.seq_clock_for_heads(&seeds_vec);
+        let graph_boundary_clock = self
+            .graph
+            .seq_clock_for_heads(&seeds_vec)
+            .expect("signing retains every hash");
 
         let in_boundary_past = |hash: &ChangeHash| -> bool {
             if let Some((actor_idx, seq)) = self.graph.actor_seq_for_hash(hash) {
@@ -868,7 +872,7 @@ impl Incoming<'_> {
             .filter(|hash| *hash != head && hash.fragment_level() > 0)
             .collect();
 
-        Fragment {
+        HashFragment {
             head,
             level,
             boundary,
@@ -886,7 +890,7 @@ impl Incoming<'_> {
         if let Some(cached) = memo.by_boundary.get(&boundary_node) {
             return cached.clone();
         }
-        if self.graph.has_change(&boundary_node) {
+        if self.graph.contains_hash(&boundary_node) {
             return (HashMap::new(), BTreeSet::from([boundary_node]));
         }
 
@@ -895,7 +899,7 @@ impl Incoming<'_> {
         let mut visited = HashSet::new();
         let mut stack = vec![boundary_node];
         while let Some(node) = stack.pop() {
-            if self.graph.has_change(&node) {
+            if self.graph.contains_hash(&node) {
                 graph_seeds.insert(node);
                 continue;
             }
@@ -933,7 +937,7 @@ impl Incoming<'_> {
         evaluated: &EvaluatedGroups,
     ) -> Result<AdmissionPlan, AutomergeError> {
         let signing = self.state;
-        let fragments: Vec<Fragment> = evaluated
+        let fragments: Vec<HashFragment> = evaluated
             .verified
             .iter()
             .map(|v| v.fragment.clone())
@@ -953,7 +957,7 @@ impl Incoming<'_> {
             for change in &group.changes {
                 let hash = change.hash();
                 published_member_hashes.push(hash);
-                if self.graph.has_change(&hash) {
+                if self.graph.contains_hash(&hash) {
                     continue;
                 }
                 if self.has_actor_seq(change) {
@@ -1004,7 +1008,7 @@ impl Incoming<'_> {
         }
         for change in &group.changes {
             let hash = change.hash();
-            if !self.graph.has_change(&hash) && self.has_actor_seq(change) {
+            if !self.graph.contains_hash(&hash) && self.has_actor_seq(change) {
                 return false;
             }
         }
@@ -1061,7 +1065,7 @@ impl PreparedAdmission {
             .collect()
     }
 
-    pub(super) fn complete(self, signing: &mut SigningDocument<'_>) {
+    pub(super) fn complete<H: HashRetention>(self, signing: &mut SigningDocument<'_, H>) {
         for index in self.plan.selected_verified_indices {
             let proof = &self.verified[index].proof;
             let newly_verified: Vec<_> = proof

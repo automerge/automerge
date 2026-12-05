@@ -1,21 +1,16 @@
 use crate::author::Author;
-use crate::signature::error::SigningError;
 use crate::storage::load::Error as LoadError;
 use crate::types::{ActorId, ScalarValue};
 use crate::value::DataType;
 use crate::{Change, ChangeHash, Cursor, LoadChangeError, ObjType, PatchAction};
 use thiserror::Error;
 
-#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
-#[error("patch logs cannot be shared between documents; this probably means a PatchLog created for one document was reused with another")]
-pub struct PatchLogMismatch;
+pub use crate::change_graph::{MissingDep, UnretainedHashes};
 
 /// A signing-mode current author is absent or cannot supply a usable Ed25519 key.
 ///
-/// Returned by signing-mode construction, loading and [`Automerge::fork_with_author`].
-/// Rejection leaves the source document unchanged. No signing key is required.
-///
-/// [`Automerge::fork_with_author`]: crate::Automerge::fork_with_author
+/// Returned by signing-mode construction, loading and forking. Rejection
+/// leaves the source document unchanged. No signing key is required.
 #[derive(Error, Debug)]
 #[error("{0}")]
 pub struct SigningAuthorError(#[source] pub(crate) SigningAuthorErrorInner);
@@ -33,7 +28,10 @@ pub enum AutomergeError {
     #[error("actor {actor} is associated with a different author identity")]
     ActorAuthorMismatch { actor: ActorId },
     #[error(transparent)]
-    ChangeGraph(#[from] crate::change_graph::MissingDep),
+    ChangeGraph(#[from] MissingDep),
+    /// Writing a bundle needs hashes this document has freed.
+    #[error(transparent)]
+    UnretainedHashes(#[from] UnretainedHashes),
     #[error("failed to load compressed data: {0}")]
     Deflate(#[source] std::io::Error),
     #[error("duplicate seq {0} found for actor {1}")]
@@ -56,6 +54,8 @@ pub enum AutomergeError {
     InvalidCharacter(usize),
     #[error("invalid hash {0}")]
     InvalidHash(ChangeHash),
+    #[error("this operation needs change hashes that are only kept in audit mode, call enable_audit_mode() first")]
+    AuditModeRequired,
     #[error("index {0} is out of bounds")]
     InvalidIndex(usize),
     #[error("invalid obj id `{0}`")]
@@ -85,6 +85,8 @@ pub enum AutomergeError {
     MissingCounter,
     #[error("hash {0} does not correspond to a change in this document")]
     MissingHash(ChangeHash),
+    #[error("change id {0} does not correspond to a change in this document")]
+    InvalidChangeId(String),
     #[error("change's deps should already be in the document")]
     MissingDeps,
     #[error("compressed chunk was not a change")]
@@ -93,22 +95,21 @@ pub enum AutomergeError {
     NotAnObject,
     #[error(transparent)]
     HydrateError(#[from] HydrateError),
-    #[error(transparent)]
-    PatchLogMismatch(#[from] PatchLogMismatch),
-    #[error(transparent)]
-    SigningAuthor(#[from] SigningAuthorError),
     #[error("{0}")]
     EncodingError(String),
-    #[error("failed to unbundle: {0}")]
-    Unbundle(Box<dyn std::error::Error + Send + Sync + 'static>),
+    #[error("failed to decode bundle: {0}")]
+    DecodeBundle(Box<dyn std::error::Error + Send + Sync + 'static>),
+    /// A caller-supplied [`crate::FragmentMeta`] names history this document
+    /// cannot resolve.
+    #[error("invalid fragment: {0}")]
+    InvalidFragment(&'static str),
+    /// A bundle is malformed or its metadata contradicts its contents.
     #[error(transparent)]
-    Signing(#[from] SigningError),
-}
-
-impl From<std::convert::Infallible> for AutomergeError {
-    fn from(error: std::convert::Infallible) -> Self {
-        match error {}
-    }
+    MalformedBundle(#[from] crate::MalformedBundle),
+    #[error(transparent)]
+    Signing(#[from] crate::signature::error::SigningError),
+    #[error(transparent)]
+    SigningAuthor(#[from] SigningAuthorError),
 }
 
 impl AutomergeError {
@@ -191,7 +192,7 @@ pub enum InvalidOpType {
 #[derive(Error, Debug)]
 pub enum HydrateError {
     //#[error(transparent)]
-    //ChangeGraph(#[from] crate::change_graph::MissingDep),
+    //ChangeGraph(#[from] MissingDep),
     #[error("general failure")]
     Fail,
     #[error("invalid index {0} for sequence")]
@@ -218,4 +219,10 @@ pub enum UpdateObjectError {
     ChangeType,
     #[error(transparent)]
     Automerge(#[from] AutomergeError),
+}
+
+impl From<std::convert::Infallible> for AutomergeError {
+    fn from(error: std::convert::Infallible) -> Self {
+        match error {}
+    }
 }

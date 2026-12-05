@@ -1,5 +1,5 @@
 use automerge::{
-    transaction::Transactable, ActorId, Automerge, Change, ExpandedChange, PatchLog, ReadDoc, ROOT,
+    transaction::Transactable, ActorId, Automerge, Change, ExpandedChange, ReadDoc, ROOT,
 };
 
 /// Every noninitial change must directly depend on its actor's previous change.
@@ -33,22 +33,22 @@ fn transaction_at_lists_actor_predecessor() {
 
     let mut tx = doc.transaction();
     tx.put(ROOT, "a", 1).unwrap();
-    let x1 = tx.commit().0.unwrap();
+    let x1 = tx.commit().unwrap();
 
     // Y:1 depends on X:1, making X:1 an ancestor but not a head.
     let mut other = doc.fork().with_actor(actor_y).unwrap();
     let mut tx = other.transaction();
     tx.put(ROOT, "b", 2).unwrap();
-    let y1 = tx.commit().0.unwrap();
+    let y1 = tx.commit().unwrap();
     doc.merge(&mut other).unwrap();
     assert_eq!(doc.get_heads(), vec![y1]);
     assert!(doc.get_change_by_hash(&y1).unwrap().deps().contains(&x1));
 
     // X continues at Y:1. Its predecessor must be an explicit dependency,
     // even though it is already reachable through Y:1.
-    let mut tx = doc.transaction_at(PatchLog::inactive(), &[y1]).unwrap();
+    let mut tx = doc.transaction_at(&[y1]).unwrap();
     tx.put(ROOT, "c", 3).unwrap();
-    let x2 = tx.commit().0.unwrap();
+    let x2 = tx.commit().unwrap();
 
     let change = doc.get_change_by_hash(&x2).unwrap();
     assert_eq!(change.actor_id(), &actor_x, "isolation must reuse X");
@@ -74,13 +74,13 @@ fn isolation_after_empty_change_does_not_reuse_actor_outside_ancestry() {
     let mut other = Automerge::new().with_actor(actor_y).unwrap();
     let mut tx = other.transaction();
     tx.put(ROOT, "b", 2).unwrap();
-    let y1 = tx.commit().0.unwrap();
+    let y1 = tx.commit().unwrap();
     assert!(other.get_change_by_hash(&y1).unwrap().deps().is_empty());
     doc.merge(&mut other).unwrap();
 
-    let mut tx = doc.transaction_at(PatchLog::inactive(), &[y1]).unwrap();
+    let mut tx = doc.transaction_at(&[y1]).unwrap();
     tx.put(ROOT, "c", 3).unwrap();
-    let hash = tx.commit().0.unwrap();
+    let hash = tx.commit().unwrap();
 
     let change = doc.get_change_by_hash(&hash).unwrap();
     assert_ne!(
@@ -109,13 +109,13 @@ fn isolation_reuses_actor_when_latest_change_is_ancestor() {
     let mut other = doc.fork().with_actor(actor_y).unwrap();
     let mut tx = other.transaction();
     tx.put(ROOT, "b", 2).unwrap();
-    let y1 = tx.commit().0.unwrap();
+    let y1 = tx.commit().unwrap();
     assert!(other.get_change_by_hash(&y1).unwrap().deps().contains(&x1));
     doc.merge(&mut other).unwrap();
 
-    let mut tx = doc.transaction_at(PatchLog::inactive(), &[y1]).unwrap();
+    let mut tx = doc.transaction_at(&[y1]).unwrap();
     tx.put(ROOT, "c", 3).unwrap();
-    let hash = tx.commit().0.unwrap();
+    let hash = tx.commit().unwrap();
 
     let change = doc.get_change_by_hash(&hash).unwrap();
     assert_eq!(change.actor_id(), &actor_x, "isolation should reuse X");
@@ -133,20 +133,20 @@ fn isolation_reuses_derived_actor_and_lists_its_predecessor() {
 
     let mut tx = doc.transaction();
     tx.put(ROOT, "a", 1).unwrap();
-    let x1 = tx.commit().0.unwrap();
+    let x1 = tx.commit().unwrap();
 
     // Y starts independently, so X:1 is outside the ancestry of Y:1.
     let mut other = Automerge::new().with_actor(actor_y.clone()).unwrap();
     let mut tx = other.transaction();
     tx.put(ROOT, "b", 2).unwrap();
-    let y1 = tx.commit().0.unwrap();
+    let y1 = tx.commit().unwrap();
     assert!(other.get_change_by_hash(&y1).unwrap().deps().is_empty());
     doc.merge(&mut other).unwrap();
 
     // X cannot be reused at Y:1, so a concurrency actor is derived.
-    let mut tx = doc.transaction_at(PatchLog::inactive(), &[y1]).unwrap();
+    let mut tx = doc.transaction_at(&[y1]).unwrap();
     tx.put(ROOT, "c", 3).unwrap();
-    let derived1 = tx.commit().0.unwrap();
+    let derived1 = tx.commit().unwrap();
     let first = doc.get_change_by_hash(&derived1).unwrap();
     let derived_actor = first.actor_id().clone();
     assert_ne!(&derived_actor, &actor_x, "must not reuse X");
@@ -156,20 +156,18 @@ fn isolation_reuses_derived_actor_and_lists_its_predecessor() {
     // Z descends from the derived change but not from X:1, so the derived
     // actor's predecessor becomes a transitive ancestor rather than a head.
     let mut third = doc.fork().with_actor(ActorId::from(vec![3])).unwrap();
-    let mut tx = third
-        .transaction_at(PatchLog::inactive(), &[derived1])
-        .unwrap();
+    let mut tx = third.transaction_at(&[derived1]).unwrap();
     tx.put(ROOT, "d", 4).unwrap();
-    let z1 = tx.commit().0.unwrap();
+    let z1 = tx.commit().unwrap();
     assert_eq!(third.get_change_by_hash(&z1).unwrap().deps(), &[derived1]);
     doc.merge(&mut third).unwrap();
 
     // Isolating at Z:1 reuses the derived actor rather than deriving another:
     // X is still outside the ancestry, but the derived actor's whole chain is
     // within it.
-    let mut tx = doc.transaction_at(PatchLog::inactive(), &[z1]).unwrap();
+    let mut tx = doc.transaction_at(&[z1]).unwrap();
     tx.put(ROOT, "e", 5).unwrap();
-    let derived2 = tx.commit().0.unwrap();
+    let derived2 = tx.commit().unwrap();
 
     let change = doc.get_change_by_hash(&derived2).unwrap();
     assert_eq!(
@@ -198,17 +196,17 @@ fn legacy_transitive_actor_predecessor_loads_and_round_trips() {
     let mut doc = Automerge::new().with_actor(ActorId::from(vec![1])).unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "a", 1).unwrap();
-    let x1 = tx.commit().0.unwrap();
+    let x1 = tx.commit().unwrap();
 
     let mut other = doc.fork().with_actor(ActorId::from(vec![2])).unwrap();
     let mut tx = other.transaction();
     tx.put(ROOT, "b", 2).unwrap();
-    let y1 = tx.commit().0.unwrap();
+    let y1 = tx.commit().unwrap();
     doc.merge(&mut other).unwrap();
 
-    let mut tx = doc.transaction_at(PatchLog::inactive(), &[y1]).unwrap();
+    let mut tx = doc.transaction_at(&[y1]).unwrap();
     tx.put(ROOT, "c", 3).unwrap();
-    let x2 = tx.commit().0.unwrap();
+    let x2 = tx.commit().unwrap();
 
     // Recreate the legacy producer's shape independently of transaction_args:
     // X:2 depends on Y:1, which depends on X:1, but omits the direct X:1 edge.

@@ -1,10 +1,13 @@
 //! Signing handle, signature insertion, and automatic local publication tests.
+//!
+//! Ported from main. The root [`crate::Automerge`] wraps the generic document
+//! as `.0`, which these helpers reach for signing internals.
 
 use ed25519_dalek::{Signer, SigningKey};
 
 use crate::signature::{ed25519, signing_message, Insert};
 use crate::transaction::{CommitOptions, Transactable};
-use crate::{ActorId, Author, Automerge, Change, ChangeHash, PatchLog, ReadDoc, ROOT};
+use crate::{ActorId, Author, Automerge, Change, ChangeHash, ReadDoc, ROOT};
 
 use super::error;
 use crate::{SignatureBatchOutcome, SignatureInsertError};
@@ -14,9 +17,11 @@ mod author_invariant;
 mod batch;
 mod fork;
 mod fragments;
+mod hash_fragments;
 mod incoming;
 mod ingress;
 mod merge;
+mod mode;
 mod persistence;
 mod requests;
 mod sync;
@@ -59,12 +64,13 @@ pub(super) fn requested_hashes(doc: &mut Automerge) -> Vec<ChangeHash> {
 
 /// Whether `doc` has locally published `hash`.
 pub(super) fn is_published(doc: &mut Automerge, hash: &ChangeHash) -> bool {
-    doc.try_signing().unwrap().is_published(hash)
+    doc.0.try_signing().unwrap().is_published(hash)
 }
 
 /// The unpublished local drafts `doc` is tracking, in commit order.
 pub(super) fn drafts(doc: &mut Automerge) -> Vec<ChangeHash> {
-    doc.try_signing()
+    doc.0
+        .try_signing()
         .unwrap()
         .state
         .local_drafts
@@ -81,12 +87,31 @@ pub(super) fn signing_doc(key: &SigningKey, actor: u8) -> Automerge {
 
 /// How many Ed25519 signatures `doc` retains for `hash`.
 pub(super) fn signature_count(doc: &mut Automerge, hash: &ChangeHash) -> usize {
-    doc.try_signing()
+    doc.0
+        .try_signing()
         .unwrap()
         .state
         .signatures
         .ed25519_entries(hash)
         .count()
+}
+
+/// Push `change` straight into applied history without proof, bypassing
+/// admission: a deliberate ingress violation.
+pub(super) fn inject_applied_change(doc: &mut Automerge, change: &Change) {
+    let doc = &mut doc.0;
+    doc.put_actor_refs(std::slice::from_ref(change.actor_id()));
+    doc.update_history(change);
+    doc.signing
+        .changes_added(&doc.change_graph, &doc.authors, [change.hash()]);
+}
+
+/// Every proof-ready fragment of `doc`, as one signed wire stream.
+pub(super) fn signed_wire(doc: &Automerge) -> Vec<u8> {
+    doc.fragments(..)
+        .into_iter()
+        .flat_map(|f| f.bytes)
+        .collect()
 }
 
 /// `content` followed by one signatures chunk carrying `entries`, i.e. a
@@ -149,11 +174,11 @@ pub(super) fn append_at_level(
     for time in 0..10_000 {
         let mut next = doc.clone();
         let mut tx = match heads {
-            Some(heads) => next.transaction_at(PatchLog::inactive(), heads).unwrap(),
+            Some(heads) => next.transaction_at(heads).unwrap(),
             None => next.transaction(),
         };
         tx.put(ROOT, "value", value).unwrap();
-        let (hash, _) = tx.commit_with(CommitOptions::default().with_time(time));
+        let hash = tx.commit_with(CommitOptions::default().with_time(time));
         let hash = hash.unwrap();
         if hash.fragment_level() == level {
             *doc = next;
@@ -180,7 +205,7 @@ fn unsigned_document_rejects_try_signing_without_converting_mode() {
     tx.commit();
     let heads = doc.get_heads();
     assert!(matches!(
-        doc.try_signing(),
+        doc.0.try_signing(),
         Err(error::SigningMode::Required)
     ));
     assert_eq!(doc.get_heads(), heads);
@@ -240,18 +265,10 @@ fn pending_group_from_bob(
     bobs.apply_changes([doc.get_change_by_hash(&a1).unwrap()])
         .unwrap();
     let b1 = append_at_level(&mut bobs, None, 2, 0);
-    let bytes = [
+    let bytes = attach(
         bobs.get_change_by_hash(&b1).unwrap().raw_bytes(),
-        crate::storage::signatures::SignaturesChunk::encode(
-            crate::storage::signatures::HashEntries::canonicalize([(
-                b1,
-                crate::Signature::ed25519(sig(bob, &b1)),
-            )])
-            .unwrap(),
-        )
-        .bytes(),
-    ]
-    .concat();
+        [(b1, crate::Signature::ed25519(sig(bob, &b1)))],
+    );
     assert_eq!(doc.load_incremental(&bytes).unwrap(), 0);
     (b1, bytes)
 }
@@ -282,11 +299,10 @@ fn publishing_the_dependency_admits_the_pending_group_under_its_recorded_author(
     let a1 = append_at_level(&mut doc, None, 1, 0);
     let (b1, b1_bytes) = pending_group_from_bob(&mut doc, a1, &bob);
 
-    // Publish `a1`, then retry delivery (batch retry is introduced later).
     sign_doc(&mut doc, a1, &alice);
     doc.load_incremental(&b1_bytes).unwrap();
-    assert!(doc.try_signing().unwrap().is_published(&a1));
-    assert!(doc.try_signing().unwrap().is_published(&b1));
+    assert!(is_published(&mut doc, &a1));
+    assert!(is_published(&mut doc, &b1));
     assert_eq!(
         doc.get_author_for_actor(&ActorId::from([2])),
         Some(author(&bob))
@@ -388,7 +404,8 @@ fn local_fallback_is_published_while_its_container_waits_on_an_unpublished_bound
     assert!(is_published(&mut doc, &b));
     assert!(is_published(&mut doc, &c));
     assert_eq!(
-        doc.try_signing()
+        doc.0
+            .try_signing()
             .unwrap()
             .state
             .signatures
@@ -398,36 +415,30 @@ fn local_fallback_is_published_while_its_container_waits_on_an_unpublished_bound
     );
 }
 
-#[test]
-fn required_signatures_omits_an_injected_non_local_change_with_the_local_author() {
-    let k1 = key(1);
-    let alice = author(&k1);
-
-    // Build a change on a separate document claiming `alice` as its author.
+/// A change by `alice` under actor `[9]`, made on a separate document.
+fn forged_by(alice: &Author<'static>) -> (ChangeHash, Change) {
     let mut remote = Automerge::from_config(crate::Config::default().author(Some(alice.clone())))
         .with_actor(ActorId::from([9]))
         .unwrap();
     let mut tx = remote.transaction();
     tx.put(ROOT, "sneaky", "forged").unwrap();
-    let remote_hash = tx.commit().0.unwrap();
-    let remote_change = remote.get_change_by_hash(&remote_hash).unwrap();
+    let hash = tx.commit().unwrap();
+    (hash, remote.get_change_by_hash(&hash).unwrap())
+}
+
+#[test]
+fn required_signatures_omits_an_injected_non_local_change_with_the_local_author() {
+    let k1 = key(1);
+    let alice = author(&k1);
+    let (_, remote_change) = forged_by(&alice);
 
     // Even if an unverified non-local change bearing `alice`'s author somehow
-    // entered `ChangeGraph` directly via `History::update`, it was not locally
-    // authored in `doc` and must never be returned by `required_signatures`.
+    // entered `ChangeGraph` directly, it was not locally authored in `doc` and
+    // must never be returned by `required_signatures`.
     let mut doc = Automerge::from_config(crate::Config::default().signing(alice).unwrap())
         .with_actor(ActorId::from([1]))
         .unwrap();
-    doc.put_actor(ActorId::from([9]));
-    let _ = crate::automerge::history::History::new(
-        &mut doc.change_graph,
-        &mut doc.deps,
-        &mut doc.authors,
-        &doc.ops.actors,
-        &doc.visibility,
-        &mut doc.signing,
-    )
-    .update(&remote_change);
+    inject_applied_change(&mut doc, &remote_change);
 
     assert!(requested_hashes(&mut doc).is_empty());
     assert!(!doc.has_unpublished_changes());
@@ -452,26 +463,11 @@ fn required_signatures_tracks_a_local_commit_until_it_is_signed() {
 fn a_local_commit_depending_on_injected_history_is_requested_but_never_publishes() {
     let k1 = key(1);
     let alice = author(&k1);
-    let mut remote = Automerge::from_config(crate::Config::default().author(Some(alice.clone())))
-        .with_actor(ActorId::from([9]))
-        .unwrap();
-    let mut tx = remote.transaction();
-    tx.put(ROOT, "sneaky", "forged").unwrap();
-    let remote_hash = tx.commit().0.unwrap();
-    let remote_change = remote.get_change_by_hash(&remote_hash).unwrap();
+    let (remote_hash, remote_change) = forged_by(&alice);
     let mut doc = Automerge::from_config(crate::Config::default().signing(alice).unwrap())
         .with_actor(ActorId::from([1]))
         .unwrap();
-    doc.put_actor(ActorId::from([9]));
-    let _ = crate::automerge::history::History::new(
-        &mut doc.change_graph,
-        &mut doc.deps,
-        &mut doc.authors,
-        &doc.ops.actors,
-        &doc.visibility,
-        &mut doc.signing,
-    )
-    .update(&remote_change);
+    inject_applied_change(&mut doc, &remote_change);
 
     // Local signatures are requested even when publication is blocked by
     // injected history. The imported hash never becomes eligible.
@@ -495,9 +491,13 @@ fn a_local_commit_depending_on_injected_history_is_requested_but_never_publishes
 #[test]
 fn with_signing_skips_the_callback_on_an_unsigned_document() {
     let mut unsigned = Automerge::new();
-    assert!(!unsigned.with_signing::<bool>(|_| panic!("unsigned callback")));
+    assert!(!unsigned
+        .0
+        .with_signing::<bool>(|_| panic!("unsigned callback")));
     assert!(matches!(
-        unsigned.try_with_signing::<()>(|_| panic!("unsigned callback")),
+        unsigned
+            .0
+            .try_with_signing::<()>(|_| panic!("unsigned callback")),
         Err(error::SigningMode::Required)
     ));
 }
@@ -508,6 +508,7 @@ fn with_signing_runs_the_callback_with_required_access() {
         Automerge::from_config(crate::Config::default().signing(author(&key(7))).unwrap());
     let hash = append_at_level(&mut doc, None, 1, 0);
     let value = doc
+        .0
         .try_with_signing(|signing| {
             assert!(!signing.is_published(&hash));
             signing
@@ -517,7 +518,7 @@ fn with_signing_runs_the_callback_with_required_access() {
         })
         .unwrap();
     assert!(value);
-    assert_eq!(doc.with_signing(|_| 7usize), 7);
+    assert_eq!(doc.0.with_signing(|_| 7usize), 7);
 }
 
 #[test]
@@ -526,7 +527,7 @@ fn with_required_skips_the_closure_on_unsigned() {
     let unsigned = Automerge::new();
     let calls = Cell::new(0);
     assert_eq!(
-        unsigned.signing.with_required(|| {
+        unsigned.0.signing.with_required(|| {
             calls.set(calls.get() + 1);
             Err::<(), &str>("never evaluated")
         }),
@@ -542,7 +543,7 @@ fn with_required_propagates_ok_and_err_from_the_closure() {
         Automerge::from_config(crate::Config::default().signing(author(&key(7))).unwrap());
     let calls = Cell::new(0);
     assert_eq!(
-        required.signing.with_required(|| {
+        required.0.signing.with_required(|| {
             calls.set(calls.get() + 1);
             Ok::<(), &str>(())
         }),
@@ -550,7 +551,7 @@ fn with_required_propagates_ok_and_err_from_the_closure() {
     );
     assert_eq!(calls.get(), 1);
     assert_eq!(
-        required.signing.with_required(|| {
+        required.0.signing.with_required(|| {
             calls.set(calls.get() + 1);
             Err::<(), &str>("rejected")
         }),

@@ -5,9 +5,8 @@ use automerge::signature::error::SigningMessage;
 use automerge::signature::{ed25519, parse_signing_message, signing_message, Insert};
 use automerge::transaction::{CommitOptions, Transactable};
 use automerge::{
-    ActorId, Author, AutoCommit, Automerge, AutomergeError, Change, ChangeHash,
-    InvalidFragmentBytes, LoadChangeError, LoadOptions, LoadedGroup, ReadDoc,
-    SignatureBatchOutcome, SignatureInsertError, ROOT,
+    ActorId, Author, AutoCommit, Automerge, AutomergeError, ChangeHash, Fragment, LoadChangeError,
+    LoadOptions, LoadedGroup, ReadDoc, SignatureBatchOutcome, SignatureInsertError, ROOT,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -22,12 +21,19 @@ fn receiver_author() -> Author<'static> {
     key_and_author(200).1
 }
 
-fn signing_load() -> LoadOptions<'static> {
+fn signing_load() -> LoadOptions {
     LoadOptions::new().signing(receiver_author()).unwrap()
 }
 
 fn sign(key: &SigningKey, hash: &ChangeHash) -> ed25519::Signature {
     ed25519::Signature::from_bytes(key.sign(&signing_message(hash)).to_bytes())
+}
+
+fn wire(fragments: &[Fragment]) -> Vec<u8> {
+    fragments
+        .iter()
+        .flat_map(|f| f.bytes.iter().copied())
+        .collect()
 }
 
 /// Insert one signature through the public batch API, returning its owned
@@ -77,8 +83,7 @@ fn loaded_publication<D: Batch>(doc: &mut D) -> Automerge {
 /// with proof. Weaker than [`is_published`]: a signed change blocked behind an
 /// unpublished dependency exports but is not published.
 fn is_exportable(doc: &AutoCommit, hash: &ChangeHash) -> bool {
-    doc.get_fragment(*hash)
-        .is_some_and(|f| !doc.bundle_fragments([f]).is_empty())
+    doc.get_fragment(*hash).is_some()
 }
 
 /// The parts of the public signing surface both document types share, so the
@@ -123,7 +128,7 @@ fn automerge_withholds_fragments_until_the_commit_is_signed() {
         .unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "title", "fragments").unwrap();
-    let hash = tx.commit().0.unwrap();
+    let hash = tx.commit().unwrap();
 
     assert!(!is_published(&mut doc, &hash));
     assert!(doc.has_unpublished_changes());
@@ -169,7 +174,7 @@ fn published_wire() -> (SigningKey, ChangeHash, Vec<u8>) {
     alice.put(ROOT, "title", "fragments").unwrap();
     let a1 = alice.commit().unwrap();
     insert_one(&mut alice, a1, sign(&key, &a1)).unwrap();
-    let wire = alice.bundle_fragments(alice.fragments(..)).concat();
+    let wire = wire(&alice.fragments(..));
     (key, a1, wire)
 }
 
@@ -191,23 +196,25 @@ fn signed_fragments_load_into_another_signing_document() {
 #[test]
 #[allow(deprecated)]
 fn a_receiver_signs_its_reply_back_into_the_original_author() {
-    let (_alice_key, a1, wire) = published_wire();
+    let (_alice_key, a1, alice_wire) = published_wire();
     let (_, alice_author) = key_and_author(11);
     let (bob_key, bob_author) = key_and_author(22);
 
     let mut bob =
-        AutoCommit::load_with_options(&wire, LoadOptions::new().signing(bob_author).unwrap())
+        AutoCommit::load_with_options(&alice_wire, LoadOptions::new().signing(bob_author).unwrap())
             .unwrap();
     bob.set_actor(ActorId::from([2])).unwrap();
     bob.put(ROOT, "count", 2_i64).unwrap();
     let b1 = bob.commit().unwrap();
     insert_one(&mut bob, b1, sign(&bob_key, &b1)).unwrap();
-    let full_wire = bob.bundle_fragments(bob.fragments(..)).concat();
+    let full_wire = wire(&bob.fragments(..));
 
     // Alice, rebuilt from her own published history, admits Bob's reply.
-    let mut alice =
-        AutoCommit::load_with_options(&wire, LoadOptions::new().signing(alice_author).unwrap())
-            .unwrap();
+    let mut alice = AutoCommit::load_with_options(
+        &alice_wire,
+        LoadOptions::new().signing(alice_author).unwrap(),
+    )
+    .unwrap();
     assert!(is_published(&mut alice, &a1));
     alice.load_incremental(&full_wire).unwrap();
     assert_eq!(alice.get_heads(), bob.get_heads());
@@ -241,16 +248,16 @@ fn required_mode_load_rejects_a_bare_snapshot_of_signed_history() {
         .unwrap();
     let mut tx = source.transaction();
     tx.put(ROOT, "k", "v").unwrap();
-    let hash = tx.commit().0.unwrap();
+    let hash = tx.commit().unwrap();
     insert_one(&mut source, hash, sign(&key, &hash)).unwrap();
 
-    // A required-mode save is a signed snapshot that reloads in required mode;
-    // a bare snapshot of the same history is rejected without silent adoption.
-    let signed_snapshot = source.save();
-    let mut from_snapshot = Automerge::load_with_options(&signed_snapshot, signing_load()).unwrap();
-    assert_eq!(from_snapshot.get_heads(), vec![hash]);
-    assert!(is_published(&mut from_snapshot, &hash));
-    assert!(Automerge::load(&signed_snapshot).is_err());
+    // A required-mode save reloads in required mode; a bare snapshot of the
+    // same history is rejected without silent adoption.
+    let signed_save = source.save();
+    let mut from_save = Automerge::load_with_options(&signed_save, signing_load()).unwrap();
+    assert_eq!(from_save.get_heads(), vec![hash]);
+    assert!(is_published(&mut from_save, &hash));
+    assert!(Automerge::load(&signed_save).is_err());
 
     let mut unsigned_copy = Automerge::new();
     unsigned_copy
@@ -438,64 +445,77 @@ fn published_cover_and_loose_commit() -> (AutoCommit, ChangeHash) {
     (doc, loose_hash)
 }
 
-#[test]
-fn change_parse_with_signatures_recovers_the_signed_commit() {
-    let (doc, loose_hash) = published_cover_and_loose_commit();
-    let loose_meta = doc.fragments(0..=0).pop().unwrap();
-    let signed_commit = doc.bundle_fragments([loose_meta]).pop().unwrap();
+fn unsigned_snapshot() -> Vec<u8> {
+    let mut doc = AutoCommit::new();
+    doc.put(ROOT, "k", 1_i64).unwrap();
+    doc.save()
+}
 
-    let parsed_change = Change::parse_with_signatures(&signed_commit).unwrap();
-    assert_eq!(parsed_change.change().hash(), loose_hash);
-    // The bare change inside also parses on its own.
-    assert_eq!(
-        Change::parse_with_signatures(parsed_change.change().raw_bytes())
-            .unwrap()
-            .change()
-            .hash(),
-        loose_hash
-    );
+fn is_leftover_data(error: &AutomergeError) -> bool {
+    matches!(error, AutomergeError::Load(e) if e.to_string() == "a chunk contained leftover data")
 }
 
 #[test]
-fn change_parse_with_signatures_rejects_bad_framing() {
+fn a_parsed_loose_fragment_recovers_the_signed_commit() {
+    let (doc, loose_hash) = published_cover_and_loose_commit();
+    let loose = doc.fragments(0..=0).pop().unwrap();
+    assert_eq!(loose.meta.head, loose_hash);
+
+    let group = LoadedGroup::try_from(loose.bytes.as_slice()).unwrap();
+    assert!(group.is_signed());
+    let [change] = group.changes() else {
+        panic!("a loose fragment holds one change");
+    };
+    assert_eq!(change.hash(), loose_hash);
+    // The bare change inside also parses on its own.
+    let bare = LoadedGroup::try_from(change.raw_bytes()).unwrap();
+    assert!(!bare.is_signed());
+    assert_eq!(bare.changes()[0].hash(), loose_hash);
+}
+
+#[test]
+fn a_loaded_group_rejects_bad_framing() {
     let (mut doc, _loose_hash) = published_cover_and_loose_commit();
-    let loose_meta = doc.fragments(0..=0).pop().unwrap();
-    let signed_commit = doc.bundle_fragments([loose_meta]).pop().unwrap();
+    let signed_commit = doc.fragments(0..=0).pop().unwrap().bytes;
 
     let mut two_commits = signed_commit.clone();
     two_commits.extend_from_slice(&signed_commit);
-    assert!(matches!(
-        Change::parse_with_signatures(&two_commits),
-        Err(LoadChangeError::LeftoverData)
+    assert!(is_leftover_data(
+        &LoadedGroup::try_from(two_commits).unwrap_err()
     ));
+    assert!(LoadedGroup::try_from(doc.save()).is_err());
     assert!(matches!(
-        Change::parse_with_signatures(&doc.save()),
-        Err(LoadChangeError::WrongChunkType)
+        LoadedGroup::try_from(unsigned_snapshot()),
+        Err(AutomergeError::LoadChangeError(
+            LoadChangeError::WrongChunkType
+        ))
     ));
     let mut bad_sig_tail = signed_commit.clone();
     *bad_sig_tail.last_mut().unwrap() ^= 0xff;
-    assert!(matches!(
-        Change::parse_with_signatures(&bad_sig_tail),
-        Err(LoadChangeError::Parse(_))
-    ));
+    assert!(LoadedGroup::try_from(bad_sig_tail).is_err());
 }
 
 #[test]
-fn fragment_parse_with_signatures_recovers_every_cover_member() {
+fn a_parsed_cover_recovers_every_member() {
     let (mut doc, _loose_hash) = published_cover_and_loose_commit();
-    let bundle_meta = doc.fragments(1..).pop().unwrap();
-    let signed_bundle = doc.bundle_fragments([bundle_meta.clone()]).pop().unwrap();
+    let cover = doc.fragments(1..).pop().unwrap();
 
-    let parsed_bundle = bundle_meta.parse_with_signatures(&signed_bundle).unwrap();
-    assert_eq!(parsed_bundle.changes().len(), bundle_meta.members.len());
+    let group = LoadedGroup::try_from(cover.bytes.as_slice()).unwrap();
+    assert!(group.is_signed());
+    let mut parsed: Vec<_> = group.changes().iter().map(|c| c.hash()).collect();
+    parsed.sort();
+    let mut members = cover.meta.members.clone();
+    members.sort();
+    assert_eq!(parsed, members);
 
     // Interior members of the published cover are published although they
     // no longer export independently: the cover reclaimed their proofs.
-    let interior: Vec<_> = bundle_meta
+    let interior: Vec<_> = cover
+        .meta
         .members
         .iter()
         .copied()
-        .filter(|member| *member != bundle_meta.head)
+        .filter(|member| *member != cover.meta.head)
         .collect();
     assert!(!interior.is_empty());
     let published = loaded_publication(&mut doc);
@@ -506,39 +526,30 @@ fn fragment_parse_with_signatures_recovers_every_cover_member() {
 }
 
 #[test]
-fn fragment_parse_with_signatures_rejects_bad_framing_and_boundary() {
-    let (mut doc, _loose_hash) = published_cover_and_loose_commit();
-    let bundle_meta = doc.fragments(1..).pop().unwrap();
-    let signed_bundle = doc.bundle_fragments([bundle_meta.clone()]).pop().unwrap();
+fn a_loaded_group_rejects_a_doubled_cover_or_a_snapshot() {
+    let (doc, _loose_hash) = published_cover_and_loose_commit();
+    let signed_bundle = doc.fragments(1..).pop().unwrap().bytes;
 
     let mut doubled_bundle = signed_bundle.clone();
     doubled_bundle.extend_from_slice(&signed_bundle);
-    assert!(matches!(
-        bundle_meta.parse_with_signatures(&doubled_bundle),
-        Err(InvalidFragmentBytes::LeftoverData)
+    assert!(is_leftover_data(
+        &LoadedGroup::try_from(doubled_bundle).unwrap_err()
     ));
     assert!(matches!(
-        bundle_meta.parse_with_signatures(&doc.save()),
-        Err(InvalidFragmentBytes::WrongChunkType)
-    ));
-
-    let mut wrong_boundary = bundle_meta.clone();
-    wrong_boundary.boundary = vec![ChangeHash([0xff; 32])];
-    assert!(matches!(
-        wrong_boundary.parse_with_signatures(&signed_bundle),
-        Err(InvalidFragmentBytes::BoundaryMismatch)
+        LoadedGroup::try_from(unsigned_snapshot()),
+        Err(AutomergeError::LoadChangeError(
+            LoadChangeError::WrongChunkType
+        ))
     ));
 }
 
 #[test]
 fn already_parsed_groups_apply_into_a_signing_document_with_their_proofs() {
     let (mut doc, loose_hash) = published_cover_and_loose_commit();
-    let loose_meta = doc.fragments(0..=0).pop().unwrap();
-    let signed_commit = doc.bundle_fragments([loose_meta]).pop().unwrap();
-    let parsed_change = Change::parse_with_signatures(&signed_commit).unwrap();
-    let bundle_meta = doc.fragments(1..).pop().unwrap();
-    let signed_bundle = doc.bundle_fragments([bundle_meta.clone()]).pop().unwrap();
-    let parsed_bundle = bundle_meta.parse_with_signatures(&signed_bundle).unwrap();
+    let loose = doc.fragments(0..=0).pop().unwrap();
+    let parsed_change = LoadedGroup::try_from(loose.bytes).unwrap();
+    let cover = doc.fragments(1..).pop().unwrap();
+    let parsed_bundle = LoadedGroup::try_from(cover.bytes).unwrap();
 
     // Applying the already-parsed groups verifies and retains their proofs
     // without re-parsing raw bytes.
@@ -548,7 +559,7 @@ fn already_parsed_groups_apply_into_a_signing_document_with_their_proofs() {
             .unwrap(),
     );
     target
-        .apply_changes([parsed_bundle, LoadedGroup::from(parsed_change)])
+        .apply_changes([parsed_bundle, parsed_change])
         .unwrap();
     assert_eq!(target.get_heads(), doc.get_heads());
     assert!(is_published(&mut target, &loose_hash));
@@ -578,8 +589,10 @@ fn publication_failed_when_local_publication_enables_two_equivocating_groups() {
         clone.put(ROOT, "b", value).unwrap();
         let b = clone.commit().unwrap();
         insert_one(&mut clone, b, sign(&key, &b)).unwrap();
-        let fragment = clone.get_fragment(b).expect("fragment is signature-ready");
-        clone.bundle_fragments([fragment]).pop().unwrap()
+        clone
+            .get_fragment(b)
+            .expect("fragment is signature-ready")
+            .bytes
     };
     let (left_wire, right_wire) = (branch(2), branch(3));
     assert_eq!(source.load_incremental(&left_wire).unwrap(), 0);
@@ -596,4 +609,36 @@ fn publication_failed_when_local_publication_enables_two_equivocating_groups() {
     // Local publication retained; neither pending conflict applied.
     assert!(is_published(&mut source, &a));
     assert_eq!(source.get_heads(), vec![a]);
+}
+
+#[test]
+fn fragments_from_meta_refuses_unproved_or_non_canonical_metas() {
+    let (key, author) = key_and_author(99);
+    let mut doc = AutoCommit::from_config(automerge::Config::default().signing(author).unwrap())
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    doc.put(ROOT, "a", 1_i64).unwrap();
+    let a = doc.commit().unwrap();
+    doc.put(ROOT, "b", 2_i64).unwrap();
+    let b = doc.commit().unwrap();
+    insert_one(&mut doc, a, sign(&key, &a)).unwrap();
+    let proved = doc.get_fragment_meta(a).unwrap();
+    assert!(doc.get_fragment_meta(b).is_none());
+    assert_eq!(
+        doc.fragments_from_meta([proved]).unwrap(),
+        doc.fragments(..)
+    );
+
+    let mut unsigned = AutoCommit::new();
+    unsigned.apply_changes(doc.get_changes(&[])).unwrap();
+    let unproved = unsigned.get_fragment_meta(b).unwrap();
+    let mut non_canonical = unproved.clone();
+    non_canonical.members = vec![a, b];
+    non_canonical.boundary.clear();
+    for meta in [unproved, non_canonical] {
+        assert!(matches!(
+            doc.fragments_from_meta([meta]),
+            Err(AutomergeError::Signing(SigningError::BundleNotSupported))
+        ));
+    }
 }

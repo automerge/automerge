@@ -56,8 +56,7 @@ fn new_author_fork_cannot_reuse_the_old_authors_actor() {
     // Now actor [9] belongs to B; A's original document can't take it either.
     let b_wire = {
         fork.insert_signatures([(b, sig(&k2, &b))]);
-        fork.bundle_fragments([fork.get_fragment(b).unwrap()])
-            .concat()
+        fork.get_fragment(b).unwrap().bytes
     };
     let (mut source, _, _) = published_source();
     source.load_incremental(&b_wire).unwrap();
@@ -76,11 +75,7 @@ fn same_author_fork_may_reuse_the_actor() {
     doc.set_actor(ActorId::from([1])).unwrap();
     let d = append_at_level(&mut doc, None, 3, 0);
     assert_eq!(doc.get_change_by_hash(&d).unwrap().seq(), 2);
-    assert_eq!(requested_hashes(&mut doc), {
-        let mut v = vec![c, d];
-        v.sort_unstable();
-        v
-    });
+    assert_eq!(requested_hashes(&mut doc), sorted(&[c, d]));
     doc.insert_signatures([(c, sig(&k, &c)), (d, sig(&k, &d))]);
     assert!(!doc.has_unpublished_changes());
 
@@ -132,7 +127,7 @@ fn autocommit_checked_setter_rejects_before_closing_the_transaction() {
 #[allow(deprecated)]
 fn imported_collision_on_an_unused_configured_actor_fails_before_any_mutation() {
     let (source, _k, a) = published_source();
-    let wire = source.bundle_fragments(source.fragments(..)).concat();
+    let wire = signed_wire(&source);
 
     // B configures actor [1] while it is still unused, then imports A's
     // published chain, which binds [1] to A.
@@ -184,10 +179,11 @@ fn authorless_applied_history_is_not_the_fixed_authors_to_continue() {
     let mut doc = Automerge::new().with_actor(ActorId::from([1])).unwrap();
     append_at_level(&mut doc, None, 1, 0);
     doc.set_actor(ActorId::from([2])).unwrap();
-    doc.signing = SigningState::Required(Box::new(RequiredSigning::new(
-        doc.actors(),
+    doc.0.signing = SigningState::Required(Box::new(RequiredSigning::new(
+        &doc.0.ops.actors,
         ed25519::VerifyingAuthor::new(author(&key(7))).unwrap(),
     )));
+    doc.0.author = Some(author(&key(7)));
     assert_eq!(doc.get_author_for_actor(&ActorId::from([1])), None);
 
     // Applied history without an author is not ours to continue.

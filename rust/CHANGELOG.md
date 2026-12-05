@@ -2,59 +2,146 @@
 
 ### Breaking Changes
 
-* The `set_author` and `with_author` methods have been removed. Being able to
-  mutate author's created complexity for introducing change attestation. Authors
-  are now set via `Config` and `Automerge::from_config`, or when using
-  `Automerge::fork_with_options` and `Automerge::fork_with_author`.
-* `Automerge` no longer implements `SyncDoc`. Documents that do not require
-  attestation can still use the sync protocol by first calling
-  `Automerge::sync()?`.
-* `Automerge::set_actor` and `AutoCommit::set_actor` now return `Result`. They
-  are also marked as deprecated to move callers away from managing `ActorId`s
-  themselves.
-  The operations will fail when an `ActorId` becomes associated with more than
-  one author.
+* `PatchLog` is gone, along with `make_patches`, the `*_log_patches` methods,
+  `transaction_log_patches`, `transact_and_log_patches(_with)`,
+  `LoadOptions::patch_log`, `Success::patch_log` and `PatchLogMismatch`. To see
+  what an operation changed, take the heads before it and call
+  `diff(&before, &after)` afterwards. `Transaction::commit` now returns just the
+  change hash, `OwnedTransaction::commit` the document and the hash,
+  `Automerge::transaction_at` and `into_transaction` no longer take a patch log,
+  and `LoadOptions` no longer has a lifetime parameter.
+* Patches describe the net change between two states of the document. Their
+  order and grouping can differ from the operation-by-operation patches the
+  patch log produced (for example a conflict may arrive as a put marked
+  `conflict: true`), but applying them still takes the old state to the new.
+* The sync protocol has moved to the `automerge-sync` crate. Its types and
+  `SyncDoc` trait are unchanged apart from `receive_sync_message_log_patches`:
+  change `automerge::sync::…` imports to `automerge_sync::…`, and import
+  `automerge_sync::AutoCommitSync` for `AutoCommit::sync()` and
+  `has_our_changes()`.
+* The experimental bundle API (`bundle`, `bundle_fragments`,
+  `BundleChangeIter` and `AutomergeError::Unbundle`) is gone, and `Bundle` and
+  `BundleChange` now name the new bundle format (see Added). Bundles that API
+  saved in 0.8 to 0.12 (chunk type 3, now called BundleV0) still load.
+* `AutomergeError` has new variants (`ActorAuthorMismatch`,
+  `AuditModeRequired`, `InvalidChangeId`, `DecodeBundle`, `InvalidFragment`,
+  `MalformedBundle`, `Signing`, `SigningAuthor`, `UnretainedHashes`).
+  The payloads `automerge::error::MissingDep` and
+  `automerge::error::UnretainedHashes` can now be named.
+* `Automerge::load_with` (deprecated since 0.5.2) is removed; use
+  `load_with_options`. `AutoCommit::load_with` remains.
+* `transaction_at` and `into_transaction` return `AutomergeError` rather than
+  `PatchLogMismatch`.
+* `has_our_changes` is now a method of `automerge_sync::SyncDoc` rather than
+  of `Automerge`, so implementors of `SyncDoc` must provide it.
+* `diff` and `diff_obj` take `impl HeadsOrViewpoint`: pass `&[ChangeHash]`,
+  `&Vec<ChangeHash>`, an array reference or a `Viewpoint`. A `&&[ChangeHash]`
+  no longer coerces.
+* `automerge-c` is 0.3.0, needs Rust 1.90 and links against `automerge-sync`.
+  Its C API is unchanged.
+* `set_author` and `with_author` are removed. A document's author is fixed at
+  construction with `Config` and `from_config`, or chosen for a copy with
+  `fork_with_options` or `fork_with_author`. In wasm and JS, `create` and
+  `load` take an `author` option and `forkWithAuthor` replaces `setAuthor`.
+* An actor's first author association is permanent, including an anonymous
+  one: a change, bundle or document naming a different author for a bound
+  actor is rejected.
+* `set_actor` and `with_actor` return `Result` and are deprecated, so that
+  callers stop managing `ActorId`s themselves. They fail, leaving the selected
+  actor unchanged, when the actor is bound to a different author than the
+  document's (`AutomergeError::ActorAuthorMismatch`).
+* `apply_changes` and `apply_changes_batch` on the default types take anything
+  convertible into a `LoadedGroup`, so a `Change` still works but inference
+  over `.into()` may need a type annotation.
+* `automerge::Automerge` no longer implements `automerge_sync::SyncDoc`:
+  acquire sync access with `AutomergeSync::sync()`, and `AutoCommitSync::sync()`
+  now returns a `Result`. Both fail with `SigningError::SyncNotSupported` for
+  signing documents.
+* Loading without signing rejects signed input rather than discarding its
+  signatures: a change, bundle or document followed by a signatures chunk
+  fails with `SignedContent`, and nothing of it is applied. A damaged or
+  repeated signatures chunk fails the content it follows, and `rescue` refuses
+  signed data with `SigningError::RescueNotSupported`. An unknown chunk type is
+  reported as `UnknownChunkType`.
 
 ### Deprecated
 
-* `LoadOptions::migrate_strings` is deprecated. The majority of documents should
-  have migrated and so this option will be removed in another major version.
+* `LoadOptions::migrate_strings` is deprecated. Applications should migrate
+  legacy scalar strings explicitly. The option still performs the same
+  conversion; in signing mode that local migration remains an unpublished
+  draft until proved and published.
 
 ### Added
 
-* `Automerge::from_config` and `Autocommit::from_config` are introduced to allow
-  the construction of new documents with the given options. Currently the
-  options consist of an opaque `Author` or an ED25519 public key `Author`, and
-  the `TextEncoding`.
+* `automerge::next`: `Automerge` and `AutoCommit` types which keep only the
+  change hashes a document needs rather than the hash of every change in its
+  history, which makes them smaller and faster to load. They name history by
+  `ChangeId` (an actor and sequence number), return errors where an operation
+  needs history the document has not kept, and save in a compact bundle
+  format by default (`SaveFormat::Legacy` writes the document format older
+  versions read). The default types convert with `into_next()`, and next
+  documents back with `into_audit()`, which recomputes every hash.
+* `ChangeId`, `Bundle` and the bundle loader: every type loads bundles
+  (chunk type 5) as well as everything earlier versions saved.
+* `Config` and `from_config` construct documents with a text encoding and an
+  author. `ForkOptions` and `fork_with_options` choose a fork's author and
+  actor, and are checked before the source's pending edits commit.
+* `automerge::signature`: signature domain types (`Signature`, `SignatureTag`,
+  `SignatureBytes`, `signing_message`, `verify_signature`) and the signatures
+  chunk (type 4).
+* Required signing mode, for the default document types (the `next` types
+  keep too few hashes to sign: their `from_config` returns
+  `SigningError::AuditModeRequired` for a signing configuration, and
+  `into_next` of a signing document returns it unchanged inside a
+  `DisableAuditModeError`):
+  `Config::signing(author)` and `LoadOptions::signing(author)` take an Ed25519
+  public key as the author. Local commits are unpublished drafts until
+  signed: `signing_requests` lists the messages to sign outside Automerge,
+  `insert_signatures` verifies and stores signatures and publishes the
+  history they prove (`SignatureBatchOutcome`), and `has_unpublished_changes`
+  reports drafts still waiting. A signing document saves, exports and merges
+  only published history, each canonical fragment followed by its proof, and
+  admits only signed groups with complete proof (`apply_changes` takes
+  `LoadedGroup`s, including the bytes of one encoded group). It refuses
+  `fork_at`, the sync protocol, bare changes and bundles, merging with an
+  unsigned document, and changing author while drafts are unpublished.
+  `anonymize` of a signing document returns an unsigned diagnostic copy.
+  Documents created without signing keep working as before but cannot be
+  upgraded to signing: that would need authors and signatures for their
+  existing changes.
+* Write-frontiers: `mask_author(author, heads)` hides an author's changes
+  outside the history of `heads` from every read, diff and patch, without
+  removing them from the history; `reveal_author`, `set_write_frontier`,
+  `get_write_frontier`, `is_author_masked` and `LoadOptions::write_frontier`
+  manage the policy, which is local to the document instance. The `next` types
+  name the heads by `ChangeId`.
+* `Viewpoint`: `viewpoint()` snapshots a document's heads together with its
+  write-frontier. `diff` and `diff_obj` take heads or a viewpoint on either
+  side; a viewpoint is read under its own write-frontier, so masking and
+  revealing authors, which leave the heads unchanged, show up in the patches.
+  `diff_incremental` reports these changes too.
 
-#### Automerge Attestation
+### Changed
 
-This release includes major work on introducing attestation to Automerge to
-allow for changes to be signed and verified by ED25519 cryptographic keys. The
-introduction of this feature means the addition and changes of existing APIs.
-
-Documents prior to attestation remain compatible with the existing APIs.
-However, they cannot be upgraded to a document that can be attested. This would
-necessarily require the documents to have authors and signatures for the
-relevant changes.
-
-Certain methods are affected by a document that is being attested:
-* `SyncDoc` is not implemented for these documents, and `Automerge::sync` and
-  `Autocommit::sync` will return an error if it is an attested document.
-* `Automerge::anonymize` will return an `Automerge` document that is no longer
-  attested.
-* `Automerge::merge` requires both documents to be of the same mode, that is
-  either un-attested documents or attested documents.
-* `Automerge::save` and other saving methods will now persist encoded signature
-  data. When loading documents, a `VerificationMode` can be supplied via
-  `LoadOptions::verification_mode`. When `VerificationMode::Check` is used, then
-  signatures are expected to accompany changes to verify them.
-  If signatures are encountered with `VerificationMode::DontCheck`, then the
-  load will fail.
-* An attested document necessarily needs changes to be signed. In order to know
-  what to sign, use `Automerge::signing_requests`. Once signatures have been
-  created, use `Automerge::insert_signatures` which produces a report of the
-  outcome.
+* A change that fails to apply (a malformed actor or op data) returns an
+  error rather than panicking. The batch of ready changes it arrived in, or
+  the queued bundle, is dropped, so later applies and saves are unaffected.
+* Bundles whose dependencies are missing are queued by `load`,
+  `load_incremental` and `apply_fragments` until the dependencies arrive,
+  rather than failing; `save` keeps them, and `get_missing_deps` reports
+  what they lack. `load` tolerates missing dependencies whenever the data
+  holds a document chunk or a bundle, not only when it starts with a document.
+* A legacy-format save writes queued bundles as their changes, so versions
+  which predate bundles can read it.
+* `load_incremental` skips a bundle whose heads the document already has
+  without decoding it.
+* Every new change depends directly on its actor's previous change, including
+  one made with `transaction_at` on older heads. `transaction_at` reuses the
+  document's actor only when the heads cover all of that actor's changes,
+  and otherwise commits under a derived actor.
+* `VerificationMode::DontCheck`, and so `load_unverified_heads` and `rescue`,
+  loads documents with misordered marks. `rescue` no longer verifies heads.
+* `save` no longer panics on unused actors in release builds.
 
 ### Fixed
 

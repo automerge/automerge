@@ -1,9 +1,16 @@
 import { describe, it, before } from "mocha";
 import assert from "assert";
-import { webcrypto } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  sign as signWith,
+  webcrypto,
+} from "node:crypto";
 import { create, load, initSyncState } from "../nodejs/automerge_wasm.cjs";
 import type {
   Automerge,
+  Fragment,
   SignatureBatchOutcome,
   SignatureInsertion,
   SigningRequest,
@@ -12,6 +19,10 @@ import type {
 const subtle = webcrypto.subtle;
 
 const SIGNING_PREFIX = "automerge-change-signature-v1";
+
+const CHUNK_MAGIC = [0x85, 0x6f, 0x4a, 0x83];
+const CHUNK_SIGNATURES = 4;
+const CHUNK_BUNDLE = 5;
 
 type Signer = {
   author: string;
@@ -33,6 +44,22 @@ async function makeSigner(): Promise<Signer> {
   };
 }
 
+const ED25519_PKCS8_PREFIX = "302e020100300506032b657004220420";
+
+/** A signer whose key, and so whose change hashes, never vary. */
+function fixedSigner(seed: number): Signer {
+  const der = Buffer.from(
+    ED25519_PKCS8_PREFIX + seed.toString(16).padStart(2, "0").repeat(32),
+    "hex",
+  );
+  const key = createPrivateKey({ key: der, format: "der", type: "pkcs8" });
+  const { x } = createPublicKey(key).export({ format: "jwk" });
+  return {
+    author: Buffer.from(x as string, "base64url").toString("hex"),
+    sign: async (data) => new Uint8Array(signWith(null, data, key)),
+  };
+}
+
 async function signAll(requests: SigningRequest[], signer: Signer) {
   const inputs = [];
   for (const { message } of requests) {
@@ -50,6 +77,50 @@ function completed(outcome: SignatureBatchOutcome): SignatureInsertion[] {
 function messageFor(hash: string): Uint8Array {
   const prefix = Buffer.from(SIGNING_PREFIX, "utf8");
   return new Uint8Array(Buffer.concat([prefix, Buffer.from(hash, "hex")]));
+}
+
+type Chunk = { type: number; start: number; end: number };
+
+/** The top-level chunks of `bytes`, by type and byte range. */
+function chunks(bytes: Uint8Array): Chunk[] {
+  const out: Chunk[] = [];
+  let pos = 0;
+  while (pos < bytes.length) {
+    assert.deepEqual([...bytes.subarray(pos, pos + 4)], CHUNK_MAGIC);
+    const type = bytes[pos + 8];
+    let len = 0;
+    let shift = 0;
+    let at = pos + 9;
+    for (;;) {
+      const byte = bytes[at++];
+      len += (byte & 0x7f) * 2 ** shift;
+      shift += 7;
+      if (byte < 0x80) break;
+    }
+    out.push({ type, start: pos, end: at + len });
+    pos = at + len;
+  }
+  return out;
+}
+
+/** The checksum a chunk header carries for the rest of `chunk`. */
+function checksum(bytes: Uint8Array, chunk: Chunk): Uint8Array {
+  const digest = createHash("sha256")
+    .update(bytes.subarray(chunk.start + 8, chunk.end))
+    .digest();
+  return new Uint8Array(digest.subarray(0, 4));
+}
+
+/** `fragment`'s bytes with its last signature byte flipped and the
+ * signatures chunk's checksum recomputed, so only verification can fail. */
+function forged(fragment: Fragment): Uint8Array {
+  const bytes = fragment.bytes.slice();
+  const [, signatures] = chunks(bytes);
+  const header = bytes.subarray(signatures.start + 4, signatures.start + 8);
+  assert.deepEqual(header, checksum(bytes, signatures));
+  bytes[signatures.end - 1] ^= 0xff;
+  header.set(checksum(bytes, signatures));
+  return bytes;
 }
 
 /** A signing document with `values.length` committed, unsigned local changes. */
@@ -90,17 +161,11 @@ async function receiverDoc(): Promise<Automerge> {
   return create({ signing: true, author: (await makeSigner()).author });
 }
 
-/** `{...meta, bytes}` fragments, optionally restricted to one level. */
-function exportFragments(doc: Automerge, selector?: never) {
-  const meta = doc.getFragmentMetadata(selector);
+/** Every listed fragment with its bytes. */
+function exportFragments(doc: Automerge): Fragment[] {
+  const meta = doc.getFragmentMetadata();
   const bytes = doc.bundleFragmentMetadata(meta);
   return meta.map((m, i) => ({ ...m, bytes: bytes[i] }));
-}
-
-/** `{head, parents, bytes}` commits from the level-0 metadata. */
-function exportCommits(doc: Automerge) {
-  const fs = exportFragments(doc, 0 as never);
-  return fs.map((f) => ({ head: f.head, parents: f.boundary, bytes: f.bytes }));
 }
 
 describe("signing option plumbing", () => {
@@ -127,8 +192,25 @@ describe("signing option plumbing", () => {
     );
   });
 
+  it("create rejects signing mode outside audit mode", async () => {
+    const { author } = await makeSigner();
+    assert.throws(
+      () => create({ signing: true, author, auditMode: false }),
+      RangeError,
+    );
+  });
+
   it("load rejects signing mode without an author", () => {
     assert.throws(() => load(new Uint8Array(0), { signing: true }), RangeError);
+  });
+
+  it("load rejects signing mode outside audit mode", async () => {
+    const { author } = await makeSigner();
+    assert.throws(
+      () =>
+        load(new Uint8Array(0), { signing: true, author, auditMode: false }),
+      RangeError,
+    );
   });
 
   it("load accepts a usable author and fixes it on the document", async () => {
@@ -166,6 +248,18 @@ describe("signingRequests()", () => {
       snapshotHashes,
     );
     assert.equal(doc.signingRequests().length, 2);
+  });
+
+  it("commits a pending transaction before listing requests", async () => {
+    const { doc } = await draftingDoc([]);
+    doc.put("/", "pending", 1);
+    assert.equal(doc.pendingOps(), 1);
+    const requests = doc.signingRequests();
+    assert.equal(doc.pendingOps(), 0);
+    assert.deepEqual(
+      requests.map((r) => r.hash),
+      doc.getHeads(),
+    );
   });
 
   it("throws on an unsigned document without closing the pending transaction", () => {
@@ -307,12 +401,20 @@ describe("insertSignatures()", () => {
     assert.equal(unsigned.hasUnpublishedChanges(), false);
   });
 
-  // Only the marshalled shape of the `publicationFailed` arm belongs here; the
-  // choreography that produces it is pinned by batch.rs::
-  // simultaneously_admissible_pending_equivocation_fails_publication_but_retains_state.
   // The `publicationFailed` arm needs two equivocating pending groups to
-  // trigger; that scenario is pinned in Rust by
-  // `signing::tests::batch::simultaneously_admissible_pending_equivocation_fails_publication_but_retains_state`.
+  // trigger; that scenario is pinned in Rust, not here.
+});
+
+describe("hasUnpublishedChanges()", () => {
+  it("never commits a pending transaction", async () => {
+    const { doc } = await draftingDoc([]);
+    assert.equal(doc.hasUnpublishedChanges(), false);
+    doc.put("/", "pending", 1);
+    doc.hasUnpublishedChanges();
+    assert.equal(doc.pendingOps(), 1);
+    doc.commit();
+    assert.equal(doc.hasUnpublishedChanges(), true);
+  });
 });
 
 describe("entry points on a signing document", () => {
@@ -345,12 +447,31 @@ describe("entry points on a signing document", () => {
     assert.throws(() => doc.merge(unsignedPeer), RangeError);
   });
 
+  it("an unsigned document rejects merging a signing one", () => {
+    const heads = unsignedPeer.getHeads();
+    assert.throws(() => unsignedPeer.merge(doc), RangeError);
+    assert.deepEqual(unsignedPeer.getHeads(), heads);
+  });
+
   it("merge accepts another signing document and returns the new heads", async () => {
     const { signer, doc: peer } = await draftingDoc([7], "02");
     await publish(peer, signer);
     const merged = peer.merge(doc);
     assert.deepEqual(merged.sort(), peer.getHeads().sort());
     assert.ok(merged.includes(head));
+  });
+
+  it("merge leaves out the other document's unpublished drafts", async () => {
+    const { signer, doc: source } = await draftingDoc([1], "03");
+    await publish(source, signer);
+    const published = source.getHeads();
+    source.put("/", "draft", true);
+    source.commit("draft", 2);
+    const target = await receiverDoc();
+    target.merge(source);
+    assert.deepEqual(target.getHeads(), published);
+    assert.equal(target.get("/", "draft"), undefined);
+    assert.equal(target.get("/", "k1"), 1);
   });
 
   it("generateSyncMessage rejects a signing document", () => {
@@ -377,6 +498,183 @@ describe("entry points on a signing document", () => {
   it("load rejects a signed snapshot without signing options", () => {
     assert.throws(() => load(doc.save()), RangeError);
   });
+
+  it("an unsigned document rejects signed fragments", () => {
+    const fresh = create({ actor: "0a" });
+    assert.throws(() => fresh.applyFragments(exportFragments(doc)), RangeError);
+    assert.deepEqual(fresh.getHeads(), []);
+  });
+});
+
+describe("fragments on a signing document", () => {
+  it("lists nothing until the local author has signed", async () => {
+    const { signer, doc } = await draftingDoc([1, 2]);
+    assert.deepEqual(doc.getFragmentMetadata(), []);
+    assert.deepEqual(doc.getFragmentsAfter([]), []);
+    await publish(doc, signer);
+    assert.ok(doc.getFragmentMetadata().length > 0);
+  });
+
+  it("lists only published history after a further draft", async () => {
+    const { signer, doc } = await draftingDoc([1]);
+    await publish(doc, signer);
+    const published = doc.getHeads();
+    doc.put("/", "draft", true);
+    doc.commit("draft", 2);
+    const target = await receiverDoc();
+    target.applyFragments(doc.getFragmentsAfter([]));
+    assert.deepEqual(target.getHeads(), published);
+    assert.equal(target.get("/", "draft"), undefined);
+  });
+
+  it("encodes each fragment as a bundle followed by its signatures", async () => {
+    const { signer, doc } = await draftingDoc([1, 2, 3]);
+    await publish(doc, signer);
+    for (const fragment of exportFragments(doc)) {
+      assert.deepEqual(
+        chunks(fragment.bytes).map((c) => c.type),
+        [CHUNK_BUNDLE, CHUNK_SIGNATURES],
+      );
+    }
+  });
+
+  it("getFragmentsAfter sends a partly covered fragment whole even when partial", async () => {
+    const signer = fixedSigner(1);
+    const doc = create({
+      signing: true,
+      author: signer.author,
+      actor: "0123456789abcdef",
+    });
+    for (let i = 0; i < 300; i++) {
+      doc.put("/", "n", i);
+      doc.commit(null, 1700000013);
+    }
+    await publish(doc, signer);
+    const fragment = doc
+      .getFragmentMetadata({ start: 1 })
+      .find((m) => m.members.length > 2);
+    assert.ok(fragment, "fixed inputs produce a multi-change fragment");
+    const [whole] = doc.bundleFragmentMetadata([fragment]);
+    const covered = fragment.members.find(
+      (m) => m !== fragment.head && !fragment.boundary.includes(m),
+    );
+    assert.ok(covered);
+    for (const partial of [false, true]) {
+      const after = doc.getFragmentsAfter([covered], partial);
+      const sent = after.find((f) => f.head === fragment.head);
+      assert.ok(sent, `partial: ${partial}`);
+      assert.deepEqual(sent.bytes, whole);
+      for (const f of after) {
+        assert.deepEqual(
+          chunks(f.bytes).map((c) => c.type),
+          [CHUNK_BUNDLE, CHUNK_SIGNATURES],
+        );
+      }
+    }
+  });
+
+  it("bundleFragmentMetadata throws for a meta it cannot prove", async () => {
+    const doc = await publishedDoc();
+    const [meta] = doc.getFragmentMetadata();
+    assert.throws(
+      () => doc.bundleFragmentMetadata([{ ...meta, head: "ff".repeat(32) }]),
+      RangeError,
+    );
+  });
+
+  it("getFragmentMeta finds a listed fragment by its head", async () => {
+    const doc = await publishedDoc();
+    for (const meta of doc.getFragmentMetadata()) {
+      assert.deepEqual(doc.getFragmentMeta(meta.head), meta);
+    }
+  });
+
+  it("applyFragments rejects a fragment stripped of its signatures", async () => {
+    const [fragment] = exportFragments(await publishedDoc());
+    const [bundle] = chunks(fragment.bytes);
+    const target = await receiverDoc();
+    assert.throws(
+      () =>
+        target.applyFragments([
+          {
+            ...fragment,
+            bytes: fragment.bytes.slice(bundle.start, bundle.end),
+          },
+        ]),
+      RangeError,
+    );
+    assert.deepEqual(target.getHeads(), []);
+  });
+
+  it("applyFragments rejects a fragment whose signature does not verify", async () => {
+    const [fragment] = exportFragments(await publishedDoc());
+    const target = await receiverDoc();
+    assert.throws(
+      () => target.applyFragments([{ ...fragment, bytes: forged(fragment) }]),
+      RangeError,
+    );
+    assert.deepEqual(target.getHeads(), []);
+  });
+
+  it("applyFragments applies nothing from a batch holding one forged fragment", async () => {
+    const { signer, doc } = await draftingDoc([1, 2, 3]);
+    await publish(doc, signer);
+    const [first, second, last] = doc.getFragmentsAfter([]);
+    const target = await receiverDoc();
+    assert.throws(
+      () =>
+        target.applyFragments([
+          first,
+          second,
+          { ...last, bytes: forged(last) },
+        ]),
+      RangeError,
+    );
+    assert.deepEqual(target.getHeads(), []);
+  });
+
+  it("drops a forged fragment held for its ancestry once the ancestry arrives", async () => {
+    const { signer, doc, heads } = await draftingDoc([1, 2, 3]);
+    await publish(doc, signer);
+    const [first, second, last] = doc.getFragmentsAfter([]);
+    const target = await receiverDoc();
+    // Its author is unknown until the ancestry arrives, so it cannot be
+    // disproved yet and waits instead.
+    target.applyFragments([{ ...last, bytes: forged(last) }]);
+    assert.deepEqual(target.getHeads(), []);
+    target.applyFragments([first, second]);
+    assert.deepEqual(target.getHeads(), [heads[1]]);
+    assert.deepEqual(target.materialize("/"), { k1: 1, k2: 2 });
+    target.applyFragments([last]);
+    assert.deepEqual(target.getHeads(), doc.getHeads());
+  });
+
+  it("applyFragments trusts the bytes over mislabelled metadata", async () => {
+    const doc = await publishedDoc();
+    const [fragment] = exportFragments(doc);
+    for (const mislabelled of [
+      { ...fragment, head: "ff".repeat(32) },
+      { ...fragment, boundary: ["ff".repeat(32)] },
+    ]) {
+      const target = await receiverDoc();
+      target.applyFragments([mislabelled]);
+      assert.deepEqual(target.getHeads(), doc.getHeads());
+    }
+  });
+
+  it("syncFragments converges two signing peers on published history", async () => {
+    const a = await draftingDoc([1], "0a");
+    const b = await draftingDoc([2], "0b");
+    await publish(a.doc, a.signer);
+    await publish(b.doc, b.signer);
+    let toB = a.doc.syncFragments([]);
+    let toA = b.doc.syncFragments(toB);
+    toB = a.doc.syncFragments(toA);
+    b.doc.syncFragments(toB);
+    assert.deepEqual(a.doc.getHeads().sort(), b.doc.getHeads().sort());
+    assert.deepEqual(a.doc.materialize("/"), { k1: 1, k2: 2 });
+    assert.deepEqual(b.doc.materialize("/"), { k1: 1, k2: 2 });
+  });
 });
 
 describe("end to end", () => {
@@ -388,16 +686,24 @@ describe("end to end", () => {
     assert.equal(doc.hasUnpublishedChanges(), false);
     const content = { k1: 1, k2: 2 };
 
-    const viaCommits = await receiverDoc();
-    viaCommits.addCommits(exportCommits(doc));
-    assert.deepEqual(viaCommits.getHeads(), doc.getHeads());
-    assert.deepEqual(viaCommits.materialize("/"), content);
-    assert.equal(viaCommits.hasUnpublishedChanges(), false);
-
     const viaFragments = await receiverDoc();
-    viaFragments.addFragments(exportFragments(doc));
+    viaFragments.applyFragments(exportFragments(doc));
     assert.deepEqual(viaFragments.getHeads(), doc.getHeads());
     assert.deepEqual(viaFragments.materialize("/"), content);
+    assert.deepEqual(viaFragments.signingRequests(), []);
+    assert.equal(viaFragments.hasUnpublishedChanges(), false);
+
+    const viaAfter = await receiverDoc();
+    viaAfter.applyFragments(doc.getFragmentsAfter([]));
+    assert.deepEqual(viaAfter.getHeads(), doc.getHeads());
+    assert.deepEqual(viaAfter.materialize("/"), content);
+
+    const viaIncremental = await receiverDoc();
+    for (const fragment of exportFragments(doc)) {
+      viaIncremental.loadIncremental(fragment.bytes);
+    }
+    assert.deepEqual(viaIncremental.getHeads(), doc.getHeads());
+    assert.deepEqual(viaIncremental.materialize("/"), content);
 
     const wire = Buffer.concat(exportFragments(doc).map((f) => f.bytes));
     const loaded = load(wire, { signing: true, author: signer.author });
@@ -405,23 +711,35 @@ describe("end to end", () => {
     assert.deepEqual(loaded.materialize("/"), content);
   });
 
-  it("addFragments rejects a fragment with an unknown boundary", async () => {
-    const [fragment] = exportFragments(await publishedDoc());
-    const target = await receiverDoc();
-    assert.throws(
-      () => target.addFragments([{ ...fragment, boundary: ["ff".repeat(32)] }]),
-      RangeError,
-    );
-    assert.deepEqual(target.getHeads(), []);
+  it("saves the published cover as signed bundles a signing load accepts", async () => {
+    const { signer, doc } = await draftingDoc([1, 2, 3]);
+    await publish(doc, signer);
+    const saved = doc.save();
+    const types = chunks(saved).map((c) => c.type);
+    assert.ok(types.length > 0 && types.length % 2 === 0, `${types}`);
+    for (let i = 0; i < types.length; i += 2) {
+      assert.deepEqual(types.slice(i, i + 2), [CHUNK_BUNDLE, CHUNK_SIGNATURES]);
+    }
+    const loaded = load(saved, {
+      signing: true,
+      author: (await makeSigner()).author,
+    });
+    assert.deepEqual(loaded.getHeads(), doc.getHeads());
+    assert.deepEqual(loaded.materialize("/"), { k1: 1, k2: 2, k3: 3 });
+    assert.equal(loaded.hasUnpublishedChanges(), false);
   });
 
-  it("addCommits rejects a commit with an unknown head", async () => {
-    const [commit] = exportCommits(await publishedDoc());
-    const target = await receiverDoc();
-    assert.throws(
-      () => target.addCommits([{ ...commit, head: "ff".repeat(32) }]),
-      RangeError,
-    );
-    assert.deepEqual(target.getHeads(), []);
+  it("save leaves out unpublished drafts", async () => {
+    const { signer, doc } = await draftingDoc([1]);
+    await publish(doc, signer);
+    const published = doc.getHeads();
+    doc.put("/", "draft", true);
+    doc.commit("draft", 2);
+    const loaded = load(doc.save(), { signing: true, author: signer.author });
+    assert.deepEqual(loaded.getHeads(), published);
+    assert.equal(loaded.get("/", "draft"), undefined);
+    // The live document keeps its draft.
+    assert.equal(doc.hasUnpublishedChanges(), true);
+    assert.equal(doc.get("/", "draft"), true);
   });
 });

@@ -48,10 +48,10 @@ fn required_construction_requires_a_usable_author_without_creating_history() {
         Automerge::from_config(crate::Config::default().signing(expected.clone()).unwrap());
     assert_eq!(doc.get_author(), Some(&expected));
     assert!(doc.get_heads().is_empty());
-    assert!(doc.staged.is_empty());
+    assert!(doc.0.staged.is_empty());
     let before = format!("{doc:?}");
     {
-        let signing = doc.try_signing().unwrap();
+        let signing = doc.0.try_signing().unwrap();
         assert_eq!(signing.state.author.author(), &expected);
         assert!(signing.graph.is_empty());
         assert_eq!(signing.ops.actors.len(), 0);
@@ -68,11 +68,10 @@ fn published_required_fork_still_rejects_a_missing_or_invalid_author() {
         .unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "value", 1).unwrap();
-    let (hash, _) = tx.commit();
-    let hash = hash.unwrap();
+    let hash = tx.commit().unwrap();
     let sig = ed25519::Signature::from_bytes(key.sign(&signing_message(&hash)).to_bytes());
     super::insert_one(&mut doc, hash, &sig).unwrap();
-    assert!(doc.try_signing().unwrap().is_published(&hash));
+    assert!(doc.0.try_signing().unwrap().is_published(&hash));
     let mut candidates = vec![None];
     candidates.extend(invalid_authors().into_iter().map(Some));
     for candidate in candidates {
@@ -91,16 +90,16 @@ fn only_the_first_commit_of_an_actor_carries_the_author_footer() {
     let mut doc = Automerge::from_config(crate::Config::default().signing(alice.clone()).unwrap());
     let mut tx = doc.transaction();
     tx.put(ROOT, "first", 1).unwrap();
-    let (first, _) = tx.commit();
-    let first = doc.get_change_by_hash(&first.unwrap()).unwrap();
+    let first = tx.commit().unwrap();
+    let first = doc.get_change_by_hash(&first).unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "second", 2).unwrap();
-    let (second, _) = tx.commit();
-    let second = doc.get_change_by_hash(&second.unwrap()).unwrap();
+    let second = tx.commit().unwrap();
+    let second = doc.get_change_by_hash(&second).unwrap();
     assert_eq!(first.author().as_ref(), Some(&alice));
     assert!(second.author().is_none());
     assert_eq!(doc.get_author(), Some(&alice));
-    assert_eq!(doc.try_signing().unwrap().state.author.author(), &alice);
+    assert_eq!(doc.0.try_signing().unwrap().state.author.author(), &alice);
 }
 
 #[test]
@@ -110,8 +109,7 @@ fn same_author_fork_keeps_the_identity_and_the_old_actor_binding() {
     let actor = doc.get_actor().clone();
     let mut tx = doc.transaction();
     tx.put(ROOT, "first", 1).unwrap();
-    let (first, _) = tx.commit();
-    let first = doc.get_change_by_hash(&first.unwrap()).unwrap().hash();
+    let first = tx.commit().unwrap();
 
     // A same-author fork is a normal fork: fresh actor, same author and the
     // old actor's binding intact; the source is untouched.
@@ -119,7 +117,7 @@ fn same_author_fork_keeps_the_identity_and_the_old_actor_binding() {
     let mut fork = doc.fork_with_author(Some(alice.clone())).unwrap();
     assert_eq!(format!("{doc:?}"), before);
     assert_ne!(fork.get_actor(), &actor);
-    assert_eq!(fork.try_signing().unwrap().state.author.author(), &alice);
+    assert_eq!(fork.0.try_signing().unwrap().state.author.author(), &alice);
     assert_eq!(fork.get_author_for_actor(&actor).as_ref(), Some(&alice));
     // The inherited draft is still signable with the retained verifier.
     let old_signature = ed25519::Signature::from_bytes(
@@ -160,11 +158,11 @@ fn handle_borrows_the_retained_verifier_without_changing_the_document() {
     let hash = ChangeHash([3; 32]);
     let signature = ed25519::Signature::from_bytes(key.sign(&signing_message(&hash)).to_bytes());
     let retained = {
-        let signing = doc.try_signing().unwrap();
+        let signing = doc.0.try_signing().unwrap();
         std::ptr::from_ref(&signing.state.author)
     };
     for _ in 0..2 {
-        let signing = doc.try_signing().unwrap();
+        let signing = doc.0.try_signing().unwrap();
         assert_eq!(std::ptr::from_ref(&signing.state.author), retained);
         let witness = signing.state.author.verify_hash(&hash, &signature).unwrap();
         assert_eq!(witness.hash(), &hash);

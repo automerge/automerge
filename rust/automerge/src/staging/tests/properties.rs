@@ -6,9 +6,9 @@ use std::num::NonZeroU64;
 
 use proptest::prelude::*;
 
-use crate::{ActorId, Automerge, Change, ExpandedChange};
+use crate::{ActorId, Change, ExpandedChange};
 
-use super::{hashes, stage};
+use super::{hashes, new_doc, stage};
 
 #[derive(Clone, Debug)]
 struct Step {
@@ -83,7 +83,7 @@ fn materialize(recipe: &Recipe) -> (Vec<Change>, Vec<Vec<usize>>) {
         dependencies.push(deps);
     }
     // Fixture guard: compatible real changes, not fabricated hashes.
-    let mut document = Automerge::new();
+    let mut document = new_doc();
     document.apply_changes(changes.clone()).unwrap();
     (changes, dependencies)
 }
@@ -117,7 +117,7 @@ fn check(
             .collect::<Vec<_>>(),
     );
     let before: Vec<_> = staged.iter().cloned().collect();
-    let mut applied = Automerge::new();
+    let mut applied = new_doc();
     applied
         .apply_changes(changes[..applied_len].to_vec())
         .unwrap();
@@ -131,7 +131,7 @@ fn check(
     for (position, change) in prepared.changes().iter().enumerate() {
         for dep in change.deps() {
             assert!(
-                applied.change_graph.has_change(dep) || actual[..position].contains(dep),
+                applied.change_graph.has_change(dep).unwrap() || actual[..position].contains(dep),
                 "dependency must be available before its dependent"
             );
         }
@@ -172,7 +172,7 @@ fn check(
         .unwrap();
     let completed: HashSet<_> = actual.into_iter().collect();
     for _ in 0..2 {
-        staged.remove_completed(&completed, &applied.change_graph);
+        staged.remove_completed(&completed);
         assert_eq!(staged.iter().cloned().collect::<Vec<_>>(), blocked);
         assert_eq!(staged.is_empty(), blocked.is_empty());
         assert_eq!(

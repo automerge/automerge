@@ -3,21 +3,16 @@ import * as Automerge from "../src/entrypoints/fullfat_node.js"
 
 type CounterDoc = { counter: number }
 
-// Timestamps affect change hashes and thus fragment levels. For 1,500 updates,
-// this timestamp gives us both nonempty boundaries and actual checkpoints.
-const FIXED_TIME = 1700000013
-
-function makeDoc(numChanges = 1500): Automerge.Doc<CounterDoc> {
-  // Use change rather than from so the initial commit also gets a fixed time.
-  let doc = Automerge.change(
-    Automerge.init<CounterDoc>({ actor: "0123456789abcdef" }),
-    { time: FIXED_TIME },
-    d => {
-      d.counter = 0
-    },
-  )
-  for (let i = 1; i <= numChanges; i++) {
-    doc = Automerge.change(doc, { time: FIXED_TIME }, d => {
+// Fixed timestamps keep the change hashes, and so the fragment levels, the
+// same on every run. With 1,500 updates this one gives a level-0 head,
+// nonempty boundaries and actual checkpoints, which these tests need.
+function makeDoc(
+  numChanges = 1500,
+  auditMode = true,
+): Automerge.Doc<CounterDoc> {
+  let doc = Automerge.init<CounterDoc>({ actor: "0123456789abcdef", auditMode })
+  for (let i = 0; i <= numChanges; i++) {
+    doc = Automerge.change(doc, { time: 1700000013 }, d => {
       d.counter = i
     })
   }
@@ -27,13 +22,13 @@ function makeDoc(numChanges = 1500): Automerge.Doc<CounterDoc> {
 describe("the fragments API", () => {
   it("keeps fragment metadata and bytes independent of concurrent arrival order", () => {
     // These are hardcoded changes that reproduce a structure like this:
-    // 
+    //
     //
     //           F  (level 1)
     //          / \
     //         H   K
     //  (level 1) (level 2)
-    // 
+    //
     // F = emptyChange(init({ actor: "aa" }), { time: 304 })
     // H = emptyChange(clone(F, { actor: "cc" }), { time: 381 })
     // K = emptyChange(clone(F, { actor: "bb" }), { time: 17758 })
@@ -48,14 +43,14 @@ describe("the fragments API", () => {
     const headH = Automerge.decodeChange(h).hash!
 
     function snapshot(order: Uint8Array[]) {
-      let doc = Automerge.init()
+      let doc = Automerge.init({ auditMode: true })
       for (const change of order) {
         ;[doc] = Automerge.applyChanges(doc, [change])
       }
-      const metadata = Automerge.getFragmentMetadata(doc).sort((a, b) =>
-        a.head.localeCompare(b.head),
+      const metadata = Automerge.getFragments(doc, { bytes: false }).sort(
+        (a, b) => a.head.localeCompare(b.head),
       )
-      const fragment = Automerge.getFragmentMeta(doc, headH)
+      const fragment = Automerge.getFragment(doc, headH, { bytes: false })
       assert.deepStrictEqual(fragment, {
         head: headH,
         level: 1,
@@ -66,7 +61,10 @@ describe("the fragments API", () => {
       const [bytes] = Automerge.bundleFragmentMetadata(doc, [fragment!])
       const bundle = Automerge.readBundle(bytes)
       assert.deepStrictEqual(bundle.deps, [headF])
-      assert.deepStrictEqual(bundle.changes.map(change => change.hash), [headH])
+      assert.deepStrictEqual(
+        bundle.changes.map(change => change.hash),
+        [headH],
+      )
       return {
         metadata,
         bundles: Automerge.bundleFragmentMetadata(doc, metadata),
@@ -79,9 +77,12 @@ describe("the fragments API", () => {
   it("returns fragment metadata with level filtering and lookup", () => {
     const doc = makeDoc()
 
-    const allFragments = Automerge.getFragmentMetadata(doc)
-    const commits = Automerge.getFragmentMetadata(doc, 0)
-    const bundledFragments = Automerge.getFragmentMetadata(doc, { start: 1 })
+    const allFragments = Automerge.getFragments(doc, { bytes: false })
+    const commits = Automerge.getFragments(doc, { levels: 0, bytes: false })
+    const bundledFragments = Automerge.getFragments(doc, {
+      levels: { start: 1 },
+      bytes: false,
+    })
 
     assert.ok(allFragments.length > 0)
     assert.ok(commits.length > 0)
@@ -94,40 +95,44 @@ describe("the fragments API", () => {
       assert.equal(fragment.head.length, 64)
       assert.equal(fragment.level, leadingZeroBytes(fragment.head))
       assert.ok(fragment.members.includes(fragment.head))
-      assert.deepEqual(Automerge.getFragmentMeta(doc, fragment.head), fragment)
+      assert.deepEqual(
+        Automerge.getFragment(doc, fragment.head, { bytes: false }),
+        fragment,
+      )
     }
 
-    assert.equal(Automerge.getFragmentMeta(doc, "ff".repeat(32)), null)
+    assert.equal(Automerge.getFragment(doc, "ff".repeat(32)), null)
   })
 
-  it("exports commit and fragment inputs with matching bytes", () => {
+  it("exports fragments with matching bytes", () => {
     const doc = makeDoc()
 
-    const commitFragments = Automerge.getFragmentMetadata(doc, 0)
-    const commits = Automerge.getCommits(doc)
-    const fragmentMetadata = Automerge.getFragmentMetadata(doc, { start: 1 })
+    const fragmentMetadata = Automerge.getFragments(doc, { bytes: false })
     const fragments = Automerge.getFragments(doc)
 
-    assert.equal(commits.length, commitFragments.length)
     assert.equal(fragments.length, fragmentMetadata.length)
-    assert.ok(fragments.length > 0)
-
-    for (let i = 0; i < commits.length; i++) {
-      assert.equal(commits[i].head, commitFragments[i].head)
-      assert.deepEqual(commits[i].parents, commitFragments[i].boundary)
-      assert.deepEqual(commits[i].bytes, Automerge.getBackend(doc).bundleFragmentMetadata([commitFragments[i]])[0])
-    }
+    assert.ok(fragments.some(fragment => fragment.level === 0))
+    assert.ok(fragments.some(fragment => fragment.level > 0))
 
     for (let i = 0; i < fragments.length; i++) {
       const { bytes, ...metadata } = fragments[i]
       assert.deepEqual(metadata, fragmentMetadata[i])
-      assert.deepEqual(bytes, Automerge.getBackend(doc).bundleFragmentMetadata([fragmentMetadata[i]])[0])
+      assert.deepEqual(
+        bytes,
+        Automerge.getBackend(doc).bundleFragmentMetadata([
+          fragmentMetadata[i],
+        ])[0],
+      )
+      assert.deepEqual(Automerge.getFragment(doc, fragments[i].head), {
+        ...metadata,
+        bytes,
+      })
     }
   })
 
   it("excludes fragment heads and boundaries from checkpoints", () => {
     const doc = makeDoc()
-    const fragments = Automerge.getFragments(doc)
+    const fragments = Automerge.getFragments(doc, { levels: { start: 1 } })
 
     assert.ok(fragments.length > 0)
     assert.ok(fragments.some(fragment => fragment.boundary.length > 0))
@@ -143,41 +148,168 @@ describe("the fragments API", () => {
         assert.ok(!fragment.checkpoints.includes(boundary))
       }
       assert.deepEqual(
-        Automerge.getFragmentMeta(doc, fragment.head)?.checkpoints,
+        Automerge.getFragment(doc, fragment.head)?.checkpoints,
         fragment.checkpoints,
       )
     }
   })
 
-  it("can reconstruct a document from fragments and commits", () => {
+  it("can reconstruct a document from its fragments", () => {
     const doc = makeDoc()
-    const commits = Automerge.getCommits(doc)
-    const fragments = Automerge.getFragments(doc)
 
-    let loaded = Automerge.init<CounterDoc>()
-    loaded = Automerge.addFragments(loaded, fragments)
-    loaded = Automerge.addCommits(loaded, commits)
+    const loaded = Automerge.applyFragments(
+      Automerge.init<CounterDoc>(),
+      Automerge.getFragments(doc),
+    )
 
-    assert.deepEqual(Automerge.getHeads(loaded).sort(), Automerge.getHeads(doc).sort())
+    assert.deepEqual(
+      Automerge.getHeads(loaded).sort(),
+      Automerge.getHeads(doc).sort(),
+    )
     assert.equal(loaded.counter, 1500)
   })
 
-  it("reports addCommits and addFragments patch sources", () => {
+  for (const auditMode of [true, false]) {
+    it(`brings a document up to date from the fragments after its heads (audit mode ${auditMode})`, () => {
+      const doc = makeDoc(1500, auditMode)
+      assert.equal(Automerge.isAuditMode(doc), auditMode)
+      let behind = Automerge.clone(doc, { actor: "fedcba9876543210" })
+      const heads = Automerge.getHeads(behind)
+      let ahead = doc
+      for (let i = 0; i < 300; i++) {
+        ahead = Automerge.change(ahead, { time: 0 }, d => {
+          d.counter = 2000 + i
+        })
+      }
+      behind = Automerge.change(behind, { time: 0 }, d => {
+        d.counter = -1
+      })
+
+      assert.deepEqual(
+        Automerge.getFragments(ahead, { after: Automerge.getHeads(ahead) }),
+        [],
+      )
+      const fragments = Automerge.getFragments(ahead, { after: heads })
+      assert.ok(fragments.length > 0)
+      const { bytes: _bytes, ...first } = fragments[0]
+      assert.deepEqual(
+        Automerge.getFragments(ahead, { after: heads, bytes: false })[0],
+        first,
+      )
+
+      behind = Automerge.applyFragments(behind, fragments)
+      const merged = Automerge.merge(
+        Automerge.clone(ahead),
+        Automerge.clone(behind),
+      )
+      assert.deepEqual(
+        Automerge.getHeads(behind).sort(),
+        Automerge.getHeads(merged).sort(),
+      )
+    })
+  }
+
+  it("lists every fragment after empty heads", () => {
     const doc = makeDoc()
-    const commits = Automerge.getCommits(doc)
-    const fragments = Automerge.getFragments(doc)
+    assert.deepEqual(
+      Automerge.getFragments(doc, { after: [], bytes: false })
+        .map(f => f.head)
+        .sort(),
+      Automerge.getFragments(doc, { bytes: false })
+        .map(f => f.head)
+        .sort(),
+    )
+  })
+
+  for (const auditMode of [true, false]) {
+    it(`lists each change after heads once when partial (auditMode: ${auditMode})`, () => {
+      let doc = makeDoc(700, auditMode)
+      const heads = Automerge.getHeads(doc)
+      const behind = Automerge.clone(doc)
+      for (let i = 0; i < 800; i++) {
+        doc = Automerge.change(doc, { time: 1700000013 }, d => {
+          d.counter = 1000 + i
+        })
+      }
+      const members = (partial: boolean) =>
+        Automerge.getFragments(doc, {
+          after: heads,
+          partial,
+          bytes: false,
+        }).flatMap(f => f.members)
+      const once = members(true)
+      assert.equal(once.length, 800)
+      assert.equal(new Set(once).size, once.length)
+      assert.ok(members(false).length > 800, "a fragment straddles heads")
+
+      const fragments = Automerge.getFragments(doc, {
+        after: heads,
+        partial: true,
+      })
+      assert.deepEqual(
+        fragments.flatMap(f => f.members),
+        once,
+      )
+      const caughtUp = Automerge.applyFragments(behind, fragments)
+      assert.deepEqual(Automerge.getHeads(caughtUp), Automerge.getHeads(doc))
+    })
+  }
+
+  it("rejects levels combined with after or partial", () => {
+    const doc = makeDoc(10)
+    assert.throws(
+      () =>
+        // @ts-expect-error levels and after are exclusive
+        Automerge.getFragments(doc, { levels: 0, after: [] }),
+      /levels cannot be combined/,
+    )
+  })
+
+  for (const auditMode of [true, false]) {
+    it(`converges two peers through syncFragments (auditMode: ${auditMode})`, () => {
+      let a = makeDoc(700, auditMode)
+      let b = Automerge.clone(a, { actor: "fedcba9876543210" })
+      for (let i = 0; i < 600; i++) {
+        a = Automerge.change(a, { time: 0 }, d => {
+          d.counter = 2000 + i
+        })
+        b = Automerge.change(b, { time: 0 }, d => {
+          d.counter = 3000 + i
+        })
+      }
+      const sources: Automerge.PatchSource[] = []
+      const patchCallback = (
+        _: unknown,
+        info: Automerge.PatchInfo<CounterDoc>,
+      ) => sources.push(info.source)
+
+      let toB: Automerge.Fragment[], toA: Automerge.Fragment[]
+      ;[a, toB] = Automerge.syncFragments(a, [])
+      ;[b, toA] = Automerge.syncFragments(b, toB, { patchCallback })
+      ;[a, toB] = Automerge.syncFragments(a, toA, { patchCallback })
+      ;[b, toA] = Automerge.syncFragments(b, toB)
+
+      assert.deepEqual(
+        Automerge.getHeads(a).sort(),
+        Automerge.getHeads(b).sort(),
+      )
+      assert.equal(a.counter, b.counter)
+      assert.deepEqual(toA, [])
+      assert.deepEqual(sources, ["syncFragments", "syncFragments"])
+    })
+  }
+
+  it("reports applyFragments as the patch source", () => {
+    const doc = makeDoc()
     const sources: Automerge.PatchSource[] = []
 
-    let loaded = Automerge.init<CounterDoc>()
-    loaded = Automerge.addFragments(loaded, fragments, {
-      patchCallback: (_patches, info) => sources.push(info.source),
-    })
-    loaded = Automerge.addCommits(loaded, commits, {
-      patchCallback: (_patches, info) => sources.push(info.source),
-    })
+    const loaded = Automerge.applyFragments(
+      Automerge.init<CounterDoc>(),
+      Automerge.getFragments(doc),
+      { patchCallback: (_patches, info) => sources.push(info.source) },
+    )
 
-    assert.ok(sources.includes("addFragments"))
-    assert.ok(sources.includes("addCommits"))
+    assert.deepEqual(sources, ["applyFragments"])
     assert.equal(loaded.counter, 1500)
   })
 })

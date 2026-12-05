@@ -31,21 +31,6 @@ fn sign_requests(doc: &mut Automerge, requests: &SigningRequests, key: &SigningK
     ));
 }
 
-/// Push `change` straight into applied history without proof: a deliberate
-/// ingress violation that must not grant local provenance.
-fn inject_applied_change(doc: &mut Automerge, change: &Change, actor: ActorId) {
-    doc.put_actor(actor);
-    let _ = crate::automerge::history::History::new(
-        &mut doc.change_graph,
-        &mut doc.deps,
-        &mut doc.authors,
-        &doc.ops.actors,
-        &doc.visibility,
-        &mut doc.signing,
-    )
-    .update(change);
-}
-
 #[test]
 fn unsigned_documents_never_report_unpublished_changes() {
     let mut doc = Automerge::new().with_actor(ActorId::from([1])).unwrap();
@@ -82,7 +67,7 @@ fn pending_incoming_groups_do_not_count_as_unpublished_changes() {
         [(c, Signature::ed25519(sig(&k2, &c)))],
     );
     assert_eq!(doc.load_incremental(&c_bytes).unwrap(), 0);
-    assert!(doc.signing.has_pending_groups());
+    assert!(doc.0.signing.has_pending_groups());
     assert!(
         !doc.has_unpublished_changes(),
         "pending groups are not applied"
@@ -100,7 +85,7 @@ fn an_injected_non_local_change_is_neither_a_draft_nor_requested() {
     let mut remote = replica(&doc, author(&k2), ActorId::from([2]));
     let b = append_at_level(&mut remote, Some(&[a]), 2, 0);
     let b_change = remote.get_change_by_hash(&b).unwrap();
-    inject_applied_change(&mut doc, &b_change, ActorId::from([2]));
+    inject_applied_change(&mut doc, &b_change);
 
     assert!(drafts(&mut doc).is_empty());
     assert!(
@@ -242,7 +227,7 @@ fn loading_signed_history_creates_no_drafts() {
     let mut source = signing_doc(&k, 1);
     let a = append_at_level(&mut source, None, 1, 0);
     source.insert_signatures([(a, sig(&k, &a))]);
-    let wire = source.bundle_fragments(source.fragments(..)).concat();
+    let wire = signed_wire(&source);
 
     // Same author as the source, but imported: nothing to sign locally.
     let mut peer = Automerge::load_with_options(
@@ -262,7 +247,7 @@ fn every_unsigned_local_draft_is_requested_even_inside_a_hard_fragment() {
     let a1 = append_at_level(&mut doc, None, 1, 0);
     let a2 = append_at_level(&mut doc, None, 2, 0);
     let a3 = append_at_level(&mut doc, None, 3, 1);
-    let fragment = doc.change_graph.get_historical_fragment(a3).unwrap();
+    let fragment = doc.0.change_graph.hash_fragment(a3).unwrap();
     assert_eq!(
         fragment.members.iter().copied().collect::<BTreeSet<_>>(),
         [a1, a2, a3].into_iter().collect()
@@ -300,11 +285,11 @@ fn blocked_cover_with_fallback() -> (Automerge, SigningKey, SigningKey, [ChangeH
     let mut remote = replica(&doc, author(&kb), ActorId::from([2]));
     let b = append_at_level(&mut remote, Some(&[]), 2, 1);
     let b_change = remote.get_change_by_hash(&b).unwrap();
-    inject_applied_change(&mut doc, &b_change, ActorId::from([2]));
+    inject_applied_change(&mut doc, &b_change);
     assert!(!is_published(&mut doc, &b));
 
     let c = append_at_level(&mut doc, Some(&[a, b]), 3, 1);
-    let g = doc.change_graph.get_historical_fragment(c).unwrap();
+    let g = doc.0.change_graph.hash_fragment(c).unwrap();
     assert_eq!(g.boundary, [b]);
     assert_eq!(
         g.members.iter().copied().collect::<BTreeSet<_>>(),
@@ -342,7 +327,7 @@ fn fallback_is_preserved_when_covering_fragment_is_blocked() {
     // blocked by b, so H is transitively blocked. F must stay requested.
     let f = append_at_level(&mut doc, Some(&[a]), 4, 0);
     let h = append_at_level(&mut doc, Some(&[c, f]), 5, 1);
-    let big = doc.change_graph.get_historical_fragment(h).unwrap();
+    let big = doc.0.change_graph.hash_fragment(h).unwrap();
     assert!(big.members.contains(&f));
     assert_eq!(big.boundary, [c]);
 
@@ -371,10 +356,11 @@ fn fallback_is_preserved_when_covering_fragment_is_blocked() {
 fn commit_at_level_two(doc: &mut Automerge, heads: &[ChangeHash], value: i64) -> ChangeHash {
     for time in 0..400_000 {
         let mut next = doc.clone();
-        let mut tx = next.transaction_at(PatchLog::inactive(), heads).unwrap();
+        let mut tx = next.transaction_at(heads).unwrap();
         tx.put(ROOT, "value", value).unwrap();
-        let (h, _) = tx.commit_with(CommitOptions::default().with_time(time));
-        let h = h.unwrap();
+        let h = tx
+            .commit_with(CommitOptions::default().with_time(time))
+            .unwrap();
         if h.fragment_level() >= 2 {
             *doc = next;
             return h;
@@ -398,9 +384,9 @@ fn blocked_level_two_cover_still_requests_its_unsigned_local_members() {
     let mut remote = replica(&doc, author(&kb), ActorId::from([2]));
     let b = commit_at_level_two(&mut remote, &[], 4);
     let b_change = remote.get_change_by_hash(&b).unwrap();
-    inject_applied_change(&mut doc, &b_change, ActorId::from([2]));
+    inject_applied_change(&mut doc, &b_change);
     let x2 = commit_at_level_two(&mut doc, &[x1, b], 5);
-    let x2_fragment = doc.change_graph.get_historical_fragment(x2).unwrap();
+    let x2_fragment = doc.0.change_graph.hash_fragment(x2).unwrap();
     assert_eq!(x2_fragment.boundary, [b]);
     assert!(x2_fragment.members.contains(&x1));
     assert!(x2_fragment.members.contains(&x0));
@@ -435,10 +421,11 @@ fn fragment_shape(
     doc: &Automerge,
     head: ChangeHash,
 ) -> (BTreeSet<ChangeHash>, Vec<ChangeHash>, Vec<ChangeHash>) {
-    let fragment = doc.change_graph.get_historical_fragment(head).unwrap();
+    let fragment = doc.0.change_graph.hash_fragment(head).unwrap();
     let members: BTreeSet<_> = fragment.members.iter().copied().collect();
     let frontier = sorted(
-        &doc.change_graph
+        &doc.0
+            .change_graph
             .fragment_requirements(head)
             .unwrap()
             .hashes()
@@ -557,17 +544,16 @@ fn masking_the_local_author_leaves_status_and_requests_unchanged() {
         sorted(&[a, a1])
     );
 
-    doc.mask_author(author(&k), &[], &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(author(&k), &[]);
     assert!(doc.get(ROOT, "value").unwrap().is_none(), "ops hidden");
-    let mask = format!("{:?}", doc.visibility.mask());
+    let mask = format!("{:?}", doc.0.mask());
 
     assert!(doc.has_unpublished_changes());
     assert_eq!(doc.signing_requests().unwrap(), before);
     assert_eq!(doc.signing_requests().unwrap(), before);
     assert_eq!(drafts(&mut doc), [a, a1]);
     assert_eq!(
-        format!("{:?}", doc.visibility.mask()),
+        format!("{:?}", doc.0.mask()),
         mask,
         "queries do not republish"
     );
@@ -581,16 +567,14 @@ fn signing_requests_publish_masked_drafts_without_revealing_them() {
     append_at_level(&mut doc, None, 1, 0);
     append_at_level(&mut doc, None, 2, 1);
     let requests = doc.signing_requests().unwrap();
-    doc.mask_author(author(&k), &[], &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(author(&k), &[]);
 
     sign_requests(&mut doc, &requests, &k);
     assert!(!doc.has_unpublished_changes());
     assert!(drafts(&mut doc).is_empty());
     assert!(doc.get(ROOT, "value").unwrap().is_none(), "still masked");
 
-    doc.reveal_author(&author(&k), &mut PatchLog::inactive())
-        .unwrap();
+    doc.reveal_author(&author(&k));
     assert_eq!(doc.get(ROOT, "value").unwrap().unwrap().0.as_i64(), Some(2));
     assert!(!doc.has_unpublished_changes());
 }

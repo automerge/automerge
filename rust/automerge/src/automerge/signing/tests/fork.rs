@@ -57,7 +57,7 @@ fn fork_inherits_the_author_with_a_fresh_actor() {
     let fork = doc.fork();
     assert_eq!(fork.get_author(), Some(&author(&k)));
     assert_ne!(fork.get_actor(), doc.get_actor());
-    assert!(fork.signing.is_required());
+    assert!(fork.0.signing.is_required());
 }
 
 #[test]
@@ -68,7 +68,19 @@ fn clone_is_exact() {
 
     let clone = doc.clone();
     assert_eq!(clone.get_actor(), doc.get_actor());
-    assert_eq!(format!("{clone:?}"), format!("{doc:?}"));
+    assert_eq!(
+        debug_without_cache_key(&clone),
+        debug_without_cache_key(&doc)
+    );
+}
+
+/// `doc`'s debug form without its actor generation, a read-cache key that
+/// every clone draws afresh.
+fn debug_without_cache_key(doc: &Automerge) -> String {
+    let debug = format!("{doc:?}");
+    let start = debug.find("actor_generation: ").unwrap();
+    let end = start + debug[start..].find(')').unwrap();
+    format!("{}{}", &debug[..start], &debug[end..])
 }
 
 #[test]
@@ -168,7 +180,7 @@ fn fully_published_fork_with_a_new_author_keeps_the_old_proofs() {
     let mut fork = doc.fork_with_author(Some(author(&k2))).unwrap();
     assert_eq!(fork.get_author(), Some(&author(&k2)));
     assert_eq!(doc.get_author(), Some(&author(&k)));
-    assert!(fork.signing.is_required());
+    assert!(fork.0.signing.is_required());
     assert!(is_published(&mut fork, &a));
     assert_eq!(
         fork.get_change_by_hash(&a).unwrap().author(),
@@ -223,7 +235,7 @@ fn both_authors_proofs_verify_on_reload_of_the_published_fork() {
     let b = append_at_level(&mut fork, None, 2, 0);
     fork.insert_signatures([(b, sig(&k2, &b))]);
 
-    let bytes = fork.bundle_fragments(fork.fragments(..)).concat();
+    let bytes = signed_wire(&fork);
     let mut reloaded = Automerge::load_with_options(
         &bytes,
         LoadOptions::new().signing(author(&key(200))).unwrap(),
@@ -261,7 +273,7 @@ fn unsigned_fork_removes_the_author_freely() {
 
     let removed = doc.fork_with_author(None).unwrap();
     assert!(removed.get_author().is_none());
-    assert!(!removed.signing.is_required());
+    assert!(!removed.0.signing.is_required());
 }
 
 #[test]
@@ -299,13 +311,13 @@ fn incoming_pending_groups_do_not_block_a_new_author_fork() {
         [(c, Signature::ed25519(sig(&k2, &c)))],
     );
     assert_eq!(doc.load_incremental(&c_bytes).unwrap(), 0);
-    assert!(doc.signing.has_pending_groups());
+    assert!(doc.0.signing.has_pending_groups());
     assert!(drafts(&mut doc).is_empty());
 
     let k3 = key(9);
     let mut fork = doc.fork_with_author(Some(author(&k3))).unwrap();
     assert_eq!(fork.get_author(), Some(&author(&k3)));
-    assert!(fork.signing.has_pending_groups());
+    assert!(fork.0.signing.has_pending_groups());
     // The retained group still completes once `b` arrives.
     let b_bytes = attach(
         remote.get_change_by_hash(&b).unwrap().raw_bytes(),

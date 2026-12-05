@@ -7,11 +7,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
-use crate::{change_graph::ChangeGraph, ActorId, AutomergeError, Change, ChangeHash, Fragment};
-
-mod group;
-
-pub(crate) use group::StagedGroup;
+use crate::hash_retention::HashRetention;
+use crate::{change_graph::ChangeGraph, ActorId, AutomergeError, Change, ChangeHash};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChangeBatch {
@@ -27,6 +24,10 @@ impl ChangeBatch {
             hashes: HashSet::new(),
             incoming_actor_seqs: HashSet::new(),
         }
+    }
+
+    pub(crate) fn has_hash(&self, hash: &ChangeHash) -> bool {
+        self.hashes.contains(hash)
     }
 
     pub(crate) fn push(&mut self, change: Change) -> Result<(), AutomergeError> {
@@ -54,14 +55,12 @@ impl ChangeBatch {
 ///
 /// Owns each staged change once, with indexes for its hash and actor/sequence.
 /// Staging alone does not establish causal readiness or signing requirements.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct StagedChanges {
     changes: Vec<Change>,
     /// Hash membership for staged changes.
     hashes: HashSet<ChangeHash>,
     incoming_actor_seqs: HashSet<(ActorId, u64)>,
-    /// Known grouping, without owning another copy of member contents.
-    groups: Vec<StagedGroup>,
 }
 
 impl StagedChanges {
@@ -73,7 +72,10 @@ impl StagedChanges {
     ///
     /// Leaves staging unchanged, including the prepared changes. An empty result
     /// is valid. The result borrows staged contents, not the applied graph.
-    pub(crate) fn prepare(&self, applied: &ChangeGraph) -> PreparedChanges<'_> {
+    pub(crate) fn prepare<H: HashRetention>(
+        &self,
+        applied: &ChangeGraph<H>,
+    ) -> PreparedChanges<'_> {
         Preparation::new(self, applied).run()
     }
 
@@ -82,24 +84,28 @@ impl StagedChanges {
             changes: Vec::new(),
             hashes: HashSet::new(),
             incoming_actor_seqs: HashSet::new(),
-            groups: Vec::new(),
         }
-    }
-
-    /// Borrow known grouping without exposing mutable staging state.
-    ///
-    /// Contents without a corresponding group remain unclassified. This view
-    /// does not establish causal readiness or signature admission.
-    pub(crate) fn groups(&self) -> &[StagedGroup] {
-        &self.groups
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.changes.len()
+    }
+
+    pub(crate) fn has_hash(&self, hash: &ChangeHash) -> bool {
+        self.hashes.contains(hash)
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Change> {
         self.changes.iter()
+    }
+
+    pub(crate) fn has_actor_seq(&self, c: &Change) -> bool {
+        self.incoming_actor_seqs
+            .contains(&(c.actor_id().clone(), c.seq()))
     }
 
     /// Remove staged changes at or after an incompatible actor sequence,
@@ -130,8 +136,12 @@ impl StagedChanges {
             }
         }
 
+        self.remove_present(|change| removed.contains(&change.hash()));
+    }
+
+    pub(crate) fn remove_present(&mut self, mut present: impl FnMut(&Change) -> bool) {
         self.changes.retain(|change| {
-            if removed.contains(&change.hash()) {
+            if present(change) {
                 self.hashes.remove(&change.hash());
                 self.incoming_actor_seqs
                     .remove(&(change.actor_id().clone(), change.seq()));
@@ -140,78 +150,6 @@ impl StagedChanges {
                 true
             }
         });
-
-        self.groups
-            .retain(|group| !group.members().iter().any(|hash| removed.contains(hash)));
-    }
-
-    /// Insert validated contents with known grouping from an internal producer.
-    ///
-    /// Members may be applied already, held here, or supplied in `batch`. The
-    /// batch contains only new unapplied contents, as required by [`Self::extend`].
-    /// Level-zero descriptors identify loose changes. Nonzero descriptors keep
-    /// their complete fragment membership. Fully applied groups are not retained.
-    /// This does not validate canonicality or change causal-readiness policy.
-    ///
-    /// # Panics
-    ///
-    /// Asserts before modifying staging if an internally supplied descriptor is
-    /// malformed, disagrees with another descriptor for its head, or names a
-    /// member unavailable in the document, staging, and batch. Missing external
-    /// dependencies are permitted and leave the affected contents causally blocked.
-    pub(crate) fn extend_with_fragments(
-        &mut self,
-        batch: ChangeBatch,
-        fragments: impl IntoIterator<Item = Fragment>,
-        applied: &ChangeGraph,
-    ) {
-        let incoming_groups = fragments
-            .into_iter()
-            .map(StagedGroup::from_fragment)
-            .collect::<Vec<_>>();
-        {
-            let mut by_head: HashMap<ChangeHash, &StagedGroup> = self
-                .groups()
-                .iter()
-                .map(|group| (*group.head(), group))
-                .collect();
-
-            for group in &incoming_groups {
-                if let Some(existing) = by_head.get(group.head()) {
-                    assert!(
-                        existing.same_descriptor(group),
-                        "inconsistent fragment descriptor for {}",
-                        group.head()
-                    );
-                } else {
-                    by_head.insert(*group.head(), group);
-                }
-
-                for member in group.members() {
-                    assert!(
-                        applied.has_change(member)
-                            || self.hashes.contains(member)
-                            || batch.hashes.contains(member),
-                        "fragment {} has unavailable member {}",
-                        group.head(),
-                        member,
-                    )
-                }
-            }
-        }
-
-        self.extend(batch);
-
-        let mut seen = self
-            .groups
-            .iter()
-            .map(|group| *group.head())
-            .collect::<HashSet<_>>();
-        let waiting = incoming_groups
-            .into_iter()
-            .filter(|group| !group.is_fully_applied(applied))
-            .filter(|group| seen.insert(*group.head()));
-        self.groups.extend(waiting);
     }
 
     pub(crate) fn extend(&mut self, batch: ChangeBatch) {
@@ -225,37 +163,27 @@ impl StagedChanges {
         }
     }
 
-    /// Remove completed contents and retire fully applied groups.
+    /// Remove successfully applied changes from staging and its indexes.
     ///
-    /// Preserves other contents and their order, including dependents of completed
+    /// Preserves other entries and their order, including dependents of completed
     /// changes. Hashes absent from staging are ignored. The caller establishes
-    /// successful application before calling this method and supplies the matching
-    /// applied graph.
-    ///
-    /// Partly applied groups keep their full descriptors. Group retirement uses
-    /// the graph, not absence from staging, and also runs when `completed` is empty.
-    pub(crate) fn remove_completed(
-        &mut self,
-        completed: &HashSet<ChangeHash>,
-        applied: &ChangeGraph,
-    ) {
-        if !completed.is_empty() {
-            self.changes.retain(|change| {
-                let hash = change.hash();
-                if !completed.contains(&hash) {
-                    return true;
-                }
-
-                self.hashes.remove(&hash);
-                self.incoming_actor_seqs
-                    .remove(&(change.actor_id().clone(), change.seq()));
-                false
-            });
+    /// successful application before calling this method.
+    pub(crate) fn remove_completed(&mut self, completed: &HashSet<ChangeHash>) {
+        if completed.is_empty() {
+            return;
         }
 
-        if !self.groups.is_empty() {
-            self.groups.retain(|group| !group.is_fully_applied(applied));
-        }
+        self.changes.retain(|change| {
+            let hash = change.hash();
+            if !completed.contains(&hash) {
+                return true;
+            }
+
+            self.hashes.remove(&hash);
+            self.incoming_actor_seqs
+                .remove(&(change.actor_id().clone(), change.seq()));
+            false
+        });
     }
 }
 
@@ -290,7 +218,7 @@ struct Preparation<'staged> {
 }
 
 impl<'staged> Preparation<'staged> {
-    fn new(staged: &'staged StagedChanges, applied: &ChangeGraph) -> Self {
+    fn new<H: HashRetention>(staged: &'staged StagedChanges, applied: &ChangeGraph<H>) -> Self {
         let changes = staged.iter().collect::<Vec<_>>();
 
         let mut waiting = vec![0; changes.len()];
@@ -298,7 +226,8 @@ impl<'staged> Preparation<'staged> {
         let mut ready = VecDeque::with_capacity(changes.len());
         for (index, change) in changes.iter().enumerate() {
             for dep in change.deps() {
-                if !applied.has_change(dep) {
+                // unknown on an unchecked graph: leave the change staged
+                if !applied.has_change(dep).unwrap_or(false) {
                     // Missing hashes never emit a notification, so their
                     // dependents remain blocked when the ready queue empties.
                     waiting[index] += 1;

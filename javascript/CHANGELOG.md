@@ -6,29 +6,77 @@
 
 * The local author is fixed at creation or load. Use an authored `clone` to
   write with another identity; historical author metadata is preserved.
+* Patches describe the net change between two states of the document. Their
+  order and grouping can differ from before (for example several splices
+  arrive in final-position order, and a conflict may arrive as a put marked
+  `conflict: true`), but applying them still takes the old state to the new.
+* The experimental fragment getters are now `getFragments(doc, query)` and
+  `getFragment(doc, head, opts)`. `query` takes `levels`, or `after` and
+  `partial`, and `bytes: false` returns metadata only. They replace
+  `getFragmentMetadata`, `getFragmentMeta`, `getFragmentMetadataAfter`,
+  `getFragmentsAfter` and `getCommits`: loose commits are level-0
+  fragments, and `getFragments` lists every level unless `levels` is given.
+* `addFragments` is renamed `applyFragments`, and the experimental
+  `syncFragments(doc, fragments)` exchanges fragments with a peer, returning
+  the new document and the fragments to send back.
+* `load`, `loadIncremental` and `applyFragments` queue bundles whose
+  dependencies are missing until they arrive, rather than failing, and
+  `save` keeps them; in audit mode it writes them as their changes, which
+  older versions can read.
+* A change or bundle that fails to apply throws, and is dropped rather than
+  kept to fail every later apply.
+* `getChangesAdded` throws for two documents in different audit modes, and a
+  malformed hash passed to `hasHeads` throws an `Error` rather than a
+  `RangeError`.
+* Every new change depends directly on its actor's previous change, including
+  one made with `changeAt` on older heads.
+* In `@automerge/automerge-wasm`, `npm run build` builds only the Node target;
+  `npm run build-all-targets` builds the rest.
 
 ### Added
 
 * Experimental required signing mode (`init`/`load` with
-  `{ signing: true, author }`): `signingRequests` returns owned
-  `{ hash, message }` entries for every unsigned local draft, even while causal
-  publication is blocked. The application routes messages to the fixed author’s
-  signer. `insertSignatures(doc, inputOrArray, opts?)`
-  returns `{ doc, outcome }` where `outcome` is a `rejected` /
-  `completed` / `publicationFailed` union with an owned result per entry, and
-  `hasUnpublishedChanges` reports publication status. `save` writes only
-  published history with its proofs; `merge` between signing documents moves
+  `{ signing: true, author }`; it needs audit mode, the default):
+  `signingRequests` returns owned `{ hash, message }` entries for every
+  unsigned local draft, even while causal publication is blocked. The
+  application routes messages to the fixed author's signer.
+  `insertSignatures(doc, inputOrArray, opts?)` returns `{ doc, outcome }` where
+  `outcome` is a `rejected` / `completed` / `publicationFailed` union with an
+  owned result per entry, and `hasUnpublishedChanges` reports publication
+  status. `save` writes only published history with its proofs, and fragment
+  exports list only proved fragments; `merge` between signing documents moves
   published history only and mixed-mode merges throw. Signed documents reject
-  `generateSyncMessage`/`receiveSyncMessage` and historical clones. A
-  document in either mode never writes through an actor bound to another
-  identity: `load`/`clone` reject conflicting actor choices. If later imports
-  bind a manually selected actor to another identity, a subsequent local change
-  raises an invariant panic rather than continuing that identity’s chain.
+  `generateSyncMessage`/`receiveSyncMessage` and historical clones. A document
+  in either mode never writes through an actor bound to another identity:
+  `load`/`clone` reject conflicting actor choices. If later imports bind a
+  manually selected actor to another identity, a subsequent local change
+  raises an invariant panic rather than continuing that identity's chain.
   Signature insertion and merge reject active change callbacks, including
-  captured outer documents and either merge handle. `anonymize` of a signing document is a new
-  unsigned diagnostic copy with no proofs, drafts or publication state.
-  Malformed `insertSignatures` entries are rejected by length before their
-  bytes are copied.
+  captured outer documents and either merge handle. `anonymize` of a signing
+  document is a new unsigned diagnostic copy with no proofs, drafts or
+  publication state. Malformed `insertSignatures` entries are rejected by
+  length before their bytes are copied.
+
+* `Automerge.maskAuthor(doc, author, heads)`, `Automerge.revealAuthor(doc,
+  author)` and `Automerge.isAuthorMasked(doc, author)` hide and restore an
+  author's changes beyond a set of heads; the patch callback receives the
+  resulting patches.
+* The `auditMode` option to `init`, `from`, `load` and `clone`, and
+  `isAuditMode(doc)`. It defaults to `true`, which behaves as before. With
+  `false` a document does not keep change hashes: its heads are change IDs
+  (`"seq@actor"`, the new `ChangeId` type), `save` and `saveIncremental` write
+  the bundle format, and the sync functions throw. `Heads` is now
+  `(Hash | ChangeId)[]`, and `inspectChange` also takes a change ID.
+
+### Removed
+
+* The experimental `addCommits` function and `Commit` type: loose commits
+  are level-0 fragments, which `applyFragments` takes.
+
+* The experimental `saveBundle` function. `readBundle` remains but reads only
+  the bundles `bundleFragmentMetadata` produces, not the BundleV0 format
+  `saveBundle` wrote in 3.2 to 3.5; `load` and `loadIncremental` still load
+  those.
 
 ## 3.5.0
 

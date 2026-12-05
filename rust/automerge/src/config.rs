@@ -31,15 +31,28 @@ impl<'a> DocumentAuthor<'a> {
             .map(Self::Verifier)
             .map_err(|error| SigningAuthorError(SigningAuthorErrorInner::InvalidKey(error)))
     }
+
+    pub(crate) fn author(&self) -> Option<&Author<'a>> {
+        match self {
+            Self::Unset => None,
+            Self::Set(author) => Some(author),
+            Self::Verifier(verifier) => Some(verifier.author()),
+        }
+    }
+
+    pub(crate) fn is_signing(&self) -> bool {
+        matches!(self, Self::Verifier(_))
+    }
 }
 
-/// Configure a new document before passing it to [`crate::Automerge::from_config`]
-/// or [`crate::AutoCommit::from_config`].
+/// Configure a new document before passing it to `from_config`.
 ///
-/// The default is unsigned, with no local author and the platform's text encoding.
-/// [`Self::author`] chooses an ordinary unsigned author; [`Self::signing`] prepares
-/// a usable Ed25519 public key and selects required signing mode. Either method
-/// replaces the previous identity choice. No private signing key is retained.
+/// The default is unsigned, with no local author and the platform's text
+/// encoding. [`Self::author`] chooses an ordinary unsigned author;
+/// [`Self::signing`] prepares a usable Ed25519 public key and selects
+/// required signing mode. Either replaces the previous identity choice. No
+/// private signing key is retained. The author is fixed for the document's
+/// lifetime: to write as someone else, fork with another author.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub(crate) text_encoding: TextEncoding,
@@ -51,33 +64,6 @@ impl Default for Config {
         Self {
             text_encoding: TextEncoding::platform_default(),
             author: DocumentAuthor::Unset,
-        }
-    }
-}
-
-/// Choices for a full writable fork. Omitted values inherit the local author
-/// and generate a fresh actor; explicit `author(None)` chooses anonymous identity
-/// where the document mode permits it. Signing mode is always inherited.
-#[derive(Clone, Debug, Default)]
-pub struct ForkOptions {
-    pub(crate) author: Option<Option<Author<'static>>>,
-    pub(crate) actor: Option<ActorId>,
-}
-
-impl ForkOptions {
-    /// Replace the fork's local author without rewriting historical bindings.
-    pub fn author(self, author: Option<Author<'static>>) -> Self {
-        Self {
-            author: Some(author),
-            ..self
-        }
-    }
-
-    /// Choose an actor compatible with the fork's local author.
-    pub fn actor(self, actor: ActorId) -> Self {
-        Self {
-            actor: Some(actor),
-            ..self
         }
     }
 }
@@ -103,6 +89,9 @@ impl Config {
 
     /// Select required signing mode and retain the author's prepared verifier.
     ///
+    /// Only the default document types support signing; the
+    /// [`next`](crate::next) types reject a signing configuration.
+    ///
     /// # Errors
     ///
     /// Returns [`SigningAuthorError`] for malformed or weak Ed25519 keys.
@@ -111,5 +100,32 @@ impl Config {
             author: DocumentAuthor::signing(author)?,
             ..self
         })
+    }
+}
+
+/// Choices for a full writable fork. Omitted values inherit the local author
+/// and generate a fresh actor; explicit `author(None)` chooses anonymous
+/// identity.
+#[derive(Clone, Debug, Default)]
+pub struct ForkOptions {
+    pub(crate) author: Option<Option<Author<'static>>>,
+    pub(crate) actor: Option<ActorId>,
+}
+
+impl ForkOptions {
+    /// Replace the fork's local author without rewriting historical bindings.
+    pub fn author(self, author: Option<Author<'static>>) -> Self {
+        Self {
+            author: Some(author),
+            ..self
+        }
+    }
+
+    /// Choose an actor compatible with the fork's local author.
+    pub fn actor(self, actor: ActorId) -> Self {
+        Self {
+            actor: Some(actor),
+            ..self
+        }
     }
 }

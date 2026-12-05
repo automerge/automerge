@@ -88,9 +88,7 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
 
 /** The published history of `doc` as a single loadable byte string. */
 function wireOf<T>(doc: Automerge.Doc<T>): Uint8Array {
-  return concatBytes(
-    Automerge.bundleFragmentMetadata(doc, Automerge.getFragmentMetadata(doc)),
-  )
+  return concatBytes(Automerge.getFragments(doc).map(f => f.bytes))
 }
 
 /** One signing document with a single unsigned draft. */
@@ -148,10 +146,10 @@ async function pendingDependent() {
     d.bob = "dependent"
   })
   bobDoc = await publishAll(bobDoc, bob.sign)
-  const [b] = Automerge.getHeads(bobDoc)
-  const bobCommit = Automerge.getCommits(bobDoc).find(c => c.head === b)!
+  const bobFragments = Automerge.getFragments(bobDoc, { after: [a] })
+  assert.equal(bobFragments.length, 1)
 
-  const doc = Automerge.addCommits(laggard, [bobCommit])
+  const doc = Automerge.applyFragments(laggard, bobFragments)
   assert.deepEqual(Automerge.getHeads(doc), [a])
   const inputs = await signRequests(Automerge.signingRequests(doc), alice.sign)
   return { doc, inputs }
@@ -182,11 +180,30 @@ describe("fragment signing API", () => {
       )
     })
 
+    it("rejects init in signing mode outside audit mode", () => {
+      assert.throws(
+        () => Automerge.init<CounterDoc>({ ...RECEIVER, auditMode: false }),
+        RangeError,
+      )
+    })
+
+    it("refuses to clone a signing document out of audit mode", async () => {
+      const { doc } = await draftDoc()
+      assert.throws(() => Automerge.clone(doc, { auditMode: false }))
+      assert.deepEqual(Automerge.clone(doc).title, "v1")
+    })
+
     it("rejects load in signing mode without an author", () => {
       assert.throws(
         () => Automerge.load<CounterDoc>(new Uint8Array(0), { signing: true }),
         RangeError,
       )
+    })
+
+    it("rejects load of signed history without signing options", async () => {
+      const { alice, doc } = await draftDoc()
+      const published = await publishAll(doc, alice.sign)
+      assert.throws(() => Automerge.load(Automerge.save(published)), RangeError)
     })
 
     it("does not export setAuthor", () => {
@@ -284,8 +301,7 @@ describe("fragment signing API", () => {
     })
 
     // The `publicationFailed` arm needs two equivocating pending groups to
-    // trigger; that scenario is pinned in Rust by
-    // `signing::tests::batch::simultaneously_admissible_pending_equivocation_fails_publication_but_retains_state`.
+    // trigger; that scenario is pinned in Rust, not here.
   })
 
   describe("insertSignatures guards", () => {
@@ -572,6 +588,43 @@ describe("fragment signing API", () => {
       assert.deepEqual(Automerge.getHeads(receiver), Automerge.getHeads(source))
       assert.equal(receiver.title, "v1")
     })
+
+    it("leaves out the remote's unpublished drafts", async () => {
+      const { alice, doc } = await draftDoc()
+      let source = await publishAll(doc, alice.sign)
+      const published = Automerge.getHeads(source)
+      source = Automerge.change(source, d => {
+        d.title = "draft"
+      })
+      const receiver = Automerge.merge(
+        Automerge.init<CounterDoc>(RECEIVER),
+        source,
+      )
+      assert.deepEqual(Automerge.getHeads(receiver), published)
+      assert.equal(receiver.title, "v1")
+    })
+
+    it("throws in either direction between signing and unsigned documents", async () => {
+      const { alice, doc } = await draftDoc()
+      const signed = await publishAll(doc, alice.sign)
+      const unsigned = Automerge.change(Automerge.init<CounterDoc>(), d => {
+        d.counter = 1
+      })
+      assert.throws(() => Automerge.merge(signed, unsigned), RangeError)
+      assert.throws(() => Automerge.merge(unsigned, signed), RangeError)
+      assert.equal(signed.title, "v1")
+      assert.equal(unsigned.counter, 1)
+    })
+  })
+
+  describe("sync", () => {
+    it("rejects the sync protocol for a signing document", async () => {
+      const { doc } = await draftDoc()
+      assert.throws(
+        () => Automerge.generateSyncMessage(doc, Automerge.initSyncState()),
+        RangeError,
+      )
+    })
   })
 
   describe("end to end", () => {
@@ -588,7 +641,7 @@ describe("fragment signing API", () => {
         })
       }
       // Nothing is exportable until the local author has signed.
-      assert.equal(Automerge.getFragmentMetadata(doc).length, 0)
+      assert.equal(Automerge.getFragments(doc, { bytes: false }).length, 0)
       assert.equal(Automerge.hasUnpublishedChanges(doc), true)
 
       const requests = Automerge.signingRequests(doc)
@@ -597,18 +650,16 @@ describe("fragment signing API", () => {
       assert.equal(Automerge.hasUnpublishedChanges(doc), false)
       assert.equal(doc.counter, 3)
 
-      const fragments = Automerge.getFragments(doc, { start: 0 })
-      const commits = Automerge.getCommits(doc)
+      const fragments = Automerge.getFragments(doc)
       assert.ok(fragments.length > 0)
-      assert.ok(commits.length > 0)
 
       const fragmentSources: Automerge.PatchSource[] = []
-      const viaFragments = Automerge.addFragments(
+      const viaFragments = Automerge.applyFragments(
         Automerge.init<CounterDoc>(RECEIVER),
         fragments,
         { patchCallback: (_p, info) => fragmentSources.push(info.source) },
       )
-      assert.deepEqual(fragmentSources, ["addFragments"])
+      assert.deepEqual(fragmentSources, ["applyFragments"])
       assert.deepEqual(
         Automerge.getHeads(viaFragments),
         Automerge.getHeads(doc),
@@ -618,18 +669,100 @@ describe("fragment signing API", () => {
       assert.deepEqual(Automerge.signingRequests(viaFragments), [])
       assert.equal(Automerge.hasUnpublishedChanges(viaFragments), false)
 
-      const commitSources: Automerge.PatchSource[] = []
-      const viaCommits = Automerge.addCommits(
+      const viaAfter = Automerge.applyFragments(
         Automerge.init<CounterDoc>(RECEIVER),
-        commits,
-        { patchCallback: (_p, info) => commitSources.push(info.source) },
+        Automerge.getFragments(doc, { after: [] }),
       )
-      assert.deepEqual(commitSources, ["addCommits"])
-      assert.equal(viaCommits.counter, 3)
+      assert.equal(viaAfter.counter, 3)
+
+      const incrementalSources: Automerge.PatchSource[] = []
+      let viaIncremental = Automerge.init<CounterDoc>(RECEIVER)
+      for (const fragment of fragments) {
+        viaIncremental = Automerge.loadIncremental(
+          viaIncremental,
+          fragment.bytes,
+          {
+            patchCallback: (_p, info) => incrementalSources.push(info.source),
+          },
+        )
+      }
+      assert.ok(incrementalSources.length > 0)
+      assert.ok(incrementalSources.every(s => s === "loadIncremental"))
+      assert.equal(viaIncremental.counter, 3)
 
       const loaded = Automerge.load<CounterDoc>(wireOf(doc), RECEIVER)
       assert.deepEqual(Automerge.getHeads(loaded), Automerge.getHeads(doc))
       assert.equal(loaded.counter, 3)
+
+      const saved = Automerge.load<CounterDoc>(Automerge.save(doc), RECEIVER)
+      assert.deepEqual(Automerge.getHeads(saved), Automerge.getHeads(doc))
+      assert.equal(saved.counter, 3)
+    })
+
+    it("loads signed history with a patch callback", async () => {
+      const { alice, doc } = await draftDoc()
+      const published = await publishAll(doc, alice.sign)
+      const sources: Automerge.PatchSource[] = []
+      const loaded = Automerge.load<CounterDoc>(Automerge.save(published), {
+        ...RECEIVER,
+        patchCallback: (_p, info) => sources.push(info.source),
+      })
+      assert.equal(loaded.title, "v1")
+      assert.deepEqual(Automerge.getHeads(loaded), Automerge.getHeads(doc))
+      assert.ok(sources.length > 0)
+    })
+
+    it("saves only published history", async () => {
+      const { alice, doc } = await draftDoc()
+      const published = await publishAll(doc, alice.sign)
+      const drafted = Automerge.change(published, d => {
+        d.title = "draft"
+      })
+      const loaded = Automerge.load<CounterDoc>(Automerge.save(drafted), {
+        signing: true,
+        author: alice.author,
+      })
+      assert.deepEqual(
+        Automerge.getHeads(loaded),
+        Automerge.getHeads(published),
+      )
+      assert.equal(loaded.title, "v1")
+      assert.equal(Automerge.hasUnpublishedChanges(drafted), true)
+    })
+
+    it("converges two signing peers through syncFragments", async () => {
+      const alice = await makeSigner()
+      const bob = await makeSigner()
+      let a = Automerge.change(
+        Automerge.init<CounterDoc>({ signing: true, author: alice.author }),
+        d => {
+          d.title = "alice"
+        },
+      )
+      let b = Automerge.change(
+        Automerge.init<CounterDoc>({ signing: true, author: bob.author }),
+        d => {
+          d.bob = "bob"
+        },
+      )
+      a = await publishAll(a, alice.sign)
+      b = await publishAll(b, bob.sign)
+      const sources: Automerge.PatchSource[] = []
+      const patchCallback: Automerge.PatchCallback<CounterDoc> = (_p, info) =>
+        sources.push(info.source)
+      let toA: Automerge.Fragment[]
+      let toB: Automerge.Fragment[]
+      ;[a, toB] = Automerge.syncFragments(a, [])
+      ;[b, toA] = Automerge.syncFragments(b, toB, { patchCallback })
+      ;[a, toB] = Automerge.syncFragments(a, toA, { patchCallback })
+      ;[b] = Automerge.syncFragments(b, toB)
+      assert.deepEqual(
+        Automerge.getHeads(a).sort(),
+        Automerge.getHeads(b).sort(),
+      )
+      assert.equal(a.bob, "bob")
+      assert.equal(b.title, "alice")
+      assert.deepEqual(sources, ["syncFragments", "syncFragments"])
     })
   })
 })

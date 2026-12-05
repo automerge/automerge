@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-RELEASE_CRATES = {"hexane", "automerge", "automerge-test"}
+RELEASE_CRATES = {"hexane", "automerge", "automerge-sync", "automerge-test"}
 RUST_DIR = Path(__file__).resolve().parents[2] / "rust"
 
 
