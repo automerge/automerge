@@ -60,6 +60,9 @@ mod visibility;
 #[cfg(test)]
 mod rollback_tests;
 
+#[cfg(test)]
+mod resolve_mask_tests;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Actor {
     Unused(ActorId),
@@ -2086,12 +2089,72 @@ impl Automerge {
     }
 
     pub(crate) fn clock_range(&self, before: &ViewPoint, after: &ViewPoint) -> ClockRange<'static> {
-        ClockRange::between(self.visible(before.heads()), self.visible(after.heads()))
+        ClockRange::between(self.visible_at(before), self.visible_at(after))
     }
 
     /// The clock a read at `heads` observes: causal(heads) ∩ mask.
+    ///
+    /// The mask is always the document's *currently derived* one. Use
+    /// [`Automerge::visible_at`] when a [`ViewPoint`] may have its own
+    /// write-frontier.
     pub(crate) fn visible(&self, heads: &[ChangeHash]) -> VisibleClock {
         VisibleClock::new(self.change_graph.clock_at(heads), self.mask())
+    }
+
+    /// The clock a read at `at` observes: causal(at.heads()) ∩ mask, where the
+    /// mask is the one `at` resolves to rather than always the document's.
+    ///
+    /// A view point that follows the document, or whose write-frontier resolves
+    /// to the document's own mask, is exactly [`Automerge::visible`] at its
+    /// heads. A view point whose write-frontier differs from the document's
+    /// reads under the mask derived from *that* write-frontier, so the view it
+    /// describes is stable across later write-frontier changes.
+    ///
+    /// See [`Automerge::resolve_mask`] for the resolution and its cost.
+    pub(crate) fn visible_at(&self, at: &ViewPoint) -> VisibleClock {
+        match self.resolve_mask(at) {
+            ResolvedMask::Document => self.visible(at.heads()),
+            ResolvedMask::Derived(mask) => {
+                VisibleClock::new(self.change_graph.clock_at(at.heads()), mask.as_ref())
+            }
+        }
+    }
+
+    /// Resolve the mask that `at` reads under.
+    ///
+    /// The result will be a [`ResolvedMask::Document`] in the following cases:
+    ///
+    ///   1. The [`ViewPoint`] does not specify a [`WriteFrontier`],
+    ///   2. The [`ViewPoint`] and document's [`WriteFrontier`] are equal
+    ///      (`O(authors × heads)` comparison) or,
+    ///   3. The newly derived [`Mask`] from the [`ViewPoint`] is equal to the
+    ///      document's mask.
+    ///
+    /// Otherwise, the newly derived [`Mask`] is returned under the
+    /// [`ResolvedMask::Derived`] variant.
+    ///
+    /// Note that the derived [`Mask`] could hide no [`Author`]s, which would
+    /// also be equivalent to the document not having a mask. While the results
+    /// will be the same, the computation will not use the fast path indexes.
+    fn resolve_mask(&self, at: &ViewPoint) -> ResolvedMask {
+        match at.write_frontier() {
+            None => ResolvedMask::Document,
+            Some(frontier) if self.write_frontier == *frontier => ResolvedMask::Document,
+            Some(frontier) => {
+                let frontier = visibility::FrontierVisibility::new(
+                    frontier,
+                    &self.change_graph,
+                    &self.authors,
+                    self.actors(),
+                );
+                let other = frontier.mask();
+                if self.mask() == other {
+                    ResolvedMask::Document
+                } else {
+                    ResolvedMask::Derived(other.cloned())
+                }
+            }
+        }
     }
 
     /// Similar to [`Automerge::visible`], but the [`SeqClock`] is predefined
@@ -2114,10 +2177,17 @@ impl Automerge {
     /// provided view point.
     pub(crate) fn read_at(&self, at: Option<&ViewPoint>) -> ReadAt<'_> {
         match at {
-            Some(view) if !self.change_graph.heads_are_current(view.heads()) => {
-                ReadAt::at(Cow::Owned(self.visible(view.heads())))
-            }
-            _ => self.read_current(),
+            Some(view) => match self.resolve_mask(view) {
+                ResolvedMask::Document if self.change_graph.heads_are_current(view.heads()) => {
+                    self.read_current()
+                }
+                ResolvedMask::Document => ReadAt::at(Cow::Owned(self.visible(view.heads()))),
+                ResolvedMask::Derived(mask) => ReadAt::at(Cow::Owned(VisibleClock::new(
+                    self.change_graph.clock_at(view.heads()),
+                    mask.as_ref(),
+                ))),
+            },
+            None => self.read_current(),
         }
     }
 
@@ -2381,7 +2451,7 @@ impl Automerge {
                 |events| {
                     DiffIter::log(self, ObjMeta::root(), clock, events, true);
                 },
-                |d| d.visible(after.heads()),
+                |d| d.visible_at(&after),
             )
             .expect("a fresh patch log belongs to any document");
         patch_log.make_patches(self)
@@ -2420,7 +2490,7 @@ impl Automerge {
                 |events| {
                     DiffIter::log(self, obj, clock, events, recursive);
                 },
-                |d| d.visible(after.heads()),
+                |d| d.visible_at(&after),
             )
             .expect("a fresh patch log belongs to any document");
         Ok(patch_log.make_patches(self))
@@ -3381,6 +3451,31 @@ pub(crate) struct Isolation {
     actor_index: usize,
     seq: u64,
     clock: VisibleClock,
+}
+
+/// The mask a [`ViewPoint`] reads under, as resolved by
+/// [`Automerge::resolve_mask`].
+///
+/// [`ResolvedMask::Document`] is the assertion that reading `at` is
+/// indistinguishable from reading under the document's own mask. It is what
+/// licenses the op-set index fast path in [`Automerge::read_at`], so it must
+/// only be produced when the masks genuinely agree — either because the view
+/// point follows the document, because its write-frontier equals the document's,
+/// or because its derived mask compared equal.
+#[derive(Debug)]
+enum ResolvedMask {
+    /// Read under the document's mask.
+    Document,
+    /// Read under this mask, derived from the view point's write-frontier,
+    /// which differs from the document's.
+    ///
+    /// # Performance
+    ///
+    /// Note that an unrestricted mask can be equivalent to the document not
+    /// having any mask at all. However, these are not equivalent with
+    /// performance, since using the document's mask means it can take advantage
+    /// of indexes.
+    Derived(Option<Mask>),
 }
 
 /// A candidate actor for an isolated transaction.
