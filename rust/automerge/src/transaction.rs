@@ -61,7 +61,7 @@ fn get_scope<'a>(
         // a transaction is in flight: its pending ops are in the op set
         // but not under the graph's heads, so the current-heads
         // shortcut in `read_at` would wrongly expose them
-        doc.read_scoped(Cow::Owned(doc.visible(view.heads())))
+        doc.read_scoped(Cow::Owned(doc.visible_at(view)))
     } else {
         inner.and_then(|i| i.get_scope().as_ref()).map_or_else(
             || doc.read_current(),

@@ -263,12 +263,12 @@ impl AutoCommit {
     /// Tracking can be disabled with [`Self::reset_diff_cursor()`].
     pub fn update_diff_cursor(&mut self) {
         self.ensure_transaction_closed();
-        let heads = self.get_heads();
+        let cursor = self.view_point();
         self.patch_log.truncate();
         self.patch_log
-            .transition_to(&self.doc, |d| d.visible(&heads))
+            .transition_to(&self.doc, |d| d.visible_at(&cursor))
             .expect("AutoCommit's patch log always belongs to its document");
-        self.diff_cursor = self.view_point();
+        self.diff_cursor = cursor;
     }
 
     /// Returns the cursor set by [`Self::update_diff_cursor()`].
@@ -284,15 +284,23 @@ impl AutoCommit {
         self.doc.make_patches(patch_log)
     }
 
-    /// Compares the document at the view points `before` and `after`, using
-    /// the current write-frontier state for both. Equal view points produce no
-    /// patches, even if write-frontier visibility has changed since they were
-    /// observed. The view points need not be chronological, and isolation does
-    /// not change the meaning of these explicit view points.
+    /// Compares the document at the view points `before` and `after`.
+    ///
+    /// A view point is read under its own write-frontier, or under the
+    /// document's current write-frontier if it has none. A [`ViewPoint`] from
+    /// [`Self::view_point()`] or [`Self::view_at()`] carries the current
+    /// write-frontier, so it keeps describing the same view after a later
+    /// [`Self::mask_author()`] or [`Self::reveal_author()`]. Comparing two such
+    /// view points at the same heads yields exactly the visibility change between
+    /// them, as patches revealing or hiding the affected authors' ops.
+    ///
+    /// The view points need not be chronological: if `after` precedes `before`,
+    /// the patches move the document backwards. They are also independent of
+    /// isolation: while the document is isolated with [`Self::isolate()`], each
+    /// view point is still read at its own heads, not at the isolated ones.
     ///
     /// This comparison does not consume or use the accumulated patch log. Use
-    /// [`Self::diff_incremental()`] to update a previously observed view,
-    /// including visibility changes caused by the write-frontier.
+    /// [`Self::diff_incremental()`] to update a previously observed view.
     ///
     /// Diffs generally require a sequential scan of the document's operations.
     pub fn diff(
@@ -334,16 +342,15 @@ impl AutoCommit {
                     |events| {
                         DiffIter::log(&self.doc, obj, clock, events, recursive);
                     },
-                    |d| d.visible(after.heads()),
+                    |d| d.visible_at(&after),
                 )
                 .expect("a fresh patch log belongs to any document");
             patch_log.make_patches(&self.doc)
         }
     }
 
-    /// Compares view points for a given object, using the current
-    /// write-frontier state for both, as in [`Self::diff()`]. The accumulated
-    /// patch log is not used or consumed.
+    /// Compares view points for a given object, as in [`Self::diff()`]. The
+    /// accumulated patch log is not used or consumed.
     ///
     /// `diff(before, after)` is equivalent to
     /// `diff_obj(&ROOT, before, after, true)`.
@@ -1036,7 +1043,7 @@ impl AutoCommit {
                 self.doc.read_at(Some(view))
             } else {
                 self.doc
-                    .read_scoped(std::borrow::Cow::Owned(self.doc.visible(view.heads())))
+                    .read_scoped(std::borrow::Cow::Owned(self.doc.visible_at(view)))
             };
         }
         match (&self.isolation, &self.transaction) {
