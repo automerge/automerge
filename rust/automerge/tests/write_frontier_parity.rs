@@ -918,6 +918,42 @@ impl Runner {
             &RichText::from_doc(&reload, &self.text),
             "spans() disagrees with reload oracle"
         );
+        let heads = self.main.get_heads();
+        self.check_view_point_parity(&heads)
+    }
+
+    /// Oracle 5: at `heads`, a view point whose write-frontier agrees with the
+    /// document's reads exactly like bare heads, which follow the document.
+    /// Two such view points are checked:
+    ///
+    /// * `view_at(heads)` has the document's own write-frontier, so it resolves
+    ///   through the policy-equality gate, and
+    /// * a policy that additionally masks an author with no changes differs
+    ///   from the document's but derives the same view, so it resolves through
+    ///   the derivation (collapsing back to the document's mask when the
+    ///   document has one).
+    fn check_view_point_parity(&mut self, heads: &[ChangeHash]) -> Result<(), TestCaseError> {
+        let doc = self.main.document();
+        let bare = ViewPoint::from(heads);
+        let expected = read_view(doc, &self.text, &bare)?;
+
+        let equal = doc.view_at(heads);
+        prop_assert_eq!(
+            &read_view(doc, &self.text, &equal)?,
+            &expected,
+            "a view point with the document's write-frontier disagrees with bare heads {:?}",
+            heads
+        );
+
+        let mut policy = doc.write_frontier();
+        policy.mask_author(Author::try_from("dddd").unwrap(), doc.get_heads());
+        let equivalent = ViewPoint::from(heads).with_write_frontier(policy);
+        prop_assert_eq!(
+            &read_view(doc, &self.text, &equivalent)?,
+            &expected,
+            "a view point deriving the document's view disagrees with bare heads {:?}",
+            heads
+        );
         Ok(())
     }
 }
@@ -927,6 +963,11 @@ fn run(ops: Vec<Op>, coverage: &RefCell<BTreeMap<&'static str, u64>>) -> Result<
     for op in ops {
         runner.step(op)?;
         runner.check_doc_oracles()?;
+    }
+    // View point parity at every head set the main document has held; per op, the
+    // oracles only check the current heads.
+    for heads in runner.main_history.clone() {
+        runner.check_view_point_parity(&heads)?;
     }
     runner.drain()?;
     let mut coverage = coverage.borrow_mut();
