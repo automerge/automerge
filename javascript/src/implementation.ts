@@ -310,7 +310,7 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
   registerDatatypes(handle)
   const doc = handle.materialize("/", undefined, {
     handle,
-    heads: undefined,
+    viewPoint: undefined,
     freeze,
     patchCallback,
   }) as Doc<T>
@@ -328,6 +328,12 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
  * Note that this function will throw an error if any of the hashes in `heads`
  * are not in the document.
  *
+ * Every read through the view (including {@link toJS}, {@link spans},
+ * {@link getCursor} and {@link getCursorPosition}) is at `at`. A
+ * {@link ViewPoint} from {@link getViewPoint} or {@link viewAt} carries a
+ * write-frontier, so the view keeps showing the same document after the
+ * write-frontier of `doc` changes.
+ *
  * @typeParam T - The type of the value contained in the document
  * @param doc - The document to create a view of
  * @param at - The heads, or {@link ViewPoint}, to create a view at. Bare
@@ -336,11 +342,11 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
 export function view<T>(doc: Doc<T>, at: Heads | ViewPoint): Doc<T> {
   const state = _state(doc)
   const handle = state.handle
-  const heads = viewPointHeads(at)
-  return state.handle.materialize("/", at, {
+  const viewPoint = Array.isArray(at) ? { heads: at } : at
+  return state.handle.materialize("/", viewPoint, {
     ...state,
     handle,
-    heads,
+    viewPoint,
   }) as Doc<T>
 }
 
@@ -370,7 +376,7 @@ export function clone<T>(
   _opts?: ActorId | InitOptions<T>,
 ): Doc<T> {
   const state = _state(doc)
-  const heads = state.heads
+  const heads = state.viewPoint?.heads
   const opts = importOpts(_opts)
   if (opts.signing !== undefined) {
     throw new RangeError(
@@ -400,11 +406,12 @@ export function clone<T>(
   }
   handle.updateDiffCursor()
 
-  // `change` uses the presence of state.heads to determine if we are in a view
-  // set it to undefined to indicate that this is a full fat document
-  const { heads: _oldHeads, ...stateSansHeads } = state
-  stateSansHeads.patchCallback = opts.patchCallback
-  return handle.applyPatches(doc, { ...stateSansHeads, handle })
+  // A clone has its own handle and is writable, even when cloned from a view.
+  // Writes such as `change` reject a state with a `viewPoint`, so leave it out
+  // of the clone's state.
+  const { viewPoint: _oldViewPoint, ...stateSansViewPoint } = state
+  stateSansViewPoint.patchCallback = opts.patchCallback
+  return handle.applyPatches(doc, { ...stateSansViewPoint, handle })
 }
 
 /**
@@ -433,8 +440,8 @@ export function anonymize<T>(doc: Doc<T>): Doc<Record<string, unknown>> {
   }
   let source = state.handle
   let temporarySource = false
-  if (state.heads !== undefined) {
-    source = state.handle.fork(undefined, state.heads)
+  if (state.viewPoint !== undefined) {
+    source = state.handle.fork(undefined, state.viewPoint.heads)
     temporarySource = true
   }
 
@@ -450,7 +457,7 @@ export function anonymize<T>(doc: Doc<T>): Doc<Record<string, unknown>> {
   handle.enableFreeze(state.freeze)
   return handle.materialize("/", undefined, {
     handle,
-    heads: undefined,
+    viewPoint: undefined,
     freeze: state.freeze,
   }) as Doc<Record<string, unknown>>
 }
@@ -666,7 +673,7 @@ function progressDocument<T>(
     return doc
   }
   const state = _state(doc)
-  const nextState = { ...state, heads: undefined }
+  const nextState = { ...state, viewPoint: undefined }
 
   const { value: nextDoc, patches } = state.handle.applyAndReturnPatches(
     doc,
@@ -681,13 +688,13 @@ function progressDocument<T>(
     const newState = _state(nextDoc)
 
     newState.mostRecentPatch = {
-      before: _state(doc).heads,
+      before: _state(doc).viewPoint?.heads,
       after: newState.handle.getHeads(),
       patches,
     }
   }
 
-  state.heads = heads
+  state.viewPoint = { heads }
   return nextDoc
 }
 
@@ -711,7 +718,7 @@ function _change<T>(
   if (doc === undefined || state === undefined) {
     throw new RangeError("must be the document root")
   }
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -731,7 +738,7 @@ function _change<T>(
     options.time = Math.floor(Date.now() / 1000)
   }
   try {
-    state.heads = heads
+    state.viewPoint = { heads }
     const root: T = rootProxy(state.handle)
     activeChanges.add(state.handle)
     try {
@@ -740,7 +747,7 @@ function _change<T>(
       activeChanges.delete(state.handle)
     }
     if (state.handle.pendingOps() === 0) {
-      state.heads = undefined
+      state.viewPoint = undefined
       if (scope) {
         state.handle.integrate()
       }
@@ -762,7 +769,7 @@ function _change<T>(
       }
     }
   } catch (e) {
-    state.heads = undefined
+    state.viewPoint = undefined
     state.handle.rollback()
     throw e
   }
@@ -795,7 +802,7 @@ export function emptyChange<T>(
 
   const state = _state(doc)
 
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -850,7 +857,7 @@ export function load<T>(
   registerDatatypes(handle)
   const doc = handle.materialize("/", undefined, {
     handle,
-    heads: undefined,
+    viewPoint: undefined,
     patchCallback,
   }) as Doc<T>
   return doc
@@ -882,7 +889,7 @@ export function loadIncremental<T>(
     opts = {}
   }
   const state = _state(doc)
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an out of date document - set at: " + _trace(doc),
     )
@@ -913,7 +920,7 @@ export function loadIncremental<T>(
  */
 export function saveIncremental<T>(doc: Doc<T>): Uint8Array {
   const state = _state(doc)
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an out of date document - set at: " + _trace(doc),
     )
@@ -975,7 +982,7 @@ function applyVisibilityMutation<T>(
   mutate: (handle: Automerge) => void,
 ): Doc<T> {
   const state = _state(doc)
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1036,7 +1043,7 @@ export function merge<T>(local: Doc<T>, remote: Doc<T>): Doc<T> {
     throw new RangeError("Merge cannot run inside an active change callback")
   }
 
-  if (localState.heads) {
+  if (localState.viewPoint) {
     throw new RangeError(
       "Attempting to change an out of date document - set at: " + _trace(local),
     )
@@ -1222,7 +1229,7 @@ export function applyChanges<T>(
   if (!opts) {
     opts = {}
   }
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1232,7 +1239,7 @@ export function applyChanges<T>(
   }
   const heads = state.handle.getHeads()
   state.handle.applyChanges(changes)
-  state.heads = heads
+  state.viewPoint = { heads }
   return [
     progressDocument(
       doc,
@@ -1434,7 +1441,7 @@ export function receiveSyncMessage<T>(
     opts = {}
   }
   const state = _state(doc)
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1529,12 +1536,14 @@ export function getMissingDeps<T>(doc: Doc<T>, heads: Heads): Heads {
  */
 export function getHeads<T>(doc: Doc<T>): Heads {
   const state = _state(doc)
-  return state.heads || state.handle.getHeads()
+  return state.viewPoint?.heads ?? state.handle.getHeads()
 }
 
 /**
  * Get the {@link ViewPoint} of this document: its heads together with its
- * current write-frontier.
+ * current write-frontier. For a {@link view}, this is the view point it was
+ * made at, given the document's current write-frontier if it was made at
+ * bare heads.
  *
  * Unlike bare heads, a view point keeps describing the same view of the
  * document after the write-frontier changes, so it is the right thing to
@@ -1542,8 +1551,8 @@ export function getHeads<T>(doc: Doc<T>): Heads {
  */
 export function getViewPoint<T>(doc: Doc<T>): ViewPoint {
   const state = _state(doc)
-  if (state.heads) {
-    return state.handle.viewAt(state.heads)
+  if (state.viewPoint) {
+    return state.handle.viewAt(state.viewPoint)
   }
   return state.handle.getViewPoint()
 }
@@ -1614,7 +1623,7 @@ export function dump<T>(doc: Doc<T>) {
 export function toJS<T>(doc: Doc<T>): T {
   const state = _state(doc)
   const enabled = state.handle.enableFreeze(false)
-  const result = state.handle.materialize("/", state.heads)
+  const result = state.handle.materialize("/", state.viewPoint)
   state.handle.enableFreeze(enabled)
   return result as T
 }
@@ -1867,7 +1876,7 @@ export function spans<T>(doc: Doc<T>, path: Prop[]): Span[] {
   const objPath = absoluteObjPath(doc, path, "spans")
 
   try {
-    return state.handle.spans(objPath, state.heads)
+    return state.handle.spans(objPath, state.viewPoint)
   } catch (e) {
     throw new RangeError(`Cannot splice: ${e}`)
   }
@@ -2043,7 +2052,7 @@ export function getCursor<T>(
   const state = _state(doc, false)
 
   try {
-    return state.handle.getCursor(objPath, position, state.heads, move)
+    return state.handle.getCursor(objPath, position, state.viewPoint, move)
   } catch (e) {
     throw new RangeError(`Cannot getCursor: ${e}`)
   }
@@ -2067,7 +2076,7 @@ export function getCursorPosition<T>(
   const state = _state(doc, false)
 
   try {
-    return state.handle.getCursorPosition(objPath, cursor, state.heads)
+    return state.handle.getCursorPosition(objPath, cursor, state.viewPoint)
   } catch (e) {
     throw new RangeError(`Cannot getCursorPosition: ${e}`)
   }
@@ -2279,7 +2288,7 @@ export function addCommits<T>(
   if (!opts) {
     opts = {}
   }
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -2289,7 +2298,7 @@ export function addCommits<T>(
   }
   const heads = state.handle.getHeads()
   state.handle.addCommits(commits)
-  state.heads = heads
+  state.viewPoint = { heads }
   return progressDocument(
     doc,
     "addCommits",
@@ -2317,7 +2326,7 @@ export function addFragments<T>(
   if (!opts) {
     opts = {}
   }
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -2327,7 +2336,7 @@ export function addFragments<T>(
   }
   const heads = state.handle.getHeads()
   state.handle.addFragments(fragments)
-  state.heads = heads
+  state.viewPoint = { heads }
   return progressDocument(
     doc,
     "addFragments",
@@ -2444,7 +2453,7 @@ export function insertSignatures<T>(
   opts?: ApplyOptions<T>,
 ): { doc: Doc<T>; outcome: SignatureBatchOutcome } {
   const state = _state(doc)
-  if (state.heads) {
+  if (state.viewPoint) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -2465,7 +2474,7 @@ export function insertSignatures<T>(
     // Nothing was processed or mutated: the input document stays current.
     return { doc, outcome }
   }
-  state.heads = heads
+  state.viewPoint = { heads }
   const next = progressDocument(
     doc,
     "insertSignatures",

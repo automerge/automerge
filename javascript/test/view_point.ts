@@ -239,4 +239,143 @@ describe("view point", () => {
       )
     })
   })
+
+  describe("diff across write-frontiers", () => {
+    it("reports the visibility change between view points at the same heads", () => {
+      let { doc, before } = twoChanges()
+      const revealed = Automerge.getViewPoint(doc)
+      doc = Automerge.maskAuthor(doc, author, before)
+      const masked = Automerge.getViewPoint(doc)
+      assert.deepEqual(revealed.heads, masked.heads)
+
+      assert.deepEqual(Automerge.diff(doc, revealed, masked), [
+        { action: "del", path: ["y"] },
+      ])
+      assert.deepEqual(Automerge.diff(doc, masked, revealed), [
+        { action: "put", path: ["y"], value: 2 },
+      ])
+    })
+
+    it("does not depend on the document's write-frontier", () => {
+      let { doc, before } = twoChanges()
+      const revealed = Automerge.getViewPoint(doc)
+      doc = Automerge.maskAuthor(doc, author, before)
+      const masked = Automerge.getViewPoint(doc)
+      const whileMasked = Automerge.diff(doc, masked, revealed)
+      doc = Automerge.revealAuthor(doc, author)
+      assert.deepEqual(Automerge.diff(doc, masked, revealed), whileMasked)
+    })
+  })
+
+  // A view keeps the view point it was made at, so every read through it,
+  // not only the first materialisation, honours the view's write-frontier.
+  describe("view with a write-frontier", () => {
+    type TextDoc = { text?: string; y?: number }
+
+    /** `author` writes "early", then appends "-late" and puts `y`. */
+    function textChanges(): {
+      doc: Automerge.Doc<TextDoc>
+      before: Automerge.Heads
+    } {
+      let doc = Automerge.init<TextDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.text = "early"
+      })
+      const before = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        Automerge.splice(d, ["text"], 5, 0, "-late")
+        d.y = 2
+      })
+      return { doc, before }
+    }
+
+    /** Every read through a view that must agree with its view point. */
+    function reads(view: Automerge.Doc<TextDoc>) {
+      // Index 7 only exists when "-late" is visible; otherwise the cursor
+      // resolves to the end of "early".
+      const cursor = Automerge.getCursor(view, ["text"], 7)
+      return {
+        materialized: { ...view },
+        toJS: Automerge.toJS(view),
+        spans: Automerge.spans(view, ["text"]),
+        cursorPosition: Automerge.getCursorPosition(view, ["text"], cursor),
+      }
+    }
+
+    const revealedReads = {
+      materialized: { text: "early-late", y: 2 },
+      toJS: { text: "early-late", y: 2 },
+      spans: [{ type: "text", value: "early-late" }],
+      cursorPosition: 7,
+    }
+
+    const maskedReads = {
+      materialized: { text: "early" },
+      toJS: { text: "early" },
+      spans: [{ type: "text", value: "early" }],
+      cursorPosition: 5,
+    }
+
+    it("reads a different write-frontier throughout", () => {
+      let { doc, before } = textChanges()
+      const revealed = Automerge.getViewPoint(doc)
+      doc = Automerge.maskAuthor(doc, author, before)
+      const view = Automerge.view(doc, revealed)
+      assert.deepEqual(reads(view), revealedReads)
+      assert.ok(
+        Automerge.equalsViewPoint(Automerge.getViewPoint(view), revealed),
+      )
+      assert.deepEqual(Automerge.getHeads(view), revealed.heads)
+    })
+
+    it("reads a different masked write-frontier throughout", () => {
+      let { doc, before } = textChanges()
+      doc = Automerge.maskAuthor(doc, author, before)
+      const masked = Automerge.getViewPoint(doc)
+      doc = Automerge.revealAuthor(doc, author)
+      assert.deepEqual(reads(Automerge.view(doc, masked)), maskedReads)
+    })
+
+    it("keeps the document's view point after a later maskAuthor", () => {
+      let { doc, before } = textChanges()
+      const view = Automerge.view(doc, Automerge.getViewPoint(doc))
+      doc = Automerge.maskAuthor(doc, author, before)
+      assert.deepEqual(reads(view), revealedReads)
+    })
+
+    it("keeps the document's view point after a later revealAuthor", () => {
+      let { doc, before } = textChanges()
+      doc = Automerge.maskAuthor(doc, author, before)
+      const view = Automerge.view(doc, Automerge.getViewPoint(doc))
+      doc = Automerge.revealAuthor(doc, author)
+      assert.deepEqual(reads(view), maskedReads)
+    })
+
+    it("reads a different write-frontier at historical heads", () => {
+      let { doc, before } = textChanges()
+      const at = Automerge.viewAt(doc, before)
+      doc = Automerge.maskAuthor(doc, author, [])
+      const view = Automerge.view(doc, at)
+      assert.deepEqual(view, { text: "early" })
+      assert.deepEqual(Automerge.toJS(view), { text: "early" })
+      assert.deepEqual(Automerge.getHeads(view), before)
+    })
+
+    it("accepts an equal write-frontier constructed independently", () => {
+      let { doc, before } = twoChanges()
+      doc = Automerge.maskAuthor(doc, author, before)
+      const view = Automerge.view(doc, {
+        heads: Automerge.getHeads(doc),
+        writeFrontier: { [author]: [...before] },
+      })
+      assert.deepEqual(view, { x: 1 })
+    })
+
+    it("accepts a view point without a write-frontier", () => {
+      let { doc, before } = twoChanges()
+      doc = Automerge.maskAuthor(doc, author, before)
+      const following = Automerge.view(doc, { heads: Automerge.getHeads(doc) })
+      assert.deepEqual(following, { x: 1 })
+    })
+  })
 })

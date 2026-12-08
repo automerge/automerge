@@ -359,7 +359,7 @@ interface Automerge {
 
     keys(obj: ObjID, heads?: Heads): string[];
     text(obj: ObjID, heads?: Heads): string;
-    spans(obj: ObjID, heads?: Heads): Span[];
+    spans(obj: ObjID, at?: Heads | ViewPoint): Span[];
     marks(obj: ObjID, heads?: Heads): Mark[];
     marksAt(obj: ObjID, index: number, heads?: Heads): MarkSet;
     length(obj: ObjID, heads?: Heads): number;
@@ -390,7 +390,7 @@ interface Automerge {
     getCursor(
       obj: ObjID,
       position: CursorPosition,
-      heads?: Heads,
+      at?: Heads | ViewPoint,
       move?: MoveCursor,
     ): Cursor;
 
@@ -421,7 +421,7 @@ interface Automerge {
 
     getMissingDeps(heads?: Heads): Heads;
 
-    getCursorPosition(obj: ObjID, cursor: Cursor, heads?: Heads): number;
+    getCursorPosition(obj: ObjID, cursor: Cursor, at?: Heads | ViewPoint): number;
 
     diffPath(path: Prop[] | string, before: Heads | ViewPoint, after: Heads | ViewPoint, options?: DiffOptions): Patch[];
 }
@@ -724,12 +724,12 @@ impl Automerge {
         }
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
-    pub fn spans(&self, obj: JsValue, heads: JsValue) -> Result<Array, error::GetSpans> {
+    pub fn spans(&self, obj: JsValue, at: JsValue) -> Result<Array, error::GetSpans> {
         let (obj, _) = self.import(obj)?;
-        let spans = if let Some(heads) = get_heads(heads)? {
-            self.doc.spans_at(&obj, &heads)?
+        let spans = if let Some(at) = get_view_point(at)? {
+            self.doc.spans_at(&obj, at)?
         } else {
             self.doc.spans(&obj)?
         };
@@ -1832,14 +1832,14 @@ impl Automerge {
         Ok(cache.materialize(obj, obj_type.into(), at, &meta)?)
     }
 
-    // skip_typescript as the heads and move_cursor arguments are optional which
-    // can only be typed in the typescript custom section
+    // skip_typescript as the view point and move_cursor arguments are optional
+    // which can only be typed in the typescript custom section
     #[wasm_bindgen(js_name = getCursor, skip_typescript)]
     pub fn get_cursor(
         &mut self,
         obj: JsValue,
         position: JsValue,
-        heads: JsValue,
+        at: JsValue,
         move_cursor: JsValue,
     ) -> Result<String, error::Cursor> {
         let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
@@ -1847,7 +1847,7 @@ impl Automerge {
             return Err(error::Cursor::InvalidObjType(obj_type));
         }
 
-        let heads = get_heads(heads)?;
+        let at = get_view_point(at)?;
 
         let position: CursorPosition = JS(position)
             .try_into()
@@ -1858,8 +1858,8 @@ impl Automerge {
         // convert positions >= string.length into `CursorPosition::End`
         // note: negative indices are converted to `CursorPosition::Start` in
         // `impl TryFrom<JS> for CursorPosition`
-        let len = match heads {
-            Some(ref heads) => self.doc.length_at(&obj, heads),
+        let len = match at {
+            Some(ref at) => self.doc.length_at(&obj, at),
             None => self.doc.length(&obj),
         };
 
@@ -1869,31 +1869,25 @@ impl Automerge {
         };
 
         let cursor = if move_cursor.is_undefined() {
-            self.doc
-                .get_cursor(obj, position, heads.map(am::ViewPoint::from))?
+            self.doc.get_cursor(obj, position, at)?
         } else {
             let move_cursor = JS(move_cursor)
                 .try_into()
                 .map_err(|_| error::Cursor::InvalidMoveCursor)?;
 
-            self.doc.get_cursor_moving(
-                obj,
-                position,
-                heads.map(am::ViewPoint::from),
-                move_cursor,
-            )?
+            self.doc.get_cursor_moving(obj, position, at, move_cursor)?
         };
 
         Ok(cursor.to_string())
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(js_name = getCursorPosition, skip_typescript)]
     pub fn get_cursor_position(
         &mut self,
         obj: JsValue,
         cursor: JsValue,
-        heads: JsValue,
+        at: JsValue,
     ) -> Result<f64, error::Cursor> {
         let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
         if obj_type != am::ObjType::Text {
@@ -1901,10 +1895,8 @@ impl Automerge {
         }
         let cursor = cursor.as_string().ok_or(error::Cursor::InvalidCursor)?;
         let cursor = am::Cursor::try_from(cursor)?;
-        let heads = get_heads(heads)?;
-        let position =
-            self.doc
-                .get_cursor_position(obj, &cursor, heads.map(am::ViewPoint::from))?;
+        let at = get_view_point(at)?;
+        let position = self.doc.get_cursor_position(obj, &cursor, at)?;
         Ok(position as f64)
     }
 
@@ -3173,8 +3165,8 @@ pub mod error {
         InvalidMoveCursor,
         #[error("cursors only valid on text - obj type: {0}")]
         InvalidObjType(ObjType),
-        #[error("bad heads: {0}")]
-        Heads(#[from] interop::error::BadChangeHashes),
+        #[error("bad view point: {0}")]
+        ViewPoint(#[from] interop::error::BadViewPoint),
         #[error(transparent)]
         Automerge(#[from] AutomergeError),
     }
@@ -3340,7 +3332,7 @@ pub mod error {
         #[error("invalid object id: {0}")]
         ImportObj(#[from] interop::error::ImportObj),
         #[error(transparent)]
-        BadHeads(#[from] interop::error::BadChangeHashes),
+        BadViewPoint(#[from] interop::error::BadViewPoint),
         #[error(transparent)]
         Export(#[from] interop::error::Export),
         #[error(transparent)]
