@@ -8,7 +8,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{ChangeHash, Fragment};
+use crate::ChangeHash;
+
+/// A fragment named by change hashes: the head, its level, the nearest
+/// level-or-higher ancestors on each path, the leveled members below the head
+/// and every member. Members are those of the head's ancestry outside the
+/// boundary's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HashFragment {
+    pub(crate) head: ChangeHash,
+    pub(crate) level: usize,
+    pub(crate) boundary: Vec<ChangeHash>,
+    pub(crate) checkpoints: Vec<ChangeHash>,
+    pub(crate) members: Vec<ChangeHash>,
+}
 
 /// Membership in dependency-closed published history.
 pub(crate) trait PublishedHistory {
@@ -19,12 +32,12 @@ pub(crate) trait PublishedHistory {
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Selection<'a> {
-    selected: Vec<(usize, &'a Fragment)>,
-    pending: Vec<(usize, &'a Fragment)>,
+    selected: Vec<(usize, &'a HashFragment)>,
+    pending: Vec<(usize, &'a HashFragment)>,
 }
 
 impl<'a> Selection<'a> {
-    pub(crate) fn selected(&self) -> impl ExactSizeIterator<Item = &'a Fragment> + '_ {
+    pub(crate) fn selected(&self) -> impl ExactSizeIterator<Item = &'a HashFragment> + '_ {
         self.selected.iter().map(|(_, fragment)| *fragment)
     }
 
@@ -41,7 +54,7 @@ impl<'a> Selection<'a> {
 /// and/or other selected fragments.
 pub(crate) fn select_fragments<'a>(
     published: &impl PublishedHistory,
-    fragments: &'a [Fragment],
+    fragments: &'a [HashFragment],
 ) -> Selection<'a> {
     let mut counts: HashMap<ChangeHash, usize> = HashMap::new();
     for fragment in fragments {

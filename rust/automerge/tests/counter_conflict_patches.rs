@@ -2,7 +2,7 @@
 
 use automerge::transaction::Transactable;
 use automerge::{
-    ActorId, Author, AutoCommit, Config, ObjType, Prop, ReadDoc, ScalarValue, TextEncoding, ROOT,
+    ActorId, Author, AutoCommit, ObjType, Prop, ReadDoc, ScalarValue, TextEncoding, ROOT,
 };
 
 #[test]
@@ -11,9 +11,9 @@ fn masking_an_increment_also_reports_a_new_conflict_for_maps_and_lists() {
         let alice = Author::from(vec![1]);
         let bob = Author::from(vec![2]);
         let mut doc = AutoCommit::from_config(
-            Config::default()
-                .author(Some(bob))
-                .text_encoding(TextEncoding::UnicodeCodePoint),
+            automerge::Config::default()
+                .text_encoding(TextEncoding::UnicodeCodePoint)
+                .author(Some(bob)),
         )
         .with_actor(ActorId::from([1]))
         .unwrap();

@@ -4,15 +4,15 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use crate::signature::error::{InvalidFragment, ProofError, SigningError};
 use crate::signature::{ed25519, signing_message, Signature, SignatureBytes, SignatureTag};
-use crate::storage::signatures::{HashEntries, SignaturesChunk};
 use crate::storage::ChunkType;
 use crate::transaction::{CommitOptions, Transactable};
 use crate::{
     ActorId, Author, Automerge, AutomergeError, Change, ChangeHash, ExpandedChange, LoadOptions,
-    OnPartialLoad, PatchLog, ReadDoc, ROOT,
+    OnPartialLoad, ReadDoc, ROOT,
 };
 
-use super::{author, framed, key, sign_doc};
+use super::ingress::arbitrary_meta;
+use super::{attach as attach_signatures, author, framed, key, sign_doc, sorted};
 
 fn sig(key: &SigningKey, hash: ChangeHash) -> Signature {
     Signature::ed25519(ed25519::Signature::from_bytes(
@@ -30,12 +30,13 @@ fn append_at_level(
     for time in 0..10_000 {
         let mut next = doc.clone();
         let mut tx = match heads {
-            Some(heads) => next.transaction_at(PatchLog::inactive(), heads).unwrap(),
+            Some(heads) => next.transaction_at(heads).unwrap(),
             None => next.transaction(),
         };
         tx.put(ROOT, prop, value).unwrap();
-        let (hash, _) = tx.commit_with(CommitOptions::default().with_time(time));
-        let hash = hash.unwrap();
+        let hash = tx
+            .commit_with(CommitOptions::default().with_time(time))
+            .unwrap();
         if hash.fragment_level() == level {
             *doc = next;
             return hash;
@@ -49,33 +50,46 @@ fn new_receiver() -> Automerge {
     Automerge::from_config(crate::Config::default().signing(author(&key(200))).unwrap())
 }
 
-fn signing_load() -> LoadOptions<'static> {
+fn signing_load() -> LoadOptions {
     LoadOptions::new().signing(author(&key(200))).unwrap()
 }
 
-fn attach_signatures(
-    content: &[u8],
-    entries: impl IntoIterator<Item = (ChangeHash, Signature)>,
-) -> Vec<u8> {
-    let chunk = SignaturesChunk::encode(HashEntries::canonicalize(entries).unwrap());
-    [content, chunk.bytes()].concat()
-}
-
-/// A bare (unauthenticated) bundle of `hashes` from `doc`'s history. A required-mode
-/// document never emits one, so it is produced from an unsigned replica.
-fn bare_bundle(doc: &Automerge, hashes: impl IntoIterator<Item = ChangeHash>) -> Vec<u8> {
+/// A bare (unauthenticated) bundle of exactly `hashes` from `doc`'s history.
+/// A required-mode document never emits one, so it is produced from an
+/// unsigned replica.
+fn bare_bundle(doc: &Automerge, hashes: &[ChangeHash]) -> Vec<u8> {
     let mut unsigned = Automerge::new();
     unsigned.apply_changes(doc.get_changes(&[])).unwrap();
-    unsigned.bundle(hashes).unwrap().bytes().to_vec()
+    unsigned
+        .fragments_from_meta([arbitrary_meta(&unsigned, hashes)])
+        .unwrap()
+        .remove(0)
+        .bytes
+}
+
+fn fragment_bytes(doc: &Automerge, head: ChangeHash) -> Vec<u8> {
+    doc.get_fragment(head).unwrap().bytes
+}
+
+fn all_fragment_bytes(doc: &Automerge) -> Vec<u8> {
+    doc.fragments(..)
+        .into_iter()
+        .flat_map(|f| f.bytes)
+        .collect()
 }
 
 fn verified_count(doc: &mut Automerge) -> usize {
-    doc.try_signing()
+    doc.0
+        .try_signing()
         .unwrap()
         .state
         .signatures
         .verified_hashes()
         .count()
+}
+
+fn is_published(doc: &mut Automerge, hash: &ChangeHash) -> bool {
+    doc.0.try_signing().unwrap().is_published(hash)
 }
 
 /// Deliver `stream` to a fresh signing document and assert that the rejection
@@ -87,7 +101,7 @@ fn rejected_without_state_change(stream: &[u8]) -> AutomergeError {
         .expect_err("stream must be rejected");
     assert!(receiver.get_heads().is_empty());
     assert!(receiver.get_missing_deps(&[]).is_empty());
-    assert!(!receiver.signing.has_pending_groups());
+    assert!(!receiver.0.signing.has_pending_groups());
     assert_eq!(verified_count(&mut receiver), 0);
     error
 }
@@ -115,19 +129,15 @@ fn mixed_author_source() -> (Automerge, [ChangeHash; 3]) {
 #[test]
 fn signed_fragment_stream_loads_the_whole_history_with_published_proofs() {
     let (sender, [a1, b1, a2]) = mixed_author_source();
-    let encoded = sender.bundle_fragments(sender.fragments(..));
-    assert_eq!(encoded.len(), 2);
+    assert_eq!(sender.fragments(..).len(), 2);
 
-    let mut log = PatchLog::active();
     let mut loaded =
-        Automerge::load_with_options(&encoded.concat(), signing_load().patch_log(&mut log))
-            .unwrap();
+        Automerge::load_with_options(&all_fragment_bytes(&sender), signing_load()).unwrap();
 
     assert_eq!(loaded.get_heads(), sender.get_heads());
     assert_eq!(loaded.hydrate(None), sender.hydrate(None));
-    assert!(!loaded.make_patches(&mut log).is_empty());
     for hash in [a1, b1, a2] {
-        assert!(loaded.try_signing().unwrap().is_published(&hash));
+        assert!(is_published(&mut loaded, &hash));
     }
 }
 
@@ -135,12 +145,11 @@ fn signed_fragment_stream_loads_the_whole_history_with_published_proofs() {
 fn loading_a_signed_stream_reexports_byte_identical_fragments() {
     let (sender, _) = mixed_author_source();
     let fragments = sender.fragments(..);
-    let encoded = sender.bundle_fragments(fragments.clone());
 
-    let loaded = Automerge::load_with_options(&encoded.concat(), signing_load()).unwrap();
+    let loaded =
+        Automerge::load_with_options(&all_fragment_bytes(&sender), signing_load()).unwrap();
 
     assert_eq!(loaded.fragments(..), fragments);
-    assert_eq!(loaded.bundle_fragments(loaded.fragments(..)), encoded);
 }
 
 #[test]
@@ -160,12 +169,14 @@ fn superseding_delivery_reclaims_resident_signatures_it_covers() {
     // A later level-1 frontier supersedes the interior commits it covers.
     let a3 = append_at_level(&mut sender, None, "d", 4, 1);
     sign_doc(&mut sender, a3, &k1);
-    let full = sender.bundle_fragments(sender.fragments(..)).concat();
-    incremental.load_incremental(&full).unwrap();
+    incremental
+        .load_incremental(&all_fragment_bytes(&sender))
+        .unwrap();
 
     assert_eq!(incremental.get_heads(), sender.get_heads());
     assert_eq!(
         incremental
+            .0
             .try_signing()
             .unwrap()
             .state
@@ -193,10 +204,11 @@ fn two_group_source() -> (Automerge, Vec<u8>, Vec<u8>, ChangeHash, ChangeHash) {
     sign_doc(&mut sender, b1, &k1);
     sign_doc(&mut sender, b2, &k1);
 
-    let mut encoded = sender.bundle_fragments(sender.fragments(..));
-    let g_bytes = encoded.pop().unwrap();
-    let f_bytes = encoded.pop().unwrap();
-    (sender, f_bytes, g_bytes, b1, b2)
+    assert_eq!(sender.fragments(..).len(), 2);
+    let f = sender.get_fragment(b1).unwrap();
+    assert_eq!(sorted(&f.meta.members), sorted(&[a1, b1]));
+    let g_bytes = fragment_bytes(&sender, b2);
+    (sender, f.bytes, g_bytes, b1, b2)
 }
 
 #[test]
@@ -223,7 +235,7 @@ fn a_pending_group_applies_once_its_dependency_group_arrives() {
     assert_eq!(receiver.load_incremental(&f_bytes).unwrap(), 3);
 
     assert_eq!(receiver.get_heads(), [b2]);
-    assert!(receiver.try_signing().unwrap().is_published(&b2));
+    assert!(is_published(&mut receiver, &b2));
 }
 
 #[test]
@@ -240,7 +252,7 @@ fn a_partially_loaded_document_can_complete_from_a_later_dependency_group() {
 
     assert_eq!(from_ignore.load_incremental(&f_bytes).unwrap(), 3);
     assert_eq!(from_ignore.get_heads(), [b2]);
-    assert!(from_ignore.try_signing().unwrap().is_published(&b2));
+    assert!(is_published(&mut from_ignore, &b2));
 }
 
 #[test]
@@ -251,7 +263,7 @@ fn out_of_order_groups_in_one_stream_are_admitted_in_a_single_call() {
     let mut single_call = Automerge::load_with_options(&reversed, signing_load()).unwrap();
 
     assert_eq!(single_call.get_heads(), [b2]);
-    assert!(single_call.try_signing().unwrap().is_published(&b2));
+    assert!(is_published(&mut single_call, &b2));
 }
 
 /// A valid level-1 group `f` plus the raw material needed to forge a second
@@ -265,14 +277,14 @@ fn one_valid_group_and_a_detached_commit() -> (Automerge, Vec<u8>, ChangeHash, C
     let a2 = append_at_level(&mut sender, None, "b", 2, 1);
     sign_doc(&mut sender, a1, &k1);
     sign_doc(&mut sender, a2, &k1);
-    let f_bytes = sender.bundle_fragments(sender.fragments(..)).remove(0);
+    let f_bytes = fragment_bytes(&sender, a1);
     (sender, f_bytes, a1, a2)
 }
 
 #[test]
 fn a_group_with_no_attached_proof_is_rejected_without_mutating_state() {
     let (sender, f_bytes, _, a2) = one_valid_group_and_a_detached_commit();
-    let bundle_a2 = bare_bundle(&sender, [a2]);
+    let bundle_a2 = bare_bundle(&sender, &[a2]);
     let stream = [f_bytes.as_slice(), bundle_a2.as_slice()].concat();
 
     assert!(matches!(
@@ -289,7 +301,7 @@ fn a_group_signed_by_the_wrong_key_is_rejected_without_mutating_state() {
     let wrong = key(9);
     let stream = [
         f_bytes.as_slice(),
-        attach_signatures(&bare_bundle(&sender, [a2]), [(a2, sig(&wrong, a2))]).as_slice(),
+        attach_signatures(&bare_bundle(&sender, &[a2]), [(a2, sig(&wrong, a2))]).as_slice(),
     ]
     .concat();
 
@@ -310,7 +322,7 @@ fn a_group_proved_with_an_unsupported_signature_tag_is_rejected_without_mutating
     );
     let stream = [
         f_bytes.as_slice(),
-        attach_signatures(&bare_bundle(&sender, [a2]), [(a2, unsupported)]).as_slice(),
+        attach_signatures(&bare_bundle(&sender, &[a2]), [(a2, unsupported)]).as_slice(),
     ]
     .concat();
 
@@ -388,9 +400,9 @@ fn incomplete_group_and_donor_group() -> (Automerge, Vec<u8>, Vec<u8>, ChangeHas
     sender.set_actor(ActorId::from([1])).unwrap();
     let a2 = append_at_level(&mut sender, None, "c", 3, 1);
 
-    let f_incomplete = attach_signatures(&bare_bundle(&sender, [a1, b1]), [(b1, sig(&k1, b1))]);
+    let f_incomplete = attach_signatures(&bare_bundle(&sender, &[a1, b1]), [(b1, sig(&k1, b1))]);
     let g_with_extra = attach_signatures(
-        &bare_bundle(&sender, [a2]),
+        &bare_bundle(&sender, &[a2]),
         [(a1, sig(&k1, a1)), (a2, sig(&k1, a2))],
     );
     (sender, f_incomplete, g_with_extra, a1)
@@ -472,7 +484,7 @@ fn diamond() -> Diamond {
     let dc1 = append_at_level(&mut doc, Some(&[da1, db1]), "c", 3, 1);
 
     let db1_group = attach_signatures(
-        doc.bundle([da1, db1]).unwrap().bytes(),
+        &bare_bundle(&doc, &[da1, db1]),
         [(da1, sig(&k1, da1)), (db1, sig(&k2, db1))],
     );
     Diamond {
@@ -506,9 +518,9 @@ fn a_group_omitting_an_independent_ancestor_is_non_canonical() {
             [(a1, sig(&k1, a1))],
         )
         .as_slice(),
-        attach_signatures(doc.bundle([b1]).unwrap().bytes(), [(b1, sig(&k2, b1))]).as_slice(),
+        attach_signatures(&bare_bundle(&doc, &[b1]), [(b1, sig(&k2, b1))]).as_slice(),
         // c1's group omits a1, which is not covered by any other member.
-        attach_signatures(doc.bundle([c1]).unwrap().bytes(), [(c1, sig(&k3, c1))]).as_slice(),
+        attach_signatures(&bare_bundle(&doc, &[c1]), [(c1, sig(&k3, c1))]).as_slice(),
     ]
     .concat();
 
@@ -524,10 +536,8 @@ fn a_group_omitting_an_independent_ancestor_is_non_canonical() {
 fn a_canonical_diamond_tip_loads_once_its_ancestor_group_arrives() {
     let d = diamond();
     let k3 = key(3);
-    let dc1_canonical = attach_signatures(
-        d.doc.bundle([d.dc1]).unwrap().bytes(),
-        [(d.dc1, sig(&k3, d.dc1))],
-    );
+    let dc1_canonical =
+        attach_signatures(&bare_bundle(&d.doc, &[d.dc1]), [(d.dc1, sig(&k3, d.dc1))]);
 
     let mut receiver = new_receiver();
     assert_eq!(receiver.load_incremental(&dc1_canonical).unwrap(), 0);
@@ -541,7 +551,7 @@ fn a_diamond_tip_restating_an_already_covered_ancestor_is_non_canonical() {
     let d = diamond();
     let (k1, k3) = (key(1), key(3));
     let dc1_stuffed = attach_signatures(
-        d.doc.bundle([d.da1, d.dc1]).unwrap().bytes(),
+        &bare_bundle(&d.doc, &[d.da1, d.dc1]),
         [(d.da1, sig(&k1, d.da1)), (d.dc1, sig(&k3, d.dc1))],
     );
 
@@ -606,11 +616,6 @@ fn signed_source() -> (Automerge, SigningKey, [ChangeHash; 4]) {
     (source, k1, [root, a1, b1, c1])
 }
 
-fn fragment_bytes(doc: &Automerge, head: ChangeHash) -> Vec<u8> {
-    doc.bundle_fragments([doc.get_fragment(head).unwrap()])
-        .remove(0)
-}
-
 #[test]
 fn sibling_fragments_delivered_before_their_root_apply_once_it_arrives() {
     let (source, _, [root, _, b1, c1]) = signed_source();
@@ -643,7 +648,7 @@ fn sibling_fragments_delivered_before_their_root_apply_once_it_arrives() {
         4
     );
     assert_eq!(receiver.get_heads(), source.get_heads());
-    assert!(!receiver.signing.has_pending_groups());
+    assert!(!receiver.0.signing.has_pending_groups());
 }
 
 #[test]
@@ -671,8 +676,8 @@ fn a_forged_orphan_claiming_an_unknown_actor_is_purged_when_the_real_actor_arriv
         .load_incremental(&fragment_bytes(&source, root))
         .unwrap();
 
-    assert!(!receiver.signing.has_pending_groups());
-    assert!(!receiver.try_signing().unwrap().is_published(&forged_seq2));
+    assert!(!receiver.0.signing.has_pending_groups());
+    assert!(!is_published(&mut receiver, &forged_seq2));
 }
 
 #[test]
@@ -681,8 +686,8 @@ fn fork_preserves_required_mode_and_published_history() {
 
     let mut forked = source.fork();
 
-    assert!(forked.signing.is_required());
-    assert!(forked.try_signing().unwrap().is_published(&root));
+    assert!(forked.0.signing.is_required());
+    assert!(is_published(&mut forked, &root));
 }
 
 #[test]

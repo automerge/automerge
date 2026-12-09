@@ -54,7 +54,7 @@ proptest! {
             prop_assert_eq!(&requested, &sorted, "hash ordered and deduplicated");
             for request in &requests {
                 prop_assert!(hashes.contains(&request.hash()), "only locally committed hashes");
-                prop_assert!(!doc.try_signing().unwrap().is_published(&request.hash()));
+                prop_assert!(!doc.0.try_signing().unwrap().is_published(&request.hash()));
                 prop_assert_eq!(request.message(), signing_message(&request.hash()));
             }
             if requests.is_empty() {
@@ -63,7 +63,7 @@ proptest! {
             sign_requests(&mut doc, &requests, &k);
             // Every requested hash became published in this batch.
             for hash in &requested {
-                prop_assert!(doc.try_signing().unwrap().is_published(hash));
+                prop_assert!(doc.0.try_signing().unwrap().is_published(hash));
             }
             rounds += 1;
             prop_assert!(rounds <= hashes.len(), "no unneeded repeats");
@@ -72,7 +72,7 @@ proptest! {
         prop_assert!(!doc.has_unpublished_changes());
         prop_assert!(drafts(&mut doc).is_empty());
         for hash in &hashes {
-            prop_assert!(doc.try_signing().unwrap().is_published(hash));
+            prop_assert!(doc.0.try_signing().unwrap().is_published(hash));
         }
     }
 }

@@ -15,15 +15,6 @@ fn insertions(outcome: &SignatureBatchOutcome) -> &[SignatureInsertOutcome] {
     }
 }
 
-fn local_drafts(doc: &mut Automerge) -> Vec<ChangeHash> {
-    doc.try_signing()
-        .unwrap()
-        .state
-        .local_drafts
-        .iter()
-        .collect()
-}
-
 /// Three unsigned loose changes `a -> b -> c` authored locally by `key`.
 fn three_loose_drafts(key: &SigningKey) -> (Automerge, [ChangeHash; 3]) {
     let mut doc = Automerge::from_config(crate::Config::default().signing(author(key)).unwrap())
@@ -52,7 +43,7 @@ fn local_a_with_pending_b() -> (Automerge, SigningKey, [ChangeHash; 2]) {
         [(b, Signature::ed25519(sig(&k2, &b)))],
     );
     assert_eq!(doc.load_incremental(&b_bytes).unwrap(), 0);
-    assert!(doc.signing.has_pending_groups());
+    assert!(doc.0.signing.has_pending_groups());
     assert_eq!(doc.get_heads(), [a]);
     (doc, k1, [a, b])
 }
@@ -74,24 +65,14 @@ fn local_a_with_pending_b_and_unrelated_group(
         [(o2, Signature::ed25519(sig(&k3, &o2)))],
     );
     assert_eq!(doc.load_incremental(&o2_bytes).unwrap(), 0);
-    assert_eq!(doc.signing.queued_changes().count(), 2);
+    assert_eq!(doc.0.signing.queued_changes().count(), 2);
     (doc, k1, [a, b], [o1, o2])
 }
 
 /// Injects applied history for `hash` from `source`, bypassing admission:
 /// changes with a missing or malformed author could never be imported.
 fn graft_applied_change(receiver: &mut Automerge, source: &Automerge, hash: &ChangeHash) {
-    let change = source.get_change_by_hash(hash).unwrap();
-    receiver.put_actor(change.actor_id().clone());
-    let _ = crate::automerge::history::History::new(
-        &mut receiver.change_graph,
-        &mut receiver.deps,
-        &mut receiver.authors,
-        &receiver.ops.actors,
-        &receiver.visibility,
-        &mut receiver.signing,
-    )
-    .update(&change);
+    inject_applied_change(receiver, &source.get_change_by_hash(hash).unwrap());
 }
 
 #[test]
@@ -142,7 +123,7 @@ fn batch_completion_publishes_the_signed_prefix_and_keeps_signed_but_blocked_dra
     assert!(!is_published(&mut doc, &c));
     // c is signed but unpublished: still tracked, no longer requested.
     assert_eq!(requested_hashes(&mut doc), [b]);
-    assert_eq!(local_drafts(&mut doc), [b, c]);
+    assert_eq!(drafts(&mut doc), [b, c]);
 }
 
 #[test]
@@ -181,42 +162,6 @@ fn wrong_mode_rejects_without_consuming_inputs_or_mutating() {
 }
 
 #[test]
-fn foreign_patch_log_rejects_before_processing_and_preserves_log() {
-    let k = key(7);
-    let mut doc = Automerge::from_config(crate::Config::default().signing(author(&k)).unwrap())
-        .with_actor(ActorId::from([1]))
-        .unwrap();
-    let a = append_at_level(&mut doc, None, 1, 0);
-    let before = doc.save_nocompress();
-
-    let mut foreign = Automerge::new().with_actor(ActorId::from([99])).unwrap();
-    let mut log = PatchLog::active();
-    let mut tx = foreign.transaction_log_patches(log).unwrap();
-    tx.put(ROOT, "foreign", 9).unwrap();
-    log = tx.commit().1;
-    let expected = foreign.make_patches(&mut log.clone());
-    assert!(!expected.is_empty());
-
-    let mut consumed = 0usize;
-    let inputs = std::iter::from_fn(|| {
-        consumed += 1;
-        Some((a, sig(&k, &a)))
-    })
-    .take(1);
-    let outcome = doc.insert_signatures_log_patches(inputs, &mut log);
-    assert!(matches!(
-        outcome,
-        SignatureBatchOutcome::Rejected {
-            error: SignatureRejection::PatchLog(_)
-        }
-    ));
-    assert_eq!(consumed, 0);
-    assert_eq!(doc.save_nocompress(), before);
-    assert!(!is_published(&mut doc, &a));
-    assert_eq!(foreign.make_patches(&mut log), expected);
-}
-
-#[test]
 fn autocommit_checks_mode_before_closing_pending_transaction() {
     let mut unsigned = AutoCommit::new().with_actor(ActorId::from([1])).unwrap();
     unsigned.put(ROOT, "value", 1).unwrap();
@@ -249,30 +194,24 @@ fn autocommit_checks_mode_before_closing_pending_transaction() {
     assert_eq!(signed.pending_ops(), 0);
     assert_eq!(signed.get_heads().len(), 1);
     assert_ne!(signed.get_heads(), [a]);
-    assert!(signed.doc.try_signing().unwrap().is_published(&a));
+    assert!(signed.0.doc.try_signing().unwrap().is_published(&a));
 }
 
 #[test]
-fn local_publication_applies_causally_enabled_pending_group_with_patches() {
+fn local_publication_applies_causally_enabled_pending_group() {
     let (mut doc, k1, [a, b], [o1, o2]) = local_a_with_pending_b_and_unrelated_group();
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches([(a, sig(&k1, &a))], &mut log);
+    let outcome = doc.insert_signatures([(a, sig(&k1, &a))]);
     assert!(matches!(outcome, SignatureBatchOutcome::Completed { .. }));
     assert!(matches!(insertions(&outcome)[0].result, Ok(Insert::Stored)));
     assert!(is_published(&mut doc, &a));
     assert!(is_published(&mut doc, &b));
     assert_eq!(doc.get_heads(), [b]);
     assert_eq!(doc.get(ROOT, "value").unwrap().unwrap().0, 2.into());
-    let patches = doc.make_patches(&mut log);
-    assert_eq!(
-        patches.len(),
-        1,
-        "b's application is observed in the same operation"
-    );
     // The unrelated group is untouched: still queued, still missing its dep.
     assert_eq!(
-        doc.signing
+        doc.0
+            .signing
             .queued_changes()
             .map(Change::hash)
             .collect::<Vec<_>>(),
@@ -289,17 +228,14 @@ fn repeating_a_published_signature_reports_duplicate_without_reapplying() {
     let heads = doc.get_heads();
     let saved = doc.save_nocompress();
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches([(a, sig(&k1, &a))], &mut log);
+    let outcome = doc.insert_signatures([(a, sig(&k1, &a))]);
     assert!(matches!(
         insertions(&outcome)[0].result,
         Ok(Insert::Duplicate)
     ));
     assert_eq!(doc.get_heads(), heads);
     assert_eq!(doc.save_nocompress(), saved);
-    let again = doc.make_patches(&mut log);
-    assert!(again.is_empty(), "no reapply patches: {again:?}");
-    assert_eq!(doc.signing.queued_changes().count(), 1);
+    assert_eq!(doc.0.signing.queued_changes().count(), 1);
 }
 
 #[test]
@@ -309,17 +245,14 @@ fn empty_batch_after_publication_makes_no_further_progress() {
     let heads = doc.get_heads();
     let saved = doc.save_nocompress();
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches(std::iter::empty(), &mut log);
+    let outcome = doc.insert_signatures(std::iter::empty());
     assert!(matches!(
         outcome,
         SignatureBatchOutcome::Completed { insertions } if insertions.is_empty()
     ));
     assert_eq!(doc.get_heads(), heads);
     assert_eq!(doc.save_nocompress(), saved);
-    let again = doc.make_patches(&mut log);
-    assert!(again.is_empty(), "no reapply patches: {again:?}");
-    assert_eq!(doc.signing.queued_changes().count(), 1);
+    assert_eq!(doc.0.signing.queued_changes().count(), 1);
 }
 
 #[test]
@@ -330,7 +263,7 @@ fn empty_batch_still_attempts_completion() {
     // batch call, even empty, completes the enabled group.
     let (mut doc, k1, [a, b]) = local_a_with_pending_b();
     {
-        let mut signing = doc.try_signing().unwrap();
+        let mut signing = doc.0.try_signing().unwrap();
         signing.receive_signature(&a, &sig(&k1, &a)).unwrap();
         signing.publish_local();
     }
@@ -357,7 +290,7 @@ fn all_error_batch_still_attempts_completion() {
     // Nothing was publishable, so the completion pass changed nothing.
     assert!(!is_published(&mut doc, &a));
     assert!(!is_published(&mut doc, &b));
-    assert!(doc.signing.has_pending_groups());
+    assert!(doc.0.signing.has_pending_groups());
     assert_eq!(doc.get_heads(), [a]);
 }
 
@@ -520,10 +453,9 @@ fn simultaneously_admissible_pending_equivocation_fails_publication_but_retains_
     let right = branch(3);
     assert_eq!(doc.load_incremental(&left).unwrap(), 0);
     assert_eq!(doc.load_incremental(&right).unwrap(), 0);
-    assert_eq!(doc.signing.queued_changes().count(), 2);
+    assert_eq!(doc.0.signing.queued_changes().count(), 2);
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches([(a, sig(&k1, &a))], &mut log);
+    let outcome = doc.insert_signatures([(a, sig(&k1, &a))]);
     let SignatureBatchOutcome::PublicationFailed { insertions, error } = &outcome else {
         panic!("expected PublicationFailed, got {outcome:?}");
     };
@@ -533,8 +465,7 @@ fn simultaneously_admissible_pending_equivocation_fails_publication_but_retains_
     // Evidence and local publication retained; no half-application; pending kept.
     assert!(is_published(&mut doc, &a));
     assert_eq!(doc.get_heads(), [a]);
-    assert_eq!(doc.signing.queued_changes().count(), 2);
-    assert!(doc.make_patches(&mut log).is_empty());
+    assert_eq!(doc.0.signing.queued_changes().count(), 2);
     assert!(requested_hashes(&mut doc).is_empty());
 
     // Unchanged retry fails the same way without choosing a winner.
@@ -544,7 +475,7 @@ fn simultaneously_admissible_pending_equivocation_fails_publication_but_retains_
         SignatureBatchOutcome::PublicationFailed { .. }
     ));
     assert_eq!(doc.get_heads(), [a]);
-    assert_eq!(doc.signing.queued_changes().count(), 2);
+    assert_eq!(doc.0.signing.queued_changes().count(), 2);
 }
 
 #[test]
@@ -564,7 +495,7 @@ fn published_frontier_with_reclaimed_signature_does_not_prove_a_new_candidate() 
     sign_doc(&mut doc, a, &ka);
     assert!(is_published(&mut doc, &a));
     let c = append_at_level(&mut doc, Some(&[a]), 2, 1);
-    let g = doc.change_graph.get_historical_fragment(c).unwrap();
+    let g = doc.0.change_graph.hash_fragment(c).unwrap();
     assert_eq!(sorted(&g.members), sorted(&[a, c]));
     sign_doc(&mut doc, c, &ka);
     assert!(is_published(&mut doc, &c));
@@ -572,9 +503,10 @@ fn published_frontier_with_reclaimed_signature_does_not_prove_a_new_candidate() 
 
     doc.set_actor(ActorId::from([2])).unwrap();
     let d = append_at_level(&mut doc, Some(&[a]), 3, 1);
-    let h = doc.change_graph.get_historical_fragment(d).unwrap();
+    let h = doc.0.change_graph.hash_fragment(d).unwrap();
     assert_eq!(sorted(&h.members), sorted(&[a, d]));
     let frontiers: Vec<ChangeHash> = doc
+        .0
         .change_graph
         .fragment_requirements(d)
         .unwrap()
@@ -623,7 +555,8 @@ fn completion_continues_after_publication_only_progress_of_pending_group() {
     );
     assert_eq!(doc.load_incremental(&a_bytes).unwrap(), 0);
     assert_eq!(
-        doc.signing
+        doc.0
+            .signing
             .queued_changes()
             .map(Change::hash)
             .collect::<Vec<_>>(),
@@ -634,11 +567,10 @@ fn completion_continues_after_publication_only_progress_of_pending_group() {
     assert!(matches!(insertions(&outcome)[0].result, Ok(Insert::Stored)));
     assert!(!is_published(&mut doc, &c));
     // a was committed on this document too, so it is tracked alongside l and c.
-    assert_eq!(local_drafts(&mut doc), [l, a, c]);
-    let graph_len = doc.change_graph.len();
+    assert_eq!(drafts(&mut doc), [l, a, c]);
+    let graph_len = doc.0.change_graph.len();
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches([(l, sig(&k1, &l))], &mut log);
+    let outcome = doc.insert_signatures([(l, sig(&k1, &l))]);
     assert!(matches!(outcome, SignatureBatchOutcome::Completed { .. }));
     assert!(is_published(&mut doc, &l));
     assert!(is_published(&mut doc, &a));
@@ -646,13 +578,16 @@ fn completion_continues_after_publication_only_progress_of_pending_group() {
         is_published(&mut doc, &c),
         "c is enabled by a's publication within the same call"
     );
-    assert_eq!(doc.change_graph.len(), graph_len, "no new history applied");
-    assert!(!doc.signing.has_pending_groups());
+    assert_eq!(
+        doc.0.change_graph.len(),
+        graph_len,
+        "no new history applied"
+    );
+    assert!(!doc.0.signing.has_pending_groups());
     assert!(
-        local_drafts(&mut doc).is_empty(),
+        drafts(&mut doc).is_empty(),
         "published local tracking retired in the same call"
     );
-    assert!(doc.make_patches(&mut log).is_empty());
 
     // Stable: an empty follow-up changes nothing.
     let saved = doc.save_nocompress();

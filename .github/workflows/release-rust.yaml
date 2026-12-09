@@ -3,7 +3,7 @@ on:
   push:
     tags:
       - 'rust/hexane-*'
-      - 'rust/automerge-*' # Also matches rust/automerge-test-*.
+      - 'rust/automerge-*' # Also matches rust/automerge-sync-* and rust/automerge-test-*.
 
 permissions:
   contents: read

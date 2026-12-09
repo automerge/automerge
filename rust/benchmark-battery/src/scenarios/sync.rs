@@ -1,9 +1,8 @@
 use super::{Benchmark, SampledBenchmark, SeriesBenchmark};
 use benchmark_battery::automerge::{
-    sync::{self, Message, SyncDoc},
-    transaction::Transactable,
-    Automerge, ReadDoc, ScalarValue, ROOT,
+    transaction::Transactable, Automerge, ReadDoc, ScalarValue, ROOT,
 };
+use benchmark_battery::sync::{self, AutomergeSync, Message, SyncDoc};
 use benchmark_battery::{list_splice_100, rand, text_splice_100};
 
 const FULL_SYNC_SIZE: u64 = 10_000;
@@ -68,13 +67,12 @@ struct DocWithSync {
 
 impl DocWithSync {
     fn sync(&mut self, other: &mut DocWithSync) {
-        loop {
-            let message = self
-                .doc
-                .sync()
-                .unwrap()
-                .generate_sync_message(&mut self.peer_state);
-            let Some(message1) = message else { break };
+        while let Some(message1) = self
+            .doc
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut self.peer_state)
+        {
             other
                 .doc
                 .sync()

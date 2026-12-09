@@ -12,10 +12,11 @@ use std::collections::BTreeSet;
 use automerge::signature::{ed25519, parse_signing_message, signing_message, Insert};
 use automerge::transaction::{CommitOptions, Transactable};
 use automerge::{
-    ActorId, Author, Automerge, Change, ChangeHash, LoadOptions, PatchLog, ReadDoc,
+    ActorId, Author, Automerge, Change, ChangeHash, LoadOptions, ObjType, ReadDoc,
     SignatureBatchOutcome, SigningRequests, ROOT,
 };
 use ed25519_dalek::{Signer, SigningKey};
+#[cfg(not(feature = "small_fragments"))]
 use proptest::prelude::*;
 
 fn key(seed: u8) -> SigningKey {
@@ -60,7 +61,7 @@ fn hashes(doc: &Automerge) -> BTreeSet<ChangeHash> {
     doc.get_changes(&[]).iter().map(Change::hash).collect()
 }
 
-fn observer() -> LoadOptions<'static> {
+fn observer() -> LoadOptions {
     LoadOptions::new().signing(author(&key(250))).unwrap()
 }
 
@@ -99,12 +100,11 @@ fn published(doc: &Automerge) -> Automerge {
 
 fn commit(doc: &mut Automerge, heads: Option<&[ChangeHash]>, key: &str, value: i64) -> ChangeHash {
     let mut tx = match heads {
-        Some(heads) => doc.transaction_at(PatchLog::inactive(), heads).unwrap(),
+        Some(heads) => doc.transaction_at(heads).unwrap(),
         None => doc.transaction(),
     };
     tx.put(ROOT, key, value).unwrap();
     tx.commit_with(CommitOptions::default().with_time(value))
-        .0
         .unwrap()
 }
 
@@ -114,7 +114,7 @@ fn commit_at_level(doc: &mut Automerge, heads: Option<&[ChangeHash]>, level: usi
     for time in 0..100_000 {
         let mut next = doc.clone();
         let mut tx = match heads {
-            Some(heads) => next.transaction_at(PatchLog::inactive(), heads).unwrap(),
+            Some(heads) => next.transaction_at(heads).unwrap(),
             None => next.transaction(),
         };
         // Distinct value per attempt and per call site, so the put is never
@@ -128,7 +128,6 @@ fn commit_at_level(doc: &mut Automerge, heads: Option<&[ChangeHash]>, level: usi
         tx.put(ROOT, "w", level as i64).unwrap();
         let hash = tx
             .commit_with(CommitOptions::default().with_time(time))
-            .0
             .unwrap();
         if hash.0.iter().take_while(|b| **b == 0).count() == level {
             *doc = next;
@@ -246,6 +245,73 @@ fn equivalent_histories_yield_identical_requests_and_projections() {
     check_invariants(&mut one, &all.into());
 }
 
+#[test]
+#[allow(deprecated)]
+fn published_save_keeps_concurrent_heads_and_drops_their_cross_actor_ancestors() {
+    let k = key(1);
+    let mut doc = Automerge::from_config(automerge::Config::default().signing(author(&k)).unwrap())
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let a = doc.empty_commit(CommitOptions::default());
+    doc.set_actor(ActorId::from([2])).unwrap();
+    let b = doc.empty_commit(CommitOptions::default());
+    doc.set_actor(ActorId::from([3])).unwrap();
+    let c = commit(&mut doc, Some(&[]), "concurrent", 1);
+    let requests = doc.signing_requests().unwrap();
+    assert!(matches!(
+        answer(&mut doc, &requests, &k),
+        SignatureBatchOutcome::Completed { .. }
+    ));
+
+    let mut expected = vec![b, c];
+    expected.sort_unstable();
+    let loaded = published(&doc);
+    assert_eq!(loaded.get_heads(), expected);
+    assert_eq!(hashes(&loaded), [a, b, c].into());
+}
+
+#[test]
+#[allow(deprecated)]
+fn published_save_excludes_later_drafts_and_their_effects() {
+    let k = key(1);
+    let mut doc = Automerge::from_config(automerge::Config::default().signing(author(&k)).unwrap())
+        .with_actor(ActorId::from([2]))
+        .unwrap();
+    let mut tx = doc.transaction();
+    tx.put(ROOT, "keep", 1).unwrap();
+    tx.put(ROOT, "overwritten", 1).unwrap();
+    tx.put(ROOT, "deleted", 1).unwrap();
+    let list = tx.put_object(ROOT, "list", ObjType::List).unwrap();
+    tx.insert(&list, 0, "first").unwrap();
+    let first = tx.commit().unwrap();
+    let requests = doc.signing_requests().unwrap();
+    answer(&mut doc, &requests, &k);
+    assert!(!doc.has_unpublished_changes());
+
+    doc.set_actor(ActorId::from([1])).unwrap();
+    let mut tx = doc.transaction();
+    tx.put(ROOT, "overwritten", 2).unwrap();
+    tx.delete(ROOT, "deleted").unwrap();
+    tx.delete(&list, 0).unwrap();
+    tx.put_object(ROOT, "draft", ObjType::Map).unwrap();
+    let draft = tx.commit().unwrap();
+    assert!(doc.has_unpublished_changes());
+
+    let loaded = published(&doc);
+    assert_eq!(loaded.get_heads(), [first]);
+    assert_eq!(hashes(&loaded), [first].into());
+    assert!(loaded.get_change_by_hash(&draft).is_none());
+    assert_eq!(
+        loaded.get(ROOT, "overwritten").unwrap().unwrap().0.to_i64(),
+        Some(1)
+    );
+    assert!(loaded.get(ROOT, "deleted").unwrap().is_some());
+    assert!(loaded.get(ROOT, "draft").unwrap().is_none());
+    assert_eq!(loaded.length(&list), 1);
+}
+
+// counts fragments at byte-granular levels
+#[cfg(not(feature = "small_fragments"))]
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 

@@ -7,10 +7,10 @@ use itertools::Itertools;
 use super::super::has_signature;
 use super::super::readiness::FragmentReadiness;
 use super::*;
-use crate::storage::parse::Input;
-use crate::storage::signatures::SignaturesChunk;
-use crate::storage::{Bundle, Chunk};
-use crate::Fragment;
+use crate::admission::HashFragment;
+use crate::signature::error::SigningError;
+use crate::storage::signatures::HashEntries;
+use crate::{AutomergeError, Change, Fragment, FragmentMeta, LoadedGroup};
 
 fn document() -> (Automerge, SigningKey) {
     let k = key(7);
@@ -24,6 +24,7 @@ fn document() -> (Automerge, SigningKey) {
 ///
 /// Used for the level-2 fixtures, whose commit times were precomputed; the
 /// level search in [`super::append_at_level`] is impractically slow there.
+#[cfg(not(feature = "small_fragments"))]
 fn commit_with_time(
     doc: &mut Automerge,
     heads: Option<&[ChangeHash]>,
@@ -32,23 +33,69 @@ fn commit_with_time(
     time: i64,
 ) -> ChangeHash {
     let mut tx = match heads {
-        Some(heads) => doc.transaction_at(PatchLog::inactive(), heads).unwrap(),
+        Some(heads) => doc.transaction_at(heads).unwrap(),
         None => doc.transaction(),
     };
     tx.put(ROOT, prop, value).unwrap();
     tx.commit_with(CommitOptions::default().with_time(time))
-        .0
         .unwrap()
 }
 
-fn canonical_fragments(doc: &Automerge) -> Vec<Fragment> {
-    let mut fragments: Vec<_> = doc.change_graph.fragments(..).collect();
-    fragments.reverse();
-    fragments
+/// `meta` with its member, boundary and checkpoint sets in a fixed order.
+fn normalized(meta: &FragmentMeta) -> FragmentMeta {
+    let mut meta = meta.clone();
+    meta.members.sort_unstable();
+    meta.boundary.sort_unstable();
+    meta.checkpoints.sort_unstable();
+    meta
+}
+
+fn meta_of(fragment: &HashFragment) -> FragmentMeta {
+    normalized(&FragmentMeta {
+        head: fragment.head,
+        level: fragment.level,
+        boundary: fragment.boundary.clone(),
+        checkpoints: fragment.checkpoints.clone(),
+        members: fragment.members.clone(),
+    })
+}
+
+fn metas(fragments: &[Fragment]) -> Vec<FragmentMeta> {
+    fragments.iter().map(|f| normalized(&f.meta)).collect()
+}
+
+fn historical(doc: &Automerge, head: ChangeHash) -> HashFragment {
+    doc.0.change_graph.hash_fragment(head).unwrap()
+}
+
+/// Whether the document holds `head` as a current, unsuperseded fragment.
+#[cfg(not(feature = "small_fragments"))]
+fn is_current_fragment(doc: &Automerge, head: ChangeHash) -> bool {
+    doc.0
+        .change_graph
+        .get_fragment_meta(head, &doc.0.ops.actors)
+        .is_some()
+}
+
+fn is_unsupported(result: Result<Vec<Fragment>, AutomergeError>) -> bool {
+    matches!(
+        result,
+        Err(AutomergeError::Signing(SigningError::BundleNotSupported))
+    )
+}
+
+/// The graph's own current fragments, independent of signing state.
+fn canonical_fragments(doc: &Automerge) -> Vec<HashFragment> {
+    doc.0
+        .change_graph
+        .fragments_meta(&doc.0.get_head_hashes(), .., &doc.0.ops.actors)
+        .into_iter()
+        .map(|meta| historical(doc, meta.head))
+        .collect()
 }
 
 fn assert_readiness_matches_graph(doc: &mut Automerge) {
-    let signing = doc.try_signing().unwrap();
+    let signing = doc.0.try_signing().unwrap();
     let mut expected = FragmentReadiness::from_graph(signing.graph, |hash| {
         has_signature(
             signing.graph,
@@ -67,8 +114,10 @@ fn assert_readiness_matches_graph(doc: &mut Automerge) {
     assert_eq!(signing.state.fragment_readiness, expected);
 }
 
+#[cfg(not(feature = "small_fragments"))]
 fn is_candidate(doc: &mut Automerge, head: &ChangeHash) -> bool {
-    doc.try_signing()
+    doc.0
+        .try_signing()
         .unwrap()
         .state
         .fragment_readiness
@@ -102,21 +151,24 @@ fn fallback_and_blocked_cover() -> (Automerge, SigningKey, [ChangeHash; 3]) {
 fn ready_but_unpublished_cover_keeps_the_published_fallback_proof() {
     let (mut doc, ka, [a, b, c]) = fallback_and_blocked_cover();
     let fallback = doc.get_fragment(a).unwrap();
-    assert_eq!(fallback.members, [a]);
+    assert_eq!(fallback.meta.members, [a]);
 
     sign_doc(&mut doc, c, &ka);
 
     let covering = doc.get_fragment(c).unwrap();
-    assert_eq!(covering.boundary, [b]);
-    assert_eq!(sorted(&covering.members), sorted(&[a, c]));
+    assert_eq!(covering.meta.boundary, [b]);
+    assert_eq!(sorted(&covering.meta.members), sorted(&[a, c]));
     assert!(is_published(&mut doc, &a));
     assert!(!is_published(&mut doc, &b));
     assert!(!is_published(&mut doc, &c));
-    assert_eq!(doc.bundle_fragments([covering]).len(), 1);
+    assert_eq!(
+        doc.fragments_from_meta([covering.meta.clone()]).unwrap(),
+        [covering]
+    );
     assert_eq!(doc.get_fragment(a), Some(fallback.clone()));
     assert_eq!(
-        doc.bundle_fragments([fallback]).len(),
-        1,
+        doc.fragments_from_meta([fallback.meta.clone()]).unwrap(),
+        [fallback],
         "published fallback proof must survive until its cover is published",
     );
     assert_eq!(signature_count(&mut doc, &a), 1);
@@ -143,13 +195,18 @@ fn publishing_the_boundary_retires_the_fallback_and_reclaims_its_signature() {
     assert_eq!(signature_count(&mut doc, &b), 1);
     assert_eq!(signature_count(&mut doc, &c), 1);
     assert!(doc.get_fragment(a).is_none());
-    assert!(doc.bundle_fragments([fallback]).is_empty());
-    assert_eq!(doc.bundle_fragments([covering.clone()]).len(), 1);
+    assert!(is_unsupported(doc.fragments_from_meta([fallback.meta])));
+    assert_eq!(
+        doc.fragments_from_meta([covering.meta.clone()]).unwrap(),
+        std::slice::from_ref(&covering)
+    );
     assert_eq!(doc.fragments(..).len(), 2);
     assert!(doc.fragments(..).contains(&covering));
     assert_readiness_matches_graph(&mut doc);
 }
 
+// counts fragments at byte-granular levels
+#[cfg(not(feature = "small_fragments"))]
 #[test]
 #[allow(deprecated)]
 fn candidate_subscriptions_survive_until_replacement_publishes() {
@@ -172,18 +229,22 @@ fn candidate_subscriptions_survive_until_replacement_publishes() {
     let a2 = append_at_level(&mut doc, Some(&[a1]), 3, 0);
     let c = commit_with_time(&mut doc, Some(&[a2, b]), "value", 4, 21_539);
     assert_eq!(c.fragment_level(), 2);
-    let covering = doc.change_graph.get_historical_fragment(c).unwrap();
+    let covering = historical(&doc, c);
     assert_eq!(covering.boundary, [b]);
     assert_eq!(covering.members.len(), 3);
 
     sign_doc(&mut doc, c, &ka);
     assert!(is_candidate(&mut doc, &a1));
     assert!(!is_published(&mut doc, &c));
-    assert_eq!(doc.get_fragment(c), Some(covering.clone()));
-    assert_eq!(signature_count(&mut doc, &a1), 1);
     assert_eq!(
-        doc.bundle_fragments([doc.get_fragment(a1).unwrap()]).len(),
-        1
+        doc.get_fragment(c).map(|f| normalized(&f.meta)),
+        Some(meta_of(&covering))
+    );
+    assert_eq!(signature_count(&mut doc, &a1), 1);
+    let a1_fragment = doc.get_fragment(a1).unwrap();
+    assert_eq!(
+        doc.fragments_from_meta([a1_fragment.meta.clone()]).unwrap(),
+        [a1_fragment]
     );
     assert_readiness_matches_graph(&mut doc);
 
@@ -193,43 +254,32 @@ fn candidate_subscriptions_survive_until_replacement_publishes() {
     assert_eq!(signature_count(&mut doc, &a1), 0);
     assert!(doc.get_fragment(a1).is_none());
     let boundary = doc.get_fragment(b).unwrap();
-    assert_eq!(doc.fragments(..), [boundary, covering]);
+    assert_eq!(
+        metas(&doc.fragments(..)),
+        [normalized(&boundary.meta), meta_of(&covering)]
+    );
     assert_readiness_matches_graph(&mut doc);
 }
 
-fn decode_group(bytes: &[u8]) -> (Vec<Change>, SignaturesChunk<'_>) {
-    let (remaining, content) = Chunk::parse(Input::new(bytes)).unwrap();
-    assert!(content.checksum_valid());
-    let members = match content {
-        Chunk::Change(change) => {
-            vec![Change::new_from_unverified(change.into_owned(), None).unwrap()]
-        }
-        Chunk::CompressedChange(change, compressed) => {
-            vec![Change::new_from_unverified(change, Some(compressed.into_owned())).unwrap()]
-        }
-        Chunk::Bundle(bundle) => Bundle::new_from_unverified(bundle.into_owned())
-            .unwrap()
-            .to_changes()
-            .unwrap(),
-        _ => panic!("fragment must start with its content chunk"),
-    };
-    let (remaining, proof) = Chunk::parse(remaining.reset()).unwrap();
-    assert!(remaining.is_empty(), "exactly one attached signature chunk");
-    assert!(proof.checksum_valid());
-    let Chunk::Signatures(proof) = proof else {
-        panic!("proof must immediately follow content")
-    };
-    (members, proof)
+/// The members and proof of one encoded group: exactly one content chunk and
+/// the signatures chunk attached to it.
+fn decode_group(bytes: &[u8]) -> (Vec<Change>, HashEntries) {
+    let group = LoadedGroup::try_from(bytes).unwrap();
+    let proof = group
+        .signatures
+        .clone()
+        .expect("proof must immediately follow content");
+    (group.changes().to_vec(), proof)
 }
 
 /// The fragment descriptors derivable from a document's change graph alone.
 struct GraphExpectation {
-    /// Every graph fragment, in document order.
-    canonical: Vec<Fragment>,
+    /// Every current graph fragment.
+    canonical: Vec<HashFragment>,
     /// Position of each change in `get_changes(&[])`, used to order exports.
     positions: BTreeMap<ChangeHash, usize>,
     /// The level-0 fragments, i.e. the per-change fallbacks.
-    singletons: Vec<Fragment>,
+    singletons: Vec<HashFragment>,
     /// Per `canonical` entry, the hashes its proof must cover.
     frontier_sets: Vec<HashSet<ChangeHash>>,
 }
@@ -246,12 +296,13 @@ impl GraphExpectation {
         let singletons = changes
             .iter()
             .filter(|change| change.hash().fragment_level() == 0)
-            .map(|change| doc.change_graph.get_fragment(change.hash()).unwrap())
+            .map(|change| historical(doc, change.hash()))
             .collect();
         let frontier_sets = canonical
             .iter()
             .map(|fragment| {
-                doc.change_graph
+                doc.0
+                    .change_graph
                     .fragment_requirements(fragment.head)
                     .unwrap()
                     .hashes()
@@ -267,8 +318,9 @@ impl GraphExpectation {
         }
     }
 
-    /// The fragments a document must offer once exactly `signed` is signed.
-    fn exportable(&self, signed: &HashSet<ChangeHash>) -> Vec<Fragment> {
+    /// The fragments a document must offer once exactly `signed` is signed,
+    /// oldest first.
+    fn exportable(&self, signed: &HashSet<ChangeHash>) -> Vec<FragmentMeta> {
         let mut expected: Vec<_> = self
             .canonical
             .iter()
@@ -289,7 +341,7 @@ impl GraphExpectation {
                 .cloned(),
         );
         expected.sort_unstable_by_key(|fragment| self.positions[&fragment.head]);
-        expected
+        expected.iter().map(meta_of).collect()
     }
 }
 
@@ -309,36 +361,39 @@ fn assert_exports_match_graph(
         signed.insert(hash);
 
         let actual = doc.fragments(..);
-        assert_eq!(actual, expectation.exportable(&signed));
+        assert_eq!(metas(&actual), expectation.exportable(&signed));
 
         for fragment in actual {
-            assert_eq!(doc.get_fragment(fragment.head), Some(fragment.clone()));
-            let bytes = doc.bundle_fragments([fragment.clone()]);
-            assert_eq!(bytes.len(), 1);
-            let (decoded_members, proof) = decode_group(&bytes[0]);
+            assert_eq!(doc.get_fragment(fragment.meta.head), Some(fragment.clone()));
+            assert_eq!(
+                doc.fragments_from_meta([fragment.meta.clone()]).unwrap(),
+                std::slice::from_ref(&fragment)
+            );
+            let (decoded_members, proof) = decode_group(&fragment.bytes);
             assert_eq!(
                 decoded_members
                     .iter()
                     .map(Change::hash)
                     .collect::<HashSet<_>>(),
-                fragment.members.iter().copied().collect(),
+                fragment.meta.members.iter().copied().collect(),
             );
             let reqs = doc
+                .0
                 .change_graph
-                .fragment_requirements(fragment.head)
+                .fragment_requirements(fragment.meta.head)
                 .unwrap();
             assert_eq!(
-                proof.into_entries(),
-                crate::storage::signatures::HashEntries::canonicalize(
+                proof,
+                HashEntries::canonicalize(
                     reqs.hashes()
                         .map(|hash| (*hash, crate::Signature::ed25519(sig(k, hash))))
                 )
                 .unwrap(),
             );
             let entry = previously_emitted
-                .entry(fragment.head)
-                .or_insert_with(|| (fragment.clone(), bytes.clone()));
-            assert_eq!(*entry, (fragment, bytes));
+                .entry(fragment.meta.head)
+                .or_insert_with(|| fragment.clone());
+            assert_eq!(*entry, fragment);
         }
         assert_eq!(canonical_fragments(doc), expectation.canonical);
     }
@@ -364,6 +419,8 @@ fn every_signature_order_emits_only_graph_derived_descriptors_and_valid_proofs()
     }
 }
 
+// counts fragments at byte-granular levels
+#[cfg(not(feature = "small_fragments"))]
 #[test]
 fn supersession_reclaims_the_covered_candidate_and_its_signature_bytes() {
     // Linear level-2 supersession: keeps fallback until new head is signed,
@@ -380,7 +437,7 @@ fn supersession_reclaims_the_covered_candidate_and_its_signature_bytes() {
     // Precomputed level-2 commit timestamp for this deterministic fixture.
     let new = commit_with_time(&mut doc, None, "value", 4, 45_260);
     assert_eq!(new.fragment_level(), 2);
-    assert!(doc.change_graph.get_fragment(old).is_none());
+    assert!(!is_current_fragment(&doc, old));
     assert_eq!(doc.fragments(..), before);
     assert_eq!(doc.fragments(1..), [before[0].clone()]);
     assert_eq!(doc.fragments(0..=0), [before[1].clone()]);
@@ -389,14 +446,14 @@ fn supersession_reclaims_the_covered_candidate_and_its_signature_bytes() {
     let replacement = doc.get_fragment(new).unwrap();
     assert_eq!(doc.fragments(..), [replacement]);
     assert!(doc.fragments(0..=1).is_empty());
-    assert_eq!(
-        doc.change_graph.get_historical_fragment(old),
-        Some(before[0].clone()),
-    );
+    assert_eq!(meta_of(&historical(&doc, old)), normalized(&before[0].meta));
     assert!(doc.get_fragment(old).is_none());
-    assert!(doc.bundle_fragments([before[0].clone()]).is_empty());
+    assert!(is_unsupported(
+        doc.fragments_from_meta([before[0].meta.clone()])
+    ));
     assert_eq!(
-        doc.try_signing()
+        doc.0
+            .try_signing()
             .unwrap()
             .state
             .signatures
@@ -407,6 +464,8 @@ fn supersession_reclaims_the_covered_candidate_and_its_signature_bytes() {
     assert_readiness_matches_graph(&mut doc);
 }
 
+// counts fragments at byte-granular levels
+#[cfg(not(feature = "small_fragments"))]
 #[test]
 #[allow(deprecated)]
 fn shared_frontier_signature_is_retained_until_every_branch_is_covered() {
@@ -434,13 +493,7 @@ fn shared_frontier_signature_is_retained_until_every_branch_is_covered() {
     sign_doc(&mut branched, b2, &k2);
 
     assert_eq!(
-        branched
-            .try_signing()
-            .unwrap()
-            .state
-            .signatures
-            .ed25519_entries(&a1)
-            .count(),
+        signature_count(&mut branched, &a1),
         1,
         "shared frontier a1 must stay retained for incomplete branch c1",
     );
@@ -453,45 +506,36 @@ fn shared_frontier_signature_is_retained_until_every_branch_is_covered() {
     let c2 = commit_with_time(&mut branched, Some(&[b2, c1]), "c2", 6, 123_801);
     assert_eq!(c2.fragment_level(), 2);
     sign_doc(&mut branched, c2, &k3);
-    assert_eq!(
-        branched
-            .try_signing()
-            .unwrap()
-            .state
-            .signatures
-            .ed25519_entries(&a1)
-            .count(),
-        0,
-    );
+    assert_eq!(signature_count(&mut branched, &a1), 0);
 }
 
 /// A two-actor document whose level-1 head fragment covers both members.
 #[allow(deprecated)]
-fn fragment_with_two_members() -> (Automerge, SigningKey, ChangeHash, Fragment) {
+fn fragment_with_two_members() -> (Automerge, SigningKey, ChangeHash, FragmentMeta) {
     let (mut doc, k) = document();
     append_at_level(&mut doc, None, 1, 0);
     doc.set_actor(ActorId::from([2])).unwrap();
     let other = append_at_level(&mut doc, None, 2, 0);
     doc.set_actor(ActorId::from([1])).unwrap();
     let head = append_at_level(&mut doc, None, 3, 1);
-    let fragment = doc.change_graph.get_historical_fragment(head).unwrap();
+    let fragment = meta_of(&historical(&doc, head));
     (doc, k, other, fragment)
 }
 
 #[test]
-fn bundle_fragments_withholds_a_group_until_every_required_proof_is_present() {
+fn fragments_from_meta_withholds_a_group_until_every_required_proof_is_present() {
     let (mut doc, k, other, fragment) = fragment_with_two_members();
     let head = fragment.head;
 
-    assert!(doc.bundle_fragments([fragment.clone()]).is_empty());
+    assert!(is_unsupported(doc.fragments_from_meta([fragment.clone()])));
     sign_doc(&mut doc, head, &k);
-    assert!(doc.bundle_fragments([fragment.clone()]).is_empty());
+    assert!(is_unsupported(doc.fragments_from_meta([fragment.clone()])));
     sign_doc(&mut doc, other, &k);
-    assert_eq!(doc.bundle_fragments([fragment]).len(), 1);
+    assert_eq!(doc.fragments_from_meta([fragment]).unwrap().len(), 1);
 }
 
 #[test]
-fn bundle_fragments_withholds_malformed_descriptors_but_accepts_reordered_members() {
+fn fragments_from_meta_withholds_malformed_descriptors_but_accepts_reordered_members() {
     let (mut doc, k, other, fragment) = fragment_with_two_members();
     sign_doc(&mut doc, fragment.head, &k);
     sign_doc(&mut doc, other, &k);
@@ -502,25 +546,29 @@ fn bundle_fragments_withholds_malformed_descriptors_but_accepts_reordered_member
     duplicated.members.push(fragment.head);
     let mut bad_level = fragment.clone();
     bad_level.level = 0;
-    assert!(doc
-        .bundle_fragments([missing, duplicated, bad_level])
-        .is_empty());
+    for malformed in [missing, duplicated, bad_level] {
+        assert!(is_unsupported(doc.fragments_from_meta([malformed])));
+    }
 
     let mut reordered = fragment;
     reordered.members.reverse();
-    assert_eq!(doc.bundle_fragments([reordered]).len(), 1);
+    assert_eq!(doc.fragments_from_meta([reordered]).unwrap().len(), 1);
 }
 
 #[test]
-fn bundle_fragments_of_an_unsigned_document_emits_bare_content_chunks() {
+fn fragments_of_an_unsigned_document_are_bare_content_chunks() {
     let (mut doc, k, other, fragment) = fragment_with_two_members();
     sign_doc(&mut doc, fragment.head, &k);
     sign_doc(&mut doc, other, &k);
 
     let mut unsigned = Automerge::new();
     unsigned.apply_changes(doc.get_changes(&[])).unwrap();
-    for bytes in unsigned.bundle_fragments(unsigned.fragments(..)) {
-        let (remaining, content) = Chunk::parse(Input::new(&bytes)).unwrap();
+    let fragments = unsigned.fragments(..);
+    assert!(!fragments.is_empty());
+    for fragment in fragments {
+        let (remaining, content) =
+            crate::storage::Chunk::parse(crate::storage::parse::Input::new(&fragment.bytes))
+                .unwrap();
         assert!(content.checksum_valid());
         assert!(remaining.is_empty());
     }

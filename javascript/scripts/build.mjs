@@ -133,7 +133,7 @@ function buildWasm(outputDir, gitHead) {
   const toolchain = process.env.WASM_TOOLCHAIN ?? "nightly"
   const cargo = process.env.WASM_CARGO ?? `cargo +${toolchain}`
   execSync(
-    `${cargo} build --target wasm32-unknown-unknown --release ` +
+    `${cargo} build --target wasm32-unknown-unknown --profile wasm-release ` +
       "-Zbuild-std=std,panic_unwind",
     {
       cwd: automergeWasmPath,
@@ -141,12 +141,18 @@ function buildWasm(outputDir, gitHead) {
     },
   )
 
+  // Ask cargo rather than assuming `rust/target`, so CARGO_TARGET_DIR and
+  // `build.target-dir` are honoured.
+  const { target_directory } = JSON.parse(
+    execSync(`${cargo} metadata --format-version 1 --no-deps`, {
+      cwd: automergeWasmPath,
+      encoding: "utf8",
+    }),
+  )
   const wasmBlobPath = path.join(
-    rustProjectDir,
-    "target",
+    target_directory,
     "wasm32-unknown-unknown",
-    "release",
-    //"debug",
+    "wasm-release",
     "automerge_wasm.wasm",
   )
 

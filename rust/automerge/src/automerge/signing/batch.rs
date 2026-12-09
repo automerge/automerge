@@ -6,16 +6,16 @@
 //! later entries. Once the whole batch has been processed, the document runs a
 //! single completion pass: local history proved by the new evidence is
 //! published, retained incoming groups that this publication causally enabled
-//! are applied (with patches), published local tracking entries are retired,
+//! are applied, published local tracking entries are retired,
 //! and publication-gated reclamation runs. The pass repeats only while it makes
 //! progress, so it terminates without redelivery.
 //!
-//! Preflight failures (wrong mode, incompatible patch log) return
+//! A preflight failure (wrong mode) returns
 //! [`SignatureBatchOutcome::Rejected`] before the input iterator is consumed or
 //! anything is mutated.
 
 use crate::signature::{ed25519, Insert};
-use crate::{AutomergeError, ChangeHash, PatchLogMismatch};
+use crate::{AutomergeError, ChangeHash};
 
 use super::error::{InsertSignature, SigningMode};
 
@@ -39,15 +39,12 @@ pub enum SignatureRejection {
     /// The document is not in required signing mode.
     #[error(transparent)]
     Mode(#[from] SigningMode),
-    /// The supplied patch log belongs to a different document lineage.
-    #[error(transparent)]
-    PatchLog(#[from] PatchLogMismatch),
 }
 
 /// Completion could not apply causally enabled incoming groups.
 ///
 /// Inserted evidence, completed local publication and retained pending groups
-/// are preserved; the document and log remain consistent. Retrying without
+/// are preserved; the document remains consistent. Retrying without
 /// new input may fail the same way.
 #[derive(Debug, thiserror::Error)]
 pub enum PublicationError {

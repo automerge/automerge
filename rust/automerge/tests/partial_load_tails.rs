@@ -82,7 +82,8 @@ fn identified_truncations(bytes: &[u8]) -> Vec<(&'static str, &[u8])> {
 }
 
 fn unknown_chunks() -> Vec<(String, Vec<u8>)> {
-    [5u8, 255]
+    // 4 is signatures and 5 a bundle
+    [6u8, 255]
         .into_iter()
         .map(|tag| {
             // Complete framing with a correct checksum and an empty body.
@@ -138,10 +139,10 @@ fn assert_incremental_recovery(tails: Vec<(String, Vec<u8>)>) {
         let stream = [incoming.raw_bytes(), tail.as_slice()].concat();
         match target.load_incremental(&stream) {
             Ok(added) => {
-                if added != 1 || target.get_change_by_hash(&incoming.hash()).is_none() {
+                if added != 1 || target.get_change_meta_by_hash(&incoming.hash()).is_none() {
                     failures.push(format!(
                         "{label}: added {added} operations, incoming change retained: {}",
-                        target.get_change_by_hash(&incoming.hash()).is_some()
+                        target.get_change_meta_by_hash(&incoming.hash()).is_some()
                     ));
                 } else {
                     assert_eq!(
@@ -197,7 +198,7 @@ fn identified_truncated_signatures_withhold_incremental_change() {
     assert!(is_signed_content(
         &control.load_incremental(&complete).unwrap_err()
     ));
-    assert!(control.get_change_by_hash(&incoming.hash()).is_none());
+    assert!(control.get_change_meta_by_hash(&incoming.hash()).is_none());
 
     for (label, truncated) in identified_truncations(&signatures) {
         let mut target = document(1, "existing");
@@ -206,7 +207,7 @@ fn identified_truncated_signatures_withhold_incremental_change() {
         assert_eq!(target.load_incremental(&stream).unwrap(), 0, "{label}");
         assert_eq!(target.get_heads(), original_heads, "{label}");
         assert!(
-            target.get_change_by_hash(&incoming.hash()).is_none(),
+            target.get_change_meta_by_hash(&incoming.hash()).is_none(),
             "{label}"
         );
         assert!(target.get(ROOT, "incoming").unwrap().is_none(), "{label}");

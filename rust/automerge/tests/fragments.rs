@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use automerge::transaction::{CommitOptions, Transactable};
 use automerge::{
-    ActorId, AutoCommit, Automerge, Change, ChangeHash, ExpandedChange, Fragment, ObjId, ObjType,
-    ReadDoc, ROOT,
+    ActorId, AutoCommit, Automerge, Change, ChangeHash, ExpandedChange, ObjId, ObjType, ReadDoc,
+    ROOT,
 };
 use proptest::prelude::*;
 use rand::{seq::SliceRandom, RngExt, SeedableRng};
@@ -61,11 +61,17 @@ fn arbitrary_step() -> impl Strategy<Value = Step> {
             },
         )
 }
-type Snapshot = Vec<(Fragment, Vec<u8>)>;
+type Snapshot = Vec<(automerge::FragmentMeta, Vec<u8>)>;
 type Dag = BTreeMap<ChangeHash, Vec<ChangeHash>>;
 
 fn level(hash: ChangeHash) -> usize {
-    hash.0.iter().take_while(|b| **b == 0).count()
+    if cfg!(feature = "small_fragments") {
+        let zero_bytes = hash.0.iter().take_while(|b| **b == 0).count();
+        let half = hash.0.get(zero_bytes).is_some_and(|b| *b >> 4 == 0);
+        zero_bytes * 2 + usize::from(half)
+    } else {
+        hash.0.iter().take_while(|b| **b == 0).count()
+    }
 }
 
 fn ancestors(dag: &Dag, heads: impl IntoIterator<Item = ChangeHash>) -> BTreeSet<ChangeHash> {
@@ -89,13 +95,18 @@ fn snapshot(doc: &Automerge) -> Snapshot {
         .iter()
         .map(|(hash, c)| (*hash, c.deps().to_vec()))
         .collect();
-    let mut fragments = doc.fragments(..);
+    let full = doc.fragments(..);
+    let by_head: BTreeMap<_, _> = full
+        .iter()
+        .map(|f| (f.meta.head, f.bytes.clone()))
+        .collect();
+    let mut fragments: Vec<_> = full.into_iter().map(|f| f.meta).collect();
     // Enumeration order is not part of the comparison; ordering *within*
     // metadata and the actual bundle bytes must nevertheless be identical.
     fragments.sort_by_key(|f| f.head);
     let mut covered = BTreeSet::new();
     for f in &fragments {
-        assert_eq!(doc.get_fragment(f.head).as_ref(), Some(f));
+        assert_eq!(doc.get_fragment(f.head).map(|x| x.meta).as_ref(), Some(f));
         assert_eq!(f.level, level(f.head));
         assert!(f.members.contains(&f.head));
 
@@ -114,11 +125,16 @@ fn snapshot(doc: &Automerge) -> Snapshot {
                 pending.extend(&dag[&hash]);
             }
         }
-        assert_eq!(
-            f.boundary.iter().copied().collect::<BTreeSet<_>>(),
-            boundary
-        );
-        assert_eq!(f.boundary.len(), boundary.len());
+        // hashless may leave out entries another entry's ancestry covers,
+        // never an uncovered one
+        let redundant: BTreeSet<_> = boundary
+            .iter()
+            .flat_map(|b| ancestors(&dag, dag[b].iter().copied()))
+            .collect();
+        let maximal: BTreeSet<_> = boundary.difference(&redundant).copied().collect();
+        let named: BTreeSet<_> = f.boundary.iter().copied().collect();
+        assert_eq!(named.len(), f.boundary.len());
+        assert!(maximal.is_subset(&named) && named.is_subset(&boundary));
         let members = if f.level == 0 {
             // A loose commit has only itself as a member. Avoid traversing
             // the entire history twice per loose commit in this slow oracle.
@@ -146,7 +162,11 @@ fn snapshot(doc: &Automerge) -> Snapshot {
         covered.extend(members);
     }
     assert_eq!(covered, dag.keys().copied().collect());
-    let bundled = doc.bundle_fragments(fragments.iter().filter(|f| f.level > 0).cloned());
+    let bundled: Vec<Vec<u8>> = fragments
+        .iter()
+        .filter(|f| f.level > 0)
+        .map(|f| by_head[&f.head].clone())
+        .collect();
     assert_eq!(
         bundled.len(),
         fragments.iter().filter(|f| f.level > 0).count()

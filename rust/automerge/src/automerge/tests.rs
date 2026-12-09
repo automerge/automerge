@@ -4,14 +4,13 @@ use pretty_assertions::assert_eq;
 use super::*;
 use crate::iter::*;
 use crate::op_tree::B;
-use crate::transaction::Transactable;
+use crate::tx::Transactable;
 use crate::*;
 use std::convert::TryInto;
 
 use test_log::test;
 
 #[test]
-#[allow(deprecated)]
 fn insert_op() -> Result<(), AutomergeError> {
     let mut doc = Automerge::new();
     doc.set_actor(ActorId::random()).unwrap();
@@ -49,7 +48,6 @@ fn test_set() -> Result<(), AutomergeError> {
 }
 
 #[test]
-#[allow(deprecated)]
 fn test_list() -> Result<(), AutomergeError> {
     let mut doc = Automerge::new();
     doc.set_actor(ActorId::random()).unwrap();
@@ -72,7 +70,6 @@ fn test_list() -> Result<(), AutomergeError> {
 }
 
 #[test]
-#[allow(deprecated)]
 fn test_del() -> Result<(), AutomergeError> {
     let mut doc = Automerge::new();
     doc.set_actor(ActorId::random()).unwrap();
@@ -476,7 +473,6 @@ fn test_cursors() -> Result<(), AutomergeError> {
 }
 
 #[test]
-#[allow(deprecated)]
 fn test_props_vals_at() -> Result<(), AutomergeError> {
     let mut doc = Automerge::new();
     doc.set_actor("aaaa".try_into().unwrap()).unwrap();
@@ -552,7 +548,6 @@ fn test_props_vals_at() -> Result<(), AutomergeError> {
 }
 
 #[test]
-#[allow(deprecated)]
 fn test_len_at() -> Result<(), AutomergeError> {
     let mut doc = Automerge::new();
     doc.set_actor("aaaa".try_into().unwrap()).unwrap();
@@ -1873,7 +1868,6 @@ fn splice_text_uses_unicode_scalars() {
 }
 
 #[test]
-#[allow(deprecated)]
 fn observe_counter_change_application_overwrite() {
     let mut doc1 = AutoCommit::new();
     doc1.set_actor(ActorId::from([1])).unwrap();
@@ -2027,4 +2021,23 @@ fn hash_for_opid() {
     assert_eq!(doc.hash_for_opid(&id1), hash1);
     assert_eq!(doc.hash_for_opid(&id2), hash2);
 
+}
+
+#[test]
+fn anonymous_initial_change_binds_identity_in_live_and_loaded_documents() {
+    let actor = ActorId::from([1]);
+    let mut doc = super::Automerge::<crate::hash_retention::Retained>::new().with_actor(actor.clone()).unwrap();
+    let mut tx = doc.transaction();
+    tx.put(ROOT, "v", 1).unwrap();
+    tx.commit();
+    let mut loaded = super::Automerge::<crate::hash_retention::Retained>::load(&doc.save()).unwrap();
+    for document in [&mut doc, &mut loaded] {
+        let index = document.ops.actors.lookup(&actor).unwrap();
+        assert!(document.authors.is_bound(index));
+        assert!(document
+            .authors
+            .assign_author(Author::from(vec![7]), index)
+            .is_err());
+        assert!(document.get_authors().is_empty());
+    }
 }

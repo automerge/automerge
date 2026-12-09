@@ -55,12 +55,12 @@ import type {
   Change,
   ChangeMetadata,
   FragmentMeta,
-  Commit,
   Fragment,
   FragmentLevelRange,
   DecodedChange,
   DiffOptions,
   Heads,
+  ChangeId,
   MaterializeValue,
   JsSyncState,
   SyncMessage,
@@ -74,7 +74,6 @@ import type {
 export type {
   ChangeMetadata,
   FragmentMeta,
-  Commit,
   Fragment,
   FragmentLevelRange,
   SigningRequest,
@@ -240,6 +239,14 @@ export type InitOptions<T> = {
    * @deprecated Migrate legacy scalar strings explicitly in application code.
    */
   convertImmutableStringsToText?: boolean
+  /**
+   * Defaults to `true`. With `false` the document does not keep change
+   * hashes: its heads are change IDs (`"seq@actor"`) rather than hashes,
+   * {@link save} and {@link saveIncremental} write the bundle format,
+   * and the sync functions throw. With {@link clone} it sets the mode of the
+   * copy, which otherwise keeps the mode of the original.
+   */
+  auditMode?: boolean
 }
 
 /** @hidden */
@@ -301,6 +308,7 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
   // The author is fixed at construction in both modes.
   const handle = ApiHandler.create({
     actor,
+    auditMode: opts.auditMode,
     signing: opts.signing,
     author: opts.author,
   })
@@ -393,6 +401,14 @@ export function clone<T>(
     }
   } else {
     handle = state.handle.fork(opts.actor, heads)
+  }
+  if (opts.auditMode !== undefined) {
+    try {
+      handle.enableAuditMode(opts.auditMode)
+    } catch (e) {
+      handle.free()
+      throw e
+    }
   }
   handle.updateDiffCursor()
 
@@ -840,6 +856,7 @@ export function load<T>(
     allowMissingDeps,
     convertImmutableStringsToText,
     signing: opts.signing,
+    auditMode: opts.auditMode,
     author: opts.author,
   })
   handle.enableFreeze(!!opts.freeze)
@@ -1540,12 +1557,20 @@ export function saveSince(doc: Doc<unknown>, heads: Heads): Uint8Array {
 }
 
 /**
+ * Whether the document keeps change hashes, which decides whether its heads
+ * are hashes or change IDs. See {@link InitOptions.auditMode}.
+ */
+export function isAuditMode(doc: Doc<unknown>): boolean {
+  return _state(doc).handle.isAuditMode()
+}
+
+/**
  * Returns true if the document has all of the given heads somewhere in its history
  */
 export function hasHeads(doc: Doc<unknown>, heads: Heads): boolean {
   const state = _state(doc)
-  for (const hash of heads) {
-    if (!state.handle.getChangeByHash(hash)) {
+  for (const head of heads) {
+    if (!state.handle.hasChange(head)) {
       return false
     }
   }
@@ -1564,6 +1589,7 @@ export type {
   DecodedChange,
   DecodedSyncMessage,
   Heads,
+  ChangeId,
   MaterializeValue,
 }
 
@@ -1599,7 +1625,10 @@ export function topoHistoryTraversal(doc: Doc<unknown>): string[] {
 }
 
 /**
- * Decode a change hash into the details of this change
+ * Decode a change, named by hash or by change id, into its details
+ *
+ * Outside audit mode a change id may rebuild earlier changes to recover the
+ * hashes the change embeds, which can be slow.
  *
  * This should be considered a semi-stable API. We try not to change the
  * encoding in backwards incompatible ways but we won't bump a major version if
@@ -1610,7 +1639,7 @@ export function inspectChange(
   changeHash: string,
 ): DecodedChange | null {
   const state = _state(doc)
-  return state.handle.getDecodedChangeByHash(changeHash)
+  return state.handle.getDecodedChange(changeHash)
 }
 
 /**
@@ -2057,55 +2086,109 @@ export const isRawString = isImmutableString
 export const RawString = ImmutableString
 
 /**
- * EXPERIMENTAL: save a bundle of changes from a document to an encoded form
- * @experimental
- * @param doc - The document containing the changes to save
- * @param hashes - The hashes of the changes to save to a bundle
- * @returns
+ * Which fragments {@link getFragments} lists: those at `levels`, or those
+ * holding a change `after` does not cover. The two cannot be combined.
  */
-export function saveBundle(doc: Doc<unknown>, hashes: string[]): Uint8Array {
-  const state = _state(doc, false)
-  return state.handle.saveBundle(hashes)
-}
+export type FragmentQuery =
+  | { levels?: FragmentLevelRange; after?: undefined; partial?: undefined }
+  | {
+      levels?: undefined
+      /** Heads the document does not know are ignored. */
+      after: Heads
+      /**
+       * List a fragment `after` partly covers as the smaller fragments it
+       * superseded, down to loose commits, so each change is listed once.
+       */
+      partial?: boolean
+    }
 
 /**
- * EXPERIMENTAL: Return the Automerge fragments currently covering the document
- * history.
+ * EXPERIMENTAL: The fragments, loose commits included, of the document's
+ * history, oldest first, with their bytes unless `bytes` is `false`.
  *
- * Fragments are ordered oldest-to-newest. Passing a number returns only that
- * fragment level. Passing `{ start, end }` returns levels in the half-open range
- * `[start, end)`. Omitting `levels` returns all levels, including loose commits
- * at level 0.
+ * With `levels`, only fragments at those levels: a number is one level and
+ * `{ start, end }` the half-open range `[start, end)`. With `after`, only
+ * those holding a change `after` does not cover, in the order
+ * {@link applyFragments} applies them to bring a document at `after` up to date.
+ *
+ * @throws RangeError if `levels` is given with `after` or `partial`.
  *
  * @experimental
  * @hidden
  */
-export function getFragmentMetadata(
+export function getFragments(
   doc: Doc<unknown>,
-  levels?: FragmentLevelRange,
-): FragmentMeta[] {
-  const state = _state(doc, false)
-  return state.handle.getFragmentMetadata(levels)
+  query?: FragmentQuery & { bytes?: true },
+): Fragment[]
+export function getFragments(
+  doc: Doc<unknown>,
+  query: FragmentQuery & { bytes: false },
+): FragmentMeta[]
+export function getFragments(
+  doc: Doc<unknown>,
+  query?: FragmentQuery & { bytes?: boolean },
+): Fragment[] | FragmentMeta[]
+export function getFragments(
+  doc: Doc<unknown>,
+  query: FragmentQuery & { bytes?: boolean } = {},
+): Fragment[] | FragmentMeta[] {
+  const { levels, after, partial, bytes = true } = query
+  if (levels != null && (after !== undefined || partial !== undefined)) {
+    throw new RangeError("levels cannot be combined with after or partial")
+  }
+  const { handle } = _state(doc, false)
+  if (after !== undefined) {
+    return bytes
+      ? handle.getFragmentsAfter(after, partial)
+      : handle.getFragmentMetadataAfter(after, partial)
+  }
+  const metas = handle.getFragmentMetadata(levels)
+  return bytes ? withBytes(handle, metas) : metas
 }
 
 /**
- * EXPERIMENTAL: Return a fragment by its head hash, or `null` if the hash is
- * unknown or does not identify an available fragment.
+ * EXPERIMENTAL: The fragment headed by `head`, with its bytes unless `bytes`
+ * is `false`, or `null` if no fragment has that head.
  *
  * @experimental
  * @hidden
  */
-export function getFragmentMeta(
+export function getFragment(
   doc: Doc<unknown>,
   head: string,
-): FragmentMeta | null {
-  const state = _state(doc, false)
-  return state.handle.getFragmentMeta(head)
+  opts?: { bytes?: true },
+): Fragment | null
+export function getFragment(
+  doc: Doc<unknown>,
+  head: string,
+  opts: { bytes: false },
+): FragmentMeta | null
+export function getFragment(
+  doc: Doc<unknown>,
+  head: string,
+  opts?: { bytes?: boolean },
+): Fragment | FragmentMeta | null
+export function getFragment(
+  doc: Doc<unknown>,
+  head: string,
+  { bytes = true }: { bytes?: boolean } = {},
+): Fragment | FragmentMeta | null {
+  const { handle } = _state(doc, false)
+  const meta = handle.getFragmentMeta(head)
+  if (meta === null || !bytes) {
+    return meta
+  }
+  return withBytes(handle, [meta])[0]
+}
+
+function withBytes(handle: Automerge, metas: FragmentMeta[]): Fragment[] {
+  const bytes = handle.bundleFragmentMetadata(metas)
+  return metas.map((meta, index) => ({ ...meta, bytes: bytes[index] }))
 }
 
 /**
- * EXPERIMENTAL: Encode fragments as the blob bytes expected by Subduction's
- * `addFragments` path. Level-0 fragments are encoded as individual Automerge
+ * EXPERIMENTAL: Encode fragments as the bytes {@link applyFragments} takes.
+ * Level-0 fragments are encoded as individual Automerge
  * changes; higher level fragments are encoded as Automerge bundles.
  *
  * @experimental
@@ -2120,103 +2203,51 @@ export function bundleFragmentMetadata(
 }
 
 /**
- * EXPERIMENTAL: Return level-0 fragments in the object shape expected by
- * Subduction's `addCommits` path.
+ * EXPERIMENTAL: Apply fragments, as {@link getFragments} returns them, in
+ * any order. A fragment's bytes are authoritative: its metadata is checked
+ * for shape only.
  *
  * @experimental
  * @hidden
  */
-export function getCommits(doc: Doc<unknown>): Commit[] {
-  const state = _state(doc, false)
-  const commits = state.handle.getFragmentMetadata(0)
-  const bytes = state.handle.bundleFragmentMetadata(commits)
-  return commits.map((fragment, index) => ({
-    head: fragment.head,
-    parents: fragment.boundary,
-    bytes: bytes[index],
-  }))
-}
-
-/**
- * EXPERIMENTAL: Return bundled Automerge fragments in the object shape
- * expected by Subduction's `addFragments` path. By default this excludes
- * level-0 loose commits; use {@link getCommits} for those.
- *
- * @experimental
- * @hidden
- */
-export function getFragments(
-  doc: Doc<unknown>,
-  levels?: FragmentLevelRange,
-): Fragment[] {
-  const state = _state(doc, false)
-  const fragmentMetadata = state.handle.getFragmentMetadata(
-    levels ?? { start: 1 },
-  )
-  const bytes = state.handle.bundleFragmentMetadata(fragmentMetadata)
-  return fragmentMetadata.map((fragment, index) => ({
-    ...fragment,
-    bytes: bytes[index],
-  }))
-}
-
-/**
- * EXPERIMENTAL: Add commit-shaped Automerge changes to a document.
- *
- * This mirrors Subduction's `addCommits` shape: each input carries the commit
- * head, its parents, and the encoded change bytes. The encoded bytes are
- * authoritative and are checked against the supplied metadata.
- *
- * @experimental
- * @hidden
- */
-export function addCommits<T>(
-  doc: Doc<T>,
-  commits: Commit[],
-  opts?: ApplyOptions<T>,
-): Doc<T> {
-  const state = _state(doc)
-  if (!opts) {
-    opts = {}
-  }
-  if (state.heads) {
-    throw new RangeError(
-      "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
-    )
-  }
-  if (_is_proxy(doc)) {
-    throw new RangeError("Calls to Automerge.change cannot be nested")
-  }
-  const heads = state.handle.getHeads()
-  state.handle.addCommits(commits)
-  state.heads = heads
-  return progressDocument(
-    doc,
-    "addCommits",
-    heads,
-    opts.patchCallback || state.patchCallback,
-  )
-}
-
-/**
- * EXPERIMENTAL: Add fragment-shaped Automerge bundles to a document.
- *
- * This mirrors Subduction's `addFragments` shape: each input contains fragment
- * metadata plus encoded bytes from {@link bundleFragmentMetadata}. Fragment bytes are
- * loaded incrementally, so this can ingest bundles and loose level-0 changes.
- *
- * @experimental
- * @hidden
- */
-export function addFragments<T>(
+export function applyFragments<T>(
   doc: Doc<T>,
   fragments: Fragment[],
   opts?: ApplyOptions<T>,
 ): Doc<T> {
+  return withFragments(doc, "applyFragments", opts, handle =>
+    handle.applyFragments(fragments),
+  )[0]
+}
+
+/**
+ * EXPERIMENTAL: Exchange fragments with a peer. Applies the `fragments` the
+ * peer sent and returns the new document with the fragments to send back:
+ * what this document gained since the last `syncFragments`, or since it was
+ * loaded or cloned, and the whole fragment for each of `fragments` that is
+ * only part of one. Peers that pass each other's output to `syncFragments`
+ * converge.
+ *
+ * @experimental
+ * @hidden
+ */
+export function syncFragments<T>(
+  doc: Doc<T>,
+  fragments: Fragment[],
+  opts?: ApplyOptions<T>,
+): [Doc<T>, Fragment[]] {
+  return withFragments(doc, "syncFragments", opts, handle =>
+    handle.syncFragments(fragments),
+  )
+}
+
+function withFragments<T, R>(
+  doc: Doc<T>,
+  source: "applyFragments" | "syncFragments",
+  opts: ApplyOptions<T> | undefined,
+  apply: (handle: Automerge) => R,
+): [Doc<T>, R] {
   const state = _state(doc)
-  if (!opts) {
-    opts = {}
-  }
   if (state.heads) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
@@ -2226,14 +2257,15 @@ export function addFragments<T>(
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
   const heads = state.handle.getHeads()
-  state.handle.addFragments(fragments)
+  const result = apply(state.handle)
   state.heads = heads
-  return progressDocument(
+  const next = progressDocument(
     doc,
-    "addFragments",
+    source,
     heads,
-    opts.patchCallback || state.patchCallback,
+    opts?.patchCallback || state.patchCallback,
   )
+  return [next, result]
 }
 
 /**

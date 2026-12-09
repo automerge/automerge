@@ -1,29 +1,26 @@
+use std::cmp::Reverse;
+
+use tracing::instrument;
+
 use crate::{
     change::Change,
-    storage::{parse, signatures::HashEntries},
+    change_graph::ChangeGraph,
+    storage::signatures::HashEntries,
+    storage::{self, document::ReconstructError, parse, Bundle, Document},
+    types::TextEncoding,
 };
 
 pub(crate) mod change_collector;
-pub(crate) use crate::storage::chunk::group::{
-    ChunkBody, ChunkGroupReader, FailureKind, InitialLoad, SingleGroupError,
-};
 
+/// Whether loading checks that a document is well formed: that its stored
+/// head hashes match its changes and its marks are in order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VerificationMode {
     Check,
+    /// Load a corrupt document as far as possible: mismatched heads are
+    /// accepted, and a change chunk with misordered marks ends the load,
+    /// keeping the changes before it.
     DontCheck,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MarkOrderValidation {
-    Validate,
-    AllowInvalid,
-}
-
-impl MarkOrderValidation {
-    pub(crate) fn allows_invalid(self) -> bool {
-        matches!(self, Self::AllowInvalid)
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -37,12 +34,8 @@ pub enum Error {
     InvalidOpsColumns(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("a chunk contained leftover data")]
     LeftoverData,
-    #[error("a bundle contained an invalid column")]
-    InvalidBundleColumn(Box<dyn std::error::Error + Send + Sync + 'static>),
-    #[error("a bundle contained an invalid change")]
-    InvalidBundleChange(Box<dyn std::error::Error + Send + Sync + 'static>),
-    #[error("a chunk contained invalid signatures")]
-    InvalidSignatures(Box<dyn std::error::Error + Send + Sync + 'static>),
+    #[error("invalid BundleV0: {0}")]
+    InvalidBundleV0(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("error inflating document chunk ops: {0}")]
     InflateDocument(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("bad checksum")]
@@ -53,32 +46,19 @@ pub enum Error {
     OrphanSignatures,
     #[error("a change, bundle, or document must only have one attached signatures chunk")]
     DuplicateSignatures,
+    #[error("a bundle contained an invalid change")]
+    InvalidBundleChange(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("attached signatures require loading in signing mode")]
     SignedContent,
 }
 
-pub(crate) enum LoadedChanges<'a> {
-    /// All the data was succesfully loaded into a list of changes
-    Complete(Vec<Change>),
-    /// We only managed to load _some_ changes.
-    Partial {
-        /// The succesfully loaded changes
-        loaded: Vec<Change>,
-        /// The data which we were unable to parse
-        #[allow(dead_code)]
-        remaining: parse::Input<'a>,
-        /// The error encountered whilst trying to parse `remaining`
-        error: Error,
-    },
-}
-
 /// Content of a decoded chunk group prior to authentication or staging.
 ///
-/// A snapshot keeps its storage representation so that required-mode loading
-/// can reconstruct and validate its history before adopting it.
+/// A snapshot keeps its chunk bytes so that signing-mode loading can
+/// reconstruct and validate its history before adopting it.
 #[derive(Clone, Debug)]
 pub(crate) enum LoadedGroupBody {
-    Document(Box<super::Document<'static>>),
+    Document(Vec<u8>),
     Changes(Vec<Change>),
 }
 
@@ -86,8 +66,7 @@ pub(crate) enum LoadedGroupBody {
 /// signatures chunk.
 ///
 /// Convert a [`Change`] into an unsigned group, or parse one encoded group with
-/// [`TryFrom<&[u8]>`] or [`TryFrom<Vec<u8>>`]. Use [`crate::Automerge::apply_changes`]
-/// to apply groups without decoding them again. Parsing checks framing and
+/// [`TryFrom<&[u8]>`] or [`TryFrom<Vec<u8>>`]. Parsing checks framing and
 /// checksums; cryptographic proofs are checked when applying in signing mode.
 #[derive(Clone, Debug)]
 pub struct LoadedGroup {
@@ -100,9 +79,13 @@ impl LoadedGroup {
     pub fn changes(&self) -> &[Change] {
         match &self.body {
             LoadedGroupBody::Changes(changes) => changes,
-            // Snapshot groups are only constructed by the internal stream loader.
             LoadedGroupBody::Document(_) => &[],
         }
+    }
+
+    /// Whether a signatures chunk follows the content.
+    pub fn is_signed(&self) -> bool {
+        self.signatures.is_some()
     }
 }
 
@@ -115,41 +98,18 @@ impl From<Change> for LoadedGroup {
     }
 }
 
-impl From<crate::change::ParsedChange> for LoadedGroup {
-    fn from(parsed: crate::change::ParsedChange) -> Self {
-        Self {
-            body: LoadedGroupBody::Changes(vec![parsed.change]),
-            signatures: parsed.signatures,
-        }
-    }
-}
-
 impl TryFrom<&[u8]> for LoadedGroup {
     type Error = crate::AutomergeError;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        let group =
-            ChunkGroupReader::read_single(parse::Input::new(bytes)).map_err(
-                |error| match error {
-                    SingleGroupError::LeftoverData => Error::LeftoverData,
-                    SingleGroupError::Load(error) => error,
-                    SingleGroupError::Empty => Error::Parse(Box::new(error)),
-                },
-            )?;
-        let signatures = group
-            .signatures
-            .map(super::signatures::SignaturesChunk::into_entries);
-        let changes = match *group.body {
-            ChunkBody::Change(change) | ChunkBody::CompressedChange(change) => vec![change],
-            ChunkBody::Bundle(bundle) => bundle
-                .to_changes()
-                .map_err(|error| Error::InvalidBundleChange(Box::new(error)))?,
-            ChunkBody::Document(_) => return Err(crate::LoadChangeError::WrongChunkType.into()),
-        };
-        Ok(Self {
-            body: LoadedGroupBody::Changes(changes),
-            signatures,
-        })
+        let (rest, group) = parse_group(parse::Input::new(bytes))?;
+        if !rest.is_empty() {
+            return Err(Error::LeftoverData.into());
+        }
+        if matches!(group.body, LoadedGroupBody::Document(_)) {
+            return Err(crate::LoadChangeError::WrongChunkType.into());
+        }
+        Ok(group)
     }
 }
 
@@ -161,588 +121,554 @@ impl TryFrom<Vec<u8>> for LoadedGroup {
     }
 }
 
-/// Result of reading chunk groups without pooling or discarding signatures.
-pub(crate) enum LoadedGroups<'a> {
-    Complete(Vec<LoadedGroup>),
+/// Parses the group `data` opens with: one content chunk and the signatures
+/// chunk after it, if any.
+pub(crate) fn parse_group(
+    data: parse::Input<'_>,
+) -> Result<(parse::Input<'_>, LoadedGroup), Error> {
+    let (remaining, chunk) = parse_checked(data)?;
+    let body = match chunk {
+        storage::Chunk::Signatures(_) => return Err(Error::OrphanSignatures),
+        storage::Chunk::Document(_) => {
+            let len = data.bytes().len() - remaining.bytes().len();
+            LoadedGroupBody::Document(data.bytes()[..len].to_vec())
+        }
+        storage::Chunk::Change(change) => {
+            LoadedGroupBody::Changes(vec![Change::new_from_unverified(change.into_owned(), None)
+                .map_err(|e| Error::InvalidChangeColumns(Box::new(e)))?])
+        }
+        storage::Chunk::CompressedChange(change, compressed) => {
+            LoadedGroupBody::Changes(vec![Change::new_from_unverified(
+                change.into_owned(),
+                Some(compressed.into_owned()),
+            )
+            .map_err(|e| Error::InvalidChangeColumns(Box::new(e)))?])
+        }
+        storage::Chunk::BundleV0(bundle) => LoadedGroupBody::Changes(
+            bundle
+                .to_changes()
+                .map_err(|e| Error::InvalidBundleV0(Box::new(e)))?,
+        ),
+        storage::Chunk::Bundle(bundle, _) => LoadedGroupBody::Changes(
+            bundle
+                .to_changes()
+                .map_err(|e| Error::InvalidBundleChange(Box::new(e)))?,
+        ),
+    };
+    let remaining = remaining.reset();
+    let (remaining, signatures) = match storage::Chunk::peek_type(remaining) {
+        Ok(storage::ChunkType::Signatures) => {
+            let (rest, chunk) = parse_checked(remaining)?;
+            let storage::Chunk::Signatures(signatures) = chunk else {
+                unreachable!("peeked a signatures chunk")
+            };
+            let rest = rest.reset();
+            if storage::Chunk::peek_type(rest).is_ok_and(|t| t == storage::ChunkType::Signatures) {
+                parse_checked(rest)?;
+                return Err(Error::DuplicateSignatures);
+            }
+            (rest, Some(signatures.into_entries()))
+        }
+        _ => (remaining, None),
+    };
+    Ok((remaining, LoadedGroup { body, signatures }))
+}
+
+/// Why a signed stream stopped parsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    /// A signatures chunk was damaged, repeated or had nothing before it.
+    Signatures,
+    /// Fewer bytes than a chunk's type remained.
+    IncompletePrefix,
+    UnknownChunkType,
+    /// A content chunk was damaged.
+    Body,
+}
+
+/// Every group in `data` up to the first that fails, and why it failed.
+pub(crate) fn parse_groups_signed(data: &[u8]) -> (Vec<LoadedGroup>, Option<(Error, FailureKind)>) {
+    let mut data = parse::Input::new(data);
+    let mut groups = Vec::new();
+    while !data.is_empty() {
+        match parse_group(data) {
+            Ok((rest, group)) => {
+                groups.push(group);
+                data = rest.reset();
+            }
+            Err(e) => {
+                let kind = match storage::Chunk::peek_type(data) {
+                    Err(storage::chunk::error::Header::Incomplete) => FailureKind::IncompletePrefix,
+                    Err(storage::chunk::error::Header::UnknownChunkType(_)) => {
+                        FailureKind::UnknownChunkType
+                    }
+                    Ok(storage::ChunkType::Signatures) => FailureKind::Signatures,
+                    _ if matches!(e, Error::DuplicateSignatures | Error::OrphanSignatures) => {
+                        FailureKind::Signatures
+                    }
+                    // the content parsed, so its trailing signatures failed
+                    Ok(_) if parse_checked(data).is_ok() => FailureKind::Signatures,
+                    _ => FailureKind::Body,
+                };
+                return (groups, Some((e, kind)));
+            }
+        }
+    }
+    (groups, None)
+}
+
+/// Parses every group in `data`. With `allow_partial`, a group that fails
+/// ends the parse, keeping the groups before it, unless it is the first.
+pub(crate) fn parse_groups(data: &[u8], allow_partial: bool) -> Result<Vec<LoadedGroup>, Error> {
+    let mut data = parse::Input::new(data);
+    let mut groups = Vec::new();
+    while !data.is_empty() {
+        match parse_group(data) {
+            Ok((rest, group)) => {
+                groups.push(group);
+                data = rest.reset();
+            }
+            Err(e) if groups.is_empty() || !allow_partial => return Err(e),
+            Err(e) => {
+                tracing::warn!(err=?e, "partial load");
+                break;
+            }
+        }
+    }
+    Ok(groups)
+}
+
+/// Bundles are kept whole: expanding them into changes needs dep hashes
+/// a hashless document may not have.
+pub(crate) enum LoadedChunk {
+    Change(Box<Change>),
+    Bundle(Box<crate::storage::Bundle>),
+}
+
+pub(crate) enum LoadedChanges<'a> {
+    /// All the data was succesfully loaded into a list of changes
+    Complete(Vec<LoadedChunk>),
+    /// We only managed to load _some_ changes.
     Partial {
-        loaded: Vec<LoadedGroup>,
+        /// The succesfully loaded changes
+        loaded: Vec<LoadedChunk>,
+        /// The data which we were unable to parse
         #[allow(dead_code)]
         remaining: parse::Input<'a>,
+        /// The error encountered whilst trying to parse `remaining`
         error: Error,
-        kind: FailureKind,
     },
+}
+
+/// Every chunk of a load, grouped so that the order they arrived in does
+/// not matter.
+#[derive(Debug)]
+pub struct LoadData<'a> {
+    /// The largest document, which reconstructs whole.
+    pub(crate) doc: Option<Document<'a>>,
+    /// Applied as changes unless `doc` already holds them, which is only
+    /// known once it has reconstructed.
+    pub(crate) other_docs: Vec<Document<'a>>,
+    pub(crate) changes: Vec<Change>,
+    /// Boxed: moving them by value costs a per-change load 7%.
+    #[allow(clippy::vec_box)]
+    pub(crate) bundles: Vec<Box<Bundle>>,
+}
+
+impl<'a> LoadData<'a> {
+    /// Parses every chunk in `data`. With `allow_partial`, a chunk that
+    /// fails ends the parse, keeping the chunks before it, unless it is
+    /// the first or signed: signed content is a mode mismatch, not a
+    /// damaged tail, so nothing around it is kept.
+    pub(crate) fn parse(data: &'a [u8], allow_partial: bool) -> Result<Self, Error> {
+        let mut data = parse::Input::new(data);
+        let mut docs = vec![];
+        let mut changes = vec![];
+        let mut bundles = vec![];
+        let mut first = true;
+        while !data.is_empty() {
+            match parse_chunk(data, &mut docs, &mut changes, &mut bundles) {
+                Ok(rest) => data = rest.reset(),
+                Err(e) if first || !allow_partial || matches!(e, Error::SignedContent) => {
+                    return Err(e)
+                }
+                Err(e) => {
+                    tracing::warn!(err=?e, "partial load");
+                    break;
+                }
+            }
+            first = false;
+        }
+        docs.sort_by_key(|d: &Document<'_>| Reverse(d.byte_len()));
+        let mut docs = docs.into_iter();
+        Ok(LoadData {
+            doc: docs.next(),
+            other_docs: docs.collect(),
+            changes,
+            bundles,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.doc.is_none() && self.changes.is_empty() && self.bundles.is_empty()
+    }
+}
+
+#[allow(clippy::vec_box)]
+fn parse_chunk<'a>(
+    data: parse::Input<'a>,
+    docs: &mut Vec<Document<'a>>,
+    changes: &mut Vec<Change>,
+    bundles: &mut Vec<Box<Bundle>>,
+) -> Result<parse::Input<'a>, Error> {
+    let (remaining, chunk) = parse_unsigned(data)?;
+    match chunk {
+        storage::Chunk::Document(d) => docs.push(d),
+        storage::Chunk::Change(change) => changes.push(
+            Change::new_from_unverified(change.into_owned(), None)
+                .map_err(|e| Error::InvalidChangeColumns(Box::new(e)))?,
+        ),
+        storage::Chunk::CompressedChange(change, compressed) => changes.push(
+            Change::new_from_unverified(change.into_owned(), Some(compressed.into_owned()))
+                .map_err(|e| Error::InvalidChangeColumns(Box::new(e)))?,
+        ),
+        storage::Chunk::BundleV0(bundle) => changes.extend(
+            bundle
+                .to_changes()
+                .map_err(|e| Error::InvalidBundleV0(Box::new(e)))?,
+        ),
+        storage::Chunk::Bundle(bundle, _) => bundles.push(bundle),
+        storage::Chunk::Signatures(_) => unreachable!("parse_unsigned rejects signatures"),
+    }
+    Ok(remaining)
+}
+
+/// Parses the chunk `data` opens with, for a load without signing, failing
+/// as [`reject_signatures`] does when signatures follow it.
+fn parse_unsigned(data: parse::Input<'_>) -> Result<(parse::Input<'_>, storage::Chunk<'_>), Error> {
+    let (remaining, chunk) = parse_checked(data)?;
+    if matches!(chunk, storage::Chunk::Signatures(_)) {
+        return Err(Error::OrphanSignatures);
+    }
+    reject_signatures(remaining)?;
+    Ok((remaining, chunk))
+}
+
+fn parse_checked(data: parse::Input<'_>) -> Result<(parse::Input<'_>, storage::Chunk<'_>), Error> {
+    let (remaining, chunk) =
+        storage::Chunk::parse(data).map_err(|e| match storage::Chunk::peek_type(data) {
+            Err(storage::chunk::error::Header::UnknownChunkType(tag)) => {
+                Error::UnknownChunkType(tag)
+            }
+            _ => Error::Parse(Box::new(e)),
+        })?;
+    if !chunk.checksum_valid() {
+        return Err(Error::BadChecksum);
+    }
+    Ok((remaining, chunk))
+}
+
+/// Fails when `after`, the data after a content chunk, opens with a
+/// signatures chunk: that content is signed, and a load without signing
+/// must not strip its proof. A chunk whose first nine bytes say it is
+/// signatures counts however damaged the rest, and the damage is the error.
+fn reject_signatures(after: parse::Input<'_>) -> Result<(), Error> {
+    let opens_with_signatures =
+        |i| storage::Chunk::peek_type(i).is_ok_and(|t| t == storage::ChunkType::Signatures);
+    if !opens_with_signatures(after) {
+        return Ok(());
+    }
+    let (rest, _) = parse_checked(after.reset())?;
+    let rest = rest.reset();
+    if opens_with_signatures(rest) {
+        parse_checked(rest)?;
+        return Err(Error::DuplicateSignatures);
+    }
+    Err(Error::SignedContent)
+}
+
+/// Attempt to Load all the chunks in `data`.
+///
+/// # Partial Loads
+///
+/// Automerge documents are encoded as one or more concatenated chunks. Each chunk containing one
+/// or more changes. This means it is possible to partially load corrupted data if the first `n`
+/// chunks are valid. This function returns a `LoadedChanges` which you can examine to determine if
+/// this is the case.
+#[instrument(skip(data))]
+pub(crate) fn load_changes<'a, H: crate::hash_retention::HashRetention>(
+    mut data: parse::Input<'a>,
+    text_encoding: TextEncoding,
+    current: &ChangeGraph<H>,
+    verification: VerificationMode,
+) -> LoadedChanges<'a> {
+    let mut changes: Vec<LoadedChunk> = Vec::new();
+    while !data.is_empty() {
+        let remaining =
+            match load_next_change(data, &mut changes, text_encoding, current, verification) {
+                Ok(d) => d,
+                Err(e) => {
+                    return LoadedChanges::Partial {
+                        loaded: changes,
+                        remaining: data,
+                        error: e,
+                    };
+                }
+            };
+        data = remaining.reset();
+    }
+    LoadedChanges::Complete(changes)
+}
+
+fn load_next_change<'a, H: crate::hash_retention::HashRetention>(
+    data: parse::Input<'a>,
+    changes: &mut Vec<LoadedChunk>,
+    text_encoding: TextEncoding,
+    current: &ChangeGraph<H>,
+    verification: VerificationMode,
+) -> Result<parse::Input<'a>, Error> {
+    // A bundle the document already holds is skipped before its columns are
+    // parsed, which is most of the cost of reading one. An unknown answer
+    // parses; the apply path deduplicates.
+    if let Some(remaining) =
+        storage::Chunk::skip_known_bundle(data, |h| current.has_change(h).unwrap_or(false))
+    {
+        reject_signatures(remaining)?;
+        tracing::trace!("skipping bundle chunk already in the document");
+        return Ok(remaining);
+    }
+    let (remaining, chunk) = parse_unsigned(data)?;
+    match chunk {
+        storage::Chunk::Document(d) => {
+            tracing::trace!("loading document chunk");
+            // an unknown answer reconstructs; the apply path deduplicates
+            if !d
+                .heads()
+                .iter()
+                .all(|h| current.has_change(h).unwrap_or(false))
+            {
+                let new_changes = match d.reconstruct_changes(text_encoding) {
+                    Ok(c) => c,
+                    Err(ReconstructError::InvalidMarkOrderChanges {
+                        changes,
+                        error_message: _,
+                    }) if verification == VerificationMode::DontCheck => changes,
+                    Err(e) => return Err(Error::InflateDocument(Box::new(e))),
+                };
+                changes.extend(
+                    new_changes
+                        .into_iter()
+                        .map(|c| LoadedChunk::Change(Box::new(c))),
+                );
+            }
+        }
+        storage::Chunk::Change(change) => {
+            tracing::trace!("loading change chunk");
+            let change = Change::new_from_unverified(change.into_owned(), None)
+                .map_err(|e| Error::InvalidChangeColumns(Box::new(e)))?;
+            #[cfg(feature = "slow_path_assertions")]
+            {
+                let loaded_ops = change.iter_ops().collect::<Vec<_>>();
+                tracing::trace!(actor=?change.actor_id(), num_ops=change.len(), ops=?loaded_ops, "loaded change");
+            }
+            #[cfg(not(feature = "slow_path_assertions"))]
+            tracing::trace!(actor=?change.actor_id(), num_ops=change.len(), "loaded change");
+            changes.push(LoadedChunk::Change(Box::new(change)));
+        }
+        storage::Chunk::BundleV0(bundle) => {
+            tracing::trace!("loading a BundleV0 chunk");
+            let bundle_changes = bundle
+                .to_changes()
+                .map_err(|e| Error::InvalidBundleV0(Box::new(e)))?;
+            changes.extend(
+                bundle_changes
+                    .into_iter()
+                    .map(|c| LoadedChunk::Change(Box::new(c))),
+            );
+        }
+        storage::Chunk::Bundle(bundle, _) => {
+            tracing::trace!("loading bundle columns chunk");
+            changes.push(LoadedChunk::Bundle(bundle));
+        }
+        storage::Chunk::CompressedChange(change, compressed) => {
+            tracing::trace!("loading compressed change chunk");
+            let change =
+                Change::new_from_unverified(change.into_owned(), Some(compressed.into_owned()))
+                    .map_err(|e| Error::InvalidChangeColumns(Box::new(e)))?;
+            changes.push(LoadedChunk::Change(Box::new(change)));
+        }
+        storage::Chunk::Signatures(_) => unreachable!("parse_unsigned rejects signatures"),
+    };
+    Ok(remaining)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ChunkGroupReader, Error, FailureKind, LoadedChanges, LoadedGroupBody, LoadedGroups,
-        MarkOrderValidation,
-    };
-    use crate::actor::ActorTable;
-    use crate::change_graph::ChangeGraph;
-    use crate::signature::{Signature, SignatureBytes, SignatureTag};
-    use crate::storage::parse::Input;
+    use super::Error;
     use crate::storage::signatures::{HashEntries, SignaturesChunk};
-    use crate::storage::{Chunk, ChunkType, Header};
     use crate::transaction::Transactable;
     use crate::{
-        ActorId, Automerge, AutomergeError, Change, LoadOptions, LoadedGroup, OnPartialLoad,
-        ReadDoc, TextEncoding, ROOT,
+        AutoCommit, AutomergeError, ChangeHash, LoadOptions, OnPartialLoad, Signature,
+        SignatureBytes, SignatureTag, ROOT,
     };
 
-    fn change(actor: u8) -> Change {
-        let mut doc = Automerge::new()
-            .with_actor(ActorId::from(vec![actor]))
-            .unwrap();
-        let mut tx = doc.transaction();
-        tx.put(ROOT, "a", i64::from(actor)).unwrap();
-        let hash = tx.commit().0.unwrap();
-        doc.get_change_by_hash(&hash).unwrap()
-    }
-
-    fn framed(chunk_type: ChunkType, body: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        Header::new(chunk_type, body).write(&mut bytes);
-        bytes.extend_from_slice(body);
-        bytes
-    }
-
-    fn load_stream(bytes: &[u8]) -> LoadedChanges<'_> {
-        let actors = ActorTable::new();
-        let current = ChangeGraph::new(&actors);
-        ChunkGroupReader::new(Input::new(bytes)).load_changes(
-            TextEncoding::platform_default(),
-            &current,
-            MarkOrderValidation::Validate,
-        )
-    }
-
-    #[test]
-    fn unsigned_load_rejects_a_signed_snapshot_instead_of_discarding_its_proof() {
-        let mut doc = Automerge::new().with_actor(ActorId::from(vec![1])).unwrap();
-        let mut tx = doc.transaction();
-        tx.put(ROOT, "snapshot", 1).unwrap();
-        tx.commit();
-        let snapshot = doc.save();
-        assert!(matches!(
-            Chunk::parse(Input::new(&snapshot)).unwrap().1,
-            Chunk::Document(_)
-        ));
-
-        let mut tx = doc.transaction();
-        tx.put(ROOT, "later", 2).unwrap();
-        let head = tx.commit().0.unwrap();
-        let later = doc.get_change_by_hash(&head).unwrap();
-        let signatures = framed(ChunkType::Signatures, &[0]);
-        let stream = [
-            snapshot.as_slice(),
-            signatures.as_slice(),
-            later.raw_bytes(),
-        ]
-        .concat();
-        for policy in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
-            let error =
-                Automerge::load_with_options(&stream, LoadOptions::new().on_partial_load(policy))
-                    .unwrap_err();
-            assert!(
-                matches!(error, AutomergeError::Load(Error::SignedContent)),
-                "unexpected error: {error:?}"
-            );
-        }
-        let mut incremental = Automerge::new();
-        incremental.apply_changes([change(3)]).unwrap();
-        let before = incremental.get_heads();
-        assert!(matches!(
-            incremental.load_incremental(&stream),
-            Err(AutomergeError::Load(Error::SignedContent))
-        ));
-        assert_eq!(incremental.get_heads(), before);
-        // Plain unsigned bytes still load as before.
-        let loaded = Automerge::load(&[snapshot.as_slice(), later.raw_bytes()].concat()).unwrap();
-        assert_eq!(loaded.get_heads(), vec![head]);
-    }
-
-    #[test]
-    fn signed_bundle_and_compressed_change_are_decoded_as_groups_but_not_loaded_unsigned() {
-        let first = change(1);
-        let second = change(2);
-        let mut doc = Automerge::new();
-        doc.apply_changes([first.clone(), second.clone()]).unwrap();
-        let bundle = doc.bundle([first.hash(), second.hash()]).unwrap();
-        let bytes = bundle.bytes();
-        assert!(matches!(
-            Chunk::parse(Input::new(bytes)).unwrap().1,
-            Chunk::Bundle(_)
-        ));
-        let stream = [bytes, framed(ChunkType::Signatures, &[0]).as_slice()].concat();
-        // Pure codec decoding keeps the group and its proof.
-        let LoadedGroups::Complete(groups) =
-            ChunkGroupReader::new(Input::new(&stream)).load_groups()
-        else {
-            panic!("bundle and signatures must decode");
-        };
-        assert_eq!(groups.len(), 1);
-        assert!(groups[0].signatures.is_some());
-        let mut hashes: Vec<_> = groups[0].changes().iter().map(Change::hash).collect();
-        hashes.sort();
-        let mut expected = vec![first.hash(), second.hash()];
-        expected.sort();
-        assert_eq!(hashes, expected);
-        // Unsigned loading refuses to strip the proof.
-        let LoadedChanges::Partial { loaded, error, .. } = load_stream(&stream) else {
-            panic!("signed group must not load unsigned");
-        };
-        assert!(loaded.is_empty());
-        assert!(matches!(error, Error::SignedContent));
-        assert!(matches!(
-            Automerge::load(&stream),
-            Err(AutomergeError::Load(Error::SignedContent))
-        ));
-
-        let mut tx = doc.transaction();
-        tx.put(ROOT, "text", "compressible".repeat(1000)).unwrap();
-        let hash = tx.commit().0.unwrap();
-        let mut change = doc.get_change_by_hash(&hash).unwrap();
-        let compressed = change.bytes().into_owned();
-        assert!(matches!(
-            Chunk::parse(Input::new(&compressed)).unwrap().1,
-            Chunk::CompressedChange(_, _)
-        ));
-        let stream = [
-            compressed.as_slice(),
-            framed(ChunkType::Signatures, &[0]).as_slice(),
-        ]
-        .concat();
-        let LoadedGroups::Complete(groups) =
-            ChunkGroupReader::new(Input::new(&stream)).load_groups()
-        else {
-            panic!("compressed change and signatures must decode");
-        };
-        assert_eq!(groups[0].changes()[0].raw_bytes(), change.raw_bytes());
-        assert!(matches!(
-            Automerge::load(&stream),
-            Err(AutomergeError::Load(Error::SignedContent))
-        ));
-    }
-
-    /// An unsigned prefix followed by a signed group is a mode mismatch for
-    /// the whole delivery, not a damaged tail: `OnPartialLoad::Ignore` must
-    /// not recover the prefix and silently drop the signed group.
-    #[test]
-    fn unsigned_prefix_followed_by_signed_group_is_rejected_under_ignore() {
-        let mut doc = Automerge::new().with_actor(ActorId::from(vec![1])).unwrap();
-        let mut tx = doc.transaction();
-        tx.put(ROOT, "first", 1).unwrap();
-        let first = tx.commit().0.unwrap();
-        let snapshot = doc.save();
-        let loose = doc.get_change_by_hash(&first).unwrap();
-        let mut tx = doc.transaction();
-        tx.put(ROOT, "later", 2).unwrap();
-        let later_hash = tx.commit().0.unwrap();
-        let later = doc.get_change_by_hash(&later_hash).unwrap();
-        let signed_later = [
-            later.raw_bytes(),
-            framed(ChunkType::Signatures, &[0]).as_slice(),
-        ]
-        .concat();
-        let streams = [
-            [snapshot.as_slice(), signed_later.as_slice()].concat(),
-            [loose.raw_bytes(), signed_later.as_slice()].concat(),
-        ];
-        for stream in &streams {
-            for policy in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
-                let error = Automerge::load_with_options(
-                    stream,
-                    LoadOptions::new().on_partial_load(policy),
-                )
-                .expect_err("signed group after unsigned prefix must be rejected");
-                assert!(
-                    matches!(error, AutomergeError::Load(Error::SignedContent)),
-                    "{policy:?}: {error:?}"
-                );
-            }
-            // Empty and nonempty incremental targets alike reject the delivery whole.
-            let mut empty = Automerge::new();
-            assert!(matches!(
-                empty.load_incremental(stream),
-                Err(AutomergeError::Load(Error::SignedContent))
-            ));
-            assert!(empty.get_heads().is_empty());
-            let mut nonempty = Automerge::new();
-            nonempty.apply_changes([change(3)]).unwrap();
-            let before = nonempty.get_heads();
-            assert!(matches!(
-                nonempty.load_incremental(stream),
-                Err(AutomergeError::Load(Error::SignedContent))
-            ));
-            assert_eq!(nonempty.get_heads(), before);
-        }
-        // Ordinary unsigned partial recovery is unchanged.
-        let damaged = [snapshot.as_slice(), &[1, 2, 3, 4]].concat();
-        let recovered = Automerge::load_with_options(
-            &damaged,
-            LoadOptions::new().on_partial_load(OnPartialLoad::Ignore),
-        )
-        .unwrap();
-        assert_eq!(recovered.get_heads(), vec![first]);
-    }
-
-    /// Unsigned `apply_changes` never strips an attached proof, whatever the
-    /// input form, and converts the whole batch before applying anything.
-    #[test]
-    fn unsigned_apply_rejects_decoded_groups_carrying_signatures() {
-        let plain = change(1);
-        let signed = change(2);
-        let bytes = [
-            signed.raw_bytes(),
-            framed(ChunkType::Signatures, &[0]).as_slice(),
-        ]
-        .concat();
-        let decoded = LoadedGroup::try_from(bytes.as_slice()).unwrap();
-        assert!(decoded.signatures.is_some());
-        let parsed = Change::parse_with_signatures(&bytes).unwrap();
-        assert!(parsed.signatures.is_some());
-
-        let mut doc = Automerge::new();
-        assert!(matches!(
-            doc.apply_changes([LoadedGroup::from(plain.clone()), decoded]),
-            Err(AutomergeError::Load(Error::SignedContent))
-        ));
-        assert!(doc.get_heads().is_empty(), "whole delivery left unapplied");
-        assert!(matches!(
-            doc.apply_changes([parsed]),
-            Err(AutomergeError::Load(Error::SignedContent))
-        ));
-        assert!(matches!(
-            doc.apply_changes([bytes]),
-            Err(AutomergeError::Load(Error::SignedContent))
-        ));
-        assert!(doc.get_heads().is_empty());
-        doc.apply_changes([plain.clone(), signed.clone()]).unwrap();
-        let mut heads = doc.get_heads();
-        heads.sort();
-        let mut expected = vec![plain.hash(), signed.hash()];
-        expected.sort();
-        assert_eq!(heads, expected);
-    }
-
-    #[test]
-    fn invalid_magic_tail_respects_partial_load_policy_after_snapshot() {
-        let mut doc = Automerge::new();
-        doc.apply_changes([change(1)]).unwrap();
-        let mut stream = doc.save();
-        stream.extend_from_slice(&[1, 2, 3, 4]);
-        let error = Automerge::load_with_options(
-            &stream,
-            LoadOptions::new().on_partial_load(OnPartialLoad::Error),
-        )
-        .unwrap_err();
-        assert!(matches!(error, AutomergeError::Load(Error::Parse(_))));
-        let recovered = Automerge::load_with_options(
-            &stream,
-            LoadOptions::new().on_partial_load(OnPartialLoad::Ignore),
-        )
-        .expect("ignore policy recovers complete snapshot");
-        assert_eq!(recovered.get_heads(), doc.get_heads());
-        assert_eq!(
-            recovered.get(ROOT, "a").unwrap().unwrap().0.as_i64(),
-            Some(1)
-        );
-
-        // A signed snapshot with an invalid tail is rejected under both
-        // policies by the unsigned loader: the proof is not stripped.
-        let mut signed = doc.save();
-        signed.extend(framed(ChunkType::Signatures, &[0]));
-        signed.extend_from_slice(&[1, 2, 3, 4]);
-        for policy in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
-            assert!(matches!(
-                Automerge::load_with_options(&signed, LoadOptions::new().on_partial_load(policy)),
-                Err(AutomergeError::Load(Error::SignedContent))
-            ));
-        }
-    }
-
-    #[test]
-    fn malformed_snapshot_signatures_are_not_ignored_by_partial_load_policy() {
-        let doc = Automerge::new();
-        let stream = [
-            doc.save().as_slice(),
-            framed(ChunkType::Signatures, &[1]).as_slice(),
-        ]
-        .concat();
-        for policy in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
-            let error =
-                Automerge::load_with_options(&stream, LoadOptions::new().on_partial_load(policy))
-                    .unwrap_err();
-            assert!(matches!(error, AutomergeError::Load(Error::Parse(_))));
-        }
-    }
-
-    #[test]
-    fn load_changes_rejects_a_change_with_trailing_signatures_at_its_start() {
-        let first = change(1);
-        let signed = change(2);
-        let signatures = framed(ChunkType::Signatures, &[0]);
-        let signed_group = [signed.raw_bytes(), signatures.as_slice()].concat();
-        let stream = [first.raw_bytes(), signed_group.as_slice()].concat();
-        let LoadedChanges::Partial {
-            loaded,
-            remaining,
-            error,
-        } = load_stream(&stream)
-        else {
-            panic!("signed group must not load unsigned");
-        };
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].raw_bytes(), first.raw_bytes());
-        assert_eq!(remaining.unconsumed_bytes(), signed_group.as_slice());
-        assert!(matches!(error, Error::SignedContent));
-    }
-
-    #[test]
-    fn load_changes_preserves_progress_before_a_malformed_body() {
-        let change = change(1);
-        let malformed = framed(ChunkType::Change, &[]);
-        let stream = [change.raw_bytes(), malformed.as_slice()].concat();
-        let LoadedChanges::Partial {
-            loaded,
-            remaining,
-            error,
-        } = load_stream(&stream)
-        else {
-            panic!("expected partial load");
-        };
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].raw_bytes(), change.raw_bytes());
-        assert_eq!(remaining.unconsumed_bytes(), malformed.as_slice());
-        assert!(
-            matches!(error, Error::Parse(_)),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    #[test]
-    fn load_changes_withholds_the_body_of_malformed_signatures() {
-        let first = change(1);
-        let second = change(2);
-        let signatures = framed(ChunkType::Signatures, &[1]); // Entry count, but no entry.
-        let failed_group = [second.raw_bytes(), signatures.as_slice()].concat();
-        let stream = [first.raw_bytes(), failed_group.as_slice()].concat();
-        let LoadedChanges::Partial {
-            loaded,
-            remaining,
-            error,
-        } = load_stream(&stream)
-        else {
-            panic!("expected partial load");
-        };
-        assert_eq!(
-            loaded.len(),
-            1,
-            "the second body must not escape its failed group"
-        );
-        assert_eq!(loaded[0].raw_bytes(), first.raw_bytes());
-        assert_eq!(remaining.unconsumed_bytes(), failed_group.as_slice());
-        assert!(
-            matches!(error, Error::Parse(_)),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    #[test]
-    fn load_changes_conversion_failure_reports_the_failed_group_start() {
-        // This historical document has valid framing and columns, but invalid
-        // mark ordering is detected when reconstructing its changes.
-        let document = include_bytes!("../../tests/fixtures/broken_zero_width_mark.automerge");
-        let (rest, chunk) = Chunk::parse(Input::new(document)).unwrap();
-        assert!(rest.is_empty());
-        assert!(matches!(chunk, Chunk::Document(_)));
-        assert!(chunk.checksum_valid());
-
-        let first = change(1);
-        let following = change(2);
-        let failed_and_following = [document.as_slice(), following.raw_bytes()].concat();
-        let stream = [first.raw_bytes(), failed_and_following.as_slice()].concat();
-        let LoadedChanges::Partial {
-            loaded,
-            remaining,
-            error,
-        } = load_stream(&stream)
-        else {
-            panic!("expected document reconstruction failure");
-        };
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].raw_bytes(), first.raw_bytes());
-        // Lookahead may already have read the following body. Neither that
-        // cursor nor the end of the failed document is the retry boundary.
-        assert_eq!(
-            remaining.unconsumed_bytes(),
-            failed_and_following.as_slice()
-        );
-        assert!(
-            matches!(error, Error::InflateDocument(_)),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    #[test]
-    fn trailing_signatures_after_change_are_rejected_by_unsigned_initial_load() {
-        let mut doc = Automerge::new();
-        let mut tx = doc.transaction();
-        tx.put(ROOT, "a", 1).unwrap();
-        let hash = tx.commit().0.unwrap();
-        let change = doc.get_change_by_hash(&hash).unwrap();
-        let mut bytes = change.raw_bytes().to_vec();
-
-        let body = [0]; // A valid empty signatures chunk paired with the change.
-        Header::new(ChunkType::Signatures, &body).write(&mut bytes);
-        bytes.extend_from_slice(&body);
-
-        assert!(matches!(
-            Automerge::load(&bytes),
-            Err(AutomergeError::Load(Error::SignedContent))
-        ));
-        // The same change without its proof chunk loads normally.
-        let loaded = Automerge::load(change.raw_bytes()).unwrap();
-        assert_eq!(loaded.get_heads(), vec![hash]);
-    }
-
-    #[test]
-    fn signatures_chunk_with_no_preceding_group_is_an_error() {
-        // A well-formed empty signatures chunk isolates the placement rule
-        // from payload validation and checksum errors.
-        let body = [0];
-        let mut bytes = Vec::new();
-        Header::new(ChunkType::Signatures, &body).write(&mut bytes);
-        bytes.extend_from_slice(&body);
-
-        let error = Automerge::load(&bytes).expect_err("signatures require a preceding group");
-        assert!(
-            matches!(error, AutomergeError::Load(Error::OrphanSignatures)),
-            "expected orphan signatures error, got {error:?}",
-        );
-    }
-
-    #[test]
-    fn load_groups_preserves_each_groups_own_attached_signatures() {
-        let first = change(1);
-        let second = change(2);
-        let third = change(3);
-        let sig_a = Signature::new(
-            SignatureTag::new(7),
+    fn signatures() -> Vec<u8> {
+        let signature = Signature::new(
+            SignatureTag::new(200),
             SignatureBytes::new(vec![1, 2, 3]).unwrap(),
         );
-        let sig_c = Signature::new(
-            SignatureTag::new(9),
-            SignatureBytes::new(vec![4, 5]).unwrap(),
-        );
-        let first_sigs = SignaturesChunk::encode(
-            HashEntries::canonicalize([(first.hash(), sig_a.clone())]).unwrap(),
-        );
-        let third_sigs = SignaturesChunk::encode(
-            HashEntries::canonicalize([(third.hash(), sig_c.clone())]).unwrap(),
-        );
-        let stream = [
-            first.raw_bytes(),
-            first_sigs.bytes(),
-            second.raw_bytes(),
-            third.raw_bytes(),
-            third_sigs.bytes(),
-        ]
-        .concat();
+        let entries = HashEntries::canonicalize([(ChangeHash([1; 32]), signature)]).unwrap();
+        SignaturesChunk::encode(entries).bytes().to_vec()
+    }
 
-        let LoadedGroups::Complete(groups) =
-            ChunkGroupReader::new(Input::new(&stream)).load_groups()
-        else {
-            panic!("expected complete group stream");
-        };
-        assert_eq!(groups.len(), 3);
-        let LoadedGroupBody::Changes(ref c0) = groups[0].body else {
-            panic!("expected change group");
-        };
-        assert_eq!(c0.len(), 1);
-        assert_eq!(c0[0].hash(), first.hash());
+    fn two_changes() -> (Vec<u8>, Vec<u8>) {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "n", 1).unwrap();
+        let first = doc.get_last_local_change().unwrap().raw_bytes().to_vec();
+        doc.put(ROOT, "n", 2).unwrap();
+        let second = doc.get_last_local_change().unwrap().raw_bytes().to_vec();
+        (first, second)
+    }
+
+    fn load_error(result: Result<impl Sized, AutomergeError>) -> Error {
+        match result {
+            Err(AutomergeError::Load(e)) => e,
+            Err(e) => panic!("expected a load error, got {e}"),
+            Ok(_) => panic!("expected a load error"),
+        }
+    }
+
+    #[test]
+    fn a_signed_document_does_not_load() {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "n", 1).unwrap();
+        let data = [doc.save(), signatures()].concat();
+        for partial in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
+            let options = LoadOptions::new().on_partial_load(partial);
+            let e = load_error(AutoCommit::load_with_options(&data, options));
+            assert!(matches!(e, Error::SignedContent), "{e}");
+        }
+        let e = load_error(crate::next::AutoCommit::load(&data));
+        assert!(matches!(e, Error::SignedContent), "{e}");
+    }
+
+    #[test]
+    fn a_partial_load_keeps_nothing_around_a_signed_group() {
+        let (first, second) = two_changes();
+        let data = [first, second, signatures()].concat();
+        for partial in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
+            let options = LoadOptions::new().on_partial_load(partial);
+            let e = load_error(AutoCommit::load_with_options(&data, options));
+            assert!(matches!(e, Error::SignedContent), "{e}");
+        }
+    }
+
+    #[test]
+    fn signatures_without_content_are_orphans() {
+        let (first, _) = two_changes();
+        for partial in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
+            for data in [signatures(), [signatures(), first.clone()].concat()] {
+                let options = LoadOptions::new().on_partial_load(partial);
+                let e = load_error(AutoCommit::load_with_options(&data, options));
+                assert!(matches!(e, Error::OrphanSignatures), "{e}");
+            }
+        }
+    }
+
+    /// `signatures()` with its last byte cut off, and with a corrupt checksum.
+    fn damaged_signatures() -> [Vec<u8>; 2] {
+        let whole = signatures();
+        let mut corrupt = whole.clone();
+        corrupt[4] ^= 1;
+        [whole[..whole.len() - 1].to_vec(), corrupt]
+    }
+
+    #[test]
+    fn a_second_signatures_chunk_is_a_duplicate() {
+        let (first, second) = two_changes();
+        let data = [first.clone(), signatures(), signatures()].concat();
+        let e = load_error(AutoCommit::load(&data));
+        assert!(matches!(e, Error::DuplicateSignatures), "{e}");
+
+        // a damaged group is not signed content, so the unsigned prefix is kept
+        let data = [first.clone(), second, signatures(), signatures()].concat();
+        let options = LoadOptions::new().on_partial_load(OnPartialLoad::Ignore);
+        let mut doc = AutoCommit::load_with_options(&data, options).unwrap();
         assert_eq!(
-            groups[0]
-                .signatures
-                .as_ref()
-                .unwrap()
-                .for_hash(&first.hash())
-                .collect::<Vec<_>>(),
-            vec![&sig_a],
-        );
-        assert!(groups[1].signatures.is_none());
-        assert_eq!(
-            groups[2]
-                .signatures
-                .as_ref()
-                .unwrap()
-                .for_hash(&third.hash())
-                .collect::<Vec<_>>(),
-            vec![&sig_c],
+            doc.get_heads(),
+            AutoCommit::load(&first).unwrap().get_heads()
         );
     }
 
     #[test]
-    fn load_groups_classifies_signature_incomplete_and_body_boundaries() {
-        let first = change(1);
-        let second = change(2);
-        let first_sigs = framed(ChunkType::Signatures, &[0]);
+    fn damaged_signatures_drop_the_content_they_follow() {
+        let (first, second) = two_changes();
+        for damaged in damaged_signatures() {
+            let data = [first.clone(), second.clone(), damaged.clone()].concat();
+            let e = load_error(AutoCommit::load(&data));
+            assert!(matches!(e, Error::Parse(_) | Error::BadChecksum), "{e}");
+            let options = LoadOptions::new().on_partial_load(OnPartialLoad::Ignore);
+            let mut doc = AutoCommit::load_with_options(&data, options).unwrap();
+            assert_eq!(
+                doc.get_heads(),
+                AutoCommit::load(&first).unwrap().get_heads()
+            );
 
-        let malformed_sigs = [
-            first.raw_bytes(),
-            first_sigs.as_slice(),
-            second.raw_bytes(),
-            framed(ChunkType::Signatures, &[1]).as_slice(),
-        ]
-        .concat();
-        let LoadedGroups::Partial {
-            loaded,
-            remaining,
-            error,
-            kind,
-        } = ChunkGroupReader::new(Input::new(&malformed_sigs)).load_groups()
-        else {
-            panic!("expected partial load");
-        };
-        assert!(matches!(error, Error::Parse(_)));
-        assert_eq!(loaded.len(), 1);
-        assert!(loaded[0].signatures.is_some());
-        assert_eq!(kind, FailureKind::Signatures);
-        assert!(remaining.unconsumed_bytes().starts_with(second.raw_bytes()));
+            let mut doc = AutoCommit::load(&first).unwrap();
+            let heads = doc.get_heads();
+            let data = [second.clone(), damaged].concat();
+            assert_eq!(doc.load_incremental(&data).unwrap(), 0);
+            assert_eq!(doc.get_heads(), heads);
+        }
+    }
 
-        let truncated_prefix = [
-            first.raw_bytes(),
-            first_sigs.as_slice(),
-            &second.raw_bytes()[..4],
-        ]
-        .concat();
-        let LoadedGroups::Partial {
-            loaded,
-            remaining,
-            kind,
-            ..
-        } = ChunkGroupReader::new(Input::new(&truncated_prefix)).load_groups()
-        else {
-            panic!("expected incomplete prefix");
-        };
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(kind, FailureKind::IncompletePrefix);
-        assert_eq!(remaining.unconsumed_bytes(), &second.raw_bytes()[..4]);
+    #[test]
+    fn an_unknown_chunk_type_is_named() {
+        let (first, _) = two_changes();
+        let mut unknown = signatures();
+        unknown[8] = 200;
+        let data = [first, unknown].concat();
+        let e = load_error(AutoCommit::load(&data));
+        assert!(matches!(e, Error::UnknownChunkType(200)), "{e}");
+    }
 
-        let malformed_body = [
-            first.raw_bytes(),
-            first_sigs.as_slice(),
-            framed(ChunkType::Change, &[]).as_slice(),
-        ]
-        .concat();
-        let LoadedGroups::Partial { loaded, kind, .. } =
-            ChunkGroupReader::new(Input::new(&malformed_body)).load_groups()
-        else {
-            panic!("expected malformed body");
-        };
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(kind, FailureKind::Body);
+    #[test]
+    fn rescue_refuses_signed_data() {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "n", 1).unwrap();
+        let data = [doc.save(), signatures()].concat();
+        assert!(matches!(
+            crate::Automerge::rescue(&data),
+            Err(AutomergeError::Signing(
+                crate::signature::error::SigningError::RescueNotSupported
+            ))
+        ));
+    }
+
+    #[test]
+    fn load_incremental_applies_nothing_of_a_signed_delivery() {
+        let (first, second) = two_changes();
+        let mut doc = AutoCommit::load(&first).unwrap();
+        let heads = doc.get_heads();
+        let e = load_error(doc.load_incremental(&[second.clone(), signatures()].concat()));
+        assert!(matches!(e, Error::SignedContent), "{e}");
+        assert_eq!(doc.get_heads(), heads);
+
+        let mut empty = AutoCommit::new();
+        let e = load_error(empty.load_incremental(&[first, second, signatures()].concat()));
+        assert!(matches!(e, Error::SignedContent), "{e}");
+        assert!(empty.get_heads().is_empty());
+    }
+
+    #[test]
+    fn a_known_bundle_is_not_skipped_past_its_signatures() {
+        use crate::next::transaction::Transactable;
+
+        let mut source = crate::next::AutoCommit::new();
+        source.put(ROOT, "n", 1).unwrap();
+        let save = source.save();
+        let mut doc = crate::next::AutoCommit::load(&save).unwrap();
+        let e = load_error(doc.load_incremental(&[save, signatures()].concat()));
+        assert!(matches!(e, Error::SignedContent), "{e}");
     }
 }
