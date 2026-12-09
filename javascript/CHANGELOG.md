@@ -29,6 +29,22 @@
   unsigned diagnostic copy with no proofs, drafts or publication state.
   Malformed `insertSignatures` entries are rejected by length before their
   bytes are copied.
+* `ViewPoint`, `{ heads, writeFrontier? }`, identifies the view from which a
+  document is read. `view`, `diff` and `diffPath` accept `Heads | ViewPoint`.
+  Bare heads read under the document's write-frontier at the time of the read,
+  as before. `getViewPoint(doc)` returns the current view point, and
+  `viewAt(doc, at)` gives heads the document's current write-frontier. A view
+  at these view points, and every read through it (`toJS`, `spans`,
+  `getCursor`, `getCursorPosition`), keeps showing the same document after a
+  later `maskAuthor` or `revealAuthor`. `diff` between view points with
+  different write-frontiers reports what the difference hides or reveals, even
+  at the same heads.
+* A view point's write-frontier may name a boundary the document has not
+  received yet. That author is hidden entirely until a merge delivers the
+  boundary, after which the view shows their changes up to it.
+* `equalsViewPoint(a, b)` compares two view points. A view point without a
+  write-frontier never equals one with a write-frontier, so pass both through
+  `viewAt` to compare them with respect to a document.
 
 ## 3.5.0
 
