@@ -444,6 +444,13 @@ impl Automerge {
         crate::anonymize::anonymize(self)
     }
 
+    /// Like [`Self::anonymize`], but deterministic: anonymizing the same
+    /// document with the same `seed` always produces the same result,
+    /// including the same rewritten change hashes.
+    pub fn anonymize_with_seed(&self, seed: [u8; 32]) -> Result<Self, crate::AnonymizeError> {
+        crate::anonymize::anonymize_with_seed(self, seed)
+    }
+
     /// Overwrite the keys of the root object with the values from `value`
     ///
     /// This is useful to initialize an empty document with a large initial

@@ -171,14 +171,26 @@ impl AutoCommit {
     /// [`Automerge::anonymize`].
     pub fn anonymize(&mut self) -> Result<Self, AnonymizeError> {
         self.ensure_transaction_closed();
-        Ok(Self {
-            doc: self.doc.anonymize()?,
+        Ok(Self::wrap_anonymized(self.doc.anonymize()?))
+    }
+
+    /// Like [`Self::anonymize`], but deterministic: anonymizing the same
+    /// document with the same `seed` always produces the same result,
+    /// including the same rewritten change hashes.
+    pub fn anonymize_with_seed(&mut self, seed: [u8; 32]) -> Result<Self, AnonymizeError> {
+        self.ensure_transaction_closed();
+        Ok(Self::wrap_anonymized(self.doc.anonymize_with_seed(seed)?))
+    }
+
+    fn wrap_anonymized(doc: Automerge) -> Self {
+        Self {
+            doc,
             transaction: None,
             patch_log: PatchLog::inactive(),
             diff_cursor: Vec::new(),
             save_cursor: Vec::new(),
             isolation: None,
-        })
+        }
     }
 
     pub fn load(data: &[u8]) -> Result<Self, AutomergeError> {
