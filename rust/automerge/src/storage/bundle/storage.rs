@@ -284,7 +284,7 @@ impl<'a> BundleStorage<'a, Unverified> {
         let ops = &bytes[ops_data.clone()];
         let bundle_ops = OpSet::load_bundle_cols(&ops_meta, ops, actors.len())
             .and_then(|o| {
-                o.validate_foreign_bundle(&ops_meta, ops, !deps.is_empty())?;
+                o.validate_foreign_bundle(&ops_meta, ops)?;
                 Ok(o)
             })
             .map_err(|e| parse::ParseError::Error(ParseError::InvalidColumns(Box::new(e))))?;

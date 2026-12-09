@@ -5,7 +5,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use automerge::next::transaction::Transactable;
 use automerge::next::{AutoCommit, Automerge, ReadDoc};
-use automerge::{Bundle, ChangeHash, ROOT};
+use automerge::{Bundle, Change, ChangeHash, ROOT};
 use rand::prelude::*;
 
 mod common;
@@ -193,21 +193,25 @@ fn exercise(bytes: &[u8], base: &Automerge) -> Result<(), String> {
     let _ = bundle.bytes();
     let _ = bundle.bytes_uncompressed();
 
-    let mut next = base.clone();
-    if next.apply_bundle(bundle.clone()).is_ok() {
-        let _ = next.get_heads();
-        let _ = next.fragments_meta(..);
-        let saved = next.save();
-        let _ = Automerge::load(&saved).map_err(|e| e.to_string())?;
-        next.gc();
-        let mut tx = next.transaction();
-        tx.put(ROOT, "after", 1).unwrap();
-        tx.commit_with(t0());
-        let _ = next.save();
+    // A next document does not validate rows on load, so untrusted bytes
+    // reach one only once `audit()` has vouched for them.
+    if bundle.audit::<Change>().is_ok() {
+        let mut next = base.clone();
+        if next.apply_bundle(bundle.clone()).is_ok() {
+            let _ = next.get_heads();
+            let _ = next.fragments_meta(..);
+            let saved = next.save();
+            let _ = Automerge::load(&saved).map_err(|e| e.to_string())?;
+            next.gc();
+            let mut tx = next.transaction();
+            tx.put(ROOT, "after", 1).unwrap();
+            tx.commit_with(t0());
+            let _ = next.save();
+        }
+        let mut fresh = Automerge::new();
+        let _ = fresh.load_incremental(bytes);
+        let _ = Automerge::load(bytes);
     }
-    let mut fresh = Automerge::new();
-    let _ = fresh.load_incremental(bytes);
-    let _ = Automerge::load(bytes);
 
     let mut audit = base
         .clone()
@@ -218,6 +222,67 @@ fn exercise(bytes: &[u8], base: &Automerge) -> Result<(), String> {
         let _ = audit.save();
     }
     Ok(())
+}
+
+/// Audit mode's verdict on applying `bundle` on top of `base`: `None` if
+/// it panics.
+fn audit_mode_apply(bundle: &Bundle, base: &Automerge) -> Option<Result<(), String>> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut a = base
+            .clone()
+            .enable_audit_mode()
+            .map_err(|e| e.error.to_string())?;
+        a.apply_bundle(bundle.clone())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }))
+    .ok()
+}
+
+/// The rule for untrusted bytes in next mode: `bundle.audit()` first.
+/// Behind it, next mode must apply no bundle audit mode refuses, and
+/// refuse with the same error. `audit()` sees only the bundle, so it may
+/// pass one that does not fit the receiving document; the apply refuses
+/// those in both modes.
+#[test]
+fn audit_gated_next_applies_nothing_audit_mode_refuses() {
+    let corpus = corpus();
+    let mut rng = SmallRng::seed_from_u64(7);
+    let mut inputs: Vec<(String, Vec<u8>, usize)> = HOSTILE_BUNDLES
+        .iter()
+        .map(|(n, b, ci)| (n.to_string(), b.to_vec(), *ci))
+        .collect();
+    for (ci, (bytes, _)) in corpus.iter().enumerate() {
+        for i in 0..400 {
+            inputs.push((format!("c{ci} m{i}"), mutate(&mut rng, bytes), ci));
+        }
+    }
+    let mut applied = Vec::new();
+    let mut worded_differently = Vec::new();
+    for (name, bytes, ci) in &inputs {
+        let Ok(bundle) = Bundle::try_from(bytes.as_slice()) else {
+            continue;
+        };
+        if bundle.audit::<Change>().is_err() {
+            continue;
+        }
+        let base = &corpus[*ci].1;
+        let Some(Err(audit_err)) = audit_mode_apply(&bundle, base) else {
+            continue;
+        };
+        match base.clone().apply_bundle(bundle.clone()) {
+            Ok(_) => applied.push(name.clone()),
+            Err(e) if e.to_string() != audit_err => {
+                worded_differently.push(format!("{name}: {audit_err} / {e}"))
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(applied.is_empty(), "next applied: {applied:?}");
+    assert!(
+        worded_differently.is_empty(),
+        "audit / next errors differ: {worded_differently:#?}"
+    );
 }
 
 #[test]

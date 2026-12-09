@@ -3332,7 +3332,9 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     /// Rejects claims that give one change two hashes or one hash two
-    /// changes, among themselves or against the document.
+    /// changes, against the document or among themselves. The document is
+    /// checked first, so a claim it contradicts is refused as audit mode
+    /// refuses it, whatever else the bundle claims.
     fn check_hash_claims(
         &self,
         claims: &[&[(crate::change_graph::NodeIdx, ChangeHash)]],
@@ -3341,18 +3343,16 @@ impl<H: HashRetention> Automerge<H> {
         claims.sort_unstable();
         claims.dedup();
         let conflict = || MalformedBundle::Invalid("a change hash names two changes").into();
-        if claims.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err(conflict());
-        }
-        claims.sort_unstable_by_key(|(_, h)| *h);
-        if claims.windows(2).any(|w| w[0].1 == w[1].1) {
-            return Err(conflict());
-        }
         let graph = &self.change_graph;
         for (node, hash) in &claims {
-            if graph.node_by_hash(hash).is_some_and(|n| n != *node)
-                || graph.hash_for_node(*node).is_some_and(|h| h != *hash)
-            {
+            // the document knows this change under another hash: audit
+            // mode's external check refuses it in the same words
+            if graph.hash_for_node(*node).is_some_and(|h| h != *hash) {
+                return Err(
+                    MalformedBundle::Invalid("an external change id names another change").into(),
+                );
+            }
+            if graph.node_by_hash(hash).is_some_and(|n| n != *node) {
                 return Err(conflict());
             }
             // fragment-level hashes are never freed
@@ -3363,6 +3363,13 @@ impl<H: HashRetention> Automerge<H> {
                 )
                 .into());
             }
+        }
+        if claims.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(conflict());
+        }
+        claims.sort_unstable_by_key(|(_, h)| *h);
+        if claims.windows(2).any(|w| w[0].1 == w[1].1) {
+            return Err(conflict());
         }
         Ok(())
     }
