@@ -1912,7 +1912,13 @@ mod tests {
 
     #[test]
     fn fragment_clock_requirements_match_exported_membership() {
+        use rand::SeedableRng;
+
         let mut builder = TestGraphBuilder::new();
+        // Fixed seed: the hashes depend only on the random actors, and about 1
+        // in 100 runs too few of them land at fragment level >= 1 for any
+        // fragment to have a boundary.
+        builder.rng = rand::rngs::SmallRng::seed_from_u64(42);
         let a = builder.actor();
         let b = builder.actor();
         let mut left = builder.change(&a, 0, &[]);
