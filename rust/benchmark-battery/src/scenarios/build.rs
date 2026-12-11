@@ -6,6 +6,11 @@ use std::hint::black_box;
 
 const N: u64 = 100_000;
 
+// Deliberately unmasked. The measured operation builds the document from
+// empty, so there are no heads to specify a frontier.
+//
+// Local writes under a frontier are measured by `list/list_update_now`,
+// `list/list_splice_index_now` and `marks/add_mark`.
 pub fn benchmarks() -> Vec<SampledBenchmark> {
     vec![
         SampledBenchmark::no_setup("build", "build/build_typing", build_typing),
