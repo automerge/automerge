@@ -76,6 +76,50 @@ describe("the fragments API", () => {
     assert.deepStrictEqual(snapshot([f, h, k]), snapshot([f, k, h]))
   })
 
+  it("accepts fragments delivered out of causal order", () => {
+    // F → B → tip and F → X → tip. X is loose; B covers F.
+    const f = Automerge.emptyChange(Automerge.init({ actor: "aa" }), {
+      time: 304,
+    })
+    const b = Automerge.emptyChange(Automerge.clone(f, "cc"), { time: 381 })
+    const x = Automerge.emptyChange(Automerge.clone(f, "dd"), { time: 0 })
+    const [headF] = Automerge.getHeads(f)
+    const [headB] = Automerge.getHeads(b)
+    const [headX] = Automerge.getHeads(x)
+    const tip = Automerge.emptyChange(
+      Automerge.clone(Automerge.merge(b, x), "ee"),
+      { time: 49 },
+    )
+    const fragments = Automerge.getFragments(tip)
+    const [head] = Automerge.getHeads(tip)
+    assert.deepEqual(
+      [headF, headB, headX, head].map(leadingZeroBytes),
+      [1, 1, 0, 1],
+    )
+    assert.deepEqual(Automerge.inspectChange(tip, headB)?.deps, [headF])
+    assert.deepEqual(Automerge.inspectChange(tip, headX)?.deps, [headF])
+    assert.deepEqual(
+      Automerge.inspectChange(tip, head)?.deps.sort(),
+      [headB, headX].sort(),
+    )
+
+    const merge = fragments.find(f => f.head === head)!
+    assert.deepEqual([...merge.members].sort(), [headX, head].sort())
+    assert.deepEqual(
+      Automerge.readBundle(merge.bytes).deps.sort(),
+      [headF, headB].sort(),
+    )
+    assert.deepEqual(merge.boundary, [headB])
+    const receiver = Automerge.addFragments(Automerge.init(), [merge])
+    assert.deepEqual(Automerge.getHeads(receiver), [])
+    const loaded = Automerge.addFragments(
+      receiver,
+      fragments.filter(f => f.head !== head),
+    )
+    assert.deepEqual(Automerge.getHeads(loaded), [head])
+    assert.deepEqual(Automerge.getFragmentMeta(loaded, head)!.boundary, [headB])
+  })
+
   it("returns fragment metadata with level filtering and lookup", () => {
     const doc = makeDoc()
 

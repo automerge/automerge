@@ -824,8 +824,16 @@ impl Incoming<'_> {
 
         let mut candidate_clock: HashMap<ActorId, u64> = HashMap::new();
         let mut graph_boundary_seeds: BTreeSet<ChangeHash> = BTreeSet::new();
-        for &b in &boundary {
-            let (b_clock, b_seeds) = self.boundary_past_for(b, changes_by_hash, memo);
+        // Seed coverage with the parents of every first hit: their combined
+        // past is the union of the hits' strict pasts, which contains exactly
+        // the hits dominated by another hit. The inclusive cut used for
+        // membership is this strict past plus the retained frontier.
+        let seeds = boundary
+            .iter()
+            .flat_map(parents_of)
+            .collect::<BTreeSet<_>>();
+        for seed in seeds {
+            let (b_clock, b_seeds) = self.boundary_past_for(seed, changes_by_hash, memo);
             for (actor, seq) in b_clock {
                 candidate_clock
                     .entry(actor)
@@ -837,7 +845,7 @@ impl Incoming<'_> {
         let seeds_vec: Vec<ChangeHash> = graph_boundary_seeds.into_iter().collect();
         let graph_boundary_clock = self.graph.seq_clock_for_heads(&seeds_vec);
 
-        let in_boundary_past = |hash: &ChangeHash| -> bool {
+        let covered = |hash: &ChangeHash| -> bool {
             if let Some((actor_idx, seq)) = self.graph.actor_seq_for_hash(hash) {
                 graph_boundary_clock
                     .get_for_actor(&actor_idx)
@@ -850,13 +858,16 @@ impl Incoming<'_> {
             }
         };
 
+        boundary.retain(|b| !covered(b));
+        boundary.sort_unstable();
         let mut members = Vec::new();
         let mut visited = HashSet::from([head]);
+        visited.extend(&boundary);
         let mut queue = VecDeque::from([head]);
         while let Some(curr) = queue.pop_front() {
             members.push(curr);
             for parent in parents_of(&curr) {
-                if !visited.contains(&parent) && !in_boundary_past(&parent) {
+                if !visited.contains(&parent) && !covered(&parent) {
                     visited.insert(parent);
                     queue.push_back(parent);
                 }

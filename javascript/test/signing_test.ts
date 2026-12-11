@@ -575,6 +575,87 @@ describe("fragment signing API", () => {
   })
 
   describe("end to end", () => {
+    it("round-trips a signed merge with more external deps than boundary heads", async () => {
+      // RFC 8032 test vector 1: fixed author and actors make levels reproducible.
+      const xKey = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+      const key = await subtle.importKey(
+        "jwk",
+        {
+          kty: "OKP",
+          crv: "Ed25519",
+          x: xKey,
+          d: "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A",
+        },
+        "Ed25519",
+        false,
+        ["sign"],
+      )
+      const sign = async (msg: Uint8Array) =>
+        new Uint8Array(await subtle.sign("Ed25519", key, Buffer.from(msg)))
+      const root = Automerge.init<CounterDoc>({
+        author: Buffer.from(xKey, "base64url").toString("hex"),
+        signing: true,
+        actor: "01",
+      })
+      // A → B → tip and A → X → tip. Only X has level zero.
+      const a = await publishAll(
+        Automerge.emptyChange(root, { time: 829 }),
+        sign,
+      )
+      const [older] = Automerge.getHeads(a)
+      const fork = Automerge.clone(a, "02")
+      const b = await publishAll(Automerge.emptyChange(a, { time: 891 }), sign)
+      const [boundary] = Automerge.getHeads(b)
+      const x = await publishAll(Automerge.emptyChange(fork, { time: 0 }), sign)
+      const tip = await publishAll(
+        Automerge.emptyChange(Automerge.merge(b, x), { time: 10 }),
+        sign,
+      )
+      const [head] = Automerge.getHeads(tip)
+      const [loose] = Automerge.getHeads(x)
+      const fragments = Automerge.getFragments(tip)
+      // The fixed key, actors and times pick hash levels that make A, B and
+      // the tip hard while X stays loose: A qualifies for the tip's boundary
+      // but B dominates it. Assert that structure so an encoding change that
+      // shifts the levels fails here rather than inscrutably below.
+      const byHead = (l: { head: string }, r: { head: string }) =>
+        l.head.localeCompare(r.head)
+      assert.deepEqual(
+        fragments
+          .map(f => ({
+            head: f.head,
+            level: f.level,
+            members: [...f.members].sort(),
+          }))
+          .sort(byHead),
+        [
+          { head: older, level: 1, members: [older] },
+          { head: boundary, level: 1, members: [boundary] },
+          { head, level: 1, members: [loose, head].sort() },
+        ].sort(byHead),
+      )
+      const merge = fragments.find(f => f.head === head)!
+      assert.deepEqual(merge.boundary, [boundary])
+      // The loose fork member still depends directly on the older hard change.
+      assert.ok(merge.members.includes(loose))
+      const loaded = Automerge.addFragments(
+        Automerge.init(RECEIVER),
+        [...fragments].reverse(),
+      )
+      assert.deepEqual(Automerge.getHeads(loaded), [head])
+      // A boundary claim is advisory: a legacy peer names the dominated older
+      // dependency too. The receiver accepts the fragment and keeps the
+      // canonical boundary it derives itself.
+      const legacy = Automerge.addFragments(Automerge.init(RECEIVER), [
+        ...fragments.filter(f => f.head !== head),
+        { ...merge, boundary: [boundary, older] },
+      ])
+      assert.deepEqual(Automerge.getHeads(legacy), [head])
+      assert.deepEqual(Automerge.getFragmentMeta(legacy, head)!.boundary, [
+        boundary,
+      ])
+    })
+
     it("publishes local changes and replicates them to a receiver", async () => {
       const alice = await makeSigner()
       let doc = Automerge.init<CounterDoc>({

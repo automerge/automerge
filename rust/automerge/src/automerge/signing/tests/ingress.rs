@@ -216,6 +216,124 @@ fn bundle_fragments_still_exports_in_signing_mode() {
     assert!(!peer.has_unpublished_changes());
 }
 
+/// A reaches H via both B and loose X; independent C also reaches H.
+/// B dominates A but neither B nor C dominates the other.
+fn fork_merge_history() -> (Automerge, [ChangeHash; 5]) {
+    let k = key(1);
+    let mut source = signing_doc(&k, 1);
+    let a = append_at_level(&mut source, None, 1, 1);
+    let b = append_at_level(&mut source, None, 2, 1);
+    source = source.with_actor(ActorId::from([2])).unwrap();
+    let x = append_at_level(&mut source, Some(&[a]), 3, 0);
+    source = source.with_actor(ActorId::from([3])).unwrap();
+    let c = append_at_level(&mut source, Some(&[]), 4, 1);
+    let h = append_at_level(&mut source, Some(&[b, c, x]), 5, 1);
+    for hash in [a, b, x, c, h] {
+        sign_doc(&mut source, hash, &k);
+    }
+    (source, [a, b, x, c, h])
+}
+
+#[test]
+fn fragment_roundtrip_distinguishes_causal_frontier_from_external_edges() {
+    let (source, [a, b, x, c, h]) = fork_merge_history();
+    let fragment = source.get_fragment(h).unwrap();
+    assert_eq!(fragment.boundary, sorted(&[b, c]));
+    assert_eq!(sorted(&fragment.members), sorted(&[h, x]));
+    assert!(fragment.checkpoints.is_empty());
+
+    let mut unsigned = Automerge::new();
+    unsigned.apply_changes(source.get_changes(&[])).unwrap();
+    let bundle = unsigned.bundle(fragment.members.clone()).unwrap();
+    assert_eq!(sorted(bundle.deps()), sorted(&[a, b, c]));
+    let wire = source.bundle_fragments([fragment.clone()]).pop().unwrap();
+    let parse = |desc: &crate::Fragment| desc.parse_with_signatures(&wire).unwrap();
+    let ancestors =
+        || source.bundle_fragments(source.fragments(..).into_iter().filter(|f| f.head != h));
+
+    // A signed orphan keeps its claim until external history arrives.
+    let mut peer = receiver();
+    peer.apply_changes([parse(&fragment)]).unwrap();
+    assert!(peer.get_heads().is_empty());
+    peer.apply_changes(ancestors()).unwrap();
+    assert_eq!(peer.get_heads(), [h]);
+    assert_eq!(peer.get_fragment(h).unwrap(), fragment);
+
+    // All graphs in the same call, including a shuffled batch, must agree.
+    let mut peer = receiver();
+    let input = std::iter::once(parse(&fragment)).chain(
+        ancestors()
+            .into_iter()
+            .rev()
+            .map(|bytes| LoadedGroup::try_from(bytes).unwrap()),
+    );
+    peer.apply_changes(input).unwrap();
+    assert_eq!(peer.get_heads(), [h]);
+
+    let parents = || [a, b, c].map(|hash| unsigned.get_change_by_hash(&hash).unwrap());
+    let mut unsigned_peer = Automerge::new();
+    let bare = || fragment.parse_with_signatures(bundle.bytes()).unwrap();
+
+    // No ordering requirement on ancestry supplied in the same unsigned call.
+    let mut mixed = Automerge::new();
+    mixed
+        .apply_changes(
+            std::iter::once(bare()).chain(parents().into_iter().rev().map(LoadedGroup::from)),
+        )
+        .unwrap();
+    assert_eq!(mixed.get_heads(), [h]);
+    // A boundary claim is advisory beyond its consistency with the encoded
+    // dependencies: a legacy first-hit descriptor names every qualifying
+    // dependency, a subset omits one. Receivers interoperate with both and
+    // rebuild the canonical boundary from their own graph.
+    for boundary in [vec![a, b, c], vec![b]] {
+        let mut legacy = fragment.clone();
+        legacy.boundary = boundary;
+        let mut legacy_peer = Automerge::new();
+        legacy_peer.apply_changes(parents()).unwrap();
+        legacy_peer
+            .apply_changes([legacy.parse_with_signatures(bundle.bytes()).unwrap()])
+            .unwrap();
+        assert_eq!(legacy_peer.get_heads(), [h]);
+        assert_eq!(legacy_peer.get_fragment(h).unwrap(), fragment);
+        peer.apply_changes([parse(&legacy)]).unwrap();
+        assert_eq!(peer.get_fragment(h).unwrap(), fragment);
+    }
+
+    unsigned_peer.apply_changes(parents()).unwrap();
+    unsigned_peer
+        .apply_changes([fragment.parse_with_signatures(bundle.bytes()).unwrap()])
+        .unwrap();
+    assert_eq!(unsigned_peer.get_fragment(h).unwrap(), fragment);
+    let reloaded = Automerge::load(&unsigned_peer.save()).unwrap();
+    assert_eq!(reloaded.get_fragment(h).unwrap(), fragment);
+}
+
+#[test]
+fn unsigned_fragment_members_are_admitted_as_plain_changes() {
+    let (source, [a, b, x, c, h]) = fork_merge_history();
+    let mut unsigned = Automerge::new();
+    unsigned.apply_changes(source.get_changes(&[])).unwrap();
+    let fragment = unsigned.get_fragment(h).unwrap();
+    let bytes = unsigned.bundle_fragments([fragment.clone()]).pop().unwrap();
+    let change = |hash| unsigned.get_change_by_hash(&hash).unwrap();
+
+    // The members stage exactly as a raw bundle of the same bytes would:
+    // retained as orphans and applied once ancestry arrives, after which
+    // the canonical fragment is rebuilt from the graph.
+    let mut peer = Automerge::new();
+    peer.apply_changes([fragment.parse_with_signatures(&bytes).unwrap()])
+        .unwrap();
+    assert!(peer.get_heads().is_empty());
+    peer.apply_changes([change(a)]).unwrap();
+    assert_eq!(peer.get_heads(), [x]);
+    assert_eq!(peer.get_missing_deps(&[]), sorted(&[b, c]));
+    let mut reloaded = Automerge::load(&peer.save()).unwrap();
+    reloaded.apply_changes([change(b), change(c)]).unwrap();
+    assert_eq!(reloaded.get_heads(), [h]);
+    assert_eq!(reloaded.get_fragment(h).unwrap(), fragment);
+}
+
 /// Signed published `a` plus a live unsigned draft `d` on top of it.
 fn published_with_draft() -> (Automerge, ChangeHash, ChangeHash) {
     let k = key(1);
