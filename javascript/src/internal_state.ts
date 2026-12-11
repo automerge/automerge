@@ -6,10 +6,9 @@ import { Doc, PatchCallback } from "./types.js"
 
 export interface InternalState<T> {
   handle: Automerge
-  /** Read the document from a different view point, that uses historical heads
-   *  and/or a different write-frontier.
-   *  Supplying `undefined` means that the current document state is used.
-   *  If only heads are given, the write-frontier of the document is used.
+  /** The whole view point (heads and write-frontier) that a view or a
+   *  superseded document reads at. `undefined` means the current document
+   *  state, under the document's current write-frontier.
    */
   viewPoint: ViewPoint | undefined
   freeze: boolean

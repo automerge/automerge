@@ -9,6 +9,8 @@
   signing mode accepts either history shape; existing hashes are unchanged.
 * The local author is fixed at creation or load. Use an authored `clone` to
   write with another identity; historical author metadata is preserved.
+* `view` throws a `RangeError` when given neither heads nor a view point,
+  rather than returning a view of the latest document.
 
 ### Added
 
@@ -34,14 +36,17 @@
   bytes are copied.
 * `ViewPoint`, `{ heads, writeFrontier? }`, identifies the view from which a
   document is read. `view`, `diff` and `diffPath` accept `Heads | ViewPoint`.
-  Bare heads read under the document's write-frontier at the time of the read,
-  as before. `getViewPoint(doc)` returns the current view point, and
-  `viewAt(doc, at)` gives heads the document's current write-frontier. A view
-  at these view points, and every read through it (`toJS`, `spans`,
+  Bare heads, or a view point without a write-frontier, read under the
+  write-frontier of the document they are passed with: for a view or a
+  superseded document, the one it reads under, not the latest document's.
+  `getViewPoint(doc)` returns the document's view point, and
+  `viewAt(doc, at)` combines heads described in `at` with the document's
+  write-frontier. A view, and every read through it (`toJS`, `spans`,
   `getCursor`, `getCursorPosition`), keeps showing the same document after a
-  later `maskAuthor` or `revealAuthor`. `diff` between view points with
-  different write-frontiers reports what the difference hides or reveals, even
-  at the same heads.
+  later `maskAuthor` or `revealAuthor`.
+  Take a fresh view point to read under the new write-frontier. `diff` between
+  view points with different write-frontiers reports what the difference hides
+  or reveals, even at the same heads.
 * A view point's write-frontier may name a boundary the document has not
   received yet. That author is hidden entirely until a merge delivers the
   boundary, after which the view shows their changes up to it.
