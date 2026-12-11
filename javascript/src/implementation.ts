@@ -762,14 +762,11 @@ function _change<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  let heads = state.handle.getHeads()
-  if (scope && headsEqual(scope, heads)) {
+  // `doc` stays at its own view point, even when the change is at `scope`.
+  const before = state.handle.getViewPoint()
+  if (scope && headsEqual(scope, before.heads)) {
     scope = undefined
   }
-  if (scope) {
-    heads = scope
-  }
-  const before = state.handle.viewAt(heads)
   if (scope) {
     state.handle.isolate(scope)
   }

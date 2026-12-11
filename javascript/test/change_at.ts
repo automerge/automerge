@@ -72,6 +72,60 @@ describe("Automerge", () => {
       assert.deepEqual(actualHeads, expectedHeads)
     })
 
+    describe("the document it is given", () => {
+      type Doc = { x?: number; y?: number; z?: number }
+
+      /** Puts `x` then `y`; the heads after `x` and after `y`. */
+      function puts() {
+        let doc = Automerge.init<Doc>()
+        doc = Automerge.change(doc, d => {
+          d.x = 1
+        })
+        const first = Automerge.getHeads(doc)
+        doc = Automerge.change(doc, d => {
+          d.y = 2
+        })
+        return { doc, first, heads: Automerge.getHeads(doc) }
+      }
+
+      it("stays at its own heads", () => {
+        const { doc, first, heads } = puts()
+        Automerge.changeAt(doc, first, d => {
+          d.z = 3
+        })
+        assert.deepEqual(Automerge.getHeads(doc), heads)
+        assert.deepEqual(Automerge.getViewPoint(doc), {
+          heads,
+          writeFrontier: {},
+        })
+        assert.deepEqual(Automerge.toJS(doc), { x: 1, y: 2 })
+      })
+
+      // The cached patches come from isolating at the scope and integrating
+      // again, so they need not be minimal; but they take the given document
+      // to the new one.
+      it("is where the new document's cached patches start", () => {
+        const { doc, first, heads } = puts()
+        const { newDoc } = Automerge.changeAt(doc, first, d => {
+          d.z = 3
+        })
+        const after = Automerge.getHeads(newDoc)
+        const cached = Automerge.diff(newDoc, heads, after)
+        // A cache hit returns the very same array.
+        assert.strictEqual(Automerge.diff(newDoc, heads, after), cached)
+        // Replay the root-level map patches onto the given document.
+        const replayed: Record<string, unknown> = Automerge.toJS(doc)
+        for (const patch of cached) {
+          const key = patch.path[0] as string
+          if (patch.action === "put") replayed[key] = patch.value
+          else if (patch.action === "del") delete replayed[key]
+          else assert.fail(`unexpected ${patch.action} patch`)
+        }
+        assert.deepEqual(replayed, Automerge.toJS(newDoc))
+        assert.deepEqual(replayed, { x: 1, y: 2, z: 3 })
+      })
+    })
+
     describe("materialization", () => {
       it("materializes a historical nested edit after a concurrent list insertion", () => {
         let doc = Automerge.from({
