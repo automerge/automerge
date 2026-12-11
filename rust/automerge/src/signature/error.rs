@@ -39,7 +39,7 @@ pub enum InvalidFragment {
         head: ChangeHash,
         member: ChangeHash,
     },
-    #[error("actor sequence chain is discontinuous or missing predecessor dependency at {0}")]
+    #[error("actor sequence chain is discontinuous or missing predecessor ancestry at {0}")]
     BrokenActorChain(ChangeHash),
     #[error("incoming group for head {0} does not match canonical fragment membership")]
     NonCanonicalMembership(ChangeHash),

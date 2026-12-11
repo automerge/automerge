@@ -558,7 +558,7 @@ fn a_diamond_tip_restating_an_already_covered_ancestor_is_non_canonical() {
 
 #[test]
 #[allow(deprecated)]
-fn a_change_not_depending_on_its_own_actor_predecessor_breaks_the_actor_chain() {
+fn a_predecessor_may_be_transitive_but_must_be_in_the_dependency_past() {
     let mut d = diamond();
     let k1 = key(1);
     // X:2 rewritten to drop the direct X:1 predecessor edge.
@@ -568,6 +568,28 @@ fn a_change_not_depending_on_its_own_actor_predecessor_breaks_the_actor_chain() 
     let mut expanded = ExpandedChange::from(&d.doc.get_change_by_hash(&dx2).unwrap());
     expanded.deps = vec![d.db1];
     expanded.hash = None;
+    let linked = Change::from(expanded.clone());
+    let linked_bytes = attach_signatures(
+        linked.raw_bytes(),
+        [(linked.hash(), sig(&k1, linked.hash()))],
+    );
+
+    // The predecessor may already be applied, or still be a member of the
+    // pending batch when ancestry is resolved.
+    for pending in [false, true] {
+        let mut receiver = new_receiver();
+        if pending {
+            assert_eq!(receiver.load_incremental(&linked_bytes).unwrap(), 0);
+            receiver.load_incremental(&d.db1_group).unwrap();
+        } else {
+            receiver.load_incremental(&d.db1_group).unwrap();
+            receiver.load_incremental(&linked_bytes).unwrap();
+        }
+        assert_eq!(receiver.get_heads(), [linked.hash()]);
+    }
+
+    // X:1 is present in the batch but no path from X:2 reaches it.
+    expanded.deps.clear();
     let unlinked = Change::from(expanded);
     let bad_bytes = attach_signatures(
         unlinked.raw_bytes(),

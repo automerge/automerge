@@ -253,6 +253,25 @@ impl ChangeGraph {
         Some((actor, seq))
     }
 
+    /// Is the immediately preceding sequence for this actor reachable from
+    /// these applied dependencies? Use the sequence clock (not op visibility)
+    /// so empty changes count, and test the parent hashes first on linear runs.
+    pub(crate) fn has_actor_predecessor(
+        &self,
+        deps: &[ChangeHash],
+        actor: usize,
+        predecessor_seq: u64,
+    ) -> bool {
+        let Ok(predecessor) = self.get_hash_for_actor_seq(actor, predecessor_seq) else {
+            return false;
+        };
+        deps.contains(&predecessor)
+            || self
+                .seq_clock_for_heads(deps)
+                .get_for_actor(&actor)
+                .is_some_and(|seq| u64::from(seq.get()) == predecessor_seq)
+    }
+
     /// Returns `true` if `actor_index` can safely advance its sequence under
     /// the heads `seq_clock` was built from: either it has no changes, or its
     /// latest change is covered.

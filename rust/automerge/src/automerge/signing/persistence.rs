@@ -160,14 +160,8 @@ pub(super) fn verify_snapshot(
     for hash in &all {
         let (actor, seq) = graph.actor_seq_for_hash(hash).unwrap();
         if seq > 1 {
-            let predecessor = graph
-                .get_hash_for_actor_seq(actor, u64::from(seq) - 1)
-                .map_err(|_| {
-                    SigningError::from(crate::signature::error::InvalidFragment::BrokenActorChain(
-                        *hash,
-                    ))
-                })?;
-            if !graph.deps(hash).any(|dep| dep == predecessor) {
+            let deps = graph.deps(hash).collect::<Vec<_>>();
+            if !graph.has_actor_predecessor(&deps, actor, u64::from(seq) - 1) {
                 return Err(SigningError::from(
                     crate::signature::error::InvalidFragment::BrokenActorChain(*hash),
                 )
