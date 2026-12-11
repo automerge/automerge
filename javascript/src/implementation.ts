@@ -2142,6 +2142,8 @@ export function marksAt<T>(doc: Doc<T>, path: Prop[], index: number): MarkSet {
   }
 }
 
+const ENCODED_OBJ_PATH_PREFIX = "encoded:"
+
 function absoluteObjPath(
   doc: Doc<unknown>,
   path: Prop[],
@@ -2152,8 +2154,10 @@ function absoluteObjPath(
   if (!objectId) {
     throw new RangeError(`invalid object for ${functionName}`)
   }
-  path.unshift(objectId)
-  return path.join("/")
+  const encodedPath = path.map(prop =>
+    String(prop).replaceAll("%", "%25").replaceAll("/", "%2F"),
+  )
+  return `${ENCODED_OBJ_PATH_PREFIX}${[objectId, ...encodedPath].join("/")}`
 }
 
 /**
