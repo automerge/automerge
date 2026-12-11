@@ -87,6 +87,79 @@
           exec cargo "$@"
         '';
 
+        # Verus, for the optional formal verification of hexane
+        # (`--features verus`). Available as `nix develop .#verus` and
+        # `nix run .#ci-verus`, on x86_64 Linux only.
+        #
+        # The release binaries pin a Rust toolchain. `rust_verify` links
+        # that toolchain's librustc_driver, so `rustc-dev` is needed.
+        # `VERUS_USE_RUSTUP=0` stops the launcher looking for rustup, and
+        # the toolchain goes on PATH/LD_LIBRARY_PATH instead. Z3 comes from
+        # nixpkgs. The release must match the `vstd` pinned in
+        # rust/hexane/Cargo.toml.
+        verusVersion = "0.2026.11.02.8bf68ee";
+        verusRustVersion = "1.99.1";
+        hasVerus = system == "x86_64-linux";
+
+        verus-rust-toolchain = pkgs.rust-bin.stable.${verusRustVersion}.minimal.override {
+          extensions = ["rustc-dev" "llvm-tools" "rust-src" "rustfmt"];
+        };
+
+        verus = pkgs.stdenv.mkDerivation {
+          pname = "verus";
+          version = verusVersion;
+
+          src = pkgs.fetchurl {
+            url = "https://github.com/verus-lang/verus/releases/download/release/${verusVersion}/verus-${verusVersion}-x86-linux.zip";
+            sha256 = "f3a0119292df8855e4435da8130bee1873b0e6a60c306accf81a08ea687bba3c";
+          };
+
+          nativeBuildInputs = [pkgs.unzip pkgs.autoPatchelfHook pkgs.makeWrapper];
+          buildInputs = [pkgs.stdenv.cc.cc.lib verus-rust-toolchain];
+
+          sourceRoot = ".";
+          dontConfigure = true;
+          dontBuild = true;
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/lib/verus $out/bin
+            cp -r verus-*/. $out/lib/verus/
+            rm -f $out/lib/verus/z3 # use nixpkgs z3 instead
+            chmod +x $out/lib/verus/verus $out/lib/verus/cargo-verus $out/lib/verus/rust_verify
+
+            # The launcher finds rust_verify next to its real path, and
+            # cargo-verus finds `verus` next to its own, so the real binaries
+            # stay together in lib/ and the wrappers go in bin/. CARGO is
+            # pinned so that `cargo verus` does not mix the workspace's cargo
+            # with Verus's toolchain.
+            for b in verus cargo-verus; do
+              makeWrapper $out/lib/verus/$b $out/bin/$b \
+                --set VERUS_USE_RUSTUP 0 \
+                --set VERUS_Z3_PATH ${pkgs.z3}/bin/z3 \
+                --set CARGO ${verus-rust-toolchain}/bin/cargo \
+                --prefix PATH : ${verus-rust-toolchain}/bin \
+                --prefix LD_LIBRARY_PATH : ${verus-rust-toolchain}/lib
+            done
+            runHook postInstall
+          '';
+        };
+
+        # Check hexane's proofs, then that the annotated crate still tests
+        # without the feature and builds with it under plain rustc (where
+        # the ghost code is erased).
+        ci-verus = pkgs.writeShellApplication {
+          name = "ci-verus";
+          runtimeInputs = [verus verus-rust-toolchain pkgs.stdenv.cc];
+          text = ''
+            if [ -d rust ]; then cd rust; fi
+            set -x
+            cargo verus verify -p hexane --features verus
+            cargo test -p hexane
+            cargo build -p hexane --features verus
+          '';
+        };
+
         # This CLI version must match the `wasm-bindgen` crate pinned in
         # rust/automerge-wasm/Cargo.toml (and thus rust/Cargo.lock).
         wasm-bindgen-cli = unstable.buildWasmBindgenCli rec {
@@ -408,25 +481,27 @@
           exec ci-build-test
         '';
 
-        ci-packages = {
-          ci =
-            if pkgs.stdenv.isLinux
-            then ci-linux
-            else ci-host;
-          inherit
-            ci-build-test
-            ci-cargo-deny
-            ci-fmt
-            ci-js-tests
-            ci-lint
-            ci-node18-packaging-test
-            ci-rust-docs
-            ci-wasm-tests
-            release-js-build
-            release-js-docs
-            release-js-pack
-            ;
-        };
+        ci-packages =
+          {
+            ci =
+              if pkgs.stdenv.isLinux
+              then ci-linux
+              else ci-host;
+            inherit
+              ci-build-test
+              ci-cargo-deny
+              ci-fmt
+              ci-js-tests
+              ci-lint
+              ci-node18-packaging-test
+              ci-rust-docs
+              ci-wasm-tests
+              release-js-build
+              release-js-docs
+              release-js-pack
+              ;
+          }
+          // pkgs.lib.optionalAttrs hasVerus {inherit ci-verus;};
       in rec {
         devShells.default = pkgs.mkShell {
           name = "automerge";
@@ -482,6 +557,15 @@
           PUPPETEER_EXECUTABLE_PATH = "${pkgs.chromium}/bin/chromium";
 
           shellHook = "menu";
+        };
+
+        devShells.verus = pkgs.mkShell {
+          name = "automerge-verus";
+          nativeBuildInputs = [verus verus-rust-toolchain];
+          shellHook = ''
+            echo "Verus ${verusVersion} / Rust ${verusRustVersion}"
+            echo "verify: cargo verus verify -p hexane --features verus"
+          '';
         };
 
         packages = ci-packages;
