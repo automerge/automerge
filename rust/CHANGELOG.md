@@ -1,5 +1,12 @@
 ## Unreleased
 
+### Changed
+
+* New changes depend on the transaction heads without adding a redundant edge
+  to the previous change by the same actor. Signed fragments and snapshots
+  now accept that predecessor anywhere in the dependency ancestry. Existing
+  changes keep their original dependencies and hashes.
+
 ### Breaking Changes
 
 * The `set_author` and `with_author` methods have been removed. Being able to

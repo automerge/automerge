@@ -428,7 +428,7 @@ fn shared_frontier_signature_is_retained_until_every_branch_is_covered() {
     branched.set_actor(ActorId::from([1])).unwrap();
     let a2 = append_at_level(&mut branched, Some(&[b1]), 4, 0);
     branched.set_actor(ActorId::from([2])).unwrap();
-    let b2 = commit_with_time(&mut branched, Some(&[a2]), "b2", 5, 160_300);
+    let b2 = commit_with_time(&mut branched, Some(&[a2]), "b2", 5, 63_663);
     assert_eq!(b2.fragment_level(), 2);
     sign_doc(&mut branched, a2, &k1);
     sign_doc(&mut branched, b2, &k2);
@@ -450,7 +450,7 @@ fn shared_frontier_signature_is_retained_until_every_branch_is_covered() {
     // Joining above b2 and c1 at level 2 covers c1 via b2's causal past and
     // drops the last obligation on a1.
     branched.set_actor(ActorId::from([3])).unwrap();
-    let c2 = commit_with_time(&mut branched, Some(&[b2, c1]), "c2", 6, 123_801);
+    let c2 = commit_with_time(&mut branched, Some(&[b2, c1]), "c2", 6, 351_962);
     assert_eq!(c2.fragment_level(), 2);
     sign_doc(&mut branched, c2, &k3);
     assert_eq!(

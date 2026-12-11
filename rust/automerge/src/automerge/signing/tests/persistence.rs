@@ -341,33 +341,17 @@ fn signed_snapshots_require_predecessor_ancestry_not_a_direct_edge() {
     let y1 = append_at_level(&mut other, None, 2, 0);
     doc.merge(&mut other).unwrap();
     let x2 = append_at_level(&mut doc, Some(&[y1]), 3, 0);
-    // Legacy producer shape: X:2 depends on Y:1 (which depends on X:1) only.
-    let mut expanded = crate::ExpandedChange::from(&doc.get_change_by_hash(&x2).unwrap());
-    expanded.deps = vec![y1];
-    expanded.hash = None;
-    let legacy_x2 = Change::from(expanded);
-    let legacy_bytes = [
-        doc.get_change_by_hash(&x1).unwrap().raw_bytes(),
-        doc.get_change_by_hash(&y1).unwrap().raw_bytes(),
-        legacy_x2.raw_bytes(),
-    ]
-    .concat();
-    // Unsigned loading of the legacy history is unchanged.
-    let legacy = Automerge::load(&legacy_bytes).unwrap();
-    assert_eq!(legacy.get_heads(), [legacy_x2.hash()]);
-
-    // X:1 is reachable via Y:1.
-    let lx2 = legacy_x2.hash();
+    assert_eq!(doc.get_change_by_hash(&x2).unwrap().deps(), &[y1]);
     let bytes = snapshot_with_entries(
-        &legacy,
+        &doc,
         [
             (x1, Signature::ed25519(sig(&kx, &x1))),
             (y1, Signature::ed25519(sig(&ky, &y1))),
-            (lx2, Signature::ed25519(sig(&kx, &lx2))),
+            (x2, Signature::ed25519(sig(&kx, &x2))),
         ],
     );
     let loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
-    assert_eq!(loaded.get_heads(), [lx2]);
+    assert_eq!(loaded.get_heads(), [x2]);
 
     // X:2 now starts an independent branch. Its actor and signature still
     // match X:1, but neither is evidence of a causal path.

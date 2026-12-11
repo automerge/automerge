@@ -558,21 +558,40 @@ fn a_diamond_tip_restating_an_already_covered_ancestor_is_non_canonical() {
 
 #[test]
 #[allow(deprecated)]
+fn a_frontier_signature_covers_its_transitive_predecessor_inside_a_fragment() {
+    let (kx, ky) = (key(1), key(2));
+    let mut doc = Automerge::from_config(crate::Config::default().author(Some(author(&kx))))
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let x1 = append_at_level(&mut doc, None, "a", 1, 0);
+    doc = doc.fork_with_author(Some(author(&ky))).unwrap();
+    doc.set_actor(ActorId::from([2])).unwrap();
+    let y1 = append_at_level(&mut doc, None, "b", 2, 0);
+    doc = doc.fork_with_author(Some(author(&kx))).unwrap();
+    doc.set_actor(ActorId::from([1])).unwrap();
+    let x2 = append_at_level(&mut doc, None, "c", 3, 1);
+    assert_eq!(doc.get_change_by_hash(&x2).unwrap().deps(), &[y1]);
+
+    let group = attach_signatures(
+        doc.bundle([x1, y1, x2]).unwrap().bytes(),
+        [(x2, sig(&kx, x2)), (y1, sig(&ky, y1))],
+    );
+    let loaded = Automerge::load_with_options(&group, signing_load()).unwrap();
+    assert_eq!(loaded.get_heads(), [x2]);
+    assert_eq!(loaded.hydrate(None), doc.hydrate(None));
+}
+
+#[test]
+#[allow(deprecated)]
 fn a_predecessor_may_be_transitive_but_must_be_in_the_dependency_past() {
     let mut d = diamond();
     let k1 = key(1);
-    // X:2 rewritten to drop the direct X:1 predecessor edge.
     d.doc = d.doc.fork_with_author(Some(author(&k1))).unwrap();
     d.doc.set_actor(ActorId::from([1])).unwrap();
     let dx2 = append_at_level(&mut d.doc, Some(&[d.db1]), "x2", 4, 0);
-    let mut expanded = ExpandedChange::from(&d.doc.get_change_by_hash(&dx2).unwrap());
-    expanded.deps = vec![d.db1];
-    expanded.hash = None;
-    let linked = Change::from(expanded.clone());
-    let linked_bytes = attach_signatures(
-        linked.raw_bytes(),
-        [(linked.hash(), sig(&k1, linked.hash()))],
-    );
+    let linked = d.doc.get_change_by_hash(&dx2).unwrap();
+    assert_eq!(linked.deps(), &[d.db1]);
+    let linked_bytes = attach_signatures(linked.raw_bytes(), [(dx2, sig(&k1, dx2))]);
 
     // The predecessor may already be applied, or still be a member of the
     // pending batch when ancestry is resolved.
@@ -589,6 +608,8 @@ fn a_predecessor_may_be_transitive_but_must_be_in_the_dependency_past() {
     }
 
     // X:1 is present in the batch but no path from X:2 reaches it.
+    let mut expanded = ExpandedChange::from(&linked);
+    expanded.hash = None;
     expanded.deps.clear();
     let unlinked = Change::from(expanded);
     let bad_bytes = attach_signatures(
