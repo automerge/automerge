@@ -435,6 +435,9 @@ export function clone<T>(
  * object and value types, collection sizes, string lengths, and whitespace.
  * Review the result before publishing it.
  *
+ * Write-frontiers do not apply: the copy has no authors to mask, so it holds
+ * every change up to the heads of `doc`, including those of masked authors.
+ *
  * The returned document has an unknown schema because its map keys and values
  * no longer correspond to those of the input document.
  *

@@ -657,5 +657,21 @@ describe("view point", () => {
       assert.deepEqual(Automerge.toJS(copy), { x: 1 })
       assert.deepEqual(Automerge.getViewPoint(copy), at)
     })
+
+    // An anonymized copy has no authors, so no write-frontier: it holds the
+    // whole history up to the document's heads, masked or not.
+    it("anonymize ignores write-frontiers", () => {
+      const { doc, first, second } = puts()
+      const masked = Automerge.maskAuthor(doc, author, first)
+      const view = Automerge.view(doc, {
+        heads: second,
+        writeFrontier: { [author]: first },
+      })
+      for (const source of [masked, view]) {
+        const copy = Automerge.anonymize(source)
+        assert.equal(Object.keys(Automerge.toJS(copy)).length, 2)
+        assert.deepEqual(Automerge.getViewPoint(copy).writeFrontier, {})
+      }
+    })
   })
 })

@@ -56,6 +56,8 @@
   author entirely, even where the document shows their changes. The
   low-level `fork` accepts a view point, and throws for malformed heads
   rather than forking the whole document.
+* `anonymize` ignores write-frontiers: the copy has no authors, so it holds
+  every change up to the document's heads, including those of masked authors.
 * `equalsViewPoint(a, b)` compares two view points. A view point without a
   write-frontier never equals one with a write-frontier, so pass both through
   `viewAt` to compare them with respect to a document.
