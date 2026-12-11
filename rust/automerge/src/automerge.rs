@@ -14,6 +14,7 @@ pub(crate) use crate::op_set2::{
     ChangeMetadata, KeyRef, OpQuery, OpQueryTerm, OpSet, OpType, Parents,
 };
 pub(crate) use crate::read::ReadDoc;
+use crate::view_point::ViewPoint;
 
 use crate::actor::{ActorRemoval, ActorShift, ActorTable, HasActorIndices};
 use crate::change_graph::ChangeGraph;
@@ -58,6 +59,9 @@ mod visibility;
 
 #[cfg(test)]
 mod rollback_tests;
+
+#[cfg(test)]
+mod resolve_mask_tests;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Actor {
@@ -444,6 +448,13 @@ impl Automerge {
         crate::anonymize::anonymize(self)
     }
 
+    /// Like [`Self::anonymize`], but deterministic: anonymizing the same
+    /// document with the same `seed` always produces the same result,
+    /// including the same rewritten change hashes.
+    pub fn anonymize_with_seed(&self, seed: [u8; 32]) -> Result<Self, crate::AnonymizeError> {
+        crate::anonymize::anonymize_with_seed(self, seed)
+    }
+
     /// Overwrite the keys of the root object with the values from `value`
     ///
     /// This is useful to initialize an empty document with a large initial
@@ -731,6 +742,11 @@ impl Automerge {
     /// Return the write-frontier, per [`Author`].
     pub fn get_write_frontier(&self) -> HashMap<Author<'static>, Vec<ChangeHash>> {
         self.write_frontier.get_write_frontier().clone()
+    }
+
+    /// Return the current [`WriteFrontier`] policy.
+    pub fn write_frontier(&self) -> WriteFrontier {
+        self.write_frontier.clone()
     }
 
     /// Whether `author` is currently masked, e.g. so an application can
@@ -2072,17 +2088,73 @@ impl Automerge {
         self.get_change_by_hash(&hash)
     }
 
-    pub(crate) fn clock_range(
-        &self,
-        before: &[ChangeHash],
-        after: &[ChangeHash],
-    ) -> ClockRange<'static> {
-        ClockRange::between(self.visible(before), self.visible(after))
+    pub(crate) fn clock_range(&self, before: &ViewPoint, after: &ViewPoint) -> ClockRange<'static> {
+        ClockRange::between(self.visible_at(before), self.visible_at(after))
     }
 
     /// The clock a read at `heads` observes: causal(heads) ∩ mask.
+    ///
+    /// The mask is always the document's *currently derived* one. Use
+    /// [`Automerge::visible_at`] when a [`ViewPoint`] may have its own
+    /// write-frontier.
     pub(crate) fn visible(&self, heads: &[ChangeHash]) -> VisibleClock {
         VisibleClock::new(self.change_graph.clock_at(heads), self.mask())
+    }
+
+    /// The clock a read at `at` observes: causal(at.heads()) ∩ mask, where the
+    /// mask is the one `at` resolves to rather than always the document's.
+    ///
+    /// A view point that follows the document, or whose write-frontier resolves
+    /// to the document's own mask, is exactly [`Automerge::visible`] at its
+    /// heads. A view point whose write-frontier differs from the document's
+    /// reads under the mask derived from *that* write-frontier, so the view it
+    /// describes is stable across later write-frontier changes.
+    ///
+    /// See [`Automerge::resolve_mask`] for the resolution and its cost.
+    pub(crate) fn visible_at(&self, at: &ViewPoint) -> VisibleClock {
+        match self.resolve_mask(at) {
+            ResolvedMask::Document => self.visible(at.heads()),
+            ResolvedMask::Derived(mask) => {
+                VisibleClock::new(self.change_graph.clock_at(at.heads()), mask.as_ref())
+            }
+        }
+    }
+
+    /// Resolve the mask that `at` reads under.
+    ///
+    /// The result will be a [`ResolvedMask::Document`] in the following cases:
+    ///
+    ///   1. The [`ViewPoint`] does not specify a [`WriteFrontier`],
+    ///   2. The [`ViewPoint`] and document's [`WriteFrontier`] are equal
+    ///      (`O(authors × heads)` comparison) or,
+    ///   3. The newly derived [`Mask`] from the [`ViewPoint`] is equal to the
+    ///      document's mask.
+    ///
+    /// Otherwise, the newly derived [`Mask`] is returned under the
+    /// [`ResolvedMask::Derived`] variant.
+    ///
+    /// Note that the derived [`Mask`] could hide no [`Author`]s, which would
+    /// also be equivalent to the document not having a mask. While the results
+    /// will be the same, the computation will not use the fast path indexes.
+    fn resolve_mask(&self, at: &ViewPoint) -> ResolvedMask {
+        match at.write_frontier() {
+            None => ResolvedMask::Document,
+            Some(frontier) if self.write_frontier == *frontier => ResolvedMask::Document,
+            Some(frontier) => {
+                let frontier = visibility::FrontierVisibility::new(
+                    frontier,
+                    &self.change_graph,
+                    &self.authors,
+                    self.actors(),
+                );
+                let other = frontier.mask();
+                if self.mask() == other {
+                    ResolvedMask::Document
+                } else {
+                    ResolvedMask::Derived(other.cloned())
+                }
+            }
+        }
     }
 
     /// Similar to [`Automerge::visible`], but the [`SeqClock`] is predefined
@@ -2096,19 +2168,26 @@ impl Automerge {
         self.visible(&self.get_heads())
     }
 
-    /// Return a [`ReadAt`] that depends on the provided `heads`.
+    /// Return a [`ReadAt`] that depends on the provided [`ViewPoint`].
     ///
-    /// If `heads` is `None` or is the current set of heads, then a current
+    /// If `at` is `None` or is at the current set of heads, then a current
     /// read ([`ReadAt::current`]) is returned, carrying the active mask.
     ///
-    /// Otherwise, a historical snapshot ([`ReadAt::at`]) is taken with the
-    /// provided `heads`.
-    pub(crate) fn read_at(&self, heads: Option<&[ChangeHash]>) -> ReadAt<'_> {
-        match heads {
-            Some(h) if !self.change_graph.heads_are_current(h) => {
-                ReadAt::at(Cow::Owned(self.visible(h)))
-            }
-            _ => self.read_current(),
+    /// Otherwise, a historical snapshot ([`ReadAt::at`]) is taken at the
+    /// provided view point.
+    pub(crate) fn read_at(&self, at: Option<&ViewPoint>) -> ReadAt<'_> {
+        match at {
+            Some(view) => match self.resolve_mask(view) {
+                ResolvedMask::Document if self.change_graph.heads_are_current(view.heads()) => {
+                    self.read_current()
+                }
+                ResolvedMask::Document => ReadAt::at(Cow::Owned(self.visible(view.heads()))),
+                ResolvedMask::Derived(mask) => ReadAt::at(Cow::Owned(VisibleClock::new(
+                    self.change_graph.clock_at(view.heads()),
+                    mask.as_ref(),
+                ))),
+            },
+            None => self.read_current(),
         }
     }
 
@@ -2359,10 +2438,12 @@ impl Automerge {
     }
 
     /// Create patches representing the change in the current state of the document between the
-    /// `before` and `after` heads.  If the arguments are reverse it will observe the same changes
-    /// in the opposite order.
-    pub fn diff(&self, before_heads: &[ChangeHash], after_heads: &[ChangeHash]) -> Vec<Patch> {
-        let clock = self.clock_range(before_heads, after_heads);
+    /// `before` and `after` view points.  If the arguments are reverse it will observe the same
+    /// changes in the opposite order.
+    pub fn diff(&self, before: impl Into<ViewPoint>, after: impl Into<ViewPoint>) -> Vec<Patch> {
+        let before = before.into();
+        let after = after.into();
+        let clock = self.clock_range(&before, &after);
         let mut patch_log = PatchLog::active();
         patch_log
             .record(
@@ -2370,37 +2451,38 @@ impl Automerge {
                 |events| {
                     DiffIter::log(self, ObjMeta::root(), clock, events, true);
                 },
-                |d| d.visible(after_heads),
+                |d| d.visible_at(&after),
             )
             .expect("a fresh patch log belongs to any document");
         patch_log.make_patches(self)
     }
 
     /// Create patches representing the change in the current state of an object
-    /// in the document between the `before_heads` and `after_heads` heads. If
+    /// in the document between the `before` and `after` view points. If
     /// the arguments are reverse it will observe the same changes in the
     /// opposite order.
     ///
     /// # Arguments
     ///
     /// * `obj` - The object to start the diff at.
-    /// * `before_heads` - heads from [`Self::get_heads()`] at beginning point
-    ///   in the documents history
-    /// * `after_heads` - heads from [`Self::get_heads()`] at ending point in
-    ///   the documents history.
+    /// * `before` - a [`ViewPoint`] (e.g. from [`Self::view_point()`]) at the
+    ///   beginning point in the documents history
+    /// * `after` - a [`ViewPoint`] at the ending point in the documents history.
     /// * `recursive` - if false, do not also diff child objects
     ///
-    /// Note: `before_heads` and `after_heads` do not have to be chronological.
+    /// Note: `before` and `after` do not have to be chronological.
     /// Document state can move backward.
     pub fn diff_obj(
         &self,
         obj: &ExId,
-        before_heads: &[ChangeHash],
-        after_heads: &[ChangeHash],
+        before: impl Into<ViewPoint>,
+        after: impl Into<ViewPoint>,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
         let obj = self.exid_to_obj(obj.as_ref())?;
-        let clock = self.clock_range(before_heads, after_heads);
+        let before = before.into();
+        let after = after.into();
+        let clock = self.clock_range(&before, &after);
         let mut patch_log = PatchLog::active();
         patch_log
             .record(
@@ -2408,7 +2490,7 @@ impl Automerge {
                 |events| {
                     DiffIter::log(self, obj, clock, events, recursive);
                 },
-                |d| d.visible(after_heads),
+                |d| d.visible_at(&after),
             )
             .expect("a fresh patch log belongs to any document");
         Ok(patch_log.make_patches(self))
@@ -2482,6 +2564,34 @@ impl Automerge {
         let mut deps: Vec<_> = self.deps.iter().copied().collect();
         deps.sort_unstable();
         deps
+    }
+
+    /// The [`ViewPoint`] of the current state of this document.
+    ///
+    /// The view point describes the document's current heads and
+    /// write-frontier.
+    ///
+    /// This provides a way to snapshot the document before later changes. That
+    /// is, if the document undergoes further changes, the previous state could
+    /// be read again by using the view point.
+    pub fn view_point(&self) -> ViewPoint {
+        ViewPoint::new(self.get_heads()).with_write_frontier(self.write_frontier())
+    }
+
+    /// The construction of a [`ViewPoint`] via [`ViewPoint::new`] and
+    /// `ViewPoint::from(heads)` will result in a [`ViewPoint`] that does not
+    /// set a write-frontier, and follows the current write-frontier of the
+    /// document, at any point in time.
+    ///
+    /// This method takes a [`ViewPoint`] and sets the write-frontier of the
+    /// current document, effectively pinning the write-frontier to this point
+    /// in time.
+    ///
+    /// If the [`ViewPoint`] already has a write-frontier, then [`ViewPoint`] is
+    /// returned unchanged.
+    pub fn view_at(&self, at: impl Into<ViewPoint>) -> ViewPoint {
+        let at = at.into();
+        at.or_write_frontier(|| self.write_frontier())
     }
 
     /// Get every applied change that is not a transitive dependency of
@@ -2610,8 +2720,10 @@ impl Automerge {
         acc.into_iter_no_unmark().collect()
     }
 
-    pub fn hydrate(&self, heads: Option<&[ChangeHash]>) -> hydrate::Value {
-        let read = self.read_at(heads);
+    /// Materialise the whole document at the given [`ViewPoint`], or the
+    /// current state when `at` is `None`.
+    pub fn hydrate(&self, at: Option<ViewPoint>) -> hydrate::Value {
+        let read = self.read_at(at.as_ref());
         self.hydrate_map(&ObjId::root(), &read)
     }
 
@@ -3061,22 +3173,22 @@ impl ReadDoc for Automerge {
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Parents<'_>, AutomergeError> {
-        self.parents_for(obj.as_ref(), self.read_at(Some(heads)))
+        self.parents_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn keys<O: AsRef<ExId>>(&self, obj: O) -> Keys<'_> {
         self.keys_for(obj.as_ref(), self.read_current())
     }
 
-    fn keys_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Keys<'_> {
-        self.keys_for(obj.as_ref(), self.read_at(Some(heads)))
+    fn keys_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Keys<'_> {
+        self.keys_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
-    fn iter_at<O: AsRef<ExId>>(&self, obj: O, heads: Option<&[ChangeHash]>) -> DocIter<'_> {
+    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<ViewPoint>) -> DocIter<'_> {
         //let obj = self.exid_to_obj(obj.as_ref()).unwrap();
-        self.iter_for(obj.as_ref(), self.read_at(heads))
+        self.iter_for(obj.as_ref(), self.read_at(at.as_ref()))
     }
 
     fn map_range<'a, O: AsRef<ExId>, R: RangeBounds<String> + 'a>(
@@ -3091,9 +3203,9 @@ impl ReadDoc for Automerge {
         &'a self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> MapRange<'a> {
-        self.map_range_for(obj.as_ref(), range, self.read_at(Some(heads)))
+        self.map_range_for(obj.as_ref(), range, self.read_at(Some(&at.into())))
     }
 
     fn list_range<O: AsRef<ExId>, R: RangeBounds<usize>>(&self, obj: O, range: R) -> ListRange<'_> {
@@ -3104,25 +3216,25 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> ListRange<'_> {
-        self.list_range_for(obj.as_ref(), range, self.read_at(Some(heads)))
+        self.list_range_for(obj.as_ref(), range, self.read_at(Some(&at.into())))
     }
 
     fn values<O: AsRef<ExId>>(&self, obj: O) -> Values<'_> {
         self.values_for(obj.as_ref(), self.read_current())
     }
 
-    fn values_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Values<'_> {
-        self.values_for(obj.as_ref(), self.read_at(Some(heads)))
+    fn values_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Values<'_> {
+        self.values_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn length<O: AsRef<ExId>>(&self, obj: O) -> usize {
         self.length_for(obj.as_ref(), self.read_current())
     }
 
-    fn length_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> usize {
-        self.length_for(obj.as_ref(), self.read_at(Some(heads)))
+    fn length_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> usize {
+        self.length_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn text<O: AsRef<ExId>>(&self, obj: O) -> Result<String, AutomergeError> {
@@ -3136,21 +3248,21 @@ impl ReadDoc for Automerge {
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Spans<'_>, AutomergeError> {
-        self.spans_for(obj.as_ref(), self.read_at(Some(heads)))
+        self.spans_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn get_cursor<O: AsRef<ExId>, I: Into<CursorPosition>>(
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError> {
         self.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.read_at(at),
+            self.read_at(at.as_ref()),
             MoveCursor::After,
         )
     }
@@ -3159,27 +3271,32 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
-        self.get_cursor_for(obj.as_ref(), position.into(), self.read_at(at), move_cursor)
+        self.get_cursor_for(
+            obj.as_ref(),
+            position.into(),
+            self.read_at(at.as_ref()),
+            move_cursor,
+        )
     }
 
     fn get_cursor_position<O: AsRef<ExId>>(
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        self.get_cursor_position_for(obj.as_ref(), cursor, self.read_at(at))
+        self.get_cursor_position_for(obj.as_ref(), cursor, self.read_at(at.as_ref()))
     }
 
     fn text_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<String, AutomergeError> {
-        self.text_for(obj.as_ref(), self.read_at(Some(heads)))
+        self.text_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn marks<O: AsRef<ExId>>(&self, obj: O) -> Result<Vec<Mark>, AutomergeError> {
@@ -3189,18 +3306,18 @@ impl ReadDoc for Automerge {
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<Mark>, AutomergeError> {
-        self.marks_for(obj.as_ref(), self.read_at(Some(heads)))
+        self.marks_for(obj.as_ref(), self.read_at(Some(&at.into())))
     }
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
         let obj = self.exid_to_obj(obj.as_ref())?;
-        let read = self.read_at(heads);
+        let read = self.read_at(at.as_ref());
         Ok(match obj.typ {
             ObjType::List => self.hydrate_list(&obj.id, &read),
             ObjType::Text => self.hydrate_text(&obj.id, &read),
@@ -3212,9 +3329,9 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         index: usize,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError> {
-        self.get_marks_for(obj.as_ref(), index, self.read_at(heads))
+        self.get_marks_for(obj.as_ref(), index, self.read_at(at.as_ref()))
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(
@@ -3229,9 +3346,9 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError> {
-        self.get_for(obj.as_ref(), prop.into(), self.read_at(Some(heads)))
+        self.get_for(obj.as_ref(), prop.into(), self.read_at(Some(&at.into())))
     }
 
     fn get_all<O: AsRef<ExId>, P: Into<Prop>>(
@@ -3246,9 +3363,9 @@ impl ReadDoc for Automerge {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError> {
-        self.get_all_for(obj.as_ref(), prop.into(), self.read_at(Some(heads)))
+        self.get_all_for(obj.as_ref(), prop.into(), self.read_at(Some(&at.into())))
     }
 
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {
@@ -3334,6 +3451,31 @@ pub(crate) struct Isolation {
     actor_index: usize,
     seq: u64,
     clock: VisibleClock,
+}
+
+/// The mask a [`ViewPoint`] reads under, as resolved by
+/// [`Automerge::resolve_mask`].
+///
+/// [`ResolvedMask::Document`] is the assertion that reading `at` is
+/// indistinguishable from reading under the document's own mask. It is what
+/// licenses the op-set index fast path in [`Automerge::read_at`], so it must
+/// only be produced when the masks genuinely agree — either because the view
+/// point follows the document, because its write-frontier equals the document's,
+/// or because its derived mask compared equal.
+#[derive(Debug)]
+enum ResolvedMask {
+    /// Read under the document's mask.
+    Document,
+    /// Read under this mask, derived from the view point's write-frontier,
+    /// which differs from the document's.
+    ///
+    /// # Performance
+    ///
+    /// Note that an unrestricted mask can be equivalent to the document not
+    /// having any mask at all. However, these are not equivalent with
+    /// performance, since using the document's mask means it can take advantage
+    /// of indexes.
+    Derived(Option<Mask>),
 }
 
 /// A candidate actor for an isolated transaction.

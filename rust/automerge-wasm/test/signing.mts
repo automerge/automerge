@@ -24,11 +24,35 @@ async function makeSigner(): Promise<Signer> {
     "verify",
   ])) as CryptoKeyPair;
   const rawPub = new Uint8Array(await subtle.exportKey("raw", keys.publicKey));
+  return signerFor(keys.privateKey, rawPub);
+}
+
+/** PKCS #8 encoding of an Ed25519 private key, up to its 32-byte seed. */
+const ED25519_PKCS8_PREFIX = Buffer.from(
+  "302e020100300506032b657004220420",
+  "hex",
+);
+
+/**
+ * A signer whose key is derived from `seed`, so the hashes of the changes it
+ * authors are the same on every run.
+ */
+async function seededSigner(seed: number): Promise<Signer> {
+  const pkcs8 = Buffer.concat([ED25519_PKCS8_PREFIX, Buffer.alloc(32, seed)]);
+  const privateKey = await subtle.importKey("pkcs8", pkcs8, "Ed25519", true, [
+    "sign",
+  ]);
+  const { x } = await subtle.exportKey("jwk", privateKey);
+  if (!x) throw new Error("an Ed25519 JWK has a public key");
+  return signerFor(privateKey, Buffer.from(x, "base64url"));
+}
+
+function signerFor(privateKey: CryptoKey, rawPub: Uint8Array): Signer {
   return {
     author: Buffer.from(rawPub).toString("hex"),
     sign: async (data) =>
       new Uint8Array(
-        await subtle.sign("Ed25519", keys.privateKey, Buffer.from(data)),
+        await subtle.sign("Ed25519", privateKey, Buffer.from(data)),
       ),
   };
 }
@@ -52,9 +76,14 @@ function messageFor(hash: string): Uint8Array {
   return new Uint8Array(Buffer.concat([prefix, Buffer.from(hash, "hex")]));
 }
 
-/** A signing document with `values.length` committed, unsigned local changes. */
-async function draftingDoc(values: number[], actor?: string) {
-  const signer = await makeSigner();
+/**
+ * A signing document with `values.length` committed, unsigned local changes.
+ *
+ * The commit messages and times are fixed, so with a fixed `actor` and a
+ * {@link seededSigner} the change hashes are the same on every run.
+ */
+async function draftingDoc(values: number[], actor?: string, signer?: Signer) {
+  signer ??= await makeSigner();
   const doc = create({ signing: true, author: signer.author, actor });
   const heads: string[] = [];
   for (const value of values) {
@@ -78,9 +107,12 @@ async function docWithOneInput() {
   return { doc, good, head: heads[0] };
 }
 
-/** A fully published signing document with one commit. */
+/**
+ * A fully published signing document with one commit, whose hash is the same
+ * on every run (see {@link exportCommits}).
+ */
 async function publishedDoc(): Promise<Automerge> {
-  const { signer, doc } = await draftingDoc([1]);
+  const { signer, doc } = await draftingDoc([1], "01", await seededSigner(1));
   await publish(doc, signer);
   return doc;
 }
@@ -97,9 +129,22 @@ function exportFragments(doc: Automerge, selector?: never) {
   return meta.map((m, i) => ({ ...m, bytes: bytes[i] }));
 }
 
-/** `{head, parents, bytes}` commits from the level-0 metadata. */
+/**
+ * `{head, parents, bytes}` commits from the level-0 metadata.
+ *
+ * Only a change whose hash does not start with a zero byte is a level-0
+ * fragment of its own; any other closes a higher-level fragment and is not
+ * exported here. Random keys make that happen in about 1 in 256 changes, so a
+ * test using this builds its document from a {@link seededSigner} and a fixed
+ * actor, and this checks that every change was exported.
+ */
 function exportCommits(doc: Automerge) {
   const fs = exportFragments(doc, 0 as never);
+  assert.equal(
+    fs.length,
+    doc.getChanges([]).length,
+    `every change must be a level-0 fragment: ${JSON.stringify(doc.getHeads())}`,
+  );
   return fs.map((f) => ({ head: f.head, parents: f.boundary, bytes: f.bytes }));
 }
 
@@ -381,7 +426,11 @@ describe("entry points on a signing document", () => {
 
 describe("end to end", () => {
   it("signs, publishes and transfers history to peers", async () => {
-    const { signer, doc } = await draftingDoc([1, 2]);
+    const { signer, doc } = await draftingDoc(
+      [1, 2],
+      "01",
+      await seededSigner(1),
+    );
     assert.equal(doc.hasUnpublishedChanges(), true);
     await publish(doc, signer);
     assert.deepEqual(doc.signingRequests(), []);

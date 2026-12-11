@@ -14,6 +14,12 @@
   themselves.
   The operations will fail when an `ActorId` becomes associated with more than
   one author.
+* `ReadDoc::hydrate`, `ReadDoc::iter_at`, `ReadDoc::get_marks`,
+  `ReadDoc::get_cursor`, `ReadDoc::get_cursor_moving`,
+  `ReadDoc::get_cursor_position` and `Automerge::hydrate` now take
+  `Option<ViewPoint>` instead of `Option<&[ChangeHash]>`. `None` still reads
+  the current document. Callers passing `Some(&heads)` should pass
+  `Some(heads.into())`. `AutoCommit::diff_cursor` now returns a `ViewPoint`.
 
 ### Deprecated
 
@@ -22,6 +28,26 @@
 
 ### Added
 
+* `ViewPoint` is introduced to identify the view from which a document is read:
+  the heads of the document, and optionally a `WriteFrontier`. Every `ReadDoc`
+  `*_at` method, and `diff` and `diff_obj` on `Automerge` and `AutoCommit`, now
+  take `impl Into<ViewPoint>`. `Vec<ChangeHash>` and `&[ChangeHash]` convert
+  into a `ViewPoint` without a write-frontier, which reads under the document's
+  write-frontier at the time of the read, so existing callers are unaffected.
+* `Automerge::view_point` and `AutoCommit::view_point` return the current view
+  point, and `view_at` gives heads the document's current write-frontier. Reads
+  and diffs at these view points keep showing the same document after the
+  document's write-frontier changes. `ViewPoint::with_write_frontier` gives a
+  view point any write-frontier, and `diff` between view points with different
+  write-frontiers reports what the difference hides or reveals, even at the same
+  heads.
+* A view point's write-frontier may name a boundary the document has not
+  received yet. That author is hidden entirely until a merge delivers the
+  boundary, after which the view shows their changes up to it.
+* `ViewPoint` equality is structural, so a view point without a write-frontier
+  never equals one with a write-frontier. Pass both through `view_at` to compare
+  them with respect to a document.
+* `WriteFrontier` is now public, and implements `PartialEq` and `Eq`.
 * `Automerge::from_config` and `Autocommit::from_config` are introduced to allow
   the construction of new documents with the given options. Currently the
   options consist of an opaque `Author` or an ED25519 public key `Author`, and

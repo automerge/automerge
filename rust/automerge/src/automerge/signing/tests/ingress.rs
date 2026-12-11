@@ -265,7 +265,10 @@ fn anonymize_yields_a_new_unsigned_diagnostic_history_without_proofs_or_drafts()
     let d = append_at_level(&mut source, None, 2, 0);
     let before = source.save();
 
-    let mut anonymous = source.anonymize().unwrap();
+    // Fixed seed: anonymized hashes are otherwise random, and about 1 in 256
+    // runs the rewritten head lands at fragment level >= 1, merging both
+    // changes into a single fragment.
+    let mut anonymous = source.anonymize_with_seed([1; 32]).unwrap();
     // Diagnostic copy: rewritten hashes, unsigned mode, no author identity,
     // no signatures, no local drafts. Structural shape (two changes) kept.
     assert!(!anonymous.signing.is_required());

@@ -5,6 +5,7 @@
 //! the same write-frontier looks identical for everyone, so a masked local
 //! author's own edits are indexed as hidden from the moment they are made.
 
+use automerge::ViewPoint;
 use automerge::{
     marks::{ExpandMark, Mark},
     transaction::Transactable,
@@ -316,7 +317,7 @@ fn hydrate_inside_isolated_transaction_sees_isolated_view() {
     tx.put(ROOT, "x", 2).unwrap();
     tx.commit();
 
-    let at_h1 = doc.hydrate(Some(&h1));
+    let at_h1 = doc.hydrate(Some(ViewPoint::from(&h1)));
     let current = doc.hydrate(None);
     assert_ne!(at_h1, current, "the two states must differ for this test");
 

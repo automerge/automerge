@@ -1,4 +1,4 @@
-import type { Automerge, Heads, ObjID, Patch } from "./wasm_types.js"
+import type { Automerge, Heads, ObjID, Patch, ViewPoint } from "./wasm_types.js"
 
 import { CLEAR_CACHE, IS_PROXY, OBJECT_ID, STATE, TRACE } from "./constants.js"
 
@@ -6,7 +6,12 @@ import { Doc, PatchCallback } from "./types.js"
 
 export interface InternalState<T> {
   handle: Automerge
-  heads: Heads | undefined
+  /** Read the document from a different view point, that uses historical heads
+   *  and/or a different write-frontier.
+   *  Supplying `undefined` means that the current document state is used.
+   *  If only heads are given, the write-frontier of the document is used.
+   */
+  viewPoint: ViewPoint | undefined
   freeze: boolean
   mostRecentPatch: {
     before: Heads | undefined

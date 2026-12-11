@@ -2,6 +2,7 @@ use automerge::marks::{ExpandMark, Mark};
 use automerge::sync::{Message, MessageVersion, State};
 //use automerge::op_tree::B;
 use automerge::transaction::{CommitOptions, Transactable};
+use automerge::ViewPoint;
 use automerge::{
     sync::SyncDoc, ActorId, Author, AutoCommit, Automerge, AutomergeError, Change, ExpandedChange,
     LoadOptions, ObjId, ObjType, Patch, PatchAction, PatchLog, Prop, ReadDoc, ScalarValue,
@@ -221,7 +222,7 @@ fn historical_owned_transaction_omits_patches_for_unreachable_object_from_fuzz_t
     let text = source.put_object(ROOT, "text", ObjType::Text).unwrap();
     source.commit();
     let doc = source.document().clone();
-    let mut actual = doc.hydrate(Some(&[]));
+    let mut actual = doc.hydrate(Some(ViewPoint::from(&[])));
 
     let mut tx = doc
         .into_transaction(Some(PatchLog::active()), Some(&[]))
@@ -230,7 +231,7 @@ fn historical_owned_transaction_omits_patches_for_unreachable_object_from_fuzz_t
     assert!(matches!(result, Err(AutomergeError::InvalidObjId(_))));
     let (doc, hash, mut patch_log) = tx.commit();
     let branch_heads = hash.into_iter().collect::<Vec<_>>();
-    let expected = doc.hydrate(Some(&branch_heads));
+    let expected = doc.hydrate(Some(ViewPoint::from(&branch_heads)));
     let patches = doc.make_patches(&mut patch_log);
     actual
         .apply_patches(TextEncoding::UnicodeCodePoint, patches)
@@ -428,8 +429,12 @@ fn diff_preserves_conflict_after_winning_value_is_deleted_from_fuzz_trace() {
     doc.merge(&mut third).unwrap();
     let current_heads = doc.get_heads();
 
-    let mut actual = doc.hydrate(&ROOT, Some(&before_heads)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&current_heads)).unwrap();
+    let mut actual = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&before_heads)))
+        .unwrap();
+    let expected = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&current_heads)))
+        .unwrap();
     let patches = doc.diff(&before_heads, &current_heads);
     actual
         .apply_patches(TextEncoding::UnicodeCodePoint, patches)
@@ -453,8 +458,12 @@ fn incremental_put_seq_in_text_applies_to_hydrated_value_from_fuzz_trace() {
     doc.commit();
     let current_heads = doc.get_heads();
 
-    let mut actual = doc.hydrate(&ROOT, Some(&before_heads)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&current_heads)).unwrap();
+    let mut actual = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&before_heads)))
+        .unwrap();
+    let expected = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&current_heads)))
+        .unwrap();
     let patches = doc.diff_incremental();
     actual
         .apply_patches(TextEncoding::GraphemeCluster, patches)
@@ -482,9 +491,11 @@ fn current_state_diff_with_block_applies_to_hydrated_value_from_fuzz_trace() {
     doc.commit();
     let current_heads = doc.get_heads();
 
-    let mut actual = doc.hydrate(&ROOT, Some(&[])).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&current_heads)).unwrap();
-    let patches = doc.diff(&[], &current_heads);
+    let mut actual = doc.hydrate(&ROOT, Some(ViewPoint::from(&[]))).unwrap();
+    let expected = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&current_heads)))
+        .unwrap();
+    let patches = doc.diff([], &current_heads);
     actual
         .apply_patches(TextEncoding::UnicodeCodePoint, patches)
         .unwrap();
@@ -509,8 +520,12 @@ fn reverse_diff_of_replaced_lists_applies_to_hydrated_value_from_fuzz_trace() {
     doc.commit();
     let current_heads = doc.get_heads();
 
-    let mut actual = doc.hydrate(&ROOT, Some(&current_heads)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&historical_heads)).unwrap();
+    let mut actual = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&current_heads)))
+        .unwrap();
+    let expected = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&historical_heads)))
+        .unwrap();
     let patches = doc.diff(&current_heads, &historical_heads);
     actual
         .apply_patches(TextEncoding::UnicodeCodePoint, patches)
@@ -2760,7 +2775,9 @@ fn get_marks_at_heads() {
         ExpandMark::None,
     )
     .unwrap();
-    let mark_map = tx.get_marks(&text_id, 1, Some(&heads)).unwrap();
+    let mark_map = tx
+        .get_marks(&text_id, 1, Some(ViewPoint::from(&heads)))
+        .unwrap();
     assert_eq!(mark_map.len(), 1);
     let (mark_name, mark_value) = mark_map.iter().next().unwrap();
     assert_eq!(mark_name, "bold");
@@ -2768,7 +2785,9 @@ fn get_marks_at_heads() {
 
     tx.commit();
 
-    let mark_map = doc.get_marks(&text_id, 1, Some(&heads)).unwrap();
+    let mark_map = doc
+        .get_marks(&text_id, 1, Some(ViewPoint::from(&heads)))
+        .unwrap();
     assert_eq!(mark_map.len(), 1);
     let (mark_name, mark_value) = mark_map.iter().next().unwrap();
     assert_eq!(mark_name, "bold");
@@ -4062,8 +4081,12 @@ fn diff_from_integrated_to_isolated_heads_reconstructs_target() {
 
     doc.integrate();
     let integrated_heads = doc.get_heads();
-    let mut actual = doc.hydrate(&ROOT, Some(&integrated_heads)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&isolated_heads)).unwrap();
+    let mut actual = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&integrated_heads)))
+        .unwrap();
+    let expected = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&isolated_heads)))
+        .unwrap();
     let patches = doc.diff(&integrated_heads, &isolated_heads);
     actual.apply_patches(encoding, patches).unwrap();
 
@@ -4080,7 +4103,7 @@ fn inactive_incremental_diff_starts_from_empty_at_isolated_heads() {
     doc.isolate(&heads);
 
     // Initial and reset cursors must report only the isolated historical view.
-    let expected = doc.diff(&[], &heads);
+    let expected = doc.diff([], &heads);
     assert_eq!(expected.len(), 1);
     assert_eq!(doc.diff_incremental(), expected);
     assert!(doc.diff_incremental().is_empty());
@@ -4100,7 +4123,7 @@ fn incremental_diff_reports_deletion_when_isolating_at_empty_heads() {
     let patches = doc.diff_incremental();
     assert_eq!(patches.len(), 1);
     assert!(matches!(&patches[0].action, PatchAction::DeleteMap { key } if key == "x"));
-    assert!(doc.diff_cursor().is_empty());
+    assert!(doc.diff_cursor().heads().is_empty());
     assert!(doc.diff_incremental().is_empty());
 }
 
@@ -4111,7 +4134,7 @@ fn incremental_diff_consolidates_puts_after_cursor_reaches_empty_heads() {
     doc.update_diff_cursor();
     doc.isolate(&[]);
     let _ = doc.diff_incremental();
-    assert!(doc.diff_cursor().is_empty());
+    assert!(doc.diff_cursor().heads().is_empty());
 
     // An empty cursor uses a historical diff, not raw per-operation events.
     doc.put(ROOT, "key1", 1).unwrap();
@@ -4190,8 +4213,8 @@ fn incremental_diff_survives_isolate_integrate_roundtrip() {
 
     let before = doc.diff_cursor();
     let after = doc.get_heads();
-    let mut actual = doc.hydrate(&ROOT, Some(&before)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&after)).unwrap();
+    let mut actual = doc.hydrate(&ROOT, Some(ViewPoint::from(&before))).unwrap();
+    let expected = doc.hydrate(&ROOT, Some(ViewPoint::from(&after))).unwrap();
     let patches = doc.diff_incremental();
     actual.apply_patches(encoding, patches).unwrap();
 
@@ -4215,8 +4238,8 @@ fn incremental_text_diff_survives_isolate_integrate_roundtrip() {
 
     let before = doc.diff_cursor();
     let after = doc.get_heads();
-    let mut actual = doc.hydrate(&ROOT, Some(&before)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&after)).unwrap();
+    let mut actual = doc.hydrate(&ROOT, Some(ViewPoint::from(&before))).unwrap();
+    let expected = doc.hydrate(&ROOT, Some(ViewPoint::from(&after))).unwrap();
     let patches = doc.diff_incremental();
     actual.apply_patches(encoding, patches).unwrap();
 
@@ -4248,8 +4271,8 @@ fn incremental_diff_discards_edits_inside_deleted_map() {
 
     let before = doc.diff_cursor();
     let after = doc.get_heads();
-    let mut actual = doc.hydrate(&ROOT, Some(&before)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&after)).unwrap();
+    let mut actual = doc.hydrate(&ROOT, Some(ViewPoint::from(&before))).unwrap();
+    let expected = doc.hydrate(&ROOT, Some(ViewPoint::from(&after))).unwrap();
     let patches = doc.diff_incremental();
     actual.apply_patches(encoding, patches).unwrap();
 
@@ -4273,8 +4296,8 @@ fn incremental_counter_diff_survives_isolate_integrate_roundtrip() {
 
     let before = doc.diff_cursor();
     let after = doc.get_heads();
-    let mut actual = doc.hydrate(&ROOT, Some(&before)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&after)).unwrap();
+    let mut actual = doc.hydrate(&ROOT, Some(ViewPoint::from(&before))).unwrap();
+    let expected = doc.hydrate(&ROOT, Some(ViewPoint::from(&after))).unwrap();
     actual
         .apply_patches(encoding, doc.diff_incremental())
         .unwrap();
@@ -4300,8 +4323,8 @@ fn incremental_deep_text_diff_survives_isolate_integrate_roundtrip() {
 
     let before = doc.diff_cursor();
     let after = doc.get_heads();
-    let mut actual = doc.hydrate(&ROOT, Some(&before)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&after)).unwrap();
+    let mut actual = doc.hydrate(&ROOT, Some(ViewPoint::from(&before))).unwrap();
+    let expected = doc.hydrate(&ROOT, Some(ViewPoint::from(&after))).unwrap();
     actual
         .apply_patches(encoding, doc.diff_incremental())
         .unwrap();
@@ -4327,8 +4350,8 @@ fn incremental_sibling_text_diffs_survive_isolate_integrate_roundtrip() {
 
     let before = doc.diff_cursor();
     let after = doc.get_heads();
-    let mut actual = doc.hydrate(&ROOT, Some(&before)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&after)).unwrap();
+    let mut actual = doc.hydrate(&ROOT, Some(ViewPoint::from(&before))).unwrap();
+    let expected = doc.hydrate(&ROOT, Some(ViewPoint::from(&after))).unwrap();
     actual
         .apply_patches(encoding, doc.diff_incremental())
         .unwrap();
@@ -4473,8 +4496,12 @@ fn diff_to_isolated_batch_created_text_applies_to_hydrated_value_from_fuzz_trace
     doc.integrate();
 
     let integrated = doc.get_heads();
-    let mut actual = doc.hydrate(&ROOT, Some(&integrated)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&isolated)).unwrap();
+    let mut actual = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&integrated)))
+        .unwrap();
+    let expected = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&isolated)))
+        .unwrap();
     let patches = doc.diff(&integrated, &isolated);
     actual.apply_patches(encoding, patches).unwrap();
 
@@ -4510,8 +4537,12 @@ fn diff_exposes_list_object_when_conflict_winner_is_removed() {
     doc.integrate();
 
     let integrated = doc.get_heads();
-    let mut actual = doc.hydrate(&ROOT, Some(&integrated)).unwrap();
-    let expected = doc.hydrate(&ROOT, Some(&isolated)).unwrap();
+    let mut actual = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&integrated)))
+        .unwrap();
+    let expected = doc
+        .hydrate(&ROOT, Some(ViewPoint::from(&isolated)))
+        .unwrap();
     let patches = doc.diff(&integrated, &isolated);
     actual.apply_patches(encoding, patches).unwrap();
 
@@ -4794,8 +4825,8 @@ fn historical_cursor_on_trailing_deleted_element() {
     doc.put(ROOT, "unrelated", 1).unwrap();
     doc.commit();
 
-    for at in [None, Some(heads.as_slice())] {
-        assert_eq!(doc.get_cursor_position(&list, &after, at), Ok(1));
+    for at in [None, Some(ViewPoint::from(&heads))] {
+        assert_eq!(doc.get_cursor_position(&list, &after, at.clone()), Ok(1));
         assert_eq!(doc.get_cursor_position(&list, &before, at), Ok(0));
     }
 }

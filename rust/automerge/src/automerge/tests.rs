@@ -212,7 +212,7 @@ fn test_cursors() -> Result<(), AutomergeError> {
 
     // confirm the cursor can still be read at the old position
     let pos3 = doc
-        .get_cursor_position(&text, &cursor1, Some(&heads0))
+        .get_cursor_position(&text, &cursor1, Some(ViewPoint::from(&heads0)))
         .unwrap();
     assert_eq!(pos3, 6); // back to the old heads
 
@@ -238,7 +238,7 @@ fn test_cursors() -> Result<(), AutomergeError> {
     let pos4 = doc.get_cursor_position(&text, &cursor3, None).unwrap();
     assert_eq!(pos4, 6);
     assert_eq!(
-        doc.get_cursor_position(&text, &cursor3, Some(&heads0)),
+        doc.get_cursor_position(&text, &cursor3, Some(ViewPoint::from(&heads0))),
         Err(AutomergeError::InvalidCursor(cursor3))
     );
 
@@ -2026,5 +2026,4 @@ fn hash_for_opid() {
     let hash2 = doc.commit();
     assert_eq!(doc.hash_for_opid(&id1), hash1);
     assert_eq!(doc.hash_for_opid(&id2), hash2);
-
 }

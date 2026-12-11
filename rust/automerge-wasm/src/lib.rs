@@ -52,7 +52,9 @@ mod signing;
 mod sync;
 mod value;
 
-use interop::{alloc, get_heads, import_obj, js_get, js_set, to_js_err, to_prop, AR, JS};
+use interop::{
+    alloc, get_heads, get_view_point, import_obj, js_get, js_set, to_js_err, to_prop, AR, JS,
+};
 use sync::SyncState;
 use value::Datatype;
 
@@ -69,6 +71,8 @@ export type FragmentLevelRange = number | { start?: number; end?: number } | nul
 export type Prop = string | number;
 export type Hash = string;
 export type Heads = Hash[];
+export type WriteFrontier = { [author: Author]: Heads };
+export type ViewPoint = { heads: Heads; writeFrontier?: WriteFrontier };
 export type ScalarValue = string | number | boolean | null | Date | Uint8Array;
 export type Value = ScalarValue | object;
 export type MaterializeValue =
@@ -355,14 +359,14 @@ interface Automerge {
 
     keys(obj: ObjID, heads?: Heads): string[];
     text(obj: ObjID, heads?: Heads): string;
-    spans(obj: ObjID, heads?: Heads): Span[];
+    spans(obj: ObjID, at?: Heads | ViewPoint): Span[];
     marks(obj: ObjID, heads?: Heads): Mark[];
     marksAt(obj: ObjID, index: number, heads?: Heads): MarkSet;
     length(obj: ObjID, heads?: Heads): number;
 
     objInfo(obj: ObjID, heads?: Heads): ObjInfo;
 
-    materialize(obj?: ObjID, heads?: Heads, metadata?: unknown): MaterializeValue;
+    materialize(obj?: ObjID, at?: Heads | ViewPoint, metadata?: unknown): MaterializeValue;
 
     push(obj: ObjID, value: Value, datatype?: Datatype): void;
 
@@ -386,7 +390,7 @@ interface Automerge {
     getCursor(
       obj: ObjID,
       position: CursorPosition,
-      heads?: Heads,
+      at?: Heads | ViewPoint,
       move?: MoveCursor,
     ): Cursor;
 
@@ -417,9 +421,9 @@ interface Automerge {
 
     getMissingDeps(heads?: Heads): Heads;
 
-    getCursorPosition(obj: ObjID, cursor: Cursor, heads?: Heads): number;
+    getCursorPosition(obj: ObjID, cursor: Cursor, at?: Heads | ViewPoint): number;
 
-    diffPath(path: Prop[] | string, before: Heads, after: Heads, options?: DiffOptions): Patch[];
+    diffPath(path: Prop[] | string, before: Heads | ViewPoint, after: Heads | ViewPoint, options?: DiffOptions): Patch[];
 }
 
 
@@ -720,12 +724,12 @@ impl Automerge {
         }
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
-    pub fn spans(&self, obj: JsValue, heads: JsValue) -> Result<Array, error::GetSpans> {
+    pub fn spans(&self, obj: JsValue, at: JsValue) -> Result<Array, error::GetSpans> {
         let (obj, _) = self.import(obj)?;
-        let spans = if let Some(heads) = get_heads(heads)? {
-            self.doc.spans_at(&obj, &heads)?
+        let spans = if let Some(at) = get_view_point(at)? {
+            self.doc.spans_at(&obj, at)?
         } else {
             self.doc.spans(&obj)?
         };
@@ -934,7 +938,7 @@ impl Automerge {
 
         let heads = get_heads(heads)?;
         let hydrated = if let Some(h) = heads {
-            self.doc.hydrate(&id, Some(&h))?
+            self.doc.hydrate(&id, Some(am::ViewPoint::from(&h)))?
         } else {
             self.doc.hydrate(&id, None)?
         };
@@ -1300,7 +1304,7 @@ impl Automerge {
             .dyn_into::<Object>()
             .map_err(|_| error::ApplyPatch::NotObjectd)?;
 
-        let shortcut = self.doc.diff_cursor().is_empty();
+        let shortcut = self.doc.diff_cursor().heads().is_empty();
         let patches = self.doc.diff_incremental();
 
         let mut cache = interop::ExportCache::new(self)?;
@@ -1352,17 +1356,17 @@ impl Automerge {
     #[wasm_bindgen(unchecked_return_type = "Patch[]")]
     pub fn diff(
         &mut self,
-        #[wasm_bindgen(unchecked_param_type = "Heads")] before: JsValue,
-        #[wasm_bindgen(unchecked_param_type = "Heads")] after: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] before: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] after: JsValue,
     ) -> Result<Array, error::Diff> {
-        let before = get_heads(before)
-            .map_err(error::Diff::InvalidBeforeHeads)?
-            .ok_or_else(|| error::Diff::MissingBeforeHeads)?;
-        let after = get_heads(after)
-            .map_err(error::Diff::InvalidAfterHeads)?
-            .ok_or_else(|| error::Diff::MissingAfterHeads)?;
+        let before = get_view_point(before)
+            .map_err(error::Diff::InvalidBefore)?
+            .ok_or(error::Diff::MissingBefore)?;
+        let after = get_view_point(after)
+            .map_err(error::Diff::InvalidAfter)?
+            .ok_or(error::Diff::MissingAfter)?;
 
-        let patches = self.doc.diff(&before, &after);
+        let patches = self.doc.diff(before, after);
 
         Ok(interop::export_patches(&self.external_types, patches)?)
     }
@@ -1371,8 +1375,8 @@ impl Automerge {
     pub fn diff_path(
         &mut self,
         #[wasm_bindgen(unchecked_param_type = "Prop[] | string")] path: JsValue,
-        #[wasm_bindgen(unchecked_param_type = "Heads")] before: JsValue,
-        #[wasm_bindgen(unchecked_param_type = "Heads")] after: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] before: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] after: JsValue,
         options: JsValue,
     ) -> Result<Array, error::Diff> {
         let obj = self.import(path)?.0;
@@ -1381,14 +1385,14 @@ impl Automerge {
             .and_then(|a| a.as_bool())
             .unwrap_or(true);
 
-        let before = get_heads(before)
-            .map_err(error::Diff::InvalidBeforeHeads)?
-            .ok_or_else(|| error::Diff::MissingBeforeHeads)?;
-        let after = get_heads(after)
-            .map_err(error::Diff::InvalidBeforeHeads)?
-            .ok_or_else(|| error::Diff::MissingBeforeHeads)?;
+        let before = get_view_point(before)
+            .map_err(error::Diff::InvalidBefore)?
+            .ok_or(error::Diff::MissingBefore)?;
+        let after = get_view_point(after)
+            .map_err(error::Diff::InvalidAfter)?
+            .ok_or(error::Diff::MissingAfter)?;
 
-        let patches = self.doc.diff_obj(&obj, &before, &after, recursive)?;
+        let patches = self.doc.diff_obj(&obj, before, after, recursive)?;
 
         Ok(interop::export_patches(&self.external_types, patches)?)
     }
@@ -1675,6 +1679,26 @@ impl Automerge {
         AR::from(heads).into()
     }
 
+    /// The view point of the current state of the document, with the current
+    /// write-frontier.
+    #[wasm_bindgen(js_name = getViewPoint, unchecked_return_type = "ViewPoint")]
+    pub fn get_view_point(&mut self) -> Result<JsValue, interop::error::Export> {
+        let view_point = self.doc.view_point();
+        interop::export_view_point(&view_point)
+    }
+
+    /// The view point at `at`, with the document's current write-frontier
+    /// unless it already has one.
+    #[wasm_bindgen(js_name = viewAt, unchecked_return_type = "ViewPoint")]
+    pub fn view_at(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] at: JsValue,
+    ) -> Result<JsValue, error::ViewAt> {
+        let at = get_view_point(at)?.ok_or(error::ViewAt::Missing)?;
+        let view_point = self.doc.view_at(at);
+        Ok(interop::export_view_point(&view_point)?)
+    }
+
     #[wasm_bindgen(js_name = getActorId, unchecked_return_type="Actor")]
     pub fn get_actor_id(&self) -> String {
         self.doc.get_actor().to_string()
@@ -1802,20 +1826,20 @@ impl Automerge {
         meta: JsValue,
     ) -> Result<JsValue, error::Materialize> {
         let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
-        let heads = get_heads(heads)?;
+        let at = get_view_point(heads)?;
         self.doc.update_diff_cursor();
         let mut cache = interop::ExportCache::new(self)?;
-        Ok(cache.materialize(obj, obj_type.into(), heads.as_deref(), &meta)?)
+        Ok(cache.materialize(obj, obj_type.into(), at, &meta)?)
     }
 
-    // skip_typescript as the heads and move_cursor arguments are optional which
-    // can only be typed in the typescript custom section
+    // skip_typescript as the view point and move_cursor arguments are optional
+    // which can only be typed in the typescript custom section
     #[wasm_bindgen(js_name = getCursor, skip_typescript)]
     pub fn get_cursor(
         &mut self,
         obj: JsValue,
         position: JsValue,
-        heads: JsValue,
+        at: JsValue,
         move_cursor: JsValue,
     ) -> Result<String, error::Cursor> {
         let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
@@ -1823,7 +1847,7 @@ impl Automerge {
             return Err(error::Cursor::InvalidObjType(obj_type));
         }
 
-        let heads = get_heads(heads)?;
+        let at = get_view_point(at)?;
 
         let position: CursorPosition = JS(position)
             .try_into()
@@ -1834,8 +1858,8 @@ impl Automerge {
         // convert positions >= string.length into `CursorPosition::End`
         // note: negative indices are converted to `CursorPosition::Start` in
         // `impl TryFrom<JS> for CursorPosition`
-        let len = match heads {
-            Some(ref heads) => self.doc.length_at(&obj, heads),
+        let len = match at {
+            Some(ref at) => self.doc.length_at(&obj, at),
             None => self.doc.length(&obj),
         };
 
@@ -1845,26 +1869,25 @@ impl Automerge {
         };
 
         let cursor = if move_cursor.is_undefined() {
-            self.doc.get_cursor(obj, position, heads.as_deref())?
+            self.doc.get_cursor(obj, position, at)?
         } else {
             let move_cursor = JS(move_cursor)
                 .try_into()
                 .map_err(|_| error::Cursor::InvalidMoveCursor)?;
 
-            self.doc
-                .get_cursor_moving(obj, position, heads.as_deref(), move_cursor)?
+            self.doc.get_cursor_moving(obj, position, at, move_cursor)?
         };
 
         Ok(cursor.to_string())
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(js_name = getCursorPosition, skip_typescript)]
     pub fn get_cursor_position(
         &mut self,
         obj: JsValue,
         cursor: JsValue,
-        heads: JsValue,
+        at: JsValue,
     ) -> Result<f64, error::Cursor> {
         let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
         if obj_type != am::ObjType::Text {
@@ -1872,10 +1895,8 @@ impl Automerge {
         }
         let cursor = cursor.as_string().ok_or(error::Cursor::InvalidCursor)?;
         let cursor = am::Cursor::try_from(cursor)?;
-        let heads = get_heads(heads)?;
-        let position = self
-            .doc
-            .get_cursor_position(obj, &cursor, heads.as_deref())?;
+        let at = get_view_point(at)?;
+        let position = self.doc.get_cursor_position(obj, &cursor, at)?;
         Ok(position as f64)
     }
 
@@ -1968,7 +1989,7 @@ impl Automerge {
         let heads = get_heads(heads)?;
         let marks = self
             .doc
-            .get_marks(obj, index as usize, heads.as_deref())
+            .get_marks(obj, index as usize, heads.map(am::ViewPoint::from))
             .map_err(to_js_err)?;
         let result = Object::new();
         for (mark, value) in marks.iter() {
@@ -1981,10 +2002,10 @@ impl Automerge {
     pub(crate) fn text_at(
         &self,
         obj: &am::ObjId,
-        heads: Option<&[am::ChangeHash]>,
+        at: Option<am::ViewPoint>,
     ) -> Result<String, am::AutomergeError> {
-        if let Some(heads) = heads {
-            Ok(self.doc.text_at(obj, heads)?)
+        if let Some(at) = at {
+            Ok(self.doc.text_at(obj, at)?)
         } else {
             Ok(self.doc.text(obj)?)
         }
@@ -3072,14 +3093,14 @@ pub mod error {
         Export(#[from] interop::error::Export),
         #[error(transparent)]
         Automerge(#[from] AutomergeError),
-        #[error("invalid before heads: {0}")]
-        InvalidBeforeHeads(interop::error::BadChangeHashes),
-        #[error("before heads were null or undefined")]
-        MissingBeforeHeads,
-        #[error("invalid after heads: {0}")]
-        InvalidAfterHeads(interop::error::BadChangeHashes),
-        #[error("after heads were null or undefined")]
-        MissingAfterHeads,
+        #[error("invalid before view point: {0}")]
+        InvalidBefore(interop::error::BadViewPoint),
+        #[error("before view point was null or undefined")]
+        MissingBefore,
+        #[error("invalid after view point: {0}")]
+        InvalidAfter(interop::error::BadViewPoint),
+        #[error("after view point was null or undefined")]
+        MissingAfter,
     }
 
     impl From<Diff> for JsValue {
@@ -3103,11 +3124,27 @@ pub mod error {
     }
 
     #[derive(Debug, thiserror::Error)]
+    pub enum ViewAt {
+        #[error(transparent)]
+        Export(#[from] interop::error::Export),
+        #[error(transparent)]
+        Invalid(#[from] interop::error::BadViewPoint),
+        #[error("view point was null or undefined")]
+        Missing,
+    }
+
+    impl From<ViewAt> for JsValue {
+        fn from(e: ViewAt) -> Self {
+            JsValue::from(e.to_string())
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
     pub enum Materialize {
         #[error(transparent)]
         Export(#[from] interop::error::Export),
-        #[error("bad heads: {0}")]
-        Heads(#[from] interop::error::BadChangeHashes),
+        #[error("bad view point: {0}")]
+        ViewPoint(#[from] interop::error::BadViewPoint),
     }
 
     impl From<Materialize> for JsValue {
@@ -3128,8 +3165,8 @@ pub mod error {
         InvalidMoveCursor,
         #[error("cursors only valid on text - obj type: {0}")]
         InvalidObjType(ObjType),
-        #[error("bad heads: {0}")]
-        Heads(#[from] interop::error::BadChangeHashes),
+        #[error("bad view point: {0}")]
+        ViewPoint(#[from] interop::error::BadViewPoint),
         #[error(transparent)]
         Automerge(#[from] AutomergeError),
     }
@@ -3295,7 +3332,7 @@ pub mod error {
         #[error("invalid object id: {0}")]
         ImportObj(#[from] interop::error::ImportObj),
         #[error(transparent)]
-        BadHeads(#[from] interop::error::BadChangeHashes),
+        BadViewPoint(#[from] interop::error::BadViewPoint),
         #[error(transparent)]
         Export(#[from] interop::error::Export),
         #[error(transparent)]
