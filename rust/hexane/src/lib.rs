@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
 #[doc(hidden)]
 #[macro_export]
@@ -28,6 +29,24 @@ macro_rules! __log {
          println!( $( $t )* );
      }
  }
+
+// Must precede the other modules: `#[macro_use]` scopes the stub macros to
+// everything declared after it.
+#[macro_use]
+mod verus_stubs;
+
+/// The Verus specification of hexane and its proofs (ghost code only). See
+/// VERIFICATION.md.
+///
+/// Gated on `verus_only` as well as the feature: `cargo verus` sets that cfg,
+/// and plain `cargo build --features verus` does not. Under plain rustc,
+/// `vstd` erases ghost code, so spec items do not exist.
+#[cfg(all(feature = "verus", verus_only))]
+mod spec;
+
+#[cfg(feature = "verus")]
+#[allow(unused_imports)]
+use vstd::prelude::*;
 
 pub mod edit;
 

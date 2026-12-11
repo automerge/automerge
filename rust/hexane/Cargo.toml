@@ -18,12 +18,19 @@ slow_path_assertions = []
 # Deep/expensive fuzz tests, skipped by default so `cargo test` stays fast.
 deep_fuzz = []
 bijou64 = ["dep:bijoux"]
+# Formal verification with Verus: `cargo verus verify -p hexane --features verus`
+# (`nix develop .#verus`). It has no effect on compiled output: it brings in
+# `vstd` and the specifications and proofs under `src/spec`. See VERIFICATION.md.
+verus = ["dep:vstd"]
 
 
 [dependencies]
 leb128 = "^0.2.5"
 thiserror = "^2.0.12"
 bijoux = { version = "^0.3.1", optional = true, default-features = false, features = ["u64", "i64"] }
+# Verus standard library, for the optional `verus` feature only. Its version
+# must match the Verus release pinned in the repository's flake.nix.
+vstd = { version = "=0.0.0-2026-11-01-0251", optional = true, default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 proptest = { version = "^1.7", default-features = false, features = ["std"] }
@@ -37,3 +44,12 @@ debug = true
 version = "^0.3.55"
 features = ["console"]
 optional = true
+
+# Opt-in for `cargo verus verify`. Only meaningful with `--features verus`.
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+# `verus_only` is set by `cargo verus` during verification and is never
+# declared in a manifest.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
