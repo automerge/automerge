@@ -952,7 +952,9 @@ impl Automerge {
     pub(crate) fn transaction_args(&mut self, heads: Option<&[ChangeHash]>) -> TransactionArgs {
         let actor_index;
         let seq;
-        let mut deps;
+        // The heads already cover the actor's previous change: isolation only
+        // reuses an actor whose latest sequence is in the requested ancestry.
+        let deps;
         let scope;
         match heads {
             Some(heads) => {
@@ -975,13 +977,6 @@ impl Automerge {
         // continue that author's chain. Checked before any mutation below.
         self.check_actor_author(actor_index)
             .expect("local actor identity must match the document author");
-
-        if seq > 1 {
-            let last_hash = self.get_hash(actor_index, seq - 1).unwrap();
-            if !deps.contains(&last_hash) {
-                deps.push(last_hash);
-            }
-        }
 
         // A local change claims this actor sequence. Any queued change at the
         // same or a later sequence belongs to an incompatible actor branch;
@@ -2303,10 +2298,6 @@ impl Automerge {
             seq,
             clock,
         }
-    }
-
-    fn get_hash(&self, actor: usize, seq: u64) -> Result<ChangeHash, AutomergeError> {
-        self.change_graph.get_hash_for_actor_seq(actor, seq)
     }
 
     /// Add the change to the graph. Returns

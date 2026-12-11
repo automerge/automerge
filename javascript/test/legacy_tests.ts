@@ -410,17 +410,15 @@ describe("Automerge", () => {
         )
       })
 
-      it("should reference dependencies", () => {
+      it("should depend on the merged head without repeating its ancestor", () => {
         s1 = Automerge.change(s1, doc => (doc.field = 123))
         s2 = Automerge.merge(Automerge.init(), s1)
         s2 = Automerge.change(s2, doc => (doc.other = "hello"))
         s1 = Automerge.emptyChange(Automerge.merge(s1, s2))
         const history = Automerge.getHistory(s1)
         const emptyChange = history[2].change
-        assert.deepStrictEqual(
-          emptyChange.deps,
-          [history[0].change.hash, history[1].change.hash].sort(),
-        )
+        assert.deepStrictEqual(history[1].change.deps, [history[0].change.hash])
+        assert.deepStrictEqual(emptyChange.deps, [history[1].change.hash])
         assert.deepStrictEqual(emptyChange.ops, [])
       })
     })

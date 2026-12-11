@@ -4,6 +4,9 @@
 
 ### Changed
 
+* New changes no longer add a dependency on the previous change by the same
+  actor if it is already reachable through the transaction heads. Required
+  signing mode accepts either history shape; existing hashes are unchanged.
 * The local author is fixed at creation or load. Use an authored `clone` to
   write with another identity; historical author metadata is preserved.
 
