@@ -29,6 +29,26 @@ use std::ops::Range;
 
 // ── RLE Encoder ─────────────────────────────────────────────────────────────
 
+/// An encoder's count of values after `n` more. Checked before anything
+/// is written: every run's count is at most the encoder's, so none wraps.
+///
+/// # Panics
+///
+/// Past `usize::MAX` values, which no column can hold.
+#[inline(always)]
+fn count_after(len: usize, n: usize) -> usize {
+    match len.checked_add(n) {
+        Some(len) => len,
+        None => too_many_values(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn too_many_values() -> ! {
+    panic!("encoder too long to append to")
+}
+
 /// State half of [`RleEncoder`] — owns the run/flush bookkeeping but **not**
 /// the output buffer.  Every mutating method takes a `&mut Vec<u8>` so the
 /// caller decides where bytes land.
@@ -67,23 +87,27 @@ impl<'a, T: RleValue, C: Codec> RleEncoderState<'a, T, C> {
     }
 
     pub fn append(&mut self, buf: &mut Vec<u8>, value: T::Get<'a>) {
+        let len = count_after(self.len, 1);
         self.flush += self.state.append(buf, RleCow::Ref(value));
-        self.len += 1;
+        self.len = len;
     }
 
     pub fn append_owned(&mut self, buf: &mut Vec<u8>, value: T) {
+        let len = count_after(self.len, 1);
         self.flush += self.state.append(buf, value);
-        self.len += 1;
+        self.len = len;
     }
 
     pub fn append_n(&mut self, buf: &mut Vec<u8>, value: T::Get<'a>, n: usize) {
+        let len = count_after(self.len, n);
         self.flush += self.state.append_n(buf, RleCow::Ref(value), n);
-        self.len += n;
+        self.len = len;
     }
 
     pub fn append_n_owned(&mut self, buf: &mut Vec<u8>, value: T, n: usize) {
+        let len = count_after(self.len, n);
         self.flush += self.state.append_n(buf, value, n);
-        self.len += n;
+        self.len = len;
     }
 
     pub fn extend(&mut self, buf: &mut Vec<u8>, iter: impl IntoIterator<Item = T::Get<'a>>) {
@@ -415,6 +439,7 @@ where
     /// [`into_column`](crate::encoding::EncoderApi::into_column) can build
     /// the column directly.  Must be called before appending.
     fn max_segments(&mut self, max: usize) {
+        assert!(max >= 2, "max_segments must be at least 2");
         debug_assert!(
             self.state.is_empty(),
             "max_segments must be set before appending"
@@ -529,6 +554,7 @@ impl<C: Codec> BoolEncoderState<C> {
     }
 
     pub fn append(&mut self, buf: &mut Vec<u8>, value: bool) {
+        let len = count_after(self.len, 1);
         if value == self.cur_value {
             self.cur_count += 1;
         } else {
@@ -536,13 +562,14 @@ impl<C: Codec> BoolEncoderState<C> {
             self.cur_value = value;
             self.cur_count = 1;
         }
-        self.len += 1;
+        self.len = len;
     }
 
     pub fn append_n(&mut self, buf: &mut Vec<u8>, value: bool, n: usize) {
         if n == 0 {
             return;
         }
+        let len = count_after(self.len, n);
         if value == self.cur_value {
             self.cur_count += n;
         } else {
@@ -550,7 +577,7 @@ impl<C: Codec> BoolEncoderState<C> {
             self.cur_value = value;
             self.cur_count = n;
         }
-        self.len += n;
+        self.len = len;
     }
 
     pub fn extend(&mut self, buf: &mut Vec<u8>, iter: impl IntoIterator<Item = bool>) {
@@ -559,28 +586,28 @@ impl<C: Codec> BoolEncoderState<C> {
         }
     }
 
+    /// Write the pending run out and start the next, of the other value.
+    ///
+    /// The run is written even when empty: the format stores no values,
+    /// only alternating counts, so every run must be counted to keep the
+    /// parity of those after it. An empty one only happens first (the
+    /// zero-count false run a slab starting with `true` needs) or after
+    /// [`finish`](Self::finish) flushed the run before it.
     fn flush_run(&mut self, buf: &mut Vec<u8>) {
-        // `segments == 0` here replaces the original `buf.is_empty()` check:
-        // we want to emit the leading 0-count false run on the first
-        // transition (when the first appended value is `true`), but not on
-        // later transitions where `cur_count` would already be > 0.  The
-        // old code keyed off `self.buf.is_empty()` which worked when each
-        // encoder owned its own buf — in the State refactor `buf` is
-        // caller-owned and may already have prior content.
-        if self.cur_count > 0 || self.segments == 0 {
-            buf.extend(C::encode_count(self.cur_count));
-            self.segments += 1;
-            self.cur_count = 0;
-            self.cur_value = !self.cur_value;
-        }
+        buf.extend(C::encode_count(self.cur_count));
+        self.segments += 1;
+        self.cur_count = 0;
+        self.cur_value = !self.cur_value;
     }
 
-    /// Flush any pending run into `buf`.
+    /// Flush any pending run into `buf`. Appending afterwards goes on
+    /// from the run after it, which has the other value.
     pub fn finish(&mut self, buf: &mut Vec<u8>) {
         if self.cur_count > 0 {
             buf.extend(C::encode_count(self.cur_count));
             self.segments += 1;
             self.cur_count = 0;
+            self.cur_value = !self.cur_value;
         }
     }
 
@@ -811,6 +838,7 @@ impl<'a, C: Codec> EncoderApi<'a, bool, C> for BoolEncoder<C> {
     /// [`max_segments`](crate::encoding::EncoderApi::max_segments).
     /// Must be called before appending.
     fn max_segments(&mut self, max: usize) {
+        assert!(max >= 2, "max_segments must be at least 2");
         debug_assert!(
             self.state.is_empty(),
             "max_segments must be set before appending"

@@ -98,7 +98,8 @@ impl<I: DeltaInner, C: Codec> WeightFn<I, C> for IndexedDeltaWeightFn {
 /// `partial + count·v`.  Min/max are at the endpoints — no need to
 /// visit each intermediate item.
 fn compute_slab_agg<I: DeltaInner, C: Codec>(data: &[u8]) -> SlabAgg {
-    let mut decoder = <I as ColumnValueRef>::Encoding::<C>::decoder(data);
+    let mut decoder =
+        <I as ColumnValueRef>::Encoding::<C>::slab_decoder(data, crate::sealed::Trusted(()));
     let mut partial = 0i64;
     let mut min_off = i64::MAX;
     let mut max_off = i64::MIN;
@@ -112,14 +113,17 @@ fn compute_slab_agg<I: DeltaInner, C: Codec>(data: &[u8]) -> SlabAgg {
                 max_off = max_off.max(partial);
             }
             Some(v) => {
-                // the loader rejects these
-                let span = v
-                    .checked_mul(run.count as i64)
-                    .expect("delta run overflows i64");
-                let first = partial.checked_add(v).expect("delta value overflows i64");
-                let last = partial
-                    .checked_add(span)
-                    .expect("delta value overflows i64");
+                // Wrapping, as the index's merges are: exact wherever the
+                // sums fit `i64`, as a column's values keep them. An edit
+                // can weigh a slab whose sums don't, for a moment: a
+                // delete that empties a slab's tail can merge it with the
+                // next slab before the delta that bridges them is
+                // written. The slab is weighed again once it is, and an
+                // edit that leaves values out of the domain panics
+                // (`check_span`); the loader rejects such data.
+                let span = v.wrapping_mul(run.count as i64);
+                let first = partial.wrapping_add(v);
+                let last = partial.wrapping_add(span);
                 min_off = min_off.min(first.min(last));
                 max_off = max_off.max(first.max(last));
                 partial = last;
@@ -150,8 +154,9 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
     /// behaviour for unrepresentable bounds.
     pub fn find_by_value(&self, target: T) -> FindByRange<'_, T, C> {
         match target.try_to_i64() {
-            Some(v) => self.find_by_range(v..v + 1),
-            None => self.find_by_range(0i64..0i64),
+            // inclusive: `v..v + 1` would overflow at `i64::MAX`
+            Some(v) => FindByRange::between(v, v, self),
+            None => FindByRange::default(),
         }
     }
 
@@ -161,17 +166,31 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
 
     /// Iterator over indices whose realized value lies in the half-open
     /// range `[range.start, range.end)` — matching Rust's `Range<T>`
-    /// and v0's `find_by_range` semantics.  Generic over any `X` that
-    /// can be converted to `i64` so callers can pass `u32`, `i64`, or the
-    /// delta's native `T` interchangeably.
+    /// and v0's `find_by_range` semantics.  Generic over any integer
+    /// type `X` so callers can pass `u32`, `i64`, or the delta's native
+    /// `T` interchangeably. Bounds needn't fit an `i64`:
+    /// `5u64..u64::MAX` finds every value from 5 up.
     pub fn find_by_range<X>(&self, range: Range<X>) -> FindByRange<'_, T, C>
     where
-        X: TryInto<i64>,
+        X: TryInto<i64> + PartialOrd + Default,
     {
-        match (range.start.try_into(), range.end.try_into()) {
-            (Ok(lo), Ok(hi)) => FindByRange::new(lo, hi, self),
-            _ => FindByRange::default(),
-        }
+        // a bound that doesn't fit an `i64` lies above every value if it
+        // is positive, below every value if negative
+        let start_above = range.start > X::default();
+        let end_above = range.end > X::default();
+        let lo = match range.start.try_into() {
+            Ok(lo) => lo,
+            Err(_) if start_above => return FindByRange::default(),
+            Err(_) => i64::MIN,
+        };
+        let hi = match range.end.try_into() {
+            // the last value in the range is `hi - 1`
+            Ok(hi) if hi > lo => hi - 1,
+            Ok(_) => return FindByRange::default(),
+            Err(_) if end_above => i64::MAX,
+            Err(_) => return FindByRange::default(),
+        };
+        FindByRange::between(lo, hi, self)
     }
 }
 
@@ -181,6 +200,7 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
 /// RLE-encoded data.
 pub struct FindByRange<'a, T: DeltaValue, C: Codec = Leb128> {
     lo: i64,
+    /// inclusive
     hi: i64,
     slabs: &'a [Slab<TailOf<T::Inner, C>>],
     outer: Option<FindByValueRange<'a>>,
@@ -204,15 +224,20 @@ impl<'a, T: DeltaValue, C: Codec> FindByRange<'a, T, C> {
     /// If `hi <= lo` the returned iterator is empty.
     pub fn new(lo: i64, hi: i64, col: &'a DeltaColumn<T, C>) -> Self {
         if hi > lo {
-            Self {
-                lo,
-                hi,
-                slabs: &col.col.slabs,
-                outer: Some(col.col.find_by_value_range(lo, hi - 1)),
-                current: None,
-            }
+            Self::between(lo, hi - 1, col)
         } else {
             Self::default()
+        }
+    }
+
+    /// The values in `[lo, hi]`, inclusive; `lo <= hi`.
+    fn between(lo: i64, hi: i64, col: &'a DeltaColumn<T, C>) -> Self {
+        Self {
+            lo,
+            hi,
+            slabs: &col.col.slabs,
+            outer: Some(col.col.find_by_value_range(lo, hi)),
+            current: None,
         }
     }
 }
@@ -240,11 +265,12 @@ impl<T: DeltaValue, C: Codec> Iterator for FindByRange<'_, T, C> {
 }
 
 /// Scan of a single slab's RLE-encoded data for items whose realized
-/// value lies in `[lo, hi)`.  Uses the encoding's run decoder + O(1)
+/// value lies in `[lo, hi]`.  Uses the encoding's run decoder + O(1)
 /// arithmetic per repeat run (no per-item iteration).
 struct SlabScan<'a, C: Codec> {
     decoder: OptI64Decoder<'a, C>,
     lo: i64,
+    /// inclusive
     hi: i64,
     items_before: usize,
     prefix_before: i64,
@@ -258,7 +284,7 @@ struct SlabScan<'a, C: Codec> {
 impl<'a, C: Codec> SlabScan<'a, C> {
     fn new(data: &'a [u8], lo: i64, hi: i64, items_before: usize, prefix_before: i64) -> Self {
         Self {
-            decoder: OptI64Encoding::<C>::decoder(data),
+            decoder: OptI64Encoding::<C>::slab_decoder(data, crate::sealed::Trusted(())),
             lo,
             hi,
             items_before,
@@ -281,31 +307,39 @@ impl<C: Codec> Iterator for SlabScan<'_, C> {
             let count = run.count;
             if let Some(v) = run.value {
                 let a = self.prefix_before + self.partial; // f(k) = a + v*k for k in [1, count]
+                let step = v * count as i64;
                 if v == 0 {
-                    if a >= self.lo && a < self.hi {
+                    if a >= self.lo && a <= self.hi {
                         let start = self.items_before + self.item_idx;
                         self.pending = start..start + count;
                     }
                 } else {
-                    // Half-open constraint: lo ≤ a + v·k < hi.  Translate
-                    // to bounds on k (handling v sign).  i64 throughout —
-                    // realized values fit by construction.
-                    let lo_diff = self.lo - a;
-                    let hi_diff = self.hi - a;
-                    let (k_min, k_max) = if v > 0 {
-                        (div_ceil_i64(lo_diff, v), div_ceil_i64(hi_diff, v) - 1)
-                    } else {
-                        (div_floor_i64(hi_diff, v) + 1, div_floor_i64(lo_diff, v))
-                    };
-                    let k_start = k_min.max(1);
-                    let k_end = k_max.min(count as i64);
-                    if k_start <= k_end {
-                        let start = self.items_before + self.item_idx + (k_start as usize - 1);
-                        let len = (k_end - k_start + 1) as usize;
-                        self.pending = start..start + len;
+                    // Constraint: lo ≤ a + v·k ≤ hi, for bounds on k
+                    // (handling v's sign). The run's values `a + v` and
+                    // `a + v·count` are realized values, so they fit, and
+                    // so does the difference of `a` and any value between
+                    // them; `lo - a` itself can overflow. So clamp the
+                    // bounds to the run's values first.
+                    let (first, last) = (a + v, a + step);
+                    let (run_lo, run_hi) = if v > 0 { (first, last) } else { (last, first) };
+                    if run_lo <= self.hi && self.lo <= run_hi {
+                        let lo_diff = self.lo.max(run_lo) - a;
+                        let hi_diff = self.hi.min(run_hi) - a;
+                        let (k_min, k_max) = if v > 0 {
+                            (div_ceil_i64(lo_diff, v), div_floor_i64(hi_diff, v))
+                        } else {
+                            (div_ceil_i64(hi_diff, v), div_floor_i64(lo_diff, v))
+                        };
+                        let k_start = k_min.max(1);
+                        let k_end = k_max.min(count as i64);
+                        if k_start <= k_end {
+                            let start = self.items_before + self.item_idx + (k_start as usize - 1);
+                            let len = (k_end - k_start + 1) as usize;
+                            self.pending = start..start + len;
+                        }
                     }
                 }
-                self.partial += v * count as i64;
+                self.partial += step;
             }
             self.item_idx += count;
         }

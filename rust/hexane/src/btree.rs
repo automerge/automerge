@@ -114,11 +114,17 @@ impl SlabAggregate for SlabAgg {
         if r.len == 0 {
             return *l;
         }
+        // Wrapping, as a release build's `+` is: exact whenever the sums
+        // fit, as a column's values keep them. A delta edit can merge
+        // sums that don't for a moment (a delete that drops or empties a
+        // slab makes its neighbours adjacent before the delta that joins
+        // them is written), and those nodes are recomputed when it is; a
+        // debug build's checked `+` panicked on them instead.
         SlabAgg {
             len: l.len + r.len,
-            total: l.total + r.total,
-            min_offset: l.min_offset.min(l.total + r.min_offset),
-            max_offset: l.max_offset.max(l.total + r.max_offset),
+            total: l.total.wrapping_add(r.total),
+            min_offset: l.min_offset.min(l.total.wrapping_add(r.min_offset)),
+            max_offset: l.max_offset.max(l.total.wrapping_add(r.max_offset)),
         }
     }
 
@@ -270,7 +276,6 @@ impl<A: SlabAggregate> SlabBTree<A> {
         self.total_slabs == 0
     }
 
-    #[allow(dead_code)]
     pub(crate) fn root_agg(&self) -> A {
         match self.node(self.root) {
             Node::Leaf(l) => merge_all(&l.aggs),
@@ -359,6 +364,18 @@ impl<A: SlabAggregate> SlabBTree<A> {
         tree.free(tree.root);
         tree.root = root_id;
         tree
+    }
+
+    /// Slab `slab_idx`'s aggregate.
+    pub(crate) fn slab_agg(&self, slab_idx: usize) -> A {
+        assert!(slab_idx < self.total_slabs, "slab_agg out of bounds");
+        let (_, leaf_id, leaf_start) = self
+            .locate_leaf_for_start(slab_idx)
+            .expect("slab_idx should have been bounds-checked");
+        match self.node(leaf_id) {
+            Node::Leaf(l) => l.aggs[slab_idx - leaf_start].clone(),
+            Node::Internal(_) => unreachable!("located a leaf"),
+        }
     }
 
     // ── Splice ──────────────────────────────────────────────────────────

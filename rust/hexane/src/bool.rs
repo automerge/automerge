@@ -554,6 +554,8 @@ impl<'a, C: Codec> BoolDecoder<'a, C> {
             self.value = !self.value;
             self.remaining = count;
         } else {
+            // a count that doesn't decode (malformed bytes) ends the values
+            self.byte_pos = self.data.len();
             self.remaining = 0;
         }
     }
@@ -693,7 +695,7 @@ impl<C: Codec> ColumnEncoding for BoolEncoding<C> {
         if slab.len == 0 {
             return None;
         }
-        let mut dec = Self::decoder(&slab.data);
+        let mut dec = Self::slab_decoder(&slab.data, crate::sealed::Trusted(()));
         let mut last_val = None;
         let mut last_count = 0;
         while let Some(run) = dec.next_run() {
@@ -731,6 +733,7 @@ impl<C: Codec> ColumnEncoding for BoolEncoding<C> {
         values: impl Iterator<Item = (V, usize)>,
         max_segments: usize,
     ) -> (Vec<Slab>, usize) {
+        assert!(index <= slab.len, "splice index beyond the slab");
         let slab_del = del.min(slab.len - index);
         let overflow_del = del - slab_del;
         let bools = values.map(|(v, count)| (v.as_column_ref(), count));
@@ -955,6 +958,8 @@ pub struct BoolLoadIter<'a, C: Codec = Leb128> {
     slab_segs: usize,
     tail: u8,
     target_segments: usize,
+    /// items read so far, which bounds every slab's `len`
+    len: usize,
 }
 
 impl<'a, C: Codec> BoolLoadIter<'a, C> {
@@ -972,6 +977,7 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
             // Target half-full slabs, rounded to even so each slab starts
             // on a false run.
             target_segments: ((max_segments / 2) & !1).max(2),
+            len: 0,
         }
     }
 
@@ -1008,7 +1014,8 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
             let value = !self.run_index.is_multiple_of(2);
             self.pos = next_pos;
             self.run_index += 1;
-            // untrusted count
+            // untrusted count: the column's length must fit a usize
+            self.len = self.len.checked_add(count).ok_or(PackError::BadFormat)?;
             self.slab_items = self
                 .slab_items
                 .checked_add(count)
@@ -1038,6 +1045,7 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
         let mut slab_segs = self.slab_segs;
         let mut tail = self.tail;
         let target_segments = self.target_segments;
+        let mut len = self.len;
 
         while pos < data.len() {
             let (cb, count) = C::read_count(&data[pos..]).ok_or(PackError::BadFormat)?;
@@ -1051,6 +1059,8 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
             }
             pos = next_pos;
             run_index += 1;
+            // untrusted count: the column's length must fit a usize
+            len = len.checked_add(count).ok_or(PackError::BadFormat)?;
             slab_items += count;
             slab_segs += 1;
             if slab_segs >= target_segments {

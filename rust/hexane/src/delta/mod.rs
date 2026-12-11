@@ -384,6 +384,10 @@ pub struct DeltaEncoderState<'a, T: DeltaValue, C: Codec = Leb128> {
     /// `v == null`) and to provide RleEncoder-style single-run-of-value
     /// elision for non-nullable columns.
     uniform: Option<T>,
+    /// The least and greatest values appended (`low > high` before any):
+    /// they must span less than 2^63 (see [`DeltaValue`]).
+    low: i64,
+    high: i64,
     _phantom: PhantomData<T>,
 }
 
@@ -399,6 +403,8 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoderState<'a, T, C> {
             inner: RleEncoderState::new(),
             abs: 0,
             uniform: None,
+            low: i64::MAX,
+            high: i64::MIN,
             _phantom: PhantomData,
         }
     }
@@ -427,7 +433,15 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoderState<'a, T, C> {
         }
         match value.to_i64() {
             Some(v) => {
-                let first_delta = v - self.abs;
+                // Only a domain as wide as `i64`'s can span 2^63; for
+                // the others this is compiled out.
+                if T::MAX_I64 as i128 - T::MIN_I64 as i128 > i64::MAX as i128 {
+                    self.low = self.low.min(v);
+                    self.high = self.high.max(v);
+                }
+                // wraps only if the values span 2^63 or more, which
+                // `finish` rejects
+                let first_delta = v.wrapping_sub(self.abs);
                 self.abs = v;
                 self.inner.append_n_owned(buf, Some(first_delta), 1);
                 if n > 1 {
@@ -448,6 +462,9 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoderState<'a, T, C> {
 
     /// Flush any pending run into `buf`.
     pub fn finish(&mut self, buf: &mut Vec<u8>) {
+        if self.low <= self.high && self.high.checked_sub(self.low).is_none() {
+            values_too_wide();
+        }
         self.inner.finish(buf);
     }
 
@@ -457,6 +474,15 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoderState<'a, T, C> {
     pub fn is_uniform(&self, value: T) -> bool {
         self.inner.is_empty() || self.uniform == Some(value)
     }
+}
+
+/// Values spanning 2^63 or more, outside the [`DeltaValue`] domain: a
+/// precondition violation on the writer's own data, which `load` would
+/// reject.
+#[cold]
+#[inline(never)]
+fn values_too_wide() -> ! {
+    panic!("delta values out of domain: they span 2^63 or more")
 }
 
 /// Streaming encoder for delta-encoded columns.
@@ -599,7 +625,7 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoder<'a, T, C> {
         iter: I,
     ) -> std::ops::Range<usize> {
         let start = out.len();
-        let mut state = DeltaEncoderState::<'a, T>::new();
+        let mut state = DeltaEncoderState::<'a, T, C>::new();
         state.extend(out, iter);
         state.finish(out);
         start..out.len()
@@ -618,7 +644,7 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoder<'a, T, C> {
         value: T,
     ) -> std::ops::Range<usize> {
         let start = out.len();
-        let mut state = DeltaEncoderState::<'a, T>::new();
+        let mut state = DeltaEncoderState::<'a, T, C>::new();
         state.extend(out, iter);
         if state.is_uniform(value) {
             out.truncate(start);
@@ -698,13 +724,39 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
     pub fn from_values(values: Vec<T>) -> Self {
         let inner: Vec<Option<i64>> = values.into_iter().map(|t| t.to_i64()).collect();
         let mut col = Column::new();
-        col.splice_inner(0, 0, deltas_from::<T::Inner>(&inner, 0).map(|v| (v, 1)));
+        // the values' bound, taken as they go past
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        let values = inner.iter().map(|v| {
+            if let (true, Some(v)) = (SpanBound::needed::<T>(), *v) {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            *v
+        });
+        col.splice_inner(0, 0, deltas_from::<T::Inner>(values, 0).map(|v| (v, 1)));
+        let mut bound = SpanBound::none();
+        if lo <= hi {
+            bound.add(lo as i128);
+            bound.add(hi as i128);
+        }
+        check_span::<T, C>(&col, &bound);
         Self {
             col,
             _phantom: PhantomData,
         }
     }
 
+    /// Deserialize with options; see [`LoadOpts`]. A fill is a delta,
+    /// stored as is: on empty data, `length` copies of the delta `d` read
+    /// as the values `d, 2d, 3d, …`.
+    ///
+    /// ```
+    /// use hexane::{DeltaColumn, LoadOpts};
+    ///
+    /// let opts = LoadOpts::new().with_length(3).with_fill(2i64);
+    /// let col = DeltaColumn::<u64>::load_with(&[], opts).unwrap();
+    /// assert_eq!(col.to_vec(), vec![2, 4, 6]);
+    /// ```
     pub fn load_with<'a, F>(data: &'a [u8], opts: LoadOpts<F>) -> Result<Self, PackError>
     where
         F: crate::MaybeFill<<T::Inner as crate::ColumnValueRef>::Get<'a>>,
@@ -722,16 +774,33 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
         // exact when a hostile slab would wrap them.
         let (lo, hi) = (T::MIN_I64 as i128, T::MAX_I64 as i128);
         let mut running: i128 = 0;
+        // the range the values could span: nulls hold the running value,
+        // so it can include a 0 that is no value
+        let (mut low, mut high) = (i128::MAX, i128::MIN);
         let col = iter.finalize_with(|w| {
             if w.len == 0 {
                 return Ok(());
             }
-            if running + (w.min_offset as i128) < lo || running + (w.max_offset as i128) > hi {
+            let (min, max) = (
+                running + w.min_offset as i128,
+                running + w.max_offset as i128,
+            );
+            if min < lo || max > hi {
                 return Err(PackError::InvalidValue("delta value out of domain".into()));
             }
+            (low, high) = (low.min(min), high.max(max));
             running += w.total as i128;
             Ok(())
         })?;
+        // The values must also lie within a 2^63-wide range, so that a
+        // delete can store the difference of any two (see `DeltaValue`).
+        // Only `i64`'s domain is wider than that. Where the slabs' bound
+        // on the range is too wide, measure the range itself.
+        if low <= high && high - low > i64::MAX as i128 && !within_2_63::<T, C>(data) {
+            return Err(PackError::InvalidValue(
+                "delta values out of domain: they span 2^63 or more".into(),
+            ));
+        }
         Ok(Self {
             col,
             _phantom: PhantomData,
@@ -827,7 +896,8 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
 
     pub fn iter_range(&self, range: Range<usize>) -> DeltaIter<'_, T, C> {
         let start = range.start.min(self.col.len());
-        let end = range.end.min(self.col.len());
+        // a reversed range is empty at `start`, as for `Column::iter_range`
+        let end = range.end.min(self.col.len()).max(start);
         let mut iter = self.iter();
         iter.set_max(end);
         iter.advance_by(start);
@@ -852,7 +922,12 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
     where
         T: Ord,
     {
-        self.iter().seek_to_value(value, range)
+        // clamped to the column, as `Column::scope_to_value` does, so an
+        // insertion point is never past the last row
+        let (start, end) = normalize_range_max(range, self.len());
+        let start = start.min(self.len());
+        let end = end.min(self.len()).max(start);
+        self.iter().seek_to_value(value, start..end)
     }
 
     pub fn insert(&mut self, index: usize, value: T) {
@@ -946,6 +1021,7 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
             del,
             runs.into_iter()
                 .filter(|r| r.count > 0)
+                .inspect(DeltaRun::check_domain::<T>)
                 .map(SpliceItem::Run),
         );
     }
@@ -1023,7 +1099,11 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
         strategy: crate::column::CopyStrategy,
     ) {
         use crate::column::CopyStrategy;
-        assert!(index + del <= self.len(), "splice range out of bounds");
+        // `index + del` could overflow
+        assert!(
+            index <= self.len() && del <= self.len() - index,
+            "splice range out of bounds"
+        );
         match strategy {
             CopyStrategy::Direct => {
                 use crate::Shiftable;
@@ -1070,13 +1150,29 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
         items: impl Iterator<Item = SpliceItem>,
     ) {
         let len = self.col.len();
-        assert!(index + del <= len, "splice range out of bounds");
+        // `index + del` could overflow
+        assert!(
+            index <= len && del <= len - index,
+            "splice range out of bounds"
+        );
 
         let mut items = items.peekable();
         if del == 0 && items.peek().is_none() {
             return;
         }
 
+        // a deletion alone can't widen the values' span
+        let inserts = items.peek().is_some();
+        let mut bound = if inserts {
+            SpanBound::of::<T, C>(&self.col)
+        } else {
+            SpanBound::none()
+        };
+        let items = items.inspect(|item| {
+            if SpanBound::needed::<T>() {
+                bound.add_item(item)
+            }
+        });
         let (prev, skip, next_val) = self.find_boundaries(index, del);
         // When a boundary non-null follows the splice, replace `del` original
         // items + `skip` preserved nulls + 1 boundary, and inline the bulk
@@ -1084,7 +1180,10 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
         // of `next_val` intact.
         let total_del = del + if next_val.is_some() { skip + 1 } else { 0 };
         let iter = SpliceDeltaIter::<_, T::Inner>::new(items, prev, skip, next_val);
-        self.col.splice_inner(index, total_del, iter)
+        self.col.splice_inner(index, total_del, iter);
+        if inserts {
+            check_span::<T, C>(&self.col, &bound);
+        }
     }
 
     /// Find the boundary data needed to fix up a splice at `[index, index + del)`.
@@ -1161,6 +1260,8 @@ where
     /// what the next non-null original delta owes: the original running
     /// value minus the one being written
     adjust: i64,
+    /// the values the column can hold once the edit is done
+    bound: SpanBound,
     _phantom: PhantomData<T>,
 }
 
@@ -1172,10 +1273,12 @@ where
         // before the cursor borrows the column: the realized value it
         // starts from, which position 0 gets for nothing
         let running = Self::prefix_at(col, at);
+        let bound = SpanBound::of::<T, C>(col);
         DeltaEdit {
             inner: col.edit_at(at),
             running,
             adjust: 0,
+            bound,
             _phantom: PhantomData,
         }
     }
@@ -1268,6 +1371,9 @@ where
                 self.inner.insert_run(T::Inner::from_opt(None), n);
             }
             Some(v) => {
+                if SpanBound::needed::<T>() {
+                    self.bound.add(v as i128);
+                }
                 let r = self.running;
                 self.inner.insert(T::Inner::from_opt(Some(v - r)));
                 if n > 1 {
@@ -1295,12 +1401,16 @@ where
             if run.count == 0 {
                 continue;
             }
+            run.check_domain::<T>();
             let Some(d) = run.delta else {
                 // a null run holds no delta and leaves the running value
                 // where it is
                 self.inner.insert_run(T::Inner::from_opt(None), run.count);
                 continue;
             };
+            if SpanBound::needed::<T>() {
+                self.bound.add_run(run.prefix, d, run.count);
+            }
             let r = self.running;
             let first = run.prefix + d;
             if first - r == d {
@@ -1356,10 +1466,24 @@ where
         self.insert(next)
     }
 
-    /// Close the cursor: pay the boundary and write back.
-    pub fn finish(&mut self) {
+    /// Close the cursor: pay the boundary and write back (as dropping it
+    /// does).
+    ///
+    /// This takes the cursor: paying the boundary moves it past the next
+    /// value, so it is no longer where the edits left it, and an edit after
+    /// `finish` would land past that value.
+    ///
+    /// ```compile_fail
+    /// let mut col = hexane::DeltaColumn::<i64>::from_values(vec![10, 20, 30]);
+    /// let mut e = col.edit();
+    /// e.seek(1).insert(15);
+    /// e.finish();
+    /// e.insert(17); // the cursor is gone
+    /// ```
+    pub fn finish(mut self) {
         self.settle();
         self.inner.finish();
+        check_span::<T, C>(self.inner.column(), &self.bound);
     }
 
     // ── internals ───────────────────────────────────────────────────
@@ -1416,6 +1540,10 @@ where
     fn drop(&mut self) {
         // a dropped cursor still owes the boundary
         self.settle();
+        self.inner.finish();
+        if !std::thread::panicking() {
+            check_span::<T, C>(self.inner.column(), &self.bound);
+        }
     }
 }
 
@@ -1453,7 +1581,172 @@ pub struct DeltaRun {
     pub count: usize,
 }
 
+impl DeltaRun {
+    /// Panic unless the run's values lie in `T`'s domain: a run carries
+    /// no type, so one from a wider column (an `i64` one, say) can hold
+    /// values a `T` column can't. A run's values move one way, so its
+    /// ends bound them.
+    #[inline(always)]
+    fn check_domain<T: DeltaValue>(&self) {
+        // a domain of all of `i64` holds any run an `i64` can describe
+        if T::MIN_I64 == i64::MIN && T::MAX_I64 == i64::MAX {
+            return;
+        }
+        let Some(d) = self.delta else {
+            return;
+        };
+        if self.count == 0 {
+            return;
+        }
+        let p = self.prefix as i128;
+        let first = p + d as i128;
+        let last = p + d as i128 * self.count as i128;
+        let (lo, hi) = (T::MIN_I64 as i128, T::MAX_I64 as i128);
+        assert!(
+            lo <= first.min(last) && first.max(last) <= hi,
+            "delta run out of domain: its values run from {first} to {last}"
+        );
+    }
+}
+
 // ── DeltaIter ──────────────────────────────────────────────────────────────
+
+/// Whether the delta column `data`, which has loaded, holds values that
+/// lie within a 2^63-wide range. Only nulls make this differ from the
+/// bound `DeltaColumn::load_with` keeps; they are rare near the limit, so
+/// this walk is too.
+fn within_2_63<T: DeltaValue, C: Codec>(data: &[u8]) -> bool {
+    runs_within_2_63::<T, C>([data])
+}
+
+/// [`within_2_63`] for a column's slabs, one after another.
+fn runs_within_2_63<'a, T: DeltaValue, C: Codec>(
+    slabs: impl IntoIterator<Item = &'a [u8]>,
+) -> bool {
+    let (low, high) = runs_range::<T, C>(slabs);
+    low > high || high - low <= i64::MAX as i128
+}
+
+/// The least and greatest running sums of the deltas in `slabs`, exactly
+/// (`low > high` if there are none).
+fn runs_range<'a, T: DeltaValue, C: Codec>(
+    slabs: impl IntoIterator<Item = &'a [u8]>,
+) -> (i128, i128) {
+    use crate::encoding::RunDecoder;
+    let mut running: i128 = 0;
+    let (mut low, mut high) = (i128::MAX, i128::MIN);
+    for data in slabs {
+        let mut decoder = crate::decoder_in::<T::Inner, C>(data);
+        while let Some(run) = decoder.next_run() {
+            if let Some(d) = T::Inner::to_opt(run.value) {
+                // a run's values move one way, so its ends bound them
+                let first = running + d as i128;
+                let last = running + d as i128 * run.count as i128;
+                (low, high) = (low.min(first.min(last)), high.max(first.max(last)));
+                running = last;
+            }
+        }
+    }
+    (low, high)
+}
+
+/// Panic unless the column's values lie within a 2^63-wide range, the
+/// [`DeltaValue`] domain contract (which `load` holds data to). Only
+/// `i64`'s domain is wider than that. The index's aggregate bounds the
+/// range; only where the bound is too wide (a null holds the running
+/// value, which before the first value is a 0 the column doesn't hold)
+/// are the values walked.
+fn check_span<T: DeltaValue, C: Codec>(col: &InnerColumn<T, C>, bound: &SpanBound) {
+    if !SpanBound::needed::<T>() {
+        return;
+    }
+    if bound.fits::<T>() {
+        return;
+    }
+    // where the values span 2^63 or more, a delta between them wraps, and
+    // the running sum then leaves the domain
+    let (low, high) = runs_range::<T, C>(col.slabs.iter().map(|s| &s.data[..]));
+    let fits = SpanBound { lo: low, hi: high }.fits::<T>();
+    if !fits {
+        panic!("delta values out of domain: they would span 2^63 or more");
+    }
+}
+
+/// A bound on the values of a delta column being edited: those it held
+/// before (its index's root aggregate, exact while they span less than
+/// 2^63, as they did), and those the edit inserts. Every value after the
+/// edit is one or the other. The root aggregate after an edit is no
+/// bound: the index merges with wrapping arithmetic, so where values that
+/// span 2^63 or more meet, its sums wrap.
+#[derive(Clone, Copy)]
+struct SpanBound {
+    lo: i128,
+    hi: i128,
+}
+
+impl SpanBound {
+    fn none() -> Self {
+        SpanBound {
+            lo: i128::MAX,
+            hi: i128::MIN,
+        }
+    }
+
+    /// Whether `T`'s values can span 2^63 or more at all (only `i64`'s
+    /// can): if not, there is nothing to bound.
+    #[inline(always)]
+    fn needed<T: DeltaValue>() -> bool {
+        (T::MAX_I64 as i128) - (T::MIN_I64 as i128) > i64::MAX as i128
+    }
+
+    fn of<T: DeltaValue, C: Codec>(col: &InnerColumn<T, C>) -> Self {
+        if !Self::needed::<T>() {
+            return Self::none();
+        }
+        let agg = col.index.root_agg();
+        if agg.len == 0 {
+            return Self::none();
+        }
+        SpanBound {
+            lo: agg.min_offset as i128,
+            hi: agg.max_offset as i128,
+        }
+    }
+
+    fn add(&mut self, v: i128) {
+        self.lo = self.lo.min(v);
+        self.hi = self.hi.max(v);
+    }
+
+    /// A run of `count` deltas `d` after `prefix`: its values lie between
+    /// its first and last.
+    fn add_run(&mut self, prefix: i64, d: i64, count: usize) {
+        let p = prefix as i128;
+        self.add(p + d as i128);
+        self.add(p.saturating_add((d as i128).saturating_mul(count as i128)));
+    }
+
+    fn add_item(&mut self, item: &SpliceItem) {
+        match *item {
+            SpliceItem::Value(Some(v)) => self.add(v as i128),
+            SpliceItem::Run(DeltaRun {
+                prefix,
+                delta: Some(d),
+                count,
+            }) if count > 0 => self.add_run(prefix, d, count),
+            _ => {}
+        }
+    }
+
+    /// The values lie in `T`'s domain, within a range less than 2^63
+    /// wide.
+    fn fits<T: DeltaValue>(&self) -> bool {
+        self.lo > self.hi
+            || (self.hi - self.lo <= i64::MAX as i128
+                && self.lo >= T::MIN_I64 as i128
+                && self.hi <= T::MAX_I64 as i128)
+    }
+}
 
 type InnerColumn<T, C = Leb128> = Column<<T as DeltaValue>::Inner, C, IndexedDeltaWeightFn>;
 
@@ -1602,7 +1895,6 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
     pub fn suspend(&self) -> DeltaIterState {
         DeltaIterState {
             inner: self.inner.suspend(),
-            running: self.running,
         }
     }
 
@@ -1687,9 +1979,12 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
         }
 
         let Some(t) = target.try_to_i64() else {
-            // outside the storable domain: greater than anything here
+            // outside the storable domain: greater than anything here,
+            // so it goes where the items end (the window's end, or the
+            // column's if that comes first)
             self.advance_to(end);
-            return end..end;
+            let at = self.pos();
+            return at..at;
         };
 
         // jump the probe to the slab where the running prefix first
@@ -1731,12 +2026,16 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
                     // (1-based) realizes running + j*d
                     // d <= 0 happens at the window boundary (the run
                     // bridges pre-window data) or on all-equal runs: the
-                    // first item is the only candidate either way
-                    let steps = if d <= 0 {
+                    // first item is the only candidate either way, as it
+                    // is when the run starts at or past the target
+                    let steps = if d <= 0 || t <= running {
                         1
                     } else {
-                        ((t - running + d - 1).div_euclid(d)).max(1)
-                    } as usize;
+                        // the least j with running + j*d >= t; `t -
+                        // running` is at most the run's `d * count`, but
+                        // `t - running + d - 1` can overflow
+                        ((t - running - 1) / d + 1) as usize
+                    };
                     run_start = pos + steps - 1;
                     let found = running + d * steps as i64 == t;
                     run_end = run_start;
@@ -1765,11 +2064,12 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
                 }
             }
         }
-        if run_start == end {
-            run_end = end;
-        }
-
         self.advance_to(run_start);
+        if run_start == end {
+            // above every value: where the items end
+            let at = self.pos();
+            return at..at;
+        }
         run_start..run_end
     }
 
@@ -1811,20 +2111,33 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
         }
 
         // resolve the bounds to an inclusive i64 interval, clamped to
-        // the storable domain
-        let lo = match range.start_bound() {
-            Bound::Unbounded => T::MIN_I64,
-            Bound::Included(v) => v.try_to_i64()?,
-            Bound::Excluded(v) => v.try_to_i64()?.checked_add(1)?,
-        };
-        let hi = match range.end_bound() {
-            Bound::Unbounded => T::MAX_I64,
-            Bound::Included(v) => v.try_to_i64()?,
-            Bound::Excluded(v) => v.try_to_i64()?.checked_sub(1)?,
-        };
-        if lo > hi {
-            return None;
+        // the storable domain: a null sorts below every value, and a
+        // value the domain can't hold (unsigned, past `i64::MAX`) above
+        // every value. `None` when nothing can be in range.
+        fn bounds<T: DeltaValue>(range: &impl std::ops::RangeBounds<T>) -> Option<(i64, i64)> {
+            let null = |v: &T| T::NULLABLE && *v == T::null_value();
+            let lo = match range.start_bound() {
+                Bound::Unbounded => T::MIN_I64,
+                Bound::Included(v) | Bound::Excluded(v) if null(v) => T::MIN_I64,
+                Bound::Included(v) => v.try_to_i64()?,
+                Bound::Excluded(v) => v.try_to_i64()?.checked_add(1)?,
+            };
+            let hi = match range.end_bound() {
+                Bound::Unbounded => T::MAX_I64,
+                Bound::Included(v) | Bound::Excluded(v) if null(v) => return None,
+                Bound::Included(v) => v.try_to_i64().unwrap_or(T::MAX_I64),
+                Bound::Excluded(v) => match v.try_to_i64() {
+                    Some(v) => v.checked_sub(1)?,
+                    None => T::MAX_I64,
+                },
+            };
+            (lo <= hi).then_some((lo, hi))
         }
+        let Some((lo, hi)) = bounds(&range) else {
+            // a miss leaves the iterator at the end of its window
+            self.advance_to(end);
+            return None;
+        };
 
         // the first item of a delta run hitting `[lo, hi]`, if any:
         // values are `running + d*j` for `j` in `1..=count`
@@ -1982,7 +2295,6 @@ impl<T: DeltaValue, C: Codec> Iterator for DeltaRuns<'_, T, C> {
 
 pub struct DeltaIterState {
     inner: IterState,
-    running: i64,
 }
 
 impl DeltaIterState {
@@ -1991,9 +2303,13 @@ impl DeltaIterState {
         column: &'a DeltaColumn<T, C>,
     ) -> Result<DeltaIter<'a, T, C>, crate::PackError> {
         let inner = self.inner.try_resume(&column.col)?;
+        // the running value is this column's (a state from another column
+        // has another's)
+        let mut before = column.iter();
+        before.advance_by(inner.pos());
         Ok(DeltaIter {
             inner,
-            running: self.running,
+            running: before.running,
             col: Some(&column.col),
             _phantom: PhantomData,
         })
@@ -2016,15 +2332,15 @@ impl<'a, T: DeltaValue, C: Codec> Clone for DeltaIter<'a, T, C> {
 /// Iterator that maps realized values to their delta encoding relative to
 /// a running `prev_realized`.  Null values pass through as `None` and leave
 /// `prev_realized` untouched.  No allocation.
-pub(crate) fn deltas_from<'a, I: DeltaInner>(
-    values: &'a [Option<i64>],
+pub(crate) fn deltas_from<I: DeltaInner>(
+    values: impl Iterator<Item = Option<i64>>,
     mut prev_realized: i64,
-) -> impl Iterator<Item = I> + 'a {
-    values.iter().map(move |v| match v {
+) -> impl Iterator<Item = I> {
+    values.map(move |v| match v {
         None => I::from_opt(None),
         Some(r) => {
-            let d = *r - prev_realized;
-            prev_realized = *r;
+            let d = r - prev_realized;
+            prev_realized = r;
             I::from_opt(Some(d))
         }
     })

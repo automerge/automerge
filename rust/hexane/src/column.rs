@@ -107,6 +107,32 @@ pub trait WeightFn<T: ColumnValueRef, C: Codec = Leb128>: Sealed {
         count: usize,
         value: T::Get<'_>,
     ) -> Result<(), PackError>;
+
+    /// `true` when the weights of a column's slabs can overflow together
+    /// where none of them does on its own (prefix sums), so that every
+    /// load checks [`check_total`](Self::check_total), and every edit
+    /// [`check_splice`](Self::check_splice), before the weights reach the
+    /// index.
+    const CHECKS_TOTAL: bool = false;
+
+    /// Check that one column of `len` items can hold slabs of weights
+    /// `ws`. The default accepts any.
+    #[inline(always)]
+    fn check_total(_ws: &[Self::Weight], _len: usize) -> Result<(), PackError> {
+        Ok(())
+    }
+
+    /// Check that `index` can take `new` in place of the weights of slabs
+    /// `old`, leaving a column of `len` items; panic if not. The default
+    /// accepts any.
+    #[inline(always)]
+    fn check_splice<Idx: ColumnIndex<Self::Weight>>(
+        _index: &Idx,
+        _old: Range<usize>,
+        _new: &[Self::Weight],
+        _len: usize,
+    ) {
+    }
 }
 
 /// Default weight strategy: BIT stores only slab lengths.
@@ -240,12 +266,13 @@ pub(crate) fn normalize_range_max<R: std::ops::RangeBounds<usize>>(
     let start = match range.start_bound() {
         Bound::Unbounded => usize::MIN,
         Bound::Included(n) => *n,
-        Bound::Excluded(n) => *n - 1,
+        // past `usize::MAX` there are no items: saturating is exact
+        Bound::Excluded(n) => n.saturating_add(1),
     };
 
     let end = match range.end_bound() {
         Bound::Unbounded => max,
-        Bound::Included(n) => *n + 1,
+        Bound::Included(n) => n.saturating_add(1),
         Bound::Excluded(n) => *n,
     };
     if start > end {
@@ -325,6 +352,7 @@ pub(crate) fn find_slab_bit<W: SlabWeight>(bit: &[W], index: usize, n: usize) ->
 /// Object-safe view of a `Column` used by [`Iter`] for index-assisted
 /// slab lookups, independent of the column's `WF` / `Idx` parameters.
 pub(crate) trait ColumnRef<T: ColumnValueRef> {
+    fn len(&self) -> usize;
     fn find_slab(&self, index: usize) -> (usize, usize);
     fn slab_data(&self, index: usize) -> &[u8];
     fn slab_start(&self, index: usize) -> usize;
@@ -337,6 +365,10 @@ where
     WF: WeightFn<T, C>,
     Idx: ColumnIndex<WF::Weight>,
 {
+    fn len(&self) -> usize {
+        self.total_len
+    }
+
     fn find_slab(&self, index: usize) -> (usize, usize) {
         self.index.find_slab(index)
     }
@@ -373,7 +405,7 @@ impl<T: ColumnValueRef, C: Codec> Default for Iter<'_, T, C> {
             slabs: &[],
             col: None,
             slab_idx: 0,
-            decoder: T::Encoding::<C>::decoder(&[]),
+            decoder: T::Encoding::<C>::slab_decoder(&[], crate::sealed::Trusted(())),
             items_left: 0,
             slab_remaining: 0,
             pos: 0,
@@ -403,7 +435,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
                 return None;
             }
             self.slab_remaining = self.slabs[self.slab_idx].len;
-            self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+            self.decoder = T::Encoding::<C>::slab_decoder(
+                &self.slabs[self.slab_idx].data,
+                crate::sealed::Trusted(()),
+            );
         }
     }
 
@@ -426,9 +461,18 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
 
         // Use the column's index for O(log S) slab lookup.
         let target_pos = self.pos + n;
-        let col = self.col.unwrap();
-        let (si, offset) = col.find_slab(target_pos);
-        if !self.advance_to_slab(si, target_pos - offset) {
+        let (si, offset) = match self.col {
+            Some(col) => col.find_slab(target_pos),
+            // a default iterator: no column, no slabs
+            None => (0, target_pos),
+        };
+        // past the data (the window can run past it), stop at its end
+        let pos = if si < self.slabs.len() {
+            target_pos - offset
+        } else {
+            self.col.map_or(0, |col| col.slab_start(self.slabs.len()))
+        };
+        if !self.advance_to_slab(si, pos) {
             return None;
         }
         self.slab_remaining -= offset + 1;
@@ -440,7 +484,12 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.items_left, Some(self.items_left))
+        // the window (`set_max`) can run past the column's end
+        let left = match self.col {
+            Some(col) => self.items_left.min(col.len().saturating_sub(self.pos)),
+            None => 0,
+        };
+        (left, Some(left))
     }
 
     fn fold<B, F>(mut self, init: B, mut f: F) -> B
@@ -461,7 +510,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
                 if self.slab_idx >= self.slabs.len() {
                     break;
                 }
-                self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+                self.decoder = T::Encoding::<C>::slab_decoder(
+                    &self.slabs[self.slab_idx].data,
+                    crate::sealed::Trusted(()),
+                );
                 self.slab_remaining = self.slabs[self.slab_idx].len;
             }
         }
@@ -590,7 +642,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
                 return None;
             }
             self.slab_remaining = self.slabs[self.slab_idx].len;
-            self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+            self.decoder = T::Encoding::<C>::slab_decoder(
+                &self.slabs[self.slab_idx].data,
+                crate::sealed::Trusted(()),
+            );
         };
 
         let value = run.value;
@@ -607,7 +662,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
                 break;
             }
             self.slab_remaining = self.slabs[self.slab_idx].len;
-            self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+            self.decoder = T::Encoding::<C>::slab_decoder(
+                &self.slabs[self.slab_idx].data,
+                crate::sealed::Trusted(()),
+            );
 
             let _max = self.items_left.min(self.slab_remaining).min(max);
             if let Some(next_run) = self.decoder.next_run_max(_max) {
@@ -622,7 +680,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
                 } else {
                     // Value doesn't match — reset decoder so the consumed
                     // run can be re-read by subsequent calls.
-                    self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+                    self.decoder = T::Encoding::<C>::slab_decoder(
+                        &self.slabs[self.slab_idx].data,
+                        crate::sealed::Trusted(()),
+                    );
                 }
             }
             break;
@@ -655,7 +716,7 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
             self.items_left = 0;
             // else a later re-extend decodes items already passed
             self.slab_remaining = 0;
-            self.decoder = T::Encoding::<C>::decoder(&[]);
+            self.decoder = T::Encoding::<C>::slab_decoder(&[], crate::sealed::Trusted(()));
             false
         } else {
             debug_assert!(pos >= self.pos);
@@ -663,7 +724,8 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
             self.pos = pos;
             self.slab_idx = si;
             self.slab_remaining = self.slabs[si].len;
-            self.decoder = T::Encoding::<C>::decoder(&self.slabs[si].data);
+            self.decoder =
+                T::Encoding::<C>::slab_decoder(&self.slabs[si].data, crate::sealed::Trusted(()));
             self.items_left -= skipped;
             true
         }
@@ -754,7 +816,11 @@ pub(crate) fn normalize_splices(
             sp.pos >= dst_pos,
             "destination regions must be ascending and non-overlapping"
         );
-        assert!(sp.pos + sp.delete <= dst_len, "splice out of bounds");
+        // `pos + delete` could overflow
+        assert!(
+            sp.pos <= dst_len && sp.delete <= dst_len - sp.pos,
+            "splice out of bounds"
+        );
         assert!(
             sp.range.start >= src_pos,
             "src ranges must be ascending and non-overlapping"
@@ -763,9 +829,17 @@ pub(crate) fn normalize_splices(
         src_pos = src_pos.max(sp.range.end);
         let start = sp.range.start.min(src_len);
         let end = sp.range.end.min(src_len);
-        if end == start && sp.delete == 0 {
+        // an empty range (a reversed one too, as a `Range`) copies
+        // nothing, and stays where the copying is: at the end of the last
+        // range kept, so the ranges kept still ascend
+        let (start, end) = if start < end {
+            (start, end)
+        } else if sp.delete == 0 {
             continue;
-        }
+        } else {
+            let at = out.last().map_or(0, |last| last.range.end);
+            (at, at)
+        };
         match out.last_mut() {
             Some(last) if last.pos + last.delete == sp.pos && last.range.end == start => {
                 last.delete += sp.delete;
@@ -816,7 +890,8 @@ impl IterState {
     /// Restores the iterator position in any column.
     ///
     /// Returns [`PackError::InvalidResume`] if `column` was mutated since
-    /// [`Iter::suspend`].
+    /// [`Iter::suspend`], or if the position doesn't fit it (a state taken
+    /// from another column).
     pub fn try_resume<'a, T, C, WF, Idx>(
         &self,
         column: &'a Column<T, C, WF, Idx>,
@@ -835,11 +910,15 @@ impl IterState {
         }
         let slabs = &column.slabs[..];
         if self.slab_idx >= slabs.len() {
+            // past the last slab: at or past the column's end
+            if self.pos < column.len() {
+                return Err(PackError::InvalidResume);
+            }
             return Ok(Iter {
                 slabs,
                 col: Some(column),
                 slab_idx: slabs.len(),
-                decoder: T::Encoding::<C>::decoder(&[]),
+                decoder: T::Encoding::<C>::slab_decoder(&[], crate::sealed::Trusted(())),
                 items_left: 0,
                 slab_remaining: 0,
                 pos: self.pos,
@@ -847,7 +926,16 @@ impl IterState {
             });
         }
         let slab = &slabs[self.slab_idx];
-        let mut decoder = T::Encoding::<C>::decoder(&slab.data);
+        // the slab and the offset in it must put the iterator where the
+        // state says, in this column
+        let slab_start = column.index.items_before(self.slab_idx);
+        if self.slab_consumed > slab.len
+            || slab_start.checked_add(self.slab_consumed) != Some(self.pos)
+            || self.pos.checked_add(self.items_left).is_none()
+        {
+            return Err(PackError::InvalidResume);
+        }
+        let mut decoder = T::Encoding::<C>::slab_decoder(&slab.data, crate::sealed::Trusted(()));
         if self.slab_consumed > 0 {
             decoder.nth(self.slab_consumed - 1);
         }
@@ -885,25 +973,16 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
 }
 
 impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
-    /// Narrow the iterator window to the contiguous run of `value` within a
-    /// sorted range, returning that range.
-    ///
-    /// If the value is not found, returns an empty range at the insertion
-    /// point and the iterator is positioned past the search area.
-    ///
-    /// Assumes values within `range` are sorted.  If they aren't, the
-    /// result is unspecified — a wrong or empty range may be returned —
-    /// but never a panic, memory unsafety, or column corruption.
     /// Scan forward for the next occurrence of `target`.
     ///
     /// Unlike [`Self::seek_to_value`] the values need not be sorted —
     /// this is a find, walked run-at-a-time (for RLE data that is one
-    /// step per run, not per item). On a hit, returns `Some((pos,
-    /// value))` with the value consumed: iteration continues with the
-    /// item after it — so repeated calls walk successive occurrences,
-    /// including consecutive items inside one run, with no caller-side
-    /// run state. On a miss, returns `None` with the iterator at the
-    /// end of its window.
+    /// step per run, not per item). On a hit, returns `Some(pos)` with
+    /// the value consumed: iteration continues with the item after it —
+    /// so repeated calls walk successive occurrences, including
+    /// consecutive items inside one run, with no caller-side run state.
+    /// On a miss, returns `None` with the iterator at the end of its
+    /// window.
     pub fn scan_to_value<'t>(&mut self, target: T::Get<'t>) -> Option<usize> {
         let end = self.end_pos();
         let mut probe = self.clone();
@@ -923,6 +1002,25 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
         None
     }
 
+    /// Find the items equal to `target` within `range` of the window,
+    /// whose values are sorted, and move the iterator to the first of
+    /// them: returns their range, or, if there are none, the empty range
+    /// where `target` would go, with the iterator there. The window keeps
+    /// its end.
+    ///
+    /// Assumes values within `range` are sorted.  If they aren't, the
+    /// result is unspecified — a wrong or empty range may be returned —
+    /// but never a panic, memory unsafety, or column corruption.
+    ///
+    /// ```
+    /// let col = hexane::Column::<u64>::from_values(vec![1, 2, 4, 4, 5]);
+    /// let mut it = col.iter();
+    /// assert_eq!(it.seek_to_value(4, ..), 2..4);
+    /// assert_eq!(it.next(), Some(4));
+    /// let mut it = col.iter();
+    /// assert_eq!(it.seek_to_value(3, ..), 2..2);
+    /// assert_eq!((it.pos(), it.next()), (2, Some(4)));
+    /// ```
     pub fn seek_to_value<'t>(
         &mut self,
         target: T::Get<'t>,
@@ -972,6 +1070,9 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
             Ordering::Greater => start..start,
             Ordering::Less => {
                 let (si_end, _) = col.find_slab(end - 1);
+                // a window running past the column's end lands one past
+                // the last slab; search only the slabs there are
+                let si_end = si_end.min(self.slabs.len() - 1);
 
                 // Binary search slabs si_start+1..=si_end by first element.
                 let mut lo = si_start + 1;
@@ -980,7 +1081,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
 
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
-                    let mut dec = T::Encoding::<C>::decoder(col.slab_data(mid));
+                    let mut dec = T::Encoding::<C>::slab_decoder(
+                        col.slab_data(mid),
+                        crate::sealed::Trusted(()),
+                    );
                     let head = dec.next_run().unwrap();
                     match T::shorten(&head.value).cmp(&T::shorten(&target)) {
                         Ordering::Less => {
@@ -1191,7 +1295,12 @@ where
     {
         assert!(opts.max_segments >= 2, "max_segments must be at least 2");
         let fill = match (data.is_empty(), opts.length) {
-            (true, Some(len)) => opts.fill.fill_value().map(|value| (value, len)),
+            // a fill is one run, which holds at most `i64::MAX` items
+            // (`Column::fill`); past that, the empty data loads as it is
+            // and the length check rejects it
+            (true, Some(len)) if len <= i64::MAX as usize => {
+                opts.fill.fill_value().map(|value| (value, len))
+            }
             _ => None,
         };
         ColumnLoadIter {
@@ -1203,6 +1312,7 @@ where
             weights: Vec::new(),
             cur_weight: WF::Weight::default(),
             cur_emitted: 0,
+            failed: false,
             _phantom: PhantomData,
         }
     }
@@ -1227,7 +1337,15 @@ where
             debug_assert!(s.segments <= max_segments);
         }
         let total_len: usize = slabs.iter().map(|s| s.len).sum();
-        let index = Idx::from_weights(slabs.iter().map(WF::compute));
+        let index = if WF::CHECKS_TOTAL {
+            let weights: Vec<WF::Weight> = slabs.iter().map(WF::compute).collect();
+            if let Err(e) = WF::check_total(&weights, total_len) {
+                panic!("from_slabs: {e}");
+            }
+            Idx::from_weights(weights)
+        } else {
+            Idx::from_weights(slabs.iter().map(WF::compute))
+        };
         Self {
             slabs,
             index,
@@ -1284,7 +1402,11 @@ where
     where
         F: Fn(T) -> T,
     {
+        let counter = self.counter;
         *self = T::Encoding::<C>::remap(self.iter(), self.max_segments, f);
+        // a write like any other: iterators suspended before it can't
+        // resume (the rebuilt column's count starts again at 0)
+        self.counter = counter.wrapping_add(1);
     }
 
     /// Check the *structural* invariants of the slab vector and index —
@@ -1411,7 +1533,7 @@ where
                 slabs: &self.slabs,
                 col: Some(self),
                 slab_idx: self.slabs.len(),
-                decoder: T::Encoding::<C>::decoder(&[]),
+                decoder: T::Encoding::<C>::slab_decoder(&[], crate::sealed::Trusted(())),
                 items_left: 0,
                 slab_remaining: 0,
                 pos: start,
@@ -1419,7 +1541,8 @@ where
             };
         }
         let (si, offset) = self.index.find_slab(start);
-        let mut decoder = T::Encoding::<C>::decoder(&self.slabs[si].data);
+        let mut decoder =
+            T::Encoding::<C>::slab_decoder(&self.slabs[si].data, crate::sealed::Trusted(()));
         if offset > 0 {
             decoder.nth(offset - 1);
         }
@@ -1447,7 +1570,7 @@ where
                 if s.len == 0 {
                     return true;
                 }
-                let mut dec = T::Encoding::<C>::decoder(&s.data);
+                let mut dec = T::Encoding::<C>::slab_decoder(&s.data, crate::sealed::Trusted(()));
                 match dec.next_run() {
                     Some(run) => {
                         run.count == s.len && T::eq(run.value, value) && dec.next_run().is_none()
@@ -1478,7 +1601,7 @@ where
     pub fn dump_slabs(&self) {
         let mut offset = 0;
         for (i, s) in self.slabs.iter().enumerate() {
-            let mut dec = T::Encoding::<C>::decoder(&s.data);
+            let mut dec = T::Encoding::<C>::slab_decoder(&s.data, crate::sealed::Trusted(()));
             let first = dec.next_run();
             let last = T::Encoding::<C>::last_run(s);
             log!(
@@ -1682,6 +1805,10 @@ where
         // Segments the direct path would decode + re-encode.
         let mut retained_segs = 0usize;
         for r in ranges {
+            // a splice that only deletes copies nothing
+            if r.is_empty() {
+                continue;
+            }
             let sa = slab_of(r.start);
             let sb = slab_of(r.end - 1);
             if sa == sb {
@@ -1724,7 +1851,11 @@ where
     ) where
         for<'b> T::Get<'b>: AsColumnRef<T>,
     {
-        assert!(index + del <= self.len(), "splice range out of bounds");
+        // `index + del` could overflow
+        assert!(
+            index <= self.len() && del <= self.len() - index,
+            "splice range out of bounds"
+        );
         match strategy {
             CopyStrategy::Direct => {
                 use crate::shift::Shiftable;
@@ -1785,7 +1916,11 @@ where
         V: AsColumnRef<T>,
         I: IntoIterator<Item = (V, usize)>,
     {
-        assert!(index + del <= self.total_len, "splice range out of bounds");
+        // `index + del` could overflow
+        assert!(
+            index <= self.total_len && del <= self.total_len - index,
+            "splice range out of bounds"
+        );
         let mut e = self.edit_at(index);
         e.delete(del);
         for (v, n) in values {
@@ -1872,6 +2007,8 @@ pub struct ColumnLoadIter<
     cur_weight: WF::Weight,
     /// items already attributed to the slab currently being cut
     cur_emitted: usize,
+    /// an error ended the load: the runs after it don't make a column
+    failed: bool,
     _phantom: PhantomData<(WF, Idx)>,
 }
 
@@ -1883,8 +2020,18 @@ where
     Idx: ColumnIndex<WF::Weight>,
 {
     /// The next canonical run, or `None` at end of input. A fill emits
-    /// its entire contents as one run.
+    /// its entire contents as one run. An error ends the load: later calls,
+    /// and [`finalize`](Self::finalize), return [`PackError::BadFormat`].
     pub fn try_next_run(&mut self) -> Result<Option<Run<T::Get<'a>>>, PackError> {
+        if self.failed {
+            return Err(PackError::BadFormat);
+        }
+        let r = self.next_run_inner();
+        self.failed = r.is_err();
+        r
+    }
+
+    fn next_run_inner(&mut self) -> Result<Option<Run<T::Get<'a>>>, PackError> {
         use crate::encoding::LoadIterApi;
         if let Some((value, len)) = self.fill {
             if self.fill_emitted || len == 0 {
@@ -1937,11 +2084,25 @@ where
         mut check: impl FnMut(&WF::Weight) -> Result<(), PackError>,
     ) -> Result<Column<T, C, WF, Idx>, PackError> {
         use crate::encoding::LoadIterApi;
+        if self.failed {
+            return Err(PackError::BadFormat);
+        }
         if let Some((value, len)) = self.fill {
+            // the fill's one slab is `len` copies of `value`: its weight
+            // gets the checks a loaded slab's does
+            if WF::ACCUMULATES && len > 0 {
+                let mut w = WF::Weight::default();
+                WF::accumulate_run(&mut w, len, value)?;
+                check(&w)?;
+            }
             if len == 0 {
                 return Ok(Column::with_max_segments(self.max_segments));
             }
-            return Ok(Column::fill(len, value));
+            let mut col = Column::fill(len, value);
+            // `fill` makes one slab of at most two segments, within any
+            // budget `load_iter` accepts
+            col.max_segments = self.max_segments;
+            return Ok(col);
         }
         if WF::ACCUMULATES {
             // `iter.finalize()` below drains and validates whatever is
@@ -1972,6 +2133,9 @@ where
         };
         for w in &weights {
             check(w)?;
+        }
+        if WF::CHECKS_TOTAL {
+            WF::check_total(&weights, total_len)?;
         }
         let index = Idx::from_weights(weights);
         Ok(Column {
