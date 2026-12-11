@@ -1,3 +1,19 @@
+## Unreleased
+
+### Breaking
+
+* LEB128 values are read canonically: an overlong encoding (a redundant
+  final byte, such as `0x80 0x00` for 0) is refused, so loaded bytes save
+  back unchanged. `PackError::InvalidNumber` now carries
+  `hexane::Leb128Error` (`Truncated`, `Overlong`, `Overflow`) instead of
+  `leb128::read::Error`, and `leb128` is no longer a dependency
+
+### Added
+
+* An optional `verus` feature for verifying hexane with Verus (see
+  VERIFICATION.md). It changes nothing in a build; the LEB128 decoders
+  are verified against a model of the format
+
 ## 1.0.0-alpha.2 - 7th July 2026
 
 ### Breaking

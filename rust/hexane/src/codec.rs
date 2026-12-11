@@ -265,31 +265,23 @@ impl Codec for Leb128 {
     }
 
     fn read_unsigned(data: &[u8]) -> Option<(usize, u64)> {
-        let mut buf = data;
-        let start = buf.len();
-        let v = leb128::read::unsigned(&mut buf).ok()?;
-        Some((start - buf.len(), v))
+        let (v, n) = crate::leb128_codec::decode(data).ok()?;
+        Some((n, v))
     }
 
     fn read_signed(data: &[u8]) -> Option<(usize, i64)> {
-        let mut buf = data;
-        let start = buf.len();
-        let v = leb128::read::signed(&mut buf).ok()?;
-        Some((start - buf.len(), v))
+        let (v, n) = crate::leb128_codec::decode_signed(data).ok()?;
+        Some((n, v))
     }
 
     fn try_read_unsigned(data: &[u8]) -> Result<(usize, u64), PackError> {
-        let mut buf = data;
-        let start = buf.len();
-        let v = leb128::read::unsigned(&mut buf)?;
-        Ok((start - buf.len(), v))
+        let (v, n) = crate::leb128_codec::decode(data)?;
+        Ok((n, v))
     }
 
     fn try_read_signed(data: &[u8]) -> Result<(usize, i64), PackError> {
-        let mut buf = data;
-        let start = buf.len();
-        let v = leb128::read::signed(&mut buf)?;
-        Ok((start - buf.len(), v))
+        let (v, n) = crate::leb128_codec::decode_signed(data)?;
+        Ok((n, v))
     }
 
     /// Fast path: count continuation bits without doing LEB128 arithmetic.

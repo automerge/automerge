@@ -35,6 +35,8 @@ macro_rules! __log {
 #[macro_use]
 mod verus_stubs;
 
+mod leb128_codec;
+
 /// The Verus specification of hexane and its proofs (ghost code only). See
 /// VERIFICATION.md.
 ///
@@ -54,6 +56,7 @@ pub mod edit;
 mod edit_fuzz;
 mod error;
 pub use error::PackError;
+pub use leb128_codec::DecodeError as Leb128Error;
 
 pub use codec::{lebsize, ulebsize, Codec, Leb128, VarBuf};
 

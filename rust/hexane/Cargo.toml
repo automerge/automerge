@@ -25,7 +25,6 @@ verus = ["dep:vstd"]
 
 
 [dependencies]
-leb128 = "^0.2.5"
 thiserror = "^2.0.12"
 bijoux = { version = "^0.3.1", optional = true, default-features = false, features = ["u64", "i64"] }
 # Verus standard library, for the optional `verus` feature only. Its version
@@ -33,6 +32,8 @@ bijoux = { version = "^0.3.1", optional = true, default-features = false, featur
 vstd = { version = "=0.0.0-2026-11-01-0251", optional = true, default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+# The reference the canonical LEB128 decoder (src/leb128_codec.rs) is tested against.
+leb128 = "^0.2.5"
 proptest = { version = "^1.7", default-features = false, features = ["std"] }
 rand = { version = "^0.10", optional = false }
 divan = "0.1.15"
