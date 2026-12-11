@@ -50,6 +50,12 @@
 * A view point's write-frontier may name a boundary the document has not
   received yet. That author is hidden entirely until a merge delivers the
   boundary, after which the view shows their changes up to it.
+* `clone` of a view or a superseded document reads under the write-frontier
+  that document reads under. A boundary in that write-frontier after the
+  clone's heads is not in the clone, so, as above, the clone hides that
+  author entirely, even where the document shows their changes. The
+  low-level `fork` accepts a view point, and throws for malformed heads
+  rather than forking the whole document.
 * `equalsViewPoint(a, b)` compares two view points. A view point without a
   write-frontier never equals one with a write-frontier, so pass both through
   `viewAt` to compare them with respect to a document.

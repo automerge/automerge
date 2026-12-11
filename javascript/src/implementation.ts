@@ -386,7 +386,9 @@ export function clone<T>(
   _opts?: ActorId | InitOptions<T>,
 ): Doc<T> {
   const state = _state(doc)
-  const heads = state.viewPoint?.heads
+  // A view or a superseded document is copied at its whole view point, so
+  // the clone reads under the same write-frontier.
+  const at = state.viewPoint
   const opts = importOpts(_opts)
   if (opts.signing !== undefined) {
     throw new RangeError(
@@ -401,8 +403,8 @@ export function clone<T>(
   // the view first, then take the authored full fork of that copy.
   let handle
   if (typeof opts.author == "string") {
-    if (heads !== undefined) {
-      const historical = state.handle.fork(undefined, heads)
+    if (at !== undefined) {
+      const historical = state.handle.fork(undefined, at)
       try {
         handle = historical.forkWithAuthor(opts.author, opts.actor)
       } finally {
@@ -412,7 +414,7 @@ export function clone<T>(
       handle = state.handle.forkWithAuthor(opts.author, opts.actor)
     }
   } else {
-    handle = state.handle.fork(opts.actor, heads)
+    handle = state.handle.fork(opts.actor, at)
   }
   handle.updateDiffCursor()
 

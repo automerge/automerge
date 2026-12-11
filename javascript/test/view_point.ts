@@ -608,4 +608,54 @@ describe("view point", () => {
       assert.deepEqual(Automerge.diffPath(before, [], first, second), putY)
     })
   })
+
+  describe("copies of a document", () => {
+    const other = "08".repeat(32)
+
+    /** `author` puts `x` then `y`; heads after each. */
+    function puts(): {
+      doc: Automerge.Doc<Doc>
+      first: Automerge.Heads
+      second: Automerge.Heads
+    } {
+      let doc = Automerge.init<Doc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.x = 1
+      })
+      const first = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        d.y = 2
+      })
+      return { doc, first, second: Automerge.getHeads(doc) }
+    }
+
+    it("clone of a superseded document keeps its write-frontier", () => {
+      const { doc: before, first, second } = puts()
+      const after = Automerge.maskAuthor(before, author, first)
+      const copy = Automerge.clone(before)
+      assert.deepEqual(Automerge.toJS(copy), { x: 1, y: 2 })
+      assert.deepEqual(Automerge.getViewPoint(copy), {
+        heads: second,
+        writeFrontier: {},
+      })
+      assert.deepEqual(Automerge.toJS(Automerge.clone(after)), { x: 1 })
+    })
+
+    it("clone of a view keeps the view's write-frontier", () => {
+      const { doc, first, second } = puts()
+      const at = { heads: second, writeFrontier: { [author]: first } }
+      const copy = Automerge.clone(Automerge.view(doc, at))
+      assert.deepEqual(Automerge.toJS(copy), { x: 1 })
+      assert.ok(Automerge.isAuthorMasked(copy, author))
+      assert.deepEqual(Automerge.getViewPoint(copy), at)
+    })
+
+    it("clone of a view with another author keeps the view's write-frontier", () => {
+      const { doc, first, second } = puts()
+      const at = { heads: second, writeFrontier: { [author]: first } }
+      const copy = Automerge.clone(Automerge.view(doc, at), { author: other })
+      assert.deepEqual(Automerge.toJS(copy), { x: 1 })
+      assert.deepEqual(Automerge.getViewPoint(copy), at)
+    })
+  })
 })

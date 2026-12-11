@@ -346,7 +346,7 @@ export type Mark = {
 // which follows
 interface Automerge {
 
-    fork(actor?: string, heads?: Heads): Automerge;
+    fork(actor?: string, at?: Heads | ViewPoint): Automerge;
     // Full fork writing as `author` (null removes the author in unsigned
     // documents). In required signing mode a different author is permitted
     // only once every local draft is published.
@@ -601,22 +601,17 @@ impl Automerge {
     // definition at the top of this file
     #[wasm_bindgen(skip_typescript)]
     #[allow(deprecated)]
-    pub fn fork(
-        &mut self,
-        actor: Option<String>,
-        heads: JsValue,
-    ) -> Result<Automerge, error::Fork> {
+    pub fn fork(&mut self, actor: Option<String>, at: JsValue) -> Result<Automerge, error::Fork> {
         let actor = actor
             .map(|s| hex::decode(s).map(automerge::ActorId::from))
             .transpose()
             .map_err(error::BadActorId::from)?;
-        let heads: Result<Vec<am::ChangeHash>, _> = JS(heads).try_into();
-        let doc = if let Ok(heads) = heads {
+        let doc = if let Some(at) = get_view_point(at)? {
             // Historical forking retains its existing unsigned-only contract.
             if let Some(actor) = &actor {
                 self.doc.check_actor_binding(actor)?;
             }
-            let mut doc = self.doc.fork_at(&heads)?;
+            let mut doc = self.doc.fork_at(at)?;
             if let Some(actor) = actor {
                 doc.set_actor(actor)?;
             }
@@ -2811,6 +2806,8 @@ pub mod error {
         Automerge(#[from] AutomergeError),
         #[error(transparent)]
         BadChangeHashes(#[from] BadChangeHashes),
+        #[error(transparent)]
+        BadViewPoint(#[from] interop::error::BadViewPoint),
     }
 
     impl From<Fork> for JsValue {
