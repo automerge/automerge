@@ -1261,12 +1261,56 @@ fn fork_and_fork_at_carry_write_frontier() {
     assert!(fork.is_author_masked(&alice));
     assert!(fork.get(ROOT, "y").unwrap().is_none());
 
-    let fork_at = doc.fork_at(&doc.get_heads()).unwrap();
+    let fork_at = doc.fork_at(doc.get_heads()).unwrap();
     assert!(fork_at.is_author_masked(&alice));
     assert!(
         fork_at.get(ROOT, "y").unwrap().is_none(),
         "fork_at must not materialize the masked author"
     );
+}
+
+/// `fork_at` a view point with a write-frontier gives the fork that
+/// write-frontier, not the document's: here, nothing masked.
+#[test]
+fn fork_at_view_point_takes_its_write_frontier() {
+    let (mut doc, alice, epoch) = two_authors();
+    let revealed = doc.view_point();
+    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
+        .unwrap();
+
+    let fork = doc.fork_at(&revealed).unwrap();
+    assert!(!fork.is_author_masked(&alice));
+    assert_eq!(fork.get(ROOT, "y").unwrap().unwrap().0, 2.into());
+    assert_eq!(fork.view_point(), revealed);
+}
+
+/// As above, but the view point masks an author the document reveals.
+#[test]
+fn fork_at_masked_view_point_masks_the_fork() {
+    let (mut doc, alice, epoch) = two_authors();
+    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
+        .unwrap();
+    let masked = doc.view_point();
+    doc.reveal_author(&alice, &mut PatchLog::inactive())
+        .unwrap();
+
+    let fork = doc.fork_at(&masked).unwrap();
+    assert!(fork.is_author_masked(&alice));
+    assert!(fork.get(ROOT, "y").unwrap().is_none());
+    assert_eq!(fork.view_point(), masked);
+}
+
+/// `fork_at` a view point without a write-frontier keeps the document's, as
+/// `fork_at` bare heads does.
+#[test]
+fn fork_at_view_point_without_write_frontier_takes_the_documents() {
+    let (mut doc, alice, epoch) = two_authors();
+    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
+        .unwrap();
+
+    let fork = doc.fork_at(ViewPoint::new(doc.get_heads())).unwrap();
+    assert!(fork.is_author_masked(&alice));
+    assert_eq!(fork.view_point(), doc.view_point());
 }
 
 /// The forced-slow oracle materialises the current view through the

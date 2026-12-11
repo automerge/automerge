@@ -1235,20 +1235,23 @@ impl Automerge {
         fork
     }
 
-    /// Fork this document at the given heads
+    /// Fork this document at the view point `at`, such as the given heads
     ///
     /// This will create a new actor ID for the forked document.
     ///
-    /// Like [`Automerge::fork`], the process-local write-frontier policy is
-    /// carried into the fork: a masked author stays hidden in the forked
-    /// document. A boundary that is not reachable from `heads` is simply
-    /// pending in the fork.
-    pub fn fork_at(&self, heads: &[ChangeHash]) -> Result<Self, AutomergeError> {
+    /// The fork reads under the write-frontier of `at`. Bare heads, or a view
+    /// point without a write-frontier, carry the process-local write-frontier
+    /// policy into the fork like [`Automerge::fork`]: a masked author stays
+    /// hidden in the forked document. A boundary that is not reachable from
+    /// the heads is simply pending in the fork.
+    pub fn fork_at(&self, at: impl Into<ViewPoint>) -> Result<Self, AutomergeError> {
         if self.signing.is_required() {
             return Err(crate::signature::error::SigningError::ForkAtNotSupported.into());
         }
+        let at = at.into();
         let mut seen = HashSet::new();
-        let mut heads = heads
+        let mut heads = at
+            .heads()
             .iter()
             .filter(|head| seen.insert(**head))
             .copied()
@@ -1268,7 +1271,10 @@ impl Automerge {
         let mut f = Self::new_with_encoding(self.text_encoding());
         let changes = self.get_changes_by_hashes(hashes.into_iter().rev())?;
         f.apply_changes(changes)?;
-        f.set_write_frontier(self.get_write_frontier());
+        f.set_write_frontier(match at.write_frontier() {
+            Some(write_frontier) => write_frontier.get_write_frontier().clone(),
+            None => self.get_write_frontier(),
+        });
         Ok(f)
     }
 

@@ -451,20 +451,22 @@ impl AutoCommit {
         Ok(Self::from_document(self.doc.fork_prepared(prepared)))
     }
 
-    /// Fork this document at the given heads, committing pending edits first.
+    /// Fork this document at the view point `at`, such as the given heads,
+    /// committing pending edits first. See [`Automerge::fork_at`] for the
+    /// write-frontier of the fork.
     ///
     /// Not supported in required signing mode: the request is rejected with
     /// [`SigningError::ForkAtNotSupported`] before the open transaction is
     /// closed, so pending edits stay pending.
     ///
     /// [`SigningError::ForkAtNotSupported`]: crate::signature::error::SigningError::ForkAtNotSupported
-    pub fn fork_at(&mut self, heads: &[ChangeHash]) -> Result<Self, AutomergeError> {
+    pub fn fork_at(&mut self, at: impl Into<ViewPoint>) -> Result<Self, AutomergeError> {
         self.doc
             .signing
             .with_required(|| Err(crate::signature::error::SigningError::ForkAtNotSupported))?;
         self.ensure_transaction_closed();
         Ok(Self {
-            doc: self.doc.fork_at(heads)?,
+            doc: self.doc.fork_at(at)?,
             transaction: self.transaction.clone(),
             patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),

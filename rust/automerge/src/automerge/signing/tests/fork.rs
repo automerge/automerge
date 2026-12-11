@@ -323,7 +323,7 @@ fn required_mode_automerge_fork_at_is_unsupported() {
     let a = append_at_level(&mut doc, None, 1, 0);
     doc.insert_signatures([(a, sig(&k, &a))]);
     assert!(matches!(
-        doc.fork_at(&[a]),
+        doc.fork_at([a]),
         Err(AutomergeError::Signing(SigningError::ForkAtNotSupported))
     ));
 }
@@ -334,7 +334,7 @@ fn required_mode_autocommit_fork_at_is_unsupported_and_keeps_the_transaction_ope
     let mut auto = AutoCommit::from_config(crate::Config::default().signing(author(&k)).unwrap());
     auto.put(ROOT, "pending", 1).unwrap();
     assert!(matches!(
-        auto.fork_at(&[]),
+        auto.fork_at([]),
         Err(AutomergeError::Signing(SigningError::ForkAtNotSupported))
     ));
     assert_eq!(auto.pending_ops(), 1, "transaction stays open");
@@ -345,7 +345,7 @@ fn required_mode_autocommit_fork_at_is_unsupported_and_keeps_the_transaction_ope
 fn unsigned_autocommit_fork_at_commits_pending_edits_first() {
     let mut unsigned = AutoCommit::new();
     unsigned.put(ROOT, "pending", 1).unwrap();
-    let mut fork = unsigned.fork_at(&[]).unwrap();
+    let mut fork = unsigned.fork_at([]).unwrap();
     assert_eq!(unsigned.pending_ops(), 0);
     assert_eq!(unsigned.get_heads().len(), 1);
     assert!(fork.get_heads().is_empty());
