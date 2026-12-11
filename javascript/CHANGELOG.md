@@ -74,6 +74,10 @@
 * Reads through a nested object of a document that is not a view are at the
   latest document. Unchanged nested objects are shared with later versions of
   a document, so they no longer read at a version a later change superseded.
+* `changeAt` leaves the document it is given at its own heads, rather than
+  moving it to the heads the change was made at, where it read differently
+  from its own properties. The new document's cached `diff` patches start
+  from those heads, as the patches themselves do.
 
 ## 3.5.0
 
