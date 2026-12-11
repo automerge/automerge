@@ -1,9 +1,9 @@
-//! Register authors for new actors and refresh their derived visibility.
+//! Register masked authors for new actors and register them in the visibility
+//! mask.
 //!
 //! Borrow matching document fields with [`AuthorRegistration::new`], then use
 //! [`AuthorRegistration::register`] before the actors record operations.
 
-use crate::actor::ActorTable;
 use crate::author::Authors;
 use crate::change_graph::ChangeGraph;
 use crate::write_frontier::WriteFrontier;
@@ -11,16 +11,17 @@ use crate::Author;
 
 use super::visibility::FrontierVisibility;
 
-/// Associate new actors with authors under the existing write-frontier policy.
+/// Associate new actors with masked authors under the existing write-frontier
+/// policy.
 ///
 /// Actors must already be in the actor table and have no recorded operations.
-/// Refreshing their visibility therefore needs no operation-index rebuild or
-/// patch emission.
+/// Such an actor has no changes at any boundary, so a masked author's new
+/// actor is bounded at `0`, and no visibility re-derivation, operation-index
+/// rebuild or patch emission is needed.
 pub(super) struct AuthorRegistration<'a> {
     authors: &'a mut Authors,
     visibility: &'a mut FrontierVisibility,
     graph: &'a ChangeGraph,
-    actors: &'a ActorTable,
     policy: &'a WriteFrontier,
 }
 
@@ -30,34 +31,40 @@ impl<'a> AuthorRegistration<'a> {
         authors: &'a mut Authors,
         visibility: &'a mut FrontierVisibility,
         graph: &'a ChangeGraph,
-        actors: &'a ActorTable,
         policy: &'a WriteFrontier,
     ) -> Self {
         Self {
             authors,
             visibility,
             graph,
-            actors,
             policy,
         }
     }
 
-    /// Assign all actor-author pairs, then derive visibility once.
+    /// For each pair whose `author` is masked, assign the `actor` to the
+    /// `author` and hide all of the `actor`'s operations in the mask.
     ///
-    /// An empty batch leaves authors and visibility unchanged. Each actor must
-    /// have no recorded changes or operations yet.
+    /// Pairs of unmasked authors are skipped: the actor's mask entry is
+    /// already unrestricted, and the author is bound when the actor's first
+    /// change enters the change graph.
+    ///
+    /// # Panics
+    ///
+    /// If a masked author's `actor` already has changes, or is already bound
+    /// to a different identity.
     pub(super) fn register(&mut self, pairs: impl IntoIterator<Item = (Author<'static>, usize)>) {
-        let mut pairs = pairs.into_iter().peekable();
-        let should_derive = pairs.peek().is_some();
-        for (author, actor) in pairs {
-            debug_assert_eq!(self.graph.seq_for_actor(actor), 0);
+        for (author, actor) in pairs
+            .into_iter()
+            .filter(|(author, _)| self.policy.is_author_masked(author))
+        {
+            let actor = self
+                .graph
+                .fresh_actor(actor)
+                .unwrap_or_else(|| panic!("masked author's actor {actor} should have no changes"));
             self.authors
-                .assign_author(author, actor)
+                .assign_author(author, actor.actor_index())
                 .expect("new actor must have a compatible author association");
-        }
-        if should_derive {
-            *self.visibility =
-                FrontierVisibility::new(self.policy, self.graph, self.authors, self.actors);
+            self.visibility.bound_masked_actor(&actor);
         }
     }
 }
