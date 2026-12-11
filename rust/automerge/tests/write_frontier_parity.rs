@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
+use automerge::ViewPoint;
 use automerge::{
     hydrate,
     marks::{ExpandMark, Mark as TextMark},
@@ -356,11 +357,15 @@ impl Runner {
         let alice = Author::try_from("aaaa").unwrap();
         let bob = Author::try_from("bbbb").unwrap();
         let carol = Author::try_from("cccc").unwrap();
-        // Set the author before the actor: `set_author` regenerates the
+        // Set the author before the actor: `fork_with_author` generates a fresh
         // actor id.
-        let mut main = AutoCommit::new_with_encoding(ENCODING)
-            .with_author(Some(carol.clone()))
-            .with_actor(ActorId::from(vec![0x01]));
+        let mut main = AutoCommit::from_config(
+            automerge::Config::default()
+                .text_encoding(ENCODING)
+                .author(Some(carol.clone())),
+        )
+        .with_actor(ActorId::from(vec![0x01]))
+        .unwrap();
         // A shared init commit creates the sequence objects, so peer and
         // local write-frontier boundaries (all at or after these heads) never
         // hide the containers themselves — only their contents.
@@ -369,9 +374,10 @@ impl Runner {
         main.commit();
         let init_heads = main.get_heads();
         let peer = |main: &mut AutoCommit, author: &Author<'static>, actor: u8| {
-            main.fork()
-                .with_author(Some(author.clone()))
+            main.fork_with_author(Some(author.clone()))
+                .unwrap()
                 .with_actor(ActorId::from(vec![actor]))
+                .unwrap()
         };
         let peers = [peer(&mut main, &alice, 0xA0), peer(&mut main, &bob, 0xB0)];
         let model = main.hydrate(ROOT, None).unwrap();
@@ -797,7 +803,8 @@ impl Runner {
         .expect("saved document reloads")
         // Same actor as before: this is the same session continuing, and a
         // fixed actor keeps generated runs deterministic.
-        .with_actor(ActorId::from(vec![0x01]));
+        .with_actor(ActorId::from(vec![0x01]))
+        .unwrap();
         prop_assert_eq!(
             &before,
             &doc.document().hydrate(None),
@@ -846,7 +853,10 @@ impl Runner {
                 TestCaseError::fail(format!("model rejected patches: {e} ({patches:?})"))
             })?;
         let expected = match &self.isolated {
-            Some(heads) => self.main.hydrate(ROOT, Some(heads)).unwrap(),
+            Some(heads) => self
+                .main
+                .hydrate(ROOT, Some(ViewPoint::from(heads)))
+                .unwrap(),
             None => self.main.hydrate(ROOT, None).unwrap(),
         };
         prop_assert_eq!(&self.model, &expected, "patches: {:?}", patches);
@@ -908,6 +918,42 @@ impl Runner {
             &RichText::from_doc(&reload, &self.text),
             "spans() disagrees with reload oracle"
         );
+        let heads = self.main.get_heads();
+        self.check_view_point_parity(&heads)
+    }
+
+    /// Oracle 5: at `heads`, a view point whose write-frontier agrees with the
+    /// document's reads exactly like bare heads, which follow the document.
+    /// Two such view points are checked:
+    ///
+    /// * `view_at(heads)` has the document's own write-frontier, so it resolves
+    ///   through the policy-equality gate, and
+    /// * a policy that additionally masks an author with no changes differs
+    ///   from the document's but derives the same view, so it resolves through
+    ///   the derivation (collapsing back to the document's mask when the
+    ///   document has one).
+    fn check_view_point_parity(&mut self, heads: &[ChangeHash]) -> Result<(), TestCaseError> {
+        let doc = self.main.document();
+        let bare = ViewPoint::from(heads);
+        let expected = read_view(doc, &self.text, &bare)?;
+
+        let equal = doc.view_at(heads);
+        prop_assert_eq!(
+            &read_view(doc, &self.text, &equal)?,
+            &expected,
+            "a view point with the document's write-frontier disagrees with bare heads {:?}",
+            heads
+        );
+
+        let mut policy = doc.write_frontier();
+        policy.mask_author(Author::try_from("dddd").unwrap(), doc.get_heads());
+        let equivalent = ViewPoint::from(heads).with_write_frontier(policy);
+        prop_assert_eq!(
+            &read_view(doc, &self.text, &equivalent)?,
+            &expected,
+            "a view point deriving the document's view disagrees with bare heads {:?}",
+            heads
+        );
         Ok(())
     }
 }
@@ -917,6 +963,11 @@ fn run(ops: Vec<Op>, coverage: &RefCell<BTreeMap<&'static str, u64>>) -> Result<
     for op in ops {
         runner.step(op)?;
         runner.check_doc_oracles()?;
+    }
+    // View point parity at every head set the main document has held; per op, the
+    // oracles only check the current heads.
+    for heads in runner.main_history.clone() {
+        runner.check_view_point_parity(&heads)?;
     }
     runner.drain()?;
     let mut coverage = coverage.borrow_mut();
@@ -936,22 +987,32 @@ fn run(ops: Vec<Op>, coverage: &RefCell<BTreeMap<&'static str, u64>>) -> Result<
 fn regression_masked_overwrite_keeps_doc_op_a_conflict_candidate() {
     let alice = Author::try_from("aaaa").unwrap();
     let bob = Author::try_from("bbbb").unwrap();
-    let mut a = AutoCommit::new_with_encoding(ENCODING)
-        .with_author(Some(alice))
-        .with_actor(ActorId::from(vec![0xA0]));
+    let mut a = AutoCommit::from_config(
+        automerge::Config::default()
+            .text_encoding(ENCODING)
+            .author(Some(alice)),
+    )
+    .with_actor(ActorId::from(vec![0xA0]))
+    .unwrap();
     let child = a.put_object(ROOT, "k3", ObjType::Map).unwrap();
     a.put(&child, "c0", 0).unwrap();
     a.commit();
-    let mut b = AutoCommit::new_with_encoding(ENCODING)
-        .with_author(Some(bob.clone()))
-        .with_actor(ActorId::from(vec![0xB0]));
+    let mut b = AutoCommit::from_config(
+        automerge::Config::default()
+            .text_encoding(ENCODING)
+            .author(Some(bob.clone())),
+    )
+    .with_actor(ActorId::from(vec![0xB0]))
+    .unwrap();
     b.put(ROOT, "k3", 0).unwrap();
     b.commit();
     let boundary = b.get_heads();
     b.put(ROOT, "k3", 1).unwrap();
     b.commit();
 
-    let mut main = AutoCommit::new_with_encoding(ENCODING).with_actor(ActorId::from(vec![0x01]));
+    let mut main = AutoCommit::new_with_encoding(ENCODING)
+        .with_actor(ActorId::from(vec![0x01]))
+        .unwrap();
     main.mask_author(bob, &boundary); // pending until bob's changes arrive
     let mut model = main.hydrate(ROOT, None).unwrap();
     main.update_diff_cursor();
@@ -965,6 +1026,37 @@ fn regression_masked_overwrite_keeps_doc_op_a_conflict_candidate() {
         .apply_patches(ENCODING, main.diff_incremental())
         .unwrap();
     assert_eq!(model, main.hydrate(ROOT, None).unwrap());
+}
+
+#[test]
+fn regression_counter_conflict_after_masking() {
+    use Op::*;
+    // Minimal replay of the persisted counter/conflict failure. Both writes
+    // target k3; main's scalar and the peer's counter are initially concurrent.
+    // Keep the patches accumulated across merge and the mask transition.
+    run(
+        vec![
+            LocalEdit { key: 3, val: 0 },
+            PeerCounter {
+                peer: 0,
+                key: 3,
+                delta: 0,
+            },
+            SyncChanges { pair: 2 },
+            PeerCounter {
+                peer: 0,
+                key: 3,
+                delta: -1,
+            },
+            Merge { peer: 0 },
+            MaskAuthor {
+                peer: 0,
+                at_history: 1,
+            },
+        ],
+        &RefCell::new(BTreeMap::new()),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1010,9 +1102,8 @@ proptest! {
     ) {
         let alice = Author::try_from("aaaa").unwrap();
         let bob = Author::try_from("bbbb").unwrap();
-        let mut a = AutoCommit::new_with_encoding(ENCODING)
-            .with_author(Some(alice.clone()))
-            .with_actor(ActorId::from(vec![0xA0]));
+        let mut a = AutoCommit::from_config(automerge::Config::default().text_encoding(ENCODING).author(Some(alice.clone())))
+            .with_actor(ActorId::from(vec![0xA0])).unwrap();
         for (i, val) in alice_vals.iter().enumerate() {
             a.put(ROOT, key_name(i as u8), *val).unwrap();
             a.commit();
@@ -1020,9 +1111,8 @@ proptest! {
         // Alice's last change: she has no ops after this boundary.
         let boundary = a.get_heads();
         let mut b = a
-            .fork()
-            .with_author(Some(bob))
-            .with_actor(ActorId::from(vec![0xB0]));
+            .fork_with_author(Some(bob)).unwrap()
+            .with_actor(ActorId::from(vec![0xB0])).unwrap();
         for (i, val) in bob_vals.iter().enumerate() {
             b.put(ROOT, key_name(i as u8), *val).unwrap();
             b.commit();
@@ -1111,9 +1201,13 @@ fn regression_shrunk_reveal_sequence_replays() {
 fn regression_reveal_under_visible_mark_carries_the_mark() {
     let alice = Author::try_from("aaaa").unwrap();
     let carol = Author::try_from("cccc").unwrap();
-    let mut main = AutoCommit::new_with_encoding(ENCODING)
-        .with_author(Some(carol.clone()))
-        .with_actor(ActorId::from(vec![0x01]));
+    let mut main = AutoCommit::from_config(
+        automerge::Config::default()
+            .text_encoding(ENCODING)
+            .author(Some(carol.clone())),
+    )
+    .with_actor(ActorId::from(vec![0x01]))
+    .unwrap();
     let text = main.put_object(ROOT, "text", ObjType::Text).unwrap();
     main.commit();
     let boundary = main.get_heads();
@@ -1121,9 +1215,10 @@ fn regression_reveal_under_visible_mark_carries_the_mark() {
     main.commit();
     // alice marks the middle character; her mark is never masked.
     let mut peer = main
-        .fork()
-        .with_author(Some(alice.clone()))
-        .with_actor(ActorId::from(vec![0xA0]));
+        .fork_with_author(Some(alice.clone()))
+        .unwrap()
+        .with_actor(ActorId::from(vec![0xA0]))
+        .unwrap();
     peer.mark(
         &text,
         TextMark::new("bold".into(), 0i64, 1, 2),
@@ -1147,4 +1242,230 @@ fn regression_reveal_under_visible_mark_carries_the_mark() {
         RichText::from_doc(main.document(), &text),
         "patch-replayed rich text disagrees with spans() after the reveal"
     );
+}
+
+/// The ops a view must be stable across: changes to the main
+/// document's write-frontier, and merges of peer changes, which may add actors
+/// and so shift the actor table that masks are indexed by. (`MaskAuthor` at an
+/// unseen boundary, `PeerPut` and `SpliceText` commit on a *peer*, so they
+/// only reach the main document through a later merge.)
+///
+/// A view whose write-frontier has a pending boundary changes what it shows
+/// once a merge delivers that boundary, so merges are skipped for such views.
+fn gen_view_point_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        2 => (0..2usize).prop_map(|peer| Op::Merge { peer }),
+        1 => (0..2usize, any::<u8>(), any::<i64>())
+            .prop_map(|(peer, key, val)| Op::PeerPut { peer, key, val }),
+        1 => (0..2usize, any::<usize>(), any::<usize>(), gen_text())
+            .prop_map(|(peer, pos, del, text)| Op::SpliceText { peer, pos, del, text }),
+        2 => (0..2usize, any::<usize>())
+            .prop_map(|(peer, at_history)| Op::MaskAuthor { peer, at_history }),
+        1 => (0..2usize).prop_map(|peer| Op::RevealAuthor { peer }),
+        1 => (
+            proptest::option::of(any::<usize>()),
+            proptest::option::of(any::<usize>()),
+            proptest::option::of(any::<usize>()),
+        )
+            .prop_map(|(alice_at, bob_at, carol_at)| Op::BulkReplacePolicy {
+                alice_at, bob_at, carol_at
+            }),
+        2 => any::<usize>().prop_map(|at_history| Op::MaskAuthorLocal { at_history }),
+        1 => Just(Op::RevealAuthorLocal),
+    ]
+}
+
+/// Read the [`Automerge`] document at the given [`ViewPoint`].
+///
+/// The `text` object is used to gather the marks for the object.
+///
+/// The `diff` between the empty document and `at` is replayed, and the body
+/// asserts that the hydrated document is equivalent to the replayed document.
+fn read_view(
+    doc: &Automerge,
+    text: &ObjId,
+    at: &ViewPoint,
+) -> Result<(hydrate::Value, Vec<TextMark>), TestCaseError> {
+    assert_diff_replays(doc, &ViewPoint::default(), at)?;
+    Ok((
+        doc.hydrate(Some(at.clone())),
+        doc.marks_at(text, at).unwrap(),
+    ))
+}
+
+/// The patches [`hydrate::Value`] can replay.
+///
+/// Note that it cannot apply `Mark` patches, since these are currently marked
+/// as `todo!()`. Hydrated values carry no marks, so dropping them loses nothing
+/// from comparisons.
+///
+/// See <https://github.com/automerge/automerge/issues/1794>.
+fn replayable(patches: &[Patch]) -> impl Iterator<Item = Patch> + '_ {
+    patches
+        .iter()
+        .filter(|p| !matches!(p.action, PatchAction::Mark { .. }))
+        .cloned()
+}
+
+/// Assert that `diff(from, to)`, replayed over the view at `from`, reaches the
+/// view at `to`. The two view points may differ in heads, write-frontier, or
+/// both, so each end of the diff can be read under a different mask.
+fn assert_diff_replays(
+    doc: &Automerge,
+    from: &ViewPoint,
+    to: &ViewPoint,
+) -> Result<(), TestCaseError> {
+    let mut replayed = doc.hydrate(Some(from.clone()));
+    let patches = doc.diff(from, to);
+    replayed
+        .apply_patches(ENCODING, replayable(&patches))
+        .map_err(|e| TestCaseError::fail(format!("diff did not replay: {e} ({patches:?})")))?;
+    prop_assert_eq!(
+        &replayed,
+        &doc.hydrate(Some(to.clone())),
+        "diff from {:?} to {:?} does not replay, patches: {:?}",
+        from,
+        to,
+        patches
+    );
+    Ok(())
+}
+
+/// What [`a_view_is_stable_across_write_frontier_changes`] must
+/// reach in some case. The first four are ways the document can move away
+/// from a view:
+///
+/// * `current heads` — a view at the current heads with a different
+///   write-frontier must not be answered from the op-set indexes,
+/// * `historical heads` — the view's heads, not the current ones, must be read,
+/// * `document write-frontier empty` — the document has no mask while the view
+///   does,
+/// * `view write-frontier empty` — the view has no mask while the document
+///   does, and
+/// * `merge` is a merge that changed the document under a view.
+const VIEW_COVERAGE: &[&str] = &[
+    "current heads",
+    "historical heads",
+    "document write-frontier empty",
+    "view write-frontier empty",
+    "merge",
+];
+
+/// View stability: a view at a [`ViewPoint`] taken from `view_point()` or
+/// `view_at()` keeps reading identically however the document's write-frontier
+/// changes afterwards, and across merges that do not deliver a boundary the
+/// view's write-frontier is waiting for.
+///
+/// A generated prefix builds the document, a view point is taken at the current
+/// or at a historical head set, and each subsequent [`gen_view_point_op`] must
+/// leave every read of the view unchanged. When the view point is taken it must
+/// read exactly like bare heads, so the stable view is also the correct one.
+/// After each op, `diff` from the view point, and from the previous op's view
+/// point, to the document's current view point must replay: these are diffs
+/// across differing write-frontiers.
+///
+/// Every [`VIEW_COVERAGE`] entry must be reached in some case, so the property
+/// cannot pass vacuously.
+#[test]
+fn a_view_is_stable_across_write_frontier_changes() {
+    let config = ProptestConfig {
+        source_file: Some(file!()),
+        ..Default::default()
+    };
+    let mut runner = TestRunner::new(config);
+    let coverage = RefCell::new(BTreeMap::<&'static str, u64>::new());
+    let strategy = (
+        proptest::collection::vec(gen_op(), 0..30),
+        proptest::option::of(any::<usize>()),
+        proptest::collection::vec(gen_view_point_op(), 1..8),
+    );
+    let result = runner.run(&strategy, |(setup, view_at, changes)| {
+        let mut r = Runner::new();
+        for op in setup {
+            r.step(op)?;
+        }
+        let view_point = {
+            let history = &r.main_history;
+            let at = view_at.map(|i| history[i % history.len()].clone());
+            let doc = r.main.document();
+            match at {
+                None => doc.view_point(),
+                Some(heads) => doc.view_at(heads),
+            }
+        };
+        let expected = read_view(r.main.document(), &r.text, &view_point)?;
+        prop_assert_eq!(
+            &read_view(
+                r.main.document(),
+                &r.text,
+                &ViewPoint::from(view_point.heads())
+            )?,
+            &expected,
+            "a view of the document's write-frontier disagrees with bare heads"
+        );
+        let view_write_frontier = view_point
+            .write_frontier()
+            .expect("view_point and view_at have a write frontier");
+        let view_write_frontier_empty = view_write_frontier.is_empty();
+        let view_write_frontier_pending = {
+            let doc = r.main.document();
+            view_write_frontier
+                .get_write_frontier()
+                .values()
+                .flatten()
+                .any(|hash| doc.get_change_by_hash(hash).is_none())
+        };
+        let mut reached = std::collections::BTreeSet::new();
+        let mut previous = r.main.document().view_point();
+        for op in changes {
+            let merge = matches!(op, Op::Merge { .. });
+            if merge && view_write_frontier_pending {
+                continue;
+            }
+            let name = op.name();
+            let heads_before = r.main.get_heads();
+            r.step(op)?;
+            if merge && r.main.get_heads() != heads_before {
+                reached.insert("merge");
+            }
+            let doc = r.main.document();
+            prop_assert_eq!(
+                &read_view(doc, &r.text, &view_point)?,
+                &expected,
+                "read of the view changed after {}",
+                name
+            );
+            let now = doc.view_point();
+            assert_diff_replays(doc, &view_point, &now)?;
+            assert_diff_replays(doc, &previous, &now)?;
+            previous = now;
+            if read_view(doc, &r.text, &ViewPoint::from(view_point.heads()))? != expected {
+                reached.insert(if view_at.is_none() {
+                    "current heads"
+                } else {
+                    "historical heads"
+                });
+                if doc.write_frontier().is_empty() {
+                    reached.insert("document write-frontier empty");
+                }
+                if view_write_frontier_empty {
+                    reached.insert("view write-frontier empty");
+                }
+            }
+        }
+        let mut coverage = coverage.borrow_mut();
+        for category in reached {
+            *coverage.entry(category).or_insert(0) += 1;
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        panic!("{}\n{}", e, runner);
+    }
+    let coverage = coverage.into_inner();
+    eprintln!("view coverage (cases): {coverage:?}");
+    for category in VIEW_COVERAGE {
+        let count = coverage.get(category).copied().unwrap_or(0);
+        assert!(count > 0, "no case reached {category:?}: {coverage:?}");
+    }
 }

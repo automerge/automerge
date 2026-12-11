@@ -152,10 +152,10 @@ mod tests {
     /// A two-author map, masked at its heads so that a mask is present but
     /// nothing is hidden.
     fn masked_doc() -> AutoCommit {
-        let mut doc = AutoCommit::new().with_author(Some(author(1)));
+        let mut doc = AutoCommit::from_config(crate::Config::default().author(Some(author(1))));
         doc.put(ROOT, "k", 1).unwrap();
         doc.commit();
-        doc.set_author(Some(author(2)));
+        doc = doc.fork_with_author(Some(author(2))).unwrap();
         doc.put(ROOT, "k", 2).unwrap();
         doc.commit();
         let heads = doc.get_heads();
@@ -182,7 +182,7 @@ mod tests {
         let am = doc.document();
         let obj = am.exid_to_obj(&ROOT).unwrap();
         let range = am.ops().prop_range(&obj.id, "k");
-        let read = am.read_at(Some(&heads));
+        let read = am.read_at(Some(&crate::ViewPoint::from(&heads)));
         let visible = am.ops().iter_range(&range).visible(am.ops(), &read);
         assert!(matches!(visible.inner().skipper(), VisIter::Scan(_)));
     }

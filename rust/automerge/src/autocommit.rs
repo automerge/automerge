@@ -13,6 +13,8 @@ use crate::patches::PatchLog;
 use crate::sync::SyncDoc;
 use crate::transaction::{CommitOptions, Transactable};
 use crate::types::ObjMeta;
+use crate::view_point::ViewPoint;
+use crate::SignatureBatchOutcome;
 use crate::{hydrate, AnonymizeError, Bundle, Fragment, OnPartialLoad, TextEncoding};
 use crate::{sync, ObjType, Patch, ReadDoc, ScalarValue, ROOT};
 use crate::{
@@ -45,7 +47,7 @@ use crate::{LoadOptions, VerificationMode};
 ///
 /// ## Synchronization
 ///
-/// To synchronise call [`Self::sync()`] which returns an implementation of [`SyncDoc`]
+/// To synchronise call [`Self::sync()`], which checks eligibility before returning [`SyncDoc`] access
 ///
 /// ## Patches, maintaining materialized views
 ///
@@ -65,7 +67,7 @@ pub struct AutoCommit {
     pub(crate) doc: Automerge,
     transaction: Option<(PatchLog, TransactionInner)>,
     patch_log: PatchLog,
-    diff_cursor: Vec<ChangeHash>,
+    diff_cursor: ViewPoint,
     save_cursor: Vec<ChangeHash>,
     isolation: Option<Vec<ChangeHash>>,
 }
@@ -79,7 +81,7 @@ impl Default for AutoCommit {
             doc: Automerge::new(),
             transaction: None,
             patch_log: PatchLog::inactive(),
-            diff_cursor: Vec::new(),
+            diff_cursor: ViewPoint::default(),
             save_cursor: Vec::new(),
             isolation: None,
         }
@@ -95,29 +97,101 @@ impl AutoCommit {
         self.doc.diff_opset(&other.doc)
     }
 
+    /// Create a document from construction-time configuration.
+    pub fn from_config(config: crate::Config) -> AutoCommit {
+        Self::from_document(Automerge::from_config(config))
+    }
+
     pub fn new_with_encoding(encoding: TextEncoding) -> AutoCommit {
-        let doc = Automerge::new_with_encoding(encoding);
+        Self::from_document(Automerge::new_with_encoding(encoding))
+    }
+
+    /// Wrap a fresh document with no transaction, patches or cursors.
+    fn from_document(doc: Automerge) -> AutoCommit {
         AutoCommit {
             doc,
             transaction: None,
             patch_log: PatchLog::inactive(),
-            diff_cursor: Vec::new(),
+            diff_cursor: ViewPoint::default(),
             save_cursor: Vec::new(),
             isolation: None,
         }
     }
 
-    /// Return a copy of this document with its data anonymized.
+    /// Verify and insert signatures for applied changes, then complete
+    /// publication once. See [`Automerge::insert_signatures`].
+    ///
+    /// The required-mode check runs first: an unsigned document returns
+    /// [`SignatureBatchOutcome::Rejected`] with its pending transaction left
+    /// open. In required mode the pending transaction is committed, then the
+    /// batch runs with this document's patch collection.
+    pub fn insert_signatures(
+        &mut self,
+        inputs: impl IntoIterator<Item = (ChangeHash, crate::signature::ed25519::Signature)>,
+    ) -> SignatureBatchOutcome {
+        if let Err(error) = self.doc.signing.require() {
+            return SignatureBatchOutcome::Rejected {
+                error: error.into(),
+            };
+        }
+        self.with_patch_log(|doc, log| {
+            Ok::<_, std::convert::Infallible>(doc.insert_signatures_log_patches(inputs, log))
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// Discover the signatures the fixed local author should produce next.
+    /// See [`Automerge::signing_requests`].
+    ///
+    /// The required-mode check runs first: an unsigned document fails with its
+    /// pending transaction left open. In required mode the pending
+    /// transaction is committed so its change can be requested, then the
+    /// owned snapshot is returned.
+    pub fn signing_requests(
+        &mut self,
+    ) -> Result<crate::SigningRequests, crate::signing::error::SigningMode> {
+        self.doc.signing.require()?;
+        self.ensure_transaction_closed();
+        self.doc.signing_requests()
+    }
+
+    /// Whether locally committed drafts remain unpublished. See
+    /// [`Automerge::has_unpublished_changes`].
+    ///
+    /// Read-only: an open transaction is neither closed nor counted, since
+    /// its operations are not applied history yet.
+    pub fn has_unpublished_changes(&self) -> bool {
+        self.doc.has_unpublished_changes()
+    }
+
+    /// Return a copy of this document with its data anonymized, committing
+    /// pending edits first.
+    ///
+    /// The copy is always a new unsigned diagnostic document with rewritten
+    /// hashes and no proofs, drafts or publication state; see
+    /// [`Automerge::anonymize`].
     pub fn anonymize(&mut self) -> Result<Self, AnonymizeError> {
         self.ensure_transaction_closed();
-        Ok(Self {
-            doc: self.doc.anonymize()?,
+        Ok(Self::wrap_anonymized(self.doc.anonymize()?))
+    }
+
+    /// Like [`Self::anonymize`], but deterministic: anonymizing the same
+    /// document with the same `seed` always produces the same result,
+    /// including the same rewritten change hashes.
+    pub fn anonymize_with_seed(&mut self, seed: [u8; 32]) -> Result<Self, AnonymizeError> {
+        self.ensure_transaction_closed();
+        Ok(Self::wrap_anonymized(self.doc.anonymize_with_seed(seed)?))
+    }
+
+    fn wrap_anonymized(doc: Automerge) -> Self {
+        Self {
+            doc,
             transaction: None,
             patch_log: PatchLog::inactive(),
-            diff_cursor: Vec::new(),
+            diff_cursor: ViewPoint::default(),
             save_cursor: Vec::new(),
             isolation: None,
-        })
+        }
     }
 
     pub fn load(data: &[u8]) -> Result<Self, AutomergeError> {
@@ -126,7 +200,7 @@ impl AutoCommit {
             doc,
             transaction: None,
             patch_log: PatchLog::inactive(),
-            diff_cursor: Vec::new(),
+            diff_cursor: ViewPoint::default(),
             save_cursor: Vec::new(),
             isolation: None,
         })
@@ -138,7 +212,7 @@ impl AutoCommit {
             doc,
             transaction: None,
             patch_log: PatchLog::inactive(),
-            diff_cursor: Vec::new(),
+            diff_cursor: ViewPoint::default(),
             save_cursor: Vec::new(),
             isolation: None,
         })
@@ -167,7 +241,7 @@ impl AutoCommit {
             doc,
             transaction: None,
             patch_log: PatchLog::inactive(),
-            diff_cursor: Vec::new(),
+            diff_cursor: ViewPoint::default(),
             save_cursor: Vec::new(),
             isolation: None,
         })
@@ -178,10 +252,10 @@ impl AutoCommit {
     pub fn reset_diff_cursor(&mut self) {
         self.ensure_transaction_closed();
         self.patch_log = PatchLog::inactive();
-        self.diff_cursor = Vec::new();
+        self.diff_cursor = ViewPoint::default();
     }
 
-    /// Sets the [`Self::diff_cursor()`] to the current view heads, discards any
+    /// Sets the [`Self::diff_cursor()`] to the current [`ViewPoint`], discards any
     /// accumulated patches, and begins recording subsequent view changes for
     /// [`Self::diff_incremental()`]. This includes write-frontier visibility
     /// changes and transitions into or out of isolation.
@@ -189,16 +263,19 @@ impl AutoCommit {
     /// Tracking can be disabled with [`Self::reset_diff_cursor()`].
     pub fn update_diff_cursor(&mut self) {
         self.ensure_transaction_closed();
-        let heads = self.get_heads();
+        let cursor = self.view_point();
         self.patch_log.truncate();
         self.patch_log
-            .transition_to(&self.doc, |d| d.visible(&heads))
+            .transition_to(&self.doc, |d| d.visible_at(&cursor))
             .expect("AutoCommit's patch log always belongs to its document");
-        self.diff_cursor = heads;
+        self.diff_cursor = cursor;
     }
 
-    /// Returns the cursor set by [`Self::update_diff_cursor()`]
-    pub fn diff_cursor(&self) -> Vec<ChangeHash> {
+    /// Returns the cursor set by [`Self::update_diff_cursor()`].
+    ///
+    /// Before tracking starts, or after [`Self::reset_diff_cursor()`], this is
+    /// the empty document.
+    pub fn diff_cursor(&self) -> ViewPoint {
         self.diff_cursor.clone()
     }
 
@@ -207,34 +284,49 @@ impl AutoCommit {
         self.doc.make_patches(patch_log)
     }
 
-    /// Compares the document at historical heads `before` and `after`, using
-    /// the current write-frontier state for both. Equal heads produce no
-    /// patches, even if write-frontier visibility has changed since those heads
-    /// were observed. The heads need not be chronological, and isolation does
-    /// not change the meaning of these explicit heads.
+    /// Compares the document at the view points `before` and `after`.
+    ///
+    /// A view point is read under its own write-frontier, or under the
+    /// document's current write-frontier if it has none. A [`ViewPoint`] from
+    /// [`Self::view_point()`] or [`Self::view_at()`] carries the current
+    /// write-frontier, so it keeps describing the same view after a later
+    /// [`Self::mask_author()`] or [`Self::reveal_author()`]. Comparing two such
+    /// view points at the same heads yields exactly the visibility change between
+    /// them, as patches revealing or hiding the affected authors' ops.
+    ///
+    /// The view points need not be chronological: if `after` precedes `before`,
+    /// the patches move the document backwards. They are also independent of
+    /// isolation: while the document is isolated with [`Self::isolate()`], each
+    /// view point is still read at its own heads, not at the isolated ones.
     ///
     /// This comparison does not consume or use the accumulated patch log. Use
-    /// [`Self::diff_incremental()`] to update a previously observed view,
-    /// including visibility changes caused by the write-frontier.
+    /// [`Self::diff_incremental()`] to update a previously observed view.
     ///
     /// Diffs generally require a sequential scan of the document's operations.
-    pub fn diff(&mut self, before: &[ChangeHash], after: &[ChangeHash]) -> Vec<Patch> {
-        self.diff_inner(ObjMeta::root(), before, after, true)
+    pub fn diff(
+        &mut self,
+        before: impl Into<ViewPoint>,
+        after: impl Into<ViewPoint>,
+    ) -> Vec<Patch> {
+        self.diff_inner(ObjMeta::root(), before.into(), after.into(), true)
     }
 
     fn diff_inner(
         &mut self,
         obj: ObjMeta,
-        before: &[ChangeHash],
-        after: &[ChangeHash],
+        before: ViewPoint,
+        after: ViewPoint,
         recursive: bool,
     ) -> Vec<Patch> {
         self.ensure_transaction_closed();
-        if before == after {
+        // A view point from bare heads follows the document, so compare under
+        // the document's write-frontier rather than structurally.
+        if before.eq_under(&after, || self.doc.write_frontier()) {
             return Vec::new();
         }
-        let heads = self.doc.get_heads();
-        if before.is_empty() && after == heads {
+        if before.heads().is_empty()
+            && after.eq_under(&self.doc.view_point(), || self.doc.write_frontier())
+        {
             // The view set by `log_current_state` equals the current visible
             // clock, so patches are generated fast: no historical clocks are
             // needed.
@@ -242,7 +334,7 @@ impl AutoCommit {
             self.doc.log_current_state(obj, &mut patch_log, recursive);
             patch_log.make_patches(&self.doc)
         } else {
-            let clock = self.doc.clock_range(before, after);
+            let clock = self.doc.clock_range(&before, &after);
             let mut patch_log = PatchLog::active();
             patch_log
                 .record(
@@ -250,16 +342,15 @@ impl AutoCommit {
                     |events| {
                         DiffIter::log(&self.doc, obj, clock, events, recursive);
                     },
-                    |d| d.visible(after),
+                    |d| d.visible_at(&after),
                 )
                 .expect("a fresh patch log belongs to any document");
             patch_log.make_patches(&self.doc)
         }
     }
 
-    /// Compares historical heads for a given object, using the current
-    /// write-frontier state for both, as in [`Self::diff()`]. The accumulated
-    /// patch log is not used or consumed.
+    /// Compares view points for a given object, as in [`Self::diff()`]. The
+    /// accumulated patch log is not used or consumed.
     ///
     /// `diff(before, after)` is equivalent to
     /// `diff_obj(&ROOT, before, after, true)`.
@@ -267,20 +358,20 @@ impl AutoCommit {
     /// # Arguments
     ///
     /// * `obj` - The object to start the diff at.
-    /// * `before` - heads from [`Self::get_heads()`] at beginning point in the documents history
-    /// * `after` - heads from [`Self::get_heads()`] at ending point in the documents history.
+    /// * `before` - a [`ViewPoint`] (e.g. from [`Self::view_point()`]) at the beginning point in the documents history
+    /// * `after` - a [`ViewPoint`] at the ending point in the documents history.
     /// * `recursive` - if false, do not also diff child objects
     ///
     /// Note: `before` and `after` do not have to be chronological. Document state can move backward.
     pub fn diff_obj(
         &mut self,
         obj: &ExId,
-        before: &[ChangeHash],
-        after: &[ChangeHash],
+        before: impl Into<ViewPoint>,
+        after: impl Into<ViewPoint>,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
         let meta = self.doc.exid_to_obj(obj)?;
-        Ok(self.diff_inner(meta, before, after, recursive))
+        Ok(self.diff_inner(meta, before.into(), after.into(), recursive))
     }
 
     /// Returns patches updating the view observed at the diff cursor to the
@@ -299,14 +390,14 @@ impl AutoCommit {
     /// without returning its patches.
     pub fn diff_incremental(&mut self) -> Vec<Patch> {
         self.ensure_transaction_closed();
-        let patches = if self.patch_log.is_active() && !self.diff_cursor.is_empty() {
+        let patches = if self.patch_log.is_active() && !self.diff_cursor.heads().is_empty() {
             let heads = self.get_heads();
             self.patch_to(&heads);
             self.patch_log.make_patches(&self.doc)
         } else {
-            let heads = self.get_heads();
+            let current = self.view_point();
             let diff_cursor = self.diff_cursor();
-            self.diff(&diff_cursor, &heads)
+            self.diff(diff_cursor, current)
         };
         self.update_diff_cursor();
         patches
@@ -318,19 +409,65 @@ impl AutoCommit {
             doc: self.doc.fork(),
             transaction: self.transaction.clone(),
             patch_log: PatchLog::inactive(),
-            diff_cursor: vec![],
+            diff_cursor: ViewPoint::default(),
             save_cursor: vec![],
             isolation: None,
         }
     }
 
+    /// Fork this document for use by `author`. See
+    /// [`Automerge::fork_with_author`].
+    ///
+    /// # Errors
+    ///
+    /// Eligibility is decided before the open transaction is closed: a
+    /// rejected different-author fork leaves pending edits, author and actor
+    /// untouched. Uncommitted edits count as unpublished local changes in
+    /// required mode. A permitted fork first commits pending edits into this
+    /// document, as [`Self::fork`] does.
+    pub fn fork_with_author(
+        &mut self,
+        author: Option<Author<'static>>,
+    ) -> Result<Self, AutomergeError> {
+        self.fork_with_options(crate::ForkOptions::default().author(author))
+    }
+
+    /// Check all full-fork choices before committing pending source edits.
+    ///
+    /// # Errors
+    /// See [`Automerge::fork_with_options`]. Pending edits also prevent changing
+    /// a signing author or taking their actor under a different identity.
+    pub fn fork_with_options(
+        &mut self,
+        options: crate::ForkOptions,
+    ) -> Result<Self, AutomergeError> {
+        let pending_actor = self
+            .transaction
+            .as_ref()
+            .filter(|_| self.pending_ops() > 0)
+            .map(|(_, tx)| &self.doc.ops.actors[tx.actor_index()]);
+        let prepared = self.doc.prepare_fork(options, pending_actor)?;
+        self.ensure_transaction_closed();
+        Ok(Self::from_document(self.doc.fork_prepared(prepared)))
+    }
+
+    /// Fork this document at the given heads, committing pending edits first.
+    ///
+    /// Not supported in required signing mode: the request is rejected with
+    /// [`SigningError::ForkAtNotSupported`] before the open transaction is
+    /// closed, so pending edits stay pending.
+    ///
+    /// [`SigningError::ForkAtNotSupported`]: crate::signature::error::SigningError::ForkAtNotSupported
     pub fn fork_at(&mut self, heads: &[ChangeHash]) -> Result<Self, AutomergeError> {
+        self.doc
+            .signing
+            .with_required(|| Err(crate::signature::error::SigningError::ForkAtNotSupported))?;
         self.ensure_transaction_closed();
         Ok(Self {
             doc: self.doc.fork_at(heads)?,
             transaction: self.transaction.clone(),
             patch_log: PatchLog::inactive(),
-            diff_cursor: vec![],
+            diff_cursor: ViewPoint::default(),
             save_cursor: vec![],
             isolation: None,
         })
@@ -343,28 +480,35 @@ impl AutoCommit {
         &self.doc
     }
 
-    pub fn with_actor(mut self, actor: ActorId) -> Self {
-        self.ensure_transaction_closed();
-        self.doc.set_actor(actor);
-        self
+    /// Choose an actor, consuming this document. See [`Self::set_actor`].
+    pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
+        self.select_actor(actor)?;
+        Ok(self)
     }
 
-    pub fn set_actor(&mut self, actor: ActorId) -> &mut Self {
-        self.ensure_transaction_closed();
-        self.doc.set_actor(actor);
-        self
+    /// Choose an actor, checking its identity before committing pending edits.
+    ///
+    /// Prefer automatic actor management. If later imports bind a previously
+    /// unused selected actor to a different identity, the next local edit
+    /// panics; see [`Automerge::set_actor`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects an actor established under a different named or anonymous
+    /// identity, leaving the transaction open and the current actor unchanged.
+    #[deprecated(
+        since = "0.13.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
+    pub fn set_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
+        self.select_actor(actor)
     }
 
-    pub fn with_author(mut self, author: Option<Author<'static>>) -> Self {
+    fn select_actor(&mut self, actor: ActorId) -> Result<&mut Self, AutomergeError> {
+        self.check_actor_binding(&actor)?;
         self.ensure_transaction_closed();
-        self.doc.set_author(author);
-        self
-    }
-
-    pub fn set_author(&mut self, author: Option<Author<'static>>) -> &mut Self {
-        self.ensure_transaction_closed();
-        self.doc.set_author(author);
-        self
+        self.doc.select_actor(actor)?;
+        Ok(self)
     }
 
     pub fn get_actor(&self) -> &ActorId {
@@ -373,6 +517,13 @@ impl AutoCommit {
 
     pub fn get_actors_for_author(&self, author: &Author<'_>) -> Vec<ActorId> {
         self.doc.get_actors_for_author(author)
+    }
+
+    /// Read-only check that `actor` may be used by this document's fixed
+    /// author; see [`Automerge::check_actor_binding`]. Does not close the
+    /// open transaction.
+    pub fn check_actor_binding(&self, actor: &ActorId) -> Result<(), AutomergeError> {
+        self.doc.check_actor_binding(actor)
     }
 
     pub fn get_author_for_actor(&self, actor: &ActorId) -> Option<Author<'_>> {
@@ -537,22 +688,33 @@ impl AutoCommit {
         self.with_patch_log(|doc, log| doc.load_incremental_log_patches(data, log))
     }
 
-    pub fn apply_changes(
-        &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
+    /// Apply changes, encoded chunk groups, or already-decoded groups.
+    /// See [`Automerge::apply_changes`] for accepted inputs and signing rules.
+    pub fn apply_changes<I>(&mut self, changes: I) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
         self.with_patch_log(|doc, log| doc.apply_changes_log_patches(changes, log))
     }
 
-    pub fn apply_changes_batch(
-        &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
+    pub fn apply_changes_batch<I>(&mut self, changes: I) -> Result<(), AutomergeError>
+    where
+        I: IntoIterator,
+        I::Item: TryInto<crate::LoadedGroup>,
+        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
+    {
         self.with_patch_log(|doc, log| doc.apply_changes_batch_log_patches(changes, log))
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
+    ///
+    /// See [`Automerge::merge_and_log_patches`] for the signing-mode contract.
+    /// A mode mismatch is rejected before either document's open transaction
+    /// is closed, so pending edits on both sides are left as they were.
     pub fn merge(&mut self, other: &mut AutoCommit) -> Result<Vec<ChangeHash>, AutomergeError> {
+        self.doc.try_guard_mode(&other.doc)?;
         other.ensure_transaction_closed();
         self.with_patch_log(|doc, log| doc.merge_and_log_patches(&mut other.doc, log))
     }
@@ -562,24 +724,31 @@ impl AutoCommit {
         self.save_with_options(SaveOptions::default())
     }
 
+    /// See [`Automerge::save_with_options`]. In required signing mode the
+    /// incremental cursor advances to the published heads actually emitted,
+    /// not to the document heads.
     pub fn save_with_options(&mut self, options: SaveOptions) -> Vec<u8> {
         self.ensure_transaction_closed();
         self.doc.remove_unused_actors(true);
         let bytes = self.doc.save_with_options(options);
         if !bytes.is_empty() {
-            self.save_cursor = self.doc.get_heads()
+            self.save_cursor = self.doc.published_heads()
         }
         bytes
     }
 
     /// Save the document and attempt to load it before returning - slow!
+    ///
+    /// See [`Automerge::save_and_verify`]: required-mode output is verified
+    /// by a required-mode load of the published projection.
     pub fn save_and_verify(&mut self) -> Result<Vec<u8>, AutomergeError> {
         let bytes = self.save();
-        Self::load(&bytes)?;
+        self.doc.verify_saved(&bytes)?;
         Ok(bytes)
     }
 
-    /// EXPERIMENTAL: Write the set of changes in `hashes` to a "bundle"
+    /// EXPERIMENTAL: Write the set of changes in `hashes` to a "bundle".
+    /// See [`Automerge::bundle`] for signing-mode rejection.
     ///
     /// A "bundle" is a compact representation of a set of changes which uses
     /// the same compression tricks as the document encoding we use in
@@ -618,11 +787,16 @@ impl AutoCommit {
     /// changes. This is useful if you know you have only made a small change since the last [`Self::save()`]
     /// and you want to immediately send it somewhere (e.g. you've inserted a single character in a
     /// text object).
+    ///
+    /// In required signing mode only published history is emitted (see
+    /// [`Automerge::save_after`]) and the cursor records the published heads
+    /// that were actually emitted, so drafts published later are still
+    /// included by a subsequent call.
     pub fn save_incremental(&mut self) -> Vec<u8> {
         self.ensure_transaction_closed();
         let bytes = self.doc.save_after(&self.save_cursor);
         if !bytes.is_empty() {
-            self.save_cursor = self.doc.get_heads()
+            self.save_cursor = self.doc.published_heads()
         }
         bytes
     }
@@ -732,6 +906,22 @@ impl AutoCommit {
         }
     }
 
+    /// The [`ViewPoint`] of the current state of the document.
+    ///
+    /// This closes the transaction first, if one is in progress. While
+    /// isolated, the view point is at the isolation heads, like
+    /// [`Self::get_heads`].
+    pub fn view_point(&mut self) -> ViewPoint {
+        let view = ViewPoint::new(self.get_heads());
+        view.with_write_frontier(self.doc.write_frontier())
+    }
+
+    /// The view point at `at`, with the document's current write-frontier, see
+    /// [`Automerge::view_at`].
+    pub fn view_at(&mut self, at: impl Into<ViewPoint>) -> ViewPoint {
+        self.doc.view_at(at)
+    }
+
     /// Commit any uncommitted changes
     ///
     /// Returns [`None`] if there were no operations to commit
@@ -817,13 +1007,20 @@ impl AutoCommit {
         .expect("AutoCommit's patch log always belongs to its document")
     }
 
-    /// An implementation of [`crate::sync::SyncDoc`] for this autocommit
+    /// Acquire borrowed sync access, committing pending edits only after
+    /// checking that this unsigned document can use the protocol.
     ///
-    /// This ensures that any outstanding transactions for this document are committed before
-    /// taking part in the sync protocol
-    pub fn sync(&mut self) -> impl SyncDoc + '_ {
+    /// # Errors
+    /// Required signing mode returns [`SigningError::SyncNotSupported`]
+    /// without closing the open transaction.
+    ///
+    /// [`SigningError::SyncNotSupported`]: crate::signature::error::SigningError::SyncNotSupported
+    pub fn sync(&mut self) -> Result<impl SyncDoc + '_, AutomergeError> {
+        self.doc
+            .signing
+            .with_required(|| Err(crate::signature::error::SigningError::SyncNotSupported))?;
         self.ensure_transaction_closed();
-        SyncWrapper { inner: self }
+        Ok(SyncWrapper { inner: self })
     }
 
     /// Get the hash of the change that contains the given `opid`.
@@ -836,17 +1033,17 @@ impl AutoCommit {
         self.doc.hash_for_opid(opid)
     }
 
-    fn get_scope(&self, heads: Option<&[ChangeHash]>) -> ReadAt<'_> {
-        // heads arg takes priority
-        if let Some(h) = heads {
+    fn get_scope(&self, at: Option<&ViewPoint>) -> ReadAt<'_> {
+        // an explicit view point takes priority
+        if let Some(view) = at {
             // the heads == current-heads shortcut (an unscoped read) is only
             // sound with no transaction in flight: pending ops are already in
             // the op set but not yet under the graph's heads
             return if self.transaction.is_none() {
-                self.doc.read_at(Some(h))
+                self.doc.read_at(Some(view))
             } else {
                 self.doc
-                    .read_scoped(std::borrow::Cow::Owned(self.doc.visible(h)))
+                    .read_scoped(std::borrow::Cow::Owned(self.doc.visible_at(view)))
             };
         }
         match (&self.isolation, &self.transaction) {
@@ -854,7 +1051,7 @@ impl AutoCommit {
             (Some(_), Some((_, t))) => t.read_at(&self.doc),
             // then look at clock for isolation (no transaction is open, so
             // isolation at the current heads can read unscoped)
-            (Some(i), None) => self.doc.read_at(Some(i)),
+            (Some(i), None) => self.doc.read_at(Some(&ViewPoint::from(i))),
             _ => self.doc.read_current(),
         }
     }
@@ -880,22 +1077,23 @@ impl ReadDoc for AutoCommit {
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Parents<'_>, AutomergeError> {
         self.doc
-            .parents_for(obj.as_ref(), self.get_scope(Some(heads)))
+            .parents_for(obj.as_ref(), self.get_scope(Some(&at.into())))
     }
 
     fn keys<O: AsRef<ExId>>(&self, obj: O) -> Keys<'_> {
         self.doc.keys_for(obj.as_ref(), self.get_scope(None))
     }
 
-    fn keys_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Keys<'_> {
-        self.doc.keys_for(obj.as_ref(), self.get_scope(Some(heads)))
+    fn keys_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Keys<'_> {
+        self.doc
+            .keys_for(obj.as_ref(), self.get_scope(Some(&at.into())))
     }
 
-    fn iter_at<O: AsRef<ExId>>(&self, obj: O, heads: Option<&[ChangeHash]>) -> DocIter<'_> {
-        self.doc.iter_for(obj.as_ref(), self.get_scope(heads))
+    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<ViewPoint>) -> DocIter<'_> {
+        self.doc.iter_for(obj.as_ref(), self.get_scope(at.as_ref()))
     }
 
     fn iter(&self) -> DocIter<'_> {
@@ -915,10 +1113,10 @@ impl ReadDoc for AutoCommit {
         &'a self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> MapRange<'a> {
         self.doc
-            .map_range_for(obj.as_ref(), range, self.get_scope(Some(heads)))
+            .map_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into())))
     }
 
     fn list_range<O: AsRef<ExId>, R: RangeBounds<usize>>(&self, obj: O, range: R) -> ListRange<'_> {
@@ -930,28 +1128,28 @@ impl ReadDoc for AutoCommit {
         &self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> ListRange<'_> {
         self.doc
-            .list_range_for(obj.as_ref(), range, self.get_scope(Some(heads)))
+            .list_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into())))
     }
 
     fn values<O: AsRef<ExId>>(&self, obj: O) -> Values<'_> {
         self.doc.values_for(obj.as_ref(), self.get_scope(None))
     }
 
-    fn values_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Values<'_> {
+    fn values_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Values<'_> {
         self.doc
-            .values_for(obj.as_ref(), self.get_scope(Some(heads)))
+            .values_for(obj.as_ref(), self.get_scope(Some(&at.into())))
     }
 
     fn length<O: AsRef<ExId>>(&self, obj: O) -> usize {
         self.doc.length_for(obj.as_ref(), self.get_scope(None))
     }
 
-    fn length_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> usize {
+    fn length_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> usize {
         self.doc
-            .length_for(obj.as_ref(), self.get_scope(Some(heads)))
+            .length_for(obj.as_ref(), self.get_scope(Some(&at.into())))
     }
 
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {
@@ -965,20 +1163,20 @@ impl ReadDoc for AutoCommit {
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<Mark>, AutomergeError> {
         self.doc
-            .marks_for(obj.as_ref(), self.get_scope(Some(heads)))
+            .marks_for(obj.as_ref(), self.get_scope(Some(&at.into())))
     }
 
     fn get_marks<O: AsRef<ExId>>(
         &self,
         obj: O,
         index: usize,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError> {
         self.doc
-            .get_marks_for(obj.as_ref(), index, self.get_scope(heads))
+            .get_marks_for(obj.as_ref(), index, self.get_scope(at.as_ref()))
     }
 
     fn text<O: AsRef<ExId>>(&self, obj: O) -> Result<String, AutomergeError> {
@@ -988,9 +1186,10 @@ impl ReadDoc for AutoCommit {
     fn text_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<String, AutomergeError> {
-        self.doc.text_for(obj.as_ref(), self.get_scope(Some(heads)))
+        self.doc
+            .text_for(obj.as_ref(), self.get_scope(Some(&at.into())))
     }
 
     fn spans<O: AsRef<ExId>>(&self, obj: O) -> Result<Spans<'_>, AutomergeError> {
@@ -1000,22 +1199,22 @@ impl ReadDoc for AutoCommit {
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Spans<'_>, AutomergeError> {
         self.doc
-            .spans_for(obj.as_ref(), self.get_scope(Some(heads)))
+            .spans_for(obj.as_ref(), self.get_scope(Some(&at.into())))
     }
 
     fn get_cursor<O: AsRef<ExId>, I: Into<CursorPosition>>(
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError> {
         self.doc.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at),
+            self.get_scope(at.as_ref()),
             MoveCursor::After,
         )
     }
@@ -1024,13 +1223,13 @@ impl ReadDoc for AutoCommit {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
         self.doc.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at),
+            self.get_scope(at.as_ref()),
             move_cursor,
         )
     }
@@ -1039,22 +1238,22 @@ impl ReadDoc for AutoCommit {
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
         self.doc
-            .get_cursor_position_for(obj.as_ref(), cursor, self.get_scope(at))
+            .get_cursor_position_for(obj.as_ref(), cursor, self.get_scope(at.as_ref()))
     }
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
         // Like every other read, hydration goes through `get_scope` so an
         // isolated document (or one with a transaction in flight) hydrates
         // the view the other reads see.
         self.doc
-            .hydrate_obj_for(obj.as_ref(), self.get_scope(heads))
+            .hydrate_obj_for(obj.as_ref(), self.get_scope(at.as_ref()))
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1070,10 +1269,10 @@ impl ReadDoc for AutoCommit {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError> {
         self.doc
-            .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(heads)))
+            .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into())))
     }
 
     fn get_all<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1089,10 +1288,10 @@ impl ReadDoc for AutoCommit {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError> {
         self.doc
-            .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(heads)))
+            .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into())))
     }
 
     fn get_missing_deps(&self, heads: &[ChangeHash]) -> Vec<ChangeHash> {
@@ -1406,7 +1605,7 @@ struct SyncWrapper<'a> {
 
 impl SyncDoc for SyncWrapper<'_> {
     fn generate_sync_message(&self, sync_state: &mut sync::State) -> Option<sync::Message> {
-        self.inner.doc.generate_sync_message(sync_state)
+        self.inner.doc.generate_unsigned_sync_message(sync_state)
     }
 
     fn receive_sync_message(
@@ -1414,9 +1613,8 @@ impl SyncDoc for SyncWrapper<'_> {
         sync_state: &mut sync::State,
         message: sync::Message,
     ) -> Result<(), AutomergeError> {
-        self.inner.with_patch_log(|doc, log| {
-            doc.receive_sync_message_log_patches(sync_state, message, log)
-        })
+        self.inner
+            .with_patch_log(|doc, log| doc.receive_sync_message_inner(sync_state, message, log))
     }
 
     // I dont like this function - it makes sense on automerge but not autocommit
@@ -1429,17 +1627,179 @@ impl SyncDoc for SyncWrapper<'_> {
     ) -> Result<(), AutomergeError> {
         self.inner
             .doc
-            .receive_sync_message_log_patches(sync_state, message, patch_log)
+            .receive_sync_message_inner(sync_state, message, patch_log)
     }
 }
 
 #[cfg(test)]
+#[path = "autocommit/author_tests.rs"]
+mod author_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::transaction::Transactable;
+    use crate::{Author, WriteFrontier, ROOT};
 
     fn is_send<S: Send>() {}
 
     #[test]
     fn test_autocommit_is_send() {
-        is_send::<super::AutoCommit>();
+        is_send::<AutoCommit>();
+    }
+
+    /// A document with two committed changes; returns the heads after the first.
+    fn doc_with_history() -> (AutoCommit, Vec<ChangeHash>) {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "a", 1).unwrap();
+        doc.commit();
+        let before = doc.get_heads();
+        doc.put(ROOT, "b", 2).unwrap();
+        doc.commit();
+        (doc, before)
+    }
+
+    #[test]
+    fn view_point_is_current_heads() {
+        let (mut doc, _) = doc_with_history();
+        let inner = doc.document();
+        assert_eq!(
+            inner.view_point(),
+            inner.view_at(ViewPoint::from(inner.get_heads()))
+        );
+        let view = ViewPoint::from(doc.get_heads());
+        assert_eq!(doc.view_point(), doc.view_at(view));
+    }
+
+    #[test]
+    fn view_point_closes_open_transaction() {
+        let (mut doc, _) = doc_with_history();
+        let committed = doc.get_heads();
+        doc.put(ROOT, "pending", 1).unwrap();
+        let vp = doc.view_point();
+        assert_ne!(vp.heads(), committed.as_slice());
+        assert_eq!(vp.heads(), doc.get_heads().as_slice());
+    }
+
+    #[test]
+    fn view_point_follows_isolation() {
+        let (mut doc, before) = doc_with_history();
+        let after = doc.get_heads();
+        doc.isolate(&before);
+        assert_eq!(doc.view_point(), doc.view_at(ViewPoint::from(&before)));
+        doc.integrate();
+        assert_eq!(doc.view_point(), doc.view_at(ViewPoint::from(&after)));
+    }
+
+    /// The same heads in a different order denote the same [`ViewPoint`], so
+    /// the `before == after` short-circuit in `diff` fires.
+    #[test]
+    fn diff_equal_short_circuit_is_order_independent() {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "a", 1).unwrap();
+        doc.commit();
+        let mut other = doc.fork();
+        other.put(ROOT, "b", 2).unwrap();
+        other.commit();
+        doc.put(ROOT, "c", 3).unwrap();
+        doc.commit();
+        doc.merge(&mut other).unwrap();
+        let heads = doc.get_heads();
+        assert_eq!(heads.len(), 2, "need two heads to permute");
+        let reversed = vec![heads[1], heads[0]];
+        assert!(doc.diff(heads.clone(), reversed.clone()).is_empty());
+        assert!(doc.document().diff(heads, reversed).is_empty());
+    }
+
+    #[test]
+    fn diff_cursor_is_a_view_point() {
+        let (mut doc, _) = doc_with_history();
+        doc.update_diff_cursor();
+        assert_eq!(doc.diff_cursor(), doc.view_point());
+
+        doc.put(ROOT, "later", 1).unwrap();
+        doc.commit();
+        assert_ne!(doc.diff_cursor(), doc.view_point());
+        let _ = doc.diff_incremental();
+        assert_eq!(doc.diff_cursor(), doc.view_point());
+
+        doc.reset_diff_cursor();
+        assert_eq!(doc.diff_cursor(), ViewPoint::default());
+    }
+
+    #[test]
+    fn view_point_carries_the_write_frontier() {
+        let (mut doc, _) = doc_with_history();
+        let vp = doc.view_point();
+        assert_eq!(vp.write_frontier(), Some(&doc.document().write_frontier()));
+        assert_eq!(vp.heads(), doc.get_heads().as_slice());
+    }
+
+    #[test]
+    fn view_at_gives_heads_the_current_write_frontier() {
+        let (mut doc, before) = doc_with_history();
+        let vp = doc.view_at(&before);
+        assert_eq!(vp.heads(), before.as_slice());
+        assert_eq!(vp.write_frontier(), Some(&doc.document().write_frontier()));
+        // at the current heads it is exactly view_point()
+        let heads = doc.get_heads();
+        assert_eq!(doc.view_at(&heads), doc.view_point());
+    }
+
+    #[test]
+    fn view_at_keeps_an_existing_write_frontier() {
+        let (mut doc, before) = doc_with_history();
+        let view = ViewPoint::from(&before).with_write_frontier(WriteFrontier::new());
+        // mask someone so the document's frontier differs from the view's
+        doc.mask_author(Author::from(vec![9u8; 4]), &[]);
+        assert_ne!(doc.document().write_frontier(), WriteFrontier::new());
+        assert_eq!(doc.view_at(view.clone()), view);
+    }
+
+    #[test]
+    fn view_point_is_stable_across_frontier_changes() {
+        let (mut doc, _) = doc_with_history();
+        let taken = doc.view_point();
+        doc.mask_author(Author::from(vec![9u8; 4]), &[]);
+        assert_ne!(taken, doc.view_point());
+        assert_eq!(taken.heads(), doc.view_point().heads());
+    }
+
+    #[test]
+    fn following_view_point_is_not_structurally_equal_to_view_point() {
+        let (mut doc, _) = doc_with_history();
+        let heads = doc.get_heads();
+        assert_ne!(ViewPoint::from(&heads), doc.view_point());
+        assert!(
+            ViewPoint::from(&heads).eq_under(&doc.view_point(), || doc.document().write_frontier())
+        );
+    }
+
+    /// `diff(&heads, &heads)` has two following view points and
+    /// `diff(view_point(), view_point())` two with a write-frontier. Both must
+    /// still short-circuit, and so must the mixed case.
+    #[test]
+    fn diff_short_circuit_holds_with_and_without_a_write_frontier() {
+        let (mut doc, _) = doc_with_history();
+        let heads = doc.get_heads();
+        let vp = doc.view_point();
+        assert!(doc.diff(&heads, &heads).is_empty());
+        assert!(doc.diff(vp.clone(), vp.clone()).is_empty());
+        assert!(doc.diff(&heads, vp.clone()).is_empty());
+        assert!(doc.diff(vp, &heads).is_empty());
+    }
+
+    /// The empty-to-current fast path must fire whether `after` follows the
+    /// document or carries its current write-frontier. Both routes must agree
+    /// with the historical path on `Automerge`.
+    #[test]
+    fn diff_fast_path_fires_with_and_without_a_write_frontier() {
+        let (mut doc, _) = doc_with_history();
+        let heads = doc.get_heads();
+        let vp = doc.view_point();
+        let expected = doc.document().clone().diff([], &heads);
+        assert!(!expected.is_empty());
+        assert_eq!(doc.diff([], &heads), expected);
+        assert_eq!(doc.diff([], vp), expected);
     }
 }

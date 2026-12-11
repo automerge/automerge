@@ -260,6 +260,7 @@ macro_rules! __log {
  }
 
 mod actor;
+mod admission;
 pub mod anonymize;
 mod author;
 mod autocommit;
@@ -267,9 +268,9 @@ mod automerge;
 mod autoserde;
 mod change;
 mod change_graph;
-mod change_queue;
 mod clock;
 mod columnar;
+mod config;
 mod convert;
 mod cursor;
 pub mod error;
@@ -285,6 +286,8 @@ pub mod op_set2;
 pub mod patches;
 mod read;
 mod sequence_tree;
+pub mod signature;
+mod staging;
 mod storage;
 pub mod sync;
 mod text_diff;
@@ -292,31 +295,47 @@ mod text_value;
 pub mod transaction;
 mod types;
 mod value;
+mod view_point;
 mod write_frontier;
 
 pub use crate::anonymize::AnonymizeError;
-pub use crate::automerge::{Automerge, LoadOptions, OnPartialLoad, SaveOptions, StringMigration};
+pub use crate::automerge::signing::{
+    PublicationError, SignatureBatchOutcome, SignatureInsertError, SignatureInsertOutcome,
+    SignatureRejection, SigningRequest, SigningRequests,
+};
+pub use crate::automerge::{
+    signing, Automerge, LoadOptions, OnPartialLoad, SaveOptions, StringMigration,
+};
 pub use author::Author;
 pub use autocommit::AutoCommit;
 pub use autoserde::AutoSerde;
+#[doc(hidden)]
+pub use change::ParsedChange;
 pub use change::{Change, LoadError as LoadChangeError};
 #[doc(hidden)]
-pub use change_graph::Fragment;
+pub use change_graph::{Fragment, InvalidFragmentBytes};
+pub use config::{Config, ForkOptions};
 pub use cursor::{Cursor, CursorPosition, MoveCursor, OpCursor};
 pub use error::InvalidActorId;
 pub use error::InvalidChangeHashSlice;
-pub use error::{AutomergeError, PatchLogMismatch};
+pub use error::{AutomergeError, PatchLogMismatch, SigningAuthorError};
 pub use exid::{ExId as ObjId, ObjIdFromBytesError};
 pub use legacy::Change as ExpandedChange;
 pub use op_set2::{ChangeMetadata, Parent, Parents, ScalarValue as ScalarValueRef, ValueRef};
 pub use patches::{Patch, PatchAction, PatchLog};
 pub use read::{ReadDoc, Stats};
 pub use sequence_tree::SequenceTree;
+pub use signature::{
+    signing_message, verify_signature, Signature, SignatureBytes, SignatureTag, Verification,
+};
+pub use storage::load::LoadedGroup;
 pub use storage::{Bundle, BundleChange, BundleChangeIter, VerificationMode};
 pub use text_value::ConcreteTextValue;
 pub use transaction::BlockOrText;
 pub use types::{ActorId, ChangeHash, ObjType, OpType, ParseChangeHashError, Prop, TextEncoding};
 pub use value::{ScalarValue, Value};
+pub use view_point::ViewPoint;
+pub use write_frontier::WriteFrontier;
 
 /// The object ID for the root map of a document
 pub const ROOT: ObjId = ObjId::Root;

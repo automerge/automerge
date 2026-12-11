@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+* The local author is fixed at creation or load. Use an authored `clone` to
+  write with another identity; historical author metadata is preserved.
+
+### Added
+
+* Experimental required signing mode (`init`/`load` with
+  `{ signing: true, author }`): `signingRequests` returns owned
+  `{ hash, message }` entries for every unsigned local draft, even while causal
+  publication is blocked. The application routes messages to the fixed author’s
+  signer. `insertSignatures(doc, inputOrArray, opts?)`
+  returns `{ doc, outcome }` where `outcome` is a `rejected` /
+  `completed` / `publicationFailed` union with an owned result per entry, and
+  `hasUnpublishedChanges` reports publication status. `save` writes only
+  published history with its proofs; `merge` between signing documents moves
+  published history only and mixed-mode merges throw. Signed documents reject
+  `generateSyncMessage`/`receiveSyncMessage` and historical clones. A
+  document in either mode never writes through an actor bound to another
+  identity: `load`/`clone` reject conflicting actor choices. If later imports
+  bind a manually selected actor to another identity, a subsequent local change
+  raises an invariant panic rather than continuing that identity’s chain.
+  Signature insertion and merge reject active change callbacks, including
+  captured outer documents and either merge handle. `anonymize` of a signing document is a new
+  unsigned diagnostic copy with no proofs, drafts or publication state.
+  Malformed `insertSignatures` entries are rejected by length before their
+  bytes are copied.
+* `ViewPoint`, `{ heads, writeFrontier? }`, identifies the view from which a
+  document is read. `view`, `diff` and `diffPath` accept `Heads | ViewPoint`.
+  Bare heads read under the document's write-frontier at the time of the read,
+  as before. `getViewPoint(doc)` returns the current view point, and
+  `viewAt(doc, at)` gives heads the document's current write-frontier. A view
+  at these view points, and every read through it (`toJS`, `spans`,
+  `getCursor`, `getCursorPosition`), keeps showing the same document after a
+  later `maskAuthor` or `revealAuthor`. `diff` between view points with
+  different write-frontiers reports what the difference hides or reveals, even
+  at the same heads.
+* A view point's write-frontier may name a boundary the document has not
+  received yet. That author is hidden entirely until a merge delivers the
+  boundary, after which the view shows their changes up to it.
+* `equalsViewPoint(a, b)` compares two view points. A view point without a
+  write-frontier never equals one with a write-frontier, so pass both through
+  `viewAt` to compare them with respect to a document.
+
 ## 3.5.0
 
 Changes since 3.4.1.

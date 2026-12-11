@@ -1,5 +1,87 @@
 ## Unreleased
 
+### Breaking Changes
+
+* The `set_author` and `with_author` methods have been removed. Being able to
+  mutate author's created complexity for introducing change attestation. Authors
+  are now set via `Config` and `Automerge::from_config`, or when using
+  `Automerge::fork_with_options` and `Automerge::fork_with_author`.
+* `Automerge` no longer implements `SyncDoc`. Documents that do not require
+  attestation can still use the sync protocol by first calling
+  `Automerge::sync()?`.
+* `Automerge::set_actor` and `AutoCommit::set_actor` now return `Result`. They
+  are also marked as deprecated to move callers away from managing `ActorId`s
+  themselves.
+  The operations will fail when an `ActorId` becomes associated with more than
+  one author.
+* `ReadDoc::hydrate`, `ReadDoc::iter_at`, `ReadDoc::get_marks`,
+  `ReadDoc::get_cursor`, `ReadDoc::get_cursor_moving`,
+  `ReadDoc::get_cursor_position` and `Automerge::hydrate` now take
+  `Option<ViewPoint>` instead of `Option<&[ChangeHash]>`. `None` still reads
+  the current document. Callers passing `Some(&heads)` should pass
+  `Some(heads.into())`. `AutoCommit::diff_cursor` now returns a `ViewPoint`.
+
+### Deprecated
+
+* `LoadOptions::migrate_strings` is deprecated. The majority of documents should
+  have migrated and so this option will be removed in another major version.
+
+### Added
+
+* `ViewPoint` is introduced to identify the view from which a document is read:
+  the heads of the document, and optionally a `WriteFrontier`. Every `ReadDoc`
+  `*_at` method, and `diff` and `diff_obj` on `Automerge` and `AutoCommit`, now
+  take `impl Into<ViewPoint>`. `Vec<ChangeHash>` and `&[ChangeHash]` convert
+  into a `ViewPoint` without a write-frontier, which reads under the document's
+  write-frontier at the time of the read, so existing callers are unaffected.
+* `Automerge::view_point` and `AutoCommit::view_point` return the current view
+  point, and `view_at` gives heads the document's current write-frontier. Reads
+  and diffs at these view points keep showing the same document after the
+  document's write-frontier changes. `ViewPoint::with_write_frontier` gives a
+  view point any write-frontier, and `diff` between view points with different
+  write-frontiers reports what the difference hides or reveals, even at the same
+  heads.
+* A view point's write-frontier may name a boundary the document has not
+  received yet. That author is hidden entirely until a merge delivers the
+  boundary, after which the view shows their changes up to it.
+* `ViewPoint` equality is structural, so a view point without a write-frontier
+  never equals one with a write-frontier. Pass both through `view_at` to compare
+  them with respect to a document.
+* `WriteFrontier` is now public, and implements `PartialEq` and `Eq`.
+* `Automerge::from_config` and `Autocommit::from_config` are introduced to allow
+  the construction of new documents with the given options. Currently the
+  options consist of an opaque `Author` or an ED25519 public key `Author`, and
+  the `TextEncoding`.
+
+#### Automerge Attestation
+
+This release includes major work on introducing attestation to Automerge to
+allow for changes to be signed and verified by ED25519 cryptographic keys. The
+introduction of this feature means the addition and changes of existing APIs.
+
+Documents prior to attestation remain compatible with the existing APIs.
+However, they cannot be upgraded to a document that can be attested. This would
+necessarily require the documents to have authors and signatures for the
+relevant changes.
+
+Certain methods are affected by a document that is being attested:
+* `SyncDoc` is not implemented for these documents, and `Automerge::sync` and
+  `Autocommit::sync` will return an error if it is an attested document.
+* `Automerge::anonymize` will return an `Automerge` document that is no longer
+  attested.
+* `Automerge::merge` requires both documents to be of the same mode, that is
+  either un-attested documents or attested documents.
+* `Automerge::save` and other saving methods will now persist encoded signature
+  data. When loading documents, a `VerificationMode` can be supplied via
+  `LoadOptions::verification_mode`. When `VerificationMode::Check` is used, then
+  signatures are expected to accompany changes to verify them.
+  If signatures are encountered with `VerificationMode::DontCheck`, then the
+  load will fail.
+* An attested document necessarily needs changes to be signed. In order to know
+  what to sign, use `Automerge::signing_requests`. Once signatures have been
+  created, use `Automerge::insert_signatures` which produces a report of the
+  outcome.
+
 ### Fixed
 
 * `ReadDoc::get_marks` is now much faster (a benchmark on a 100,000 character

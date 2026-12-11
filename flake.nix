@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "nixpkgs/nixos-26.05";
-    # Retain Node 18 for compatibility tests and Node 20 for release builds.
+    # Retain older Node versions for compatibility and WASM tests.
     nixpkgs-node18.url = "nixpkgs/nixos-23.11";
     nixos-unstable.url = "nixpkgs/nixos-unstable-small";
 
@@ -44,8 +44,7 @@
         nodejs = pkgs.nodejs_26;
         ci-nodejs = pkgs.nodejs_24;
         nodejs-18 = node18-pkgs.nodejs_18;
-        # Node 20 is also retained to preserve the release build's runtime.
-        release-nodejs = node18-pkgs.nodejs_20;
+        nodejs-20 = node18-pkgs.nodejs_20;
 
         ci-rust-toolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust/rust-toolchain.toml).override {
           extensions = ["clippy" "rustfmt"];
@@ -88,19 +87,19 @@
           exec cargo "$@"
         '';
 
-        # CI pins wasm-bindgen-cli 0.2.127 (see .github/workflows/ci.yaml);
-        # the CLI version must match the `wasm-bindgen` crate in rust/Cargo.lock.
+        # This CLI version must match the `wasm-bindgen` crate pinned in
+        # rust/automerge-wasm/Cargo.toml (and thus rust/Cargo.lock).
         wasm-bindgen-cli = unstable.buildWasmBindgenCli rec {
           src = pkgs.fetchCrate {
             pname = "wasm-bindgen-cli";
-            version = "0.2.127";
-            hash = "sha256-di+qBAdd7pENLiIB9CoZoab+W5xeDoByMREcCGTSzWo=";
+            version = "0.2.130";
+            hash = "sha256-9Og1O/6/VC3sc5hBjoIWBErmLW2UHGMsTQO+6+m/dng=";
           };
 
           cargoDeps = unstable.rustPlatform.fetchCargoVendor {
             inherit src;
             inherit (src) pname version;
-            hash = "sha256-FTv2GZIAQs0ePdIZXIXil7JbZ6kIT05VG6vqC1qNFxQ=";
+            hash = "sha256-j81sUf1m5yXU4FJfGj7GV+hdqVCV8mRmNb0QIsMCjqw=";
           };
         };
 
@@ -337,7 +336,7 @@
           ]
           ++ native-ci-inputs;
 
-        ci-wasm-tests = mk-ci-command "ci-wasm-tests" ([release-nodejs] ++ wasm-ci-inputs) ''
+        ci-wasm-tests = mk-ci-command "ci-wasm-tests" ([nodejs-20] ++ wasm-ci-inputs) ''
           export WASM_CARGO=wasm-cargo
           export PUPPETEER_SKIP_DOWNLOAD=1
           exec ./scripts/ci/wasm_tests
@@ -359,7 +358,7 @@
           exec ./scripts/ci/node_18_packaging_test
         '';
 
-        release-js-build = mk-ci-command "release-js-build" ([release-nodejs] ++ wasm-ci-inputs) ''
+        release-js-build = mk-ci-command "release-js-build" ([ci-nodejs] ++ wasm-ci-inputs) ''
           export WASM_CARGO=wasm-cargo
           export PUPPETEER_SKIP_DOWNLOAD=1
           cd ./javascript
@@ -367,7 +366,7 @@
           exec node ./scripts/build.mjs
         '';
 
-        release-js-docs = mk-ci-command "release-js-docs" ([release-nodejs] ++ wasm-ci-inputs) ''
+        release-js-docs = mk-ci-command "release-js-docs" ([ci-nodejs] ++ wasm-ci-inputs) ''
           export WASM_CARGO=wasm-cargo
           export PUPPETEER_SKIP_DOWNLOAD=1
           cd ./javascript
@@ -376,9 +375,9 @@
           exec npm exec -- typedoc --out api-docs
         '';
 
-        release-js-publish = mk-ci-command "release-js-publish" [release-nodejs] ''
+        release-js-pack = mk-ci-command "release-js-pack" [ci-nodejs] ''
           cd ./javascript
-          exec npm publish "$@"
+          exec npm pack --ignore-scripts "$@"
         '';
 
         ci-linux =
@@ -425,7 +424,7 @@
             ci-wasm-tests
             release-js-build
             release-js-docs
-            release-js-publish
+            release-js-pack
             ;
         };
       in rec {

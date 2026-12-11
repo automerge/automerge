@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use automerge::ViewPoint;
 use automerge::{
     hydrate_list, hydrate_map,
     iter::Span,
@@ -33,14 +34,14 @@ fn simple_update_text() {
 fn update_text_big_ole_graphemes() {
     let actor1 = ActorId::from_str("aaaaaa").unwrap();
     let actor2 = ActorId::from_str("bbbbbb").unwrap();
-    let mut doc = AutoCommit::new().with_actor(actor1);
+    let mut doc = AutoCommit::new().with_actor(actor1).unwrap();
     let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
 
     // <200d> is a "zero-width joiner" which is used to combine multiple graphemes into one.
     // combining man+woman+boy should render as a single emoji of a familry of three
     doc.splice_text(&text, 0, 0, "left👨‍👩‍👦right").unwrap();
 
-    let mut doc2 = doc.fork().with_actor(actor2);
+    let mut doc2 = doc.fork().with_actor(actor2).unwrap();
     // man, woman, girl - a different family of three
     doc2.update_text(&text, "left👨‍👩‍👧right").unwrap();
 
@@ -875,7 +876,9 @@ fn incorrect_patches_produced_when_isolating_and_integrating() {
 
     // Hard code actor ID to avoid flakes in patch ordering
     let actor = ActorId::from_str("aaaaaa").unwrap();
-    let mut doc = AutoCommit::new_with_encoding(TextEncoding::UnicodeCodePoint).with_actor(actor);
+    let mut doc = AutoCommit::new_with_encoding(TextEncoding::UnicodeCodePoint)
+        .with_actor(actor)
+        .unwrap();
 
     let beginning = doc.get_heads();
 
@@ -999,7 +1002,8 @@ fn splicing_into_multibyte_characters() {
         deps: vec![parent_hash],
         extra_bytes: Vec::new(),
     };
-    doc.apply_changes(vec![weird_change.into()]).unwrap();
+    doc.apply_changes(vec![automerge::Change::from(weird_change)])
+        .unwrap();
 
     assert_eq!(doc.text(&text).unwrap(), "ABBBBB\u{fffc}C");
 
@@ -1080,7 +1084,10 @@ fn get_marks_agrees_with_marks_at_every_index() {
     let marks_at = doc.marks_at(&text, &heads).unwrap();
     for index in 0..len_at + 2 {
         assert_eq!(
-            mark_pairs(&doc.get_marks(&text, index, Some(&heads)).unwrap()),
+            mark_pairs(
+                &doc.get_marks(&text, index, Some(ViewPoint::from(&heads)))
+                    .unwrap()
+            ),
             marks_covering(&marks_at, index),
             "marks at index {index} at heads"
         );

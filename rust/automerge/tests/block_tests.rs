@@ -735,7 +735,7 @@ fn diff_emits_block_updates() {
     let parents = doc.put_object(&block, "parents", ObjType::List).unwrap();
 
     let heads = doc.get_heads();
-    let patches = doc.diff(&[], &heads);
+    let patches = doc.diff([], &heads);
 
     let expected_patches = vec![
         Patch {
@@ -777,7 +777,7 @@ fn diff_emits_block_updates() {
     // which exercises a different code path
     doc.splice_text(&text, 0, 0, "hello world").unwrap();
 
-    let patches = doc.diff(&[], &heads);
+    let patches = doc.diff([], &heads);
     assert_eq!(patches, expected_patches);
 }
 
@@ -829,7 +829,7 @@ fn diff_exposes_rich_text_when_reversing_deletion() {
     )
     .unwrap();
     let visible = doc.get_heads();
-    let expected = doc.diff(&[], &visible);
+    let expected = doc.diff([], &visible);
 
     doc.delete(ROOT, "text").unwrap();
     let hidden = doc.get_heads();

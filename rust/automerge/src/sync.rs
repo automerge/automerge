@@ -32,7 +32,7 @@
 //! // Create a state to track our sync with peer2
 //! let mut peer1_state = sync::State::new();
 //! // Generate the initial message to send to peer2, unwrap for brevity
-//! let message1to2 = peer1.sync().generate_sync_message(&mut peer1_state).unwrap();
+//! let message1to2 = peer1.sync().unwrap().generate_sync_message(&mut peer1_state).unwrap();
 //!
 //! // We receive the message on peer2. We don't have a document at all yet
 //! // so we create one
@@ -40,21 +40,21 @@
 //! // We don't have a state for peer1 (it's a new connection), so we create one
 //! let mut peer2_state = sync::State::new();
 //! // Now receive the message from peer 1
-//! peer2.sync().receive_sync_message(&mut peer2_state, message1to2)?;
+//! peer2.sync().unwrap().receive_sync_message(&mut peer2_state, message1to2)?;
 //!
 //! // Now we loop, sending messages from one to two and two to one until
 //! // neither has anything new to send
 //!
 //! loop {
-//!     let two_to_one = peer2.sync().generate_sync_message(&mut peer2_state);
+//!     let two_to_one = peer2.sync().unwrap().generate_sync_message(&mut peer2_state);
 //!     if let Some(message) = two_to_one.as_ref() {
 //!         println!("two to one");
-//!         peer1.sync().receive_sync_message(&mut peer1_state, message.clone())?;
+//!         peer1.sync().unwrap().receive_sync_message(&mut peer1_state, message.clone())?;
 //!     }
-//!     let one_to_two = peer1.sync().generate_sync_message(&mut peer1_state);
+//!     let one_to_two = peer1.sync().unwrap().generate_sync_message(&mut peer1_state);
 //!     if let Some(message) = one_to_two.as_ref() {
 //!         println!("one to two");
-//!         peer2.sync().receive_sync_message(&mut peer2_state, message.clone())?;
+//!         peer2.sync().unwrap().receive_sync_message(&mut peer2_state, message.clone())?;
 //!     }
 //!     if two_to_one.is_none() && one_to_two.is_none() {
 //!         break;
@@ -93,17 +93,23 @@ pub use state::{Have, State};
 
 /// A document which can take part in the sync protocol
 ///
+/// Obtain this interface through [`Automerge::sync`] or [`crate::AutoCommit::sync`].
+/// Signing documents cannot acquire it; transfer their published history with
+/// save/load or merge instead.
+///
 /// See the [module level documentation](crate::sync) for more details.
+///
+/// [`SigningError::SyncNotSupported`]: crate::signature::error::SigningError::SyncNotSupported
 pub trait SyncDoc {
     /// Generate a sync message for the remote peer represented by `sync_state`
     ///
-    /// If this returns [`None`] then there are no new messages to send, either because we are
+    /// If this returns `None` then there are no new messages to send, either because we are
     /// waiting for an acknolwedgement of an in-flight message, or because the remote is up to
     /// date.
     ///
     /// * `sync_state` - The [`State`] for this document and the remote peer
-    /// * `message` - The [`Message`] to receive
-    /// * `patch_log` - A [`PatchLog`] which will be updated with any changes that are made to the current state of the document due to the received sync message
+    ///
+    /// [`SigningError::SyncNotSupported`]: crate::signature::error::SigningError::SyncNotSupported
     fn generate_sync_message(&self, sync_state: &mut State) -> Option<Message>;
 
     /// Apply a received sync message to this document and `sync_state`
@@ -163,8 +169,52 @@ impl MessageVersion {
     }
 }
 
-impl SyncDoc for Automerge {
+/// Borrowed access to a document admitted to the unsigned sync protocol.
+struct SyncDocument<'a> {
+    doc: &'a mut Automerge,
+}
+
+impl SyncDoc for SyncDocument<'_> {
     fn generate_sync_message(&self, sync_state: &mut State) -> Option<Message> {
+        self.doc.generate_unsigned_sync_message(sync_state)
+    }
+
+    fn receive_sync_message(
+        &mut self,
+        sync_state: &mut State,
+        message: Message,
+    ) -> Result<(), AutomergeError> {
+        let mut patch_log = PatchLog::inactive();
+        self.doc
+            .receive_sync_message_inner(sync_state, message, &mut patch_log)
+    }
+
+    fn receive_sync_message_log_patches(
+        &mut self,
+        sync_state: &mut State,
+        message: Message,
+        patch_log: &mut PatchLog,
+    ) -> Result<(), AutomergeError> {
+        self.doc
+            .receive_sync_message_inner(sync_state, message, patch_log)
+    }
+}
+
+impl Automerge {
+    /// Acquire borrowed access to the unsigned sync protocol.
+    ///
+    /// # Errors
+    /// Signing documents return [`SigningError::SyncNotSupported`] before mutation.
+    ///
+    /// [`SigningError::SyncNotSupported`]: crate::signature::error::SigningError::SyncNotSupported
+    pub fn sync(&mut self) -> Result<impl SyncDoc + '_, AutomergeError> {
+        self.signing
+            .with_required(|| Err(crate::signature::error::SigningError::SyncNotSupported))?;
+        Ok(SyncDocument { doc: self })
+    }
+
+    /// The unsigned sync protocol step; callers have already checked the mode.
+    pub(crate) fn generate_unsigned_sync_message(&self, sync_state: &mut State) -> Option<Message> {
         let our_heads = self.get_heads();
 
         let our_need = if sync_state.read_only {
@@ -287,26 +337,6 @@ impl SyncDoc for Automerge {
         Some(sync_message)
     }
 
-    fn receive_sync_message(
-        &mut self,
-        sync_state: &mut State,
-        message: Message,
-    ) -> Result<(), AutomergeError> {
-        let mut patch_log = PatchLog::inactive();
-        self.receive_sync_message_inner(sync_state, message, &mut patch_log)
-    }
-
-    fn receive_sync_message_log_patches(
-        &mut self,
-        sync_state: &mut State,
-        message: Message,
-        patch_log: &mut PatchLog,
-    ) -> Result<(), AutomergeError> {
-        self.receive_sync_message_inner(sync_state, message, patch_log)
-    }
-}
-
-impl Automerge {
     fn make_bloom_filter(&self, last_sync: Vec<ChangeHash>) -> Have {
         let hashes = self.change_graph.get_hashes(&last_sync);
         Have {
@@ -973,8 +1003,16 @@ mod tests {
         doc.put(crate::ROOT, "key", "value").unwrap();
         let mut sync_state = State::new();
 
-        assert!(doc.sync().generate_sync_message(&mut sync_state).is_some());
-        assert!(doc.sync().generate_sync_message(&mut sync_state).is_none());
+        assert!(doc
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut sync_state)
+            .is_some());
+        assert!(doc
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut sync_state)
+            .is_none());
     }
 
     #[test]
@@ -991,13 +1029,18 @@ mod tests {
 
         let m1 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("message was none");
 
-        doc2.sync().receive_sync_message(&mut s2, m1).unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, m1)
+            .unwrap();
 
         let _m2 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("response was none");
     }
@@ -1010,27 +1053,36 @@ mod tests {
         let mut s2 = State::new();
         let m1 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("message was none");
 
-        doc2.sync().receive_sync_message(&mut s2, m1).unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, m1)
+            .unwrap();
         let _m2 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("first round message was none");
 
-        let m1 = doc1.sync().generate_sync_message(&mut s1);
+        let m1 = doc1.sync().unwrap().generate_sync_message(&mut s1);
         assert!(m1.is_none());
 
-        let m2 = doc2.sync().generate_sync_message(&mut s2);
+        let m2 = doc2.sync().unwrap().generate_sync_message(&mut s2);
         assert!(m2.is_none());
     }
 
     #[test]
     fn should_allow_simultaneous_messages_during_synchronisation() {
         // create & synchronize two nodes
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
         let mut s1 = State::new();
         let mut s2 = State::new();
 
@@ -1047,10 +1099,12 @@ mod tests {
         //// both sides report what they have but have no shared peer state
         let msg1to2 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("initial sync from 1 to 2 was None");
         let msg2to1 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("initial sync message from 2 to 1 was None");
         let Message {
@@ -1067,13 +1121,20 @@ mod tests {
         assert_eq!(msg2to1.have[0].last_sync.len(), 0);
 
         //// doc1 and doc2 receive that message and update sync state
-        doc1.sync().receive_sync_message(&mut s1, msg2to1).unwrap();
-        doc2.sync().receive_sync_message(&mut s2, msg1to2).unwrap();
+        doc1.sync()
+            .unwrap()
+            .receive_sync_message(&mut s1, msg2to1)
+            .unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, msg1to2)
+            .unwrap();
 
         //// now both reply with their local changes the other lacks
         //// (standard warning that 1% of the time this will result in a "need" message)
         let msg1to2 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("first reply from 1 to 2 was None");
         let Message {
@@ -1084,6 +1145,7 @@ mod tests {
 
         let msg2to1 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("first reply from 2 to 1 was None");
         let Message {
@@ -1093,15 +1155,22 @@ mod tests {
         assert!(!changes2to1.is_empty());
 
         //// both should now apply the changes
-        doc1.sync().receive_sync_message(&mut s1, msg2to1).unwrap();
+        doc1.sync()
+            .unwrap()
+            .receive_sync_message(&mut s1, msg2to1)
+            .unwrap();
         assert_eq!(doc1.get_missing_deps(&[]), Vec::new());
 
-        doc2.sync().receive_sync_message(&mut s2, msg1to2).unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, msg1to2)
+            .unwrap();
         assert_eq!(doc2.get_missing_deps(&[]), Vec::new());
 
         //// The response acknowledges the changes received and sends no further changes
         let msg1to2 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("second reply from 1 to 2 was None");
         let Message {
@@ -1111,6 +1180,7 @@ mod tests {
         assert_eq!(changes1to2.len(), 0);
         let msg2to1 = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("second reply from 2 to 1 was None");
         let Message {
@@ -1120,20 +1190,35 @@ mod tests {
         assert_eq!(changes2to1.len(), 0);
 
         //// After receiving acknowledgements, their shared heads should be equal
-        doc1.sync().receive_sync_message(&mut s1, msg2to1).unwrap();
-        doc2.sync().receive_sync_message(&mut s2, msg1to2).unwrap();
+        doc1.sync()
+            .unwrap()
+            .receive_sync_message(&mut s1, msg2to1)
+            .unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, msg1to2)
+            .unwrap();
 
         assert_eq!(s1.shared_heads, s2.shared_heads);
 
         //// We're in sync, no more messages required
-        assert!(doc1.sync().generate_sync_message(&mut s1).is_none());
-        assert!(doc2.sync().generate_sync_message(&mut s2).is_none());
+        assert!(doc1
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s1)
+            .is_none());
+        assert!(doc2
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s2)
+            .is_none());
 
         //// If we make one more change and start another sync then its lastSync should be updated
         doc1.put(crate::ROOT, "x", 5).unwrap();
         doc1.commit();
         let msg1to2 = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("third reply from 1 to 2 was None");
         let mut expected_heads = vec![head1, head2];
@@ -1151,8 +1236,12 @@ mod tests {
         // where n2 is a false positive in the Bloom filter containing {n1}.
         // lastSync is c9.
 
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
         let mut s1 = State::new();
         let mut s2 = State::new();
 
@@ -1168,14 +1257,16 @@ mod tests {
         let (mut doc1, mut doc2) = loop {
             let mut doc1copy = doc1
                 .clone()
-                .with_actor(ActorId::try_from("01234567").unwrap());
+                .with_actor(ActorId::try_from("01234567").unwrap())
+                .unwrap();
             let val1 = format!("{} @ n1", i);
             doc1copy.put(crate::ROOT, "x", val1).unwrap();
             doc1copy.commit();
 
             let mut doc2copy = doc1
                 .clone()
-                .with_actor(ActorId::try_from("89abcdef").unwrap());
+                .with_actor(ActorId::try_from("89abcdef").unwrap())
+                .unwrap();
             let val2 = format!("{} @ n2", i);
             doc2copy.put(crate::ROOT, "x", val2).unwrap();
             doc2copy.commit();
@@ -1206,8 +1297,12 @@ mod tests {
         ////                                   `-- n2c1 <-- n2c2 <-- n2c3
         //// where n2c1 and n2c2 are both false positives in the Bloom filter containing {c5}.
         //// lastSync is c4.
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
         let mut s1 = State::new();
         let mut s2 = State::new();
 
@@ -1227,7 +1322,8 @@ mod tests {
         let mut doc2 = loop {
             let mut doc = doc2
                 .fork()
-                .with_actor(ActorId::try_from("89abcdef").unwrap());
+                .with_actor(ActorId::try_from("89abcdef").unwrap())
+                .unwrap();
             doc.put(crate::ROOT, "x", format!("{} at 89abdef", i))
                 .unwrap();
             doc.commit();
@@ -1242,7 +1338,8 @@ mod tests {
         let mut doc2 = loop {
             let mut doc = doc2
                 .fork()
-                .with_actor(ActorId::try_from("89abcdef").unwrap());
+                .with_actor(ActorId::try_from("89abcdef").unwrap())
+                .unwrap();
             doc.put(crate::ROOT, "x", format!("{} again", i)).unwrap();
             doc.commit();
             if bloom.contains_hash(&doc.get_heads()[0]) {
@@ -1266,9 +1363,15 @@ mod tests {
 
     #[test]
     fn should_handle_lots_of_branching_and_merging() {
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("01234567").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("89abcdef").unwrap());
-        let mut doc3 = crate::AutoCommit::new().with_actor(ActorId::try_from("fedcba98").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("01234567").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("89abcdef").unwrap())
+            .unwrap();
+        let mut doc3 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("fedcba98").unwrap())
+            .unwrap();
         let mut s1 = State::new();
         let mut s2 = State::new();
 
@@ -1335,9 +1438,12 @@ mod tests {
 
             // generate a sync message containing the change (this should
             // alwasy be Some because we have generated new local changes)
-            let msg = doc2.sync().generate_sync_message(&mut s2).unwrap();
+            let msg = doc2.sync().unwrap().generate_sync_message(&mut s2).unwrap();
             // Receive that sync message on doc1
-            doc1.sync().receive_sync_message(&mut s1, msg).unwrap();
+            doc1.sync()
+                .unwrap()
+                .receive_sync_message(&mut s1, msg)
+                .unwrap();
 
             // now before sending any messages back to doc2, make a change on
             // doc1
@@ -1362,8 +1468,8 @@ mod tests {
         let mut iterations = 0;
 
         loop {
-            let a_to_b = a.sync().generate_sync_message(a_sync_state);
-            let b_to_a = b.sync().generate_sync_message(b_sync_state);
+            let a_to_b = a.sync().unwrap().generate_sync_message(a_sync_state);
+            let b_to_a = b.sync().unwrap().generate_sync_message(b_sync_state);
             if a_to_b.is_none() && b_to_a.is_none() {
                 break;
             }
@@ -1371,10 +1477,16 @@ mod tests {
                 panic!("failed to sync in {} iterations", MAX_ITER);
             }
             if let Some(msg) = a_to_b {
-                b.sync().receive_sync_message(b_sync_state, msg).unwrap()
+                b.sync()
+                    .unwrap()
+                    .receive_sync_message(b_sync_state, msg)
+                    .unwrap()
             }
             if let Some(msg) = b_to_a {
-                a.sync().receive_sync_message(a_sync_state, msg).unwrap()
+                a.sync()
+                    .unwrap()
+                    .receive_sync_message(a_sync_state, msg)
+                    .unwrap()
             }
             iterations += 1;
         }
@@ -1391,13 +1503,18 @@ mod tests {
 
         let outgoing = doc1
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s1)
             .expect("message was none");
 
-        doc2.sync().receive_sync_message(&mut s2, outgoing).unwrap();
+        doc2.sync()
+            .unwrap()
+            .receive_sync_message(&mut s2, outgoing)
+            .unwrap();
 
         let response = doc2
             .sync()
+            .unwrap()
             .generate_sync_message(&mut s2)
             .expect("response was none");
 
@@ -1409,8 +1526,12 @@ mod tests {
 
     #[test]
     fn read_only_sync_does_not_apply_incoming_changes() {
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         doc1.put(crate::ROOT, "from_doc1", "hello").unwrap();
         doc1.commit();
@@ -1468,8 +1589,12 @@ mod tests {
     fn both_peers_read_only() {
         // When both peers are read-only, neither applies the other's changes.
         // The protocol should still converge.
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         doc1.put(crate::ROOT, "from_doc1", "hello").unwrap();
         doc1.commit();
@@ -1497,8 +1622,12 @@ mod tests {
     fn both_peers_read_only_converges_to_none() {
         // Explicitly verify that generate_sync_message returns None on both
         // sides after the initial exchange between two read-only peers.
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         doc1.put(crate::ROOT, "from_doc1", "hello").unwrap();
         doc1.commit();
@@ -1511,8 +1640,16 @@ mod tests {
         sync(&mut doc1, &mut doc2, &mut s1, &mut s2);
 
         // After sync, both must return None — no infinite loop
-        assert!(doc1.sync().generate_sync_message(&mut s1).is_none());
-        assert!(doc2.sync().generate_sync_message(&mut s2).is_none());
+        assert!(doc1
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s1)
+            .is_none());
+        assert!(doc2
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s2)
+            .is_none());
 
         // Both discover the other is read-only
         assert!(s1.is_peer_read_only());
@@ -1524,8 +1661,12 @@ mod tests {
         // Both peers are read-only. One makes local changes between sync
         // rounds. The updated heads should be communicated (no changes sent),
         // and the protocol should converge.
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         let mut s1 = State::new_read_only();
         let mut s2 = State::new_read_only();
@@ -1558,8 +1699,16 @@ mod tests {
         assert!(doc2.get(crate::ROOT, "key").unwrap().is_none());
 
         // Must converge
-        assert!(doc1.sync().generate_sync_message(&mut s1).is_none());
-        assert!(doc2.sync().generate_sync_message(&mut s2).is_none());
+        assert!(doc1
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s1)
+            .is_none());
+        assert!(doc2
+            .sync()
+            .unwrap()
+            .generate_sync_message(&mut s2)
+            .is_none());
     }
 
     #[test]
@@ -1567,8 +1716,12 @@ mod tests {
         // Both peers are read-only and both make local changes between sync
         // rounds. Both should learn the other's updated heads, neither should
         // receive actual changes, and the protocol should converge each round.
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         let mut s1 = State::new_read_only();
         let mut s2 = State::new_read_only();
@@ -1609,11 +1762,17 @@ mod tests {
 
             // Must be fully converged
             assert!(
-                doc1.sync().generate_sync_message(&mut s1).is_none(),
+                doc1.sync()
+                    .unwrap()
+                    .generate_sync_message(&mut s1)
+                    .is_none(),
                 "round {round}: doc1 should have nothing more to send"
             );
             assert!(
-                doc2.sync().generate_sync_message(&mut s2).is_none(),
+                doc2.sync()
+                    .unwrap()
+                    .generate_sync_message(&mut s2)
+                    .is_none(),
                 "round {round}: doc2 should have nothing more to send"
             );
         }
@@ -1624,10 +1783,12 @@ mod tests {
         // Both peers are read-only. Both make changes, then exchange messages
         // simultaneously (like the simultaneous sync test). Must converge.
         for _ in 0..100 {
-            let mut doc1 =
-                crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-            let mut doc2 =
-                crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+            let mut doc1 = crate::AutoCommit::new()
+                .with_actor(ActorId::try_from("abc123").unwrap())
+                .unwrap();
+            let mut doc2 = crate::AutoCommit::new()
+                .with_actor(ActorId::try_from("def456").unwrap())
+                .unwrap();
 
             let mut s1 = State::new_read_only();
             let mut s2 = State::new_read_only();
@@ -1651,8 +1812,16 @@ mod tests {
             sync(&mut doc1, &mut doc2, &mut s1, &mut s2);
 
             // Must be fully converged
-            assert!(doc1.sync().generate_sync_message(&mut s1).is_none());
-            assert!(doc2.sync().generate_sync_message(&mut s2).is_none());
+            assert!(doc1
+                .sync()
+                .unwrap()
+                .generate_sync_message(&mut s1)
+                .is_none());
+            assert!(doc2
+                .sync()
+                .unwrap()
+                .generate_sync_message(&mut s2)
+                .is_none());
 
             // Neither has the other's data
             assert!(doc1.get(crate::ROOT, "y").unwrap().is_none());
@@ -1664,8 +1833,12 @@ mod tests {
     fn read_only_peer_new_changes_between_sync_rounds() {
         // After an initial sync converges, the read-only peer makes new local
         // changes and syncs again. The new changes should flow to the other peer.
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         doc1.put(crate::ROOT, "round1", "from_doc1").unwrap();
         doc1.commit();
@@ -1727,10 +1900,12 @@ mod tests {
         // a read-only peer. The read-only peer makes a change after receiving a
         // message but before the sync loop completes.
         for _ in 0..300 {
-            let mut doc1 =
-                crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-            let mut doc2 =
-                crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+            let mut doc1 = crate::AutoCommit::new()
+                .with_actor(ActorId::try_from("abc123").unwrap())
+                .unwrap();
+            let mut doc2 = crate::AutoCommit::new()
+                .with_actor(ActorId::try_from("def456").unwrap())
+                .unwrap();
             let mut s1 = State::new_read_only();
             let mut s2 = State::new();
 
@@ -1741,8 +1916,11 @@ mod tests {
             doc2.put(crate::ROOT, "x", 0).unwrap();
 
             // generate + receive one message from doc2 to doc1
-            let msg = doc2.sync().generate_sync_message(&mut s2).unwrap();
-            doc1.sync().receive_sync_message(&mut s1, msg).unwrap();
+            let msg = doc2.sync().unwrap().generate_sync_message(&mut s2).unwrap();
+            doc1.sync()
+                .unwrap()
+                .receive_sync_message(&mut s1, msg)
+                .unwrap();
 
             // before sending anything back, doc1 (read-only) makes a local change
             doc1.put(crate::ROOT, "y", 1).unwrap();
@@ -1762,9 +1940,15 @@ mod tests {
         // R (read-only) publishes to A and B separately.
         // A makes its own changes. Then B syncs with R again.
         // B should NOT get A's changes through R (R never accepted them).
-        let mut r = crate::AutoCommit::new().with_actor(ActorId::try_from("aaaaaa").unwrap());
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("bbbbbb").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("cccccc").unwrap());
+        let mut r = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("aaaaaa").unwrap())
+            .unwrap();
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("bbbbbb").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("cccccc").unwrap())
+            .unwrap();
 
         r.put(crate::ROOT, "from_r", "hello").unwrap();
         r.commit();
@@ -1800,9 +1984,15 @@ mod tests {
         // Now B syncs with R directly. R should recognize B already has its
         // changes (via bloom filter) and not redundantly send them.
         // The protocol should converge.
-        let mut r = crate::AutoCommit::new().with_actor(ActorId::try_from("aaaaaa").unwrap());
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("bbbbbb").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("cccccc").unwrap());
+        let mut r = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("aaaaaa").unwrap())
+            .unwrap();
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("bbbbbb").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("cccccc").unwrap())
+            .unwrap();
 
         r.put(crate::ROOT, "from_r", "hello").unwrap();
         r.commit();
@@ -1845,9 +2035,15 @@ mod tests {
         // All three have their own changes. Each pair syncs.
         // A and B should converge to having A's + B's + R's changes.
         // R should only have its own changes.
-        let mut r = crate::AutoCommit::new().with_actor(ActorId::try_from("aaaaaa").unwrap());
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("bbbbbb").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("cccccc").unwrap());
+        let mut r = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("aaaaaa").unwrap())
+            .unwrap();
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("bbbbbb").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("cccccc").unwrap())
+            .unwrap();
 
         r.put(crate::ROOT, "from_r", "r_val").unwrap();
         r.commit();
@@ -1900,9 +2096,15 @@ mod tests {
         // Now B syncs with R using a fresh State. R tries to send its changes
         // to B, but B already has them (received via A). The bloom filter
         // should prevent redundant sending and the protocol should converge.
-        let mut r = crate::AutoCommit::new().with_actor(ActorId::try_from("aaaaaa").unwrap());
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("bbbbbb").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("cccccc").unwrap());
+        let mut r = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("aaaaaa").unwrap())
+            .unwrap();
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("bbbbbb").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("cccccc").unwrap())
+            .unwrap();
 
         // R has several changes to make bloom filter interaction interesting
         for i in 0..10 {
@@ -1947,9 +2149,15 @@ mod tests {
         // Then A syncs with R (read-only), then B syncs with R (read-only).
         // R ignores changes both times. R's sync state must handle receiving
         // announcements about the same changes from two different peers.
-        let mut r = crate::AutoCommit::new().with_actor(ActorId::try_from("aaaaaa").unwrap());
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("bbbbbb").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("cccccc").unwrap());
+        let mut r = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("aaaaaa").unwrap())
+            .unwrap();
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("bbbbbb").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("cccccc").unwrap())
+            .unwrap();
 
         r.put(crate::ROOT, "from_r", "r_val").unwrap();
         r.commit();
@@ -2003,8 +2211,12 @@ mod tests {
         // Then A switches to read-write and syncs again.
         // A should now receive B's changes despite B having previously sent
         // them (the sent_hashes problem).
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         a.put(crate::ROOT, "from_a", "hello").unwrap();
         a.commit();
@@ -2034,8 +2246,12 @@ mod tests {
     fn switch_read_write_to_read_only_mid_session() {
         // A and B sync normally (both read-write). Then A switches to
         // read-only. B makes new changes. A should not receive them.
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         a.put(crate::ROOT, "from_a", "hello").unwrap();
         a.commit();
@@ -2074,8 +2290,12 @@ mod tests {
         // A starts read-only, syncs multiple rounds with B (B makes changes
         // each round). A switches to read-write. A should receive ALL of B's
         // accumulated changes.
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         a.put(crate::ROOT, "from_a", "initial").unwrap();
         a.commit();
@@ -2116,8 +2336,12 @@ mod tests {
     #[test]
     fn toggle_read_only_multiple_times() {
         // Rapidly toggle read-only on and off, making changes between each toggle.
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         let mut sa = State::new_read_only();
         let mut sb = State::new();
@@ -2162,8 +2386,12 @@ mod tests {
     #[test]
     fn peer_discovers_remote_read_only_status() {
         // After exchanging messages, B should discover that A is read-only.
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         a.put(crate::ROOT, "from_a", "hello").unwrap();
         a.commit();
@@ -2177,10 +2405,13 @@ mod tests {
         assert!(!sb.is_peer_read_only());
 
         // A generates a message (includes ReadOnly capability)
-        let msg = a.sync().generate_sync_message(&mut sa).unwrap();
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa).unwrap();
 
         // B receives it and discovers A is read-only
-        b.sync().receive_sync_message(&mut sb, msg).unwrap();
+        b.sync()
+            .unwrap()
+            .receive_sync_message(&mut sb, msg)
+            .unwrap();
         assert!(sb.is_peer_read_only());
 
         // Complete the sync
@@ -2191,8 +2422,11 @@ mod tests {
         sa.set_read_only(false);
 
         // After exchanging messages, B discovers A is no longer read-only
-        let msg = a.sync().generate_sync_message(&mut sa).unwrap();
-        b.sync().receive_sync_message(&mut sb, msg).unwrap();
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa).unwrap();
+        b.sync()
+            .unwrap()
+            .receive_sync_message(&mut sb, msg)
+            .unwrap();
         assert!(!sb.is_peer_read_only());
     }
 
@@ -2200,8 +2434,12 @@ mod tests {
     fn changes_not_sent_to_read_only_peer() {
         // B should not send changes to A when B knows A is read-only.
         // This saves bandwidth.
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         b.put(crate::ROOT, "from_b", "world").unwrap();
         b.commit();
@@ -2210,16 +2448,22 @@ mod tests {
         let mut sb = State::new();
 
         // Exchange initial messages so B discovers A is read-only
-        let msg_a = a.sync().generate_sync_message(&mut sa).unwrap();
-        b.sync().receive_sync_message(&mut sb, msg_a).unwrap();
+        let msg_a = a.sync().unwrap().generate_sync_message(&mut sa).unwrap();
+        b.sync()
+            .unwrap()
+            .receive_sync_message(&mut sb, msg_a)
+            .unwrap();
         assert!(sb.is_peer_read_only());
 
         // B generates a response — should have no changes since A is read-only
-        let msg_b = b.sync().generate_sync_message(&mut sb).unwrap();
+        let msg_b = b.sync().unwrap().generate_sync_message(&mut sb).unwrap();
         assert!(msg_b.changes.is_empty());
 
         // Complete the sync
-        a.sync().receive_sync_message(&mut sa, msg_b).unwrap();
+        a.sync()
+            .unwrap()
+            .receive_sync_message(&mut sa, msg_b)
+            .unwrap();
         sync(&mut a, &mut b, &mut sa, &mut sb);
 
         // A still doesn't have B's changes (read-only + B didn't even send them)
@@ -2239,8 +2483,12 @@ mod tests {
         // After calling generate_sync_message (setting in_flight=true),
         // then set_read_only, the next generate_sync_message must still
         // produce a message so the peer learns about the mode change.
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         a.put(crate::ROOT, "from_a", "hello").unwrap();
         a.commit();
@@ -2256,11 +2504,14 @@ mod tests {
         // B makes a new change and sends it to A
         b.put(crate::ROOT, "new_from_b", "secret").unwrap();
         b.commit();
-        let msg_b = b.sync().generate_sync_message(&mut sb).unwrap();
-        a.sync().receive_sync_message(&mut sa, msg_b).unwrap();
+        let msg_b = b.sync().unwrap().generate_sync_message(&mut sb).unwrap();
+        a.sync()
+            .unwrap()
+            .receive_sync_message(&mut sa, msg_b)
+            .unwrap();
 
         // A generates a response (sets in_flight=true)
-        let msg = a.sync().generate_sync_message(&mut sa);
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa);
         assert!(msg.is_some());
         assert!(sa.in_flight);
 
@@ -2268,7 +2519,7 @@ mod tests {
         sa.set_read_only(true);
 
         // A must be able to generate another message to advertise ReadOnly
-        let msg = a.sync().generate_sync_message(&mut sa);
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa);
         assert!(
             msg.is_some(),
             "should generate message after set_read_only even with prior in_flight"
@@ -2282,8 +2533,12 @@ mod tests {
     #[test]
     fn generate_message_after_set_read_only_false_even_with_in_flight() {
         // Same as above but switching from read-only to read-write.
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         a.put(crate::ROOT, "from_a", "hello").unwrap();
         a.commit();
@@ -2299,17 +2554,20 @@ mod tests {
         b.commit();
 
         // A generates (sets in_flight)
-        let _msg = a.sync().generate_sync_message(&mut sa);
+        let _msg = a.sync().unwrap().generate_sync_message(&mut sa);
         // Force some state by receiving a message
-        let msg_b = b.sync().generate_sync_message(&mut sb).unwrap();
-        a.sync().receive_sync_message(&mut sa, msg_b).unwrap();
-        let _ = a.sync().generate_sync_message(&mut sa);
+        let msg_b = b.sync().unwrap().generate_sync_message(&mut sb).unwrap();
+        a.sync()
+            .unwrap()
+            .receive_sync_message(&mut sa, msg_b)
+            .unwrap();
+        let _ = a.sync().unwrap().generate_sync_message(&mut sa);
 
         // Now switch to read-write
         sa.set_read_only(false);
 
         // Must generate a message with SyncReset
-        let msg = a.sync().generate_sync_message(&mut sa);
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa);
         assert!(
             msg.is_some(),
             "should generate message after switching to read-write"
@@ -2325,8 +2583,12 @@ mod tests {
         // Both peers start read-only with their own changes, sync (exchanging
         // heads but not changes), then both switch to read-write simultaneously.
         // After syncing again, both should have each other's changes.
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         doc1.put(crate::ROOT, "from_doc1", "hello").unwrap();
         doc1.commit();
@@ -2357,8 +2619,12 @@ mod tests {
     fn both_toggle_read_only_to_read_write_with_new_changes() {
         // Both peers start read-only, sync, then both switch to read-write
         // and make additional changes before syncing.
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         doc1.put(crate::ROOT, "original_1", "v1").unwrap();
         doc1.commit();
@@ -2396,8 +2662,12 @@ mod tests {
         // Both peers are read-only for several rounds, making changes each
         // round. Then both switch to read-write. All accumulated changes
         // from all rounds should be exchanged.
-        let mut doc1 = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut doc2 = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut doc1 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut doc2 = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         let mut s1 = State::new_read_only();
         let mut s2 = State::new_read_only();
@@ -2455,8 +2725,12 @@ mod tests {
         // peer is an old implementation that doesn't understand SyncReset.
         // Old peers have their_capabilities = None. The fallback sends empty
         // heads, which triggers the old "peer lost all data" reset path.
-        let mut a = crate::AutoCommit::new().with_actor(ActorId::try_from("abc123").unwrap());
-        let mut b = crate::AutoCommit::new().with_actor(ActorId::try_from("def456").unwrap());
+        let mut a = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("abc123").unwrap())
+            .unwrap();
+        let mut b = crate::AutoCommit::new()
+            .with_actor(ActorId::try_from("def456").unwrap())
+            .unwrap();
 
         a.put(crate::ROOT, "from_a", "hello").unwrap();
         a.commit();
@@ -2477,7 +2751,7 @@ mod tests {
         sa.their_capabilities = None;
 
         // The first message should have empty heads (old peer fallback)
-        let msg = a.sync().generate_sync_message(&mut sa).unwrap();
+        let msg = a.sync().unwrap().generate_sync_message(&mut sa).unwrap();
         assert!(msg.heads.is_empty(), "should send empty heads for old peer");
         assert!(
             !msg.flags.unwrap().contains(MessageFlags::SYNC_RESET),
@@ -2485,7 +2759,10 @@ mod tests {
         );
 
         // Complete the sync — old peer sees empty heads, clears sent_hashes
-        b.sync().receive_sync_message(&mut sb, msg).unwrap();
+        b.sync()
+            .unwrap()
+            .receive_sync_message(&mut sb, msg)
+            .unwrap();
         sync(&mut a, &mut b, &mut sa, &mut sb);
 
         // A should now have B's changes

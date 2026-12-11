@@ -8,6 +8,7 @@
 //! the same read on `fork_at(heads)`, which answers it from the fast path.
 //! Objects and cursors that don't exist yet at those heads must not panic.
 
+use automerge::ViewPoint;
 use automerge::{
     transaction::Transactable, ActorId, AutoCommit, ChangeHash, Cursor, MoveCursor, ObjId, ObjType,
     ReadDoc, TextEncoding, ROOT,
@@ -60,11 +61,12 @@ impl Cursors {
 
 fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
     let mut a = AutoCommit::new_with_encoding(TextEncoding::UnicodeCodePoint)
-        .with_actor(ActorId::from(b"aaaa"));
+        .with_actor(ActorId::from(b"aaaa"))
+        .unwrap();
     let list = a.put_object(ROOT, "list", ObjType::List).unwrap();
     let text = a.put_object(ROOT, "text", ObjType::Text).unwrap();
     a.commit();
-    let mut b = a.fork().with_actor(ActorId::from(b"bbbb"));
+    let mut b = a.fork().with_actor(ActorId::from(b"bbbb")).unwrap();
 
     let mut children = Vec::new();
     let mut list_cursors = Cursors {
@@ -145,7 +147,7 @@ fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
         }
         for Cursors { obj, cursors } in [&list_cursors, &text_cursors] {
             for cursor in cursors {
-                let historical = a.get_cursor_position(obj, cursor, Some(heads));
+                let historical = a.get_cursor_position(obj, cursor, Some(ViewPoint::from(heads)));
                 // Cursors whose element doesn't exist yet have no fork to
                 // compare against; computing `historical` must still not panic.
                 if let Ok(current) = fork.get_cursor_position(obj, cursor, None) {

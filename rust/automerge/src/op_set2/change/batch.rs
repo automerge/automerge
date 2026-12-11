@@ -1,16 +1,13 @@
+use crate::actor::ActorTable;
 use crate::automerge::view::Mask;
-use crate::automerge::HistoryUpdate;
-use crate::change_queue::ChangeBatch;
 use crate::hydrate::Value;
 use crate::iter::RichTextDiff;
 use crate::op_set2::op::SuccessorValue;
 use crate::op_set2::types::{Action, KeyRef, MarkData, PropRef, ScalarValue as OpScalarValue};
 use crate::op_set2::SuccInsert;
 use crate::patches::Events;
-use crate::types::{
-    ActorId, ElemId, ObjId, ObjType, OpId, ScalarValue, SequenceType, SmallHashMap,
-};
-use crate::{Automerge, Change, ChangeHash, PatchLog, PatchLogMismatch};
+use crate::types::{ElemId, ObjId, ObjType, OpId, ScalarValue, SequenceType, SmallHashMap};
+use crate::{Automerge, Change, PatchLog, PatchLogMismatch};
 use crate::{AutomergeError, TextEncoding};
 
 use super::super::op::{ChangeOp, Op, OpBuilder};
@@ -18,7 +15,7 @@ use super::super::op_set::{ObjIdIter, ObjIndex, OpIter, OpSet};
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 mod transition;
@@ -26,12 +23,25 @@ use transition::{CandidateSummary, ValueTransition};
 
 type PredCache = SmallHashMap<OpId, Vec<SuccessorValue>>;
 
+/// Operation scratch data for a dependency-ordered batch of changes.
+///
+/// The coordinator establishes actors and history before importing operations,
+/// then walks the document and installs the resulting updates.
 #[derive(Debug, Clone, Default)]
-struct BatchApply {
+pub(crate) struct BatchApply<'change> {
     ops: Vec<ChangeOp>,
-    changes: Vec<Change>,
+    changes: Vec<&'change Change>,
     pred: PredCache,
     obj_spans: Vec<ObjSpan>,
+}
+
+/// Operation-set updates calculated by [`BatchApply::walk_and_record`].
+///
+/// Pass to [`BatchApply::install`] against the same operation set without
+/// intervening mutations. The recorded positions refer to that operation set.
+pub(crate) struct BatchUpdates {
+    succ: Vec<SuccInsert>,
+    conflicts: Vec<Adjust>,
 }
 
 struct Untangler<'a> {
@@ -695,8 +705,8 @@ fn walk_map(mw: &mut MapWalker<'_, '_, '_>, change_ops: &mut [ChangeOp]) {
     mw.finish(change_ops);
 }
 
-impl BatchApply {
-    fn new(changes: Vec<Change>) -> Self {
+impl<'change> BatchApply<'change> {
+    pub(crate) fn new(changes: Vec<&'change Change>) -> Self {
         Self {
             ops: Vec::default(),
             changes,
@@ -705,67 +715,36 @@ impl BatchApply {
         }
     }
 
-    fn insert_new_actors(&self, doc: &mut Automerge) {
-        // Insert every new actor first: a later insertion would shift the
-        // indices collected for the earlier ones. The second pass is pure
-        // lookup. Registration is bulk: one visibility derivation per batch,
-        // not one per new actor.
-        for c in self.changes.iter().filter(|c| c.seq() == 1) {
-            doc.put_actor_ref(c.actor_id());
-        }
-        let pairs: Vec<_> = self
-            .changes
-            .iter()
-            .filter(|c| c.seq() == 1)
-            .filter_map(|c| {
-                let author = c.author()?.into_owned();
-                Some((author, doc.put_actor_ref(c.actor_id())))
-            })
-            .collect();
-        doc.register_actors(pairs);
+    pub(crate) fn changes(&self) -> &[&'change Change] {
+        &self.changes
     }
 
-    /// Flag every incoming op against the mask snapshot and import it. The
-    /// graph is already up to date; the mask has not moved.
-    fn import_ops(&mut self, doc: &mut Automerge, mask: Option<&Mask>) {
-        let actors_before = doc.ops().actors.len();
-        for c in &self.changes {
-            doc.import_ops_to(c, &mut self.ops, mask).unwrap();
+    /// Convert incoming operations using the actor table and mask snapshot.
+    pub(crate) fn import_ops(&mut self, actors: &ActorTable, mask: Option<&Mask>) {
+        for change in &self.changes {
+            self.ops
+                .extend(import_change_ops(change, actors, mask).unwrap());
         }
-        doc.remove_unused_actors(true);
-        // The mask snapshot and the ops staged above are baked against the
-        // actor indices as of step 3; an actor removal here would silently
-        // invalidate both. Step 4 gave every inserted actor a seq entry, so
-        // this is unreachable — assert it stays that way.
-        debug_assert_eq!(
-            doc.ops().actors.len(),
-            actors_before,
-            "no actor renumbering between the mask snapshot and the walk"
-        );
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn install(&mut self, ops: &mut OpSet, updates: BatchUpdates) {
+        for adjustment in updates.conflicts {
+            match adjustment {
+                Adjust::Conflict(index) => ops.conflict(index),
+                Adjust::Expose(index) => ops.expose(index),
+            }
+        }
+
+        ops.add_succ(&updates.succ);
+        self.insert_runs_of_ops(ops);
+    }
+
+    pub(crate) fn walk_and_record(
         &mut self,
-        doc: &mut Automerge,
+        doc: &Automerge,
         log: &mut PatchLog,
-    ) -> Result<(), PatchLogMismatch> {
-        // Align the batch and log with the incoming doc, taking a snapshot of
-        // the mask before the op set mutation.
-        log.transition_to(doc, |d| d.visible_current())?;
-        self.insert_new_actors(doc);
-        doc.assert_mask_derived();
-        let mask0 = doc.mask().cloned();
-
-        // Mark whether a pending boundary has been resolved by any of the
-        // incoming changes. If resolved is true, the mask is published after
-        // the op set is consistent again.
-        let mut resolved = false;
-        for c in &self.changes {
-            resolved |= matches!(doc.update_history(c), HistoryUpdate::BoundaryResolved);
-        }
-
-        self.import_ops(doc, mask0.as_ref());
-
+        mask: Option<&Mask>,
+    ) -> Result<BatchUpdates, PatchLogMismatch> {
         let mut obj_info = doc.ops().obj_info.clone();
 
         self.order_ops_for_doc(&mut obj_info);
@@ -776,9 +755,9 @@ impl BatchApply {
 
         // The walk records the batch's events and moves the observed view past
         // it in one operation. That view only depends on the change graph and
-        // the mask (`mask0`), so computing it here — before the deferred op-set
-        // mutations below — names the same view as after them. The transition
-        // above already aligned the log with the pre-insertion actors, so
+        // the mask (`mask`), so computing it here — before the deferred op-set
+        // mutations in install — names the same view as after them. The
+        // coordinator already aligned the log with the pre-insertion actors, so
         // migrating onto the superset of actors cannot fail.
         {
             let ops = &mut self.ops;
@@ -799,7 +778,7 @@ impl BatchApply {
                                     os.obj,
                                     SequenceType::List,
                                     doc.text_encoding(),
-                                    mask0.as_ref(),
+                                    mask,
                                     doc.ops(),
                                 );
                                 let mut walker =
@@ -817,7 +796,7 @@ impl BatchApply {
                                     os.obj,
                                     sequence_type,
                                     doc.text_encoding(),
-                                    mask0.as_ref(),
+                                    mask,
                                     doc.ops(),
                                 );
                                 let ut = Untangler::new(
@@ -851,29 +830,10 @@ impl BatchApply {
             debug_assert_eq!(succ, tmp_succ);
         }
 
-        for a in conflicts {
-            match a {
-                Adjust::Conflict(index) => doc.ops.conflict(index),
-                Adjust::Expose(index) => doc.ops.expose(index),
-            }
-        }
-
-        doc.ops.add_succ(&succ);
-
-        self.insert_runs_of_ops(doc);
-
-        // If the batch witnessed a pending write-frontier boundary, publish the
-        // mask change once, as its own visibility transition between two
-        // internally consistent op-set states.
-        if resolved {
-            doc.republish_mask(log, |_| {})?;
-        }
-
-        debug_assert!(doc.ops.validate_op_order());
-        Ok(())
+        Ok(BatchUpdates { succ, conflicts })
     }
 
-    fn insert_runs_of_ops(&mut self, doc: &mut Automerge) {
+    fn insert_runs_of_ops(&mut self, ops: &mut OpSet) {
         let mut last_pos = None;
         let mut start = 0;
         let mut shift = 0;
@@ -881,25 +841,25 @@ impl BatchApply {
             if op.pos != last_pos {
                 if let Some(pos) = last_pos {
                     let end = i;
-                    shift += self.insert_ops(doc, pos + shift, start..end);
+                    shift += self.insert_ops(ops, pos + shift, start..end);
                     start = end;
                 }
                 last_pos = op.pos;
             }
         }
         if let Some(pos) = last_pos {
-            self.insert_ops(doc, pos + shift, start..self.ops.len());
+            self.insert_ops(ops, pos + shift, start..self.ops.len());
         }
     }
 
-    pub(crate) fn insert_ops(&self, doc: &mut Automerge, pos: usize, range: Range<usize>) -> usize {
+    fn insert_ops(&self, ops: &mut OpSet, pos: usize, range: Range<usize>) -> usize {
         let batch = &self.ops[range];
-        let start = doc.ops().len();
-        doc.ops_mut().splice(pos, batch);
-        doc.ops().len() - start
+        let start = ops.len();
+        ops.splice(pos, batch);
+        ops.len() - start
     }
 
-    pub(crate) fn order_ops_for_doc(&mut self, obj_info: &mut ObjIndex) {
+    fn order_ops_for_doc(&mut self, obj_info: &mut ObjIndex) {
         self.ops.sort_by(|a, b| {
             a.bld.obj.cmp(&b.bld.obj).then_with(|| {
                 match a.elemid_or_key().partial_cmp(&b.elemid_or_key()) {
@@ -961,143 +921,54 @@ struct ObjSpan {
     span: Range<usize>,
 }
 
-impl Automerge {
-    pub fn apply_changes_batch(
-        &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
-        self.apply_changes_batch_log_patches(changes, &mut PatchLog::inactive())
-    }
+/// Convert a change's operations to document-local actor indices.
+///
+/// Every actor referenced by the change must already be in `actors`. The mask
+/// uses those same indices. Neither input is modified, and returned operations
+/// have not been installed into the operation set.
+fn import_change_ops(
+    change: &Change,
+    actors: &ActorTable,
+    mask: Option<&Mask>,
+) -> Result<Vec<ChangeOp>, AutomergeError> {
+    let actors: Vec<_> = change.actors().map(|a| actors.lookup(a).unwrap()).collect();
 
-    pub fn apply_changes_batch_log_patches<I: IntoIterator<Item = Change>>(
-        &mut self,
-        changes: I,
-        log: &mut PatchLog,
-    ) -> Result<(), AutomergeError> {
-        // Validate the observer before any change is taken from the queue: a
-        // rejected log must leave previously queued changes available for a
-        // retry with a compatible log. `validate` is read-only, and once it
-        // passes the migrations inside `BatchApply::apply` cannot fail:
-        // applying a batch only *adds* actors, and migrating onto a superset
-        // of the log's actors always succeeds.
-        log.validate(&self.ops.actors)?;
-
-        let mut seen: HashSet<ChangeHash> = self.queue.iter().map(Change::hash).collect();
-        let mut actor_seqs: HashMap<ActorId, HashSet<u64>> = HashMap::new();
-        let mut actor_author: HashSet<ActorId> = HashSet::new();
-
-        for change in self.queue.iter() {
-            actor_seqs
-                .entry(change.actor_id().clone())
-                .or_default()
-                .insert(change.seq());
-            if change.author().is_some() {
-                actor_author.insert(change.actor_id().clone());
-            }
-        }
-
-        let mut incoming = ChangeBatch::new();
-        for change in changes {
-            let hash = change.hash();
-            if self.change_graph.has_change(&hash) || seen.contains(&hash) {
-                continue;
-            }
-            if self.has_actor_seq(&change) {
-                self.queue
-                    .remove_actor_branch_from(change.actor_id(), change.seq().saturating_add(1));
-                return Err(AutomergeError::duplicate_seq(&change));
-            }
-            if actor_seqs
-                .get(change.actor_id())
-                .is_some_and(|seqs| seqs.contains(&change.seq()))
-            {
-                return Err(AutomergeError::duplicate_seq(&change));
-            }
-            // TODO(finto): Refactor with BatchBuilder pattern
-            if change.author().is_some()
-                && (self.get_author_for_actor(change.actor_id()).is_some()
-                    || actor_author.contains(change.actor_id()))
-            {
-                return Err(AutomergeError::duplicate_author(&change));
-            }
-            if change.author().is_some() && change.seq() != 1 {
-                return Err(AutomergeError::author_on_non_initial_seq(&change));
-            }
-
-            seen.insert(hash);
-            actor_seqs
-                .entry(change.actor_id().clone())
-                .or_default()
-                .insert(change.seq());
-            if change.author().is_some() {
-                actor_author.insert(change.actor_id().clone());
-            }
-            incoming.push(change)?;
-        }
-
-        self.queue.extend(incoming);
-        let changes = self.queue.pop_topo_sorted_ready(&self.change_graph);
-        Ok(BatchApply::new(changes).apply(self, log)?)
-    }
-
-    fn import_ops_to(
-        &mut self,
-        change: &Change,
-        ops: &mut Vec<ChangeOp>,
-        mask: Option<&Mask>,
-    ) -> Result<(), AutomergeError> {
-        let new_ops = self.import_ops(change, mask)?;
-        ops.extend(new_ops);
-        Ok(())
-    }
-
-    fn import_ops(
-        &mut self,
-        change: &Change,
-        mask: Option<&Mask>,
-    ) -> Result<Vec<ChangeOp>, AutomergeError> {
-        let actors: Vec<_> = change
-            .actors()
-            .map(|a| self.ops.lookup_actor(a).unwrap())
-            .collect();
-
-        change
-            .iter_ops()
-            .enumerate()
-            .map(|(i, c)| {
-                let id = OpId::new(change.start_op().get() + i as u64, 0).map(&actors)?;
-                let key = c.key.map(&actors)?;
-                let obj = c.obj.map(&actors)?;
-                let pred = c
-                    .pred
-                    .into_iter()
-                    .map(|id| id.map(&actors))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let bld = OpBuilder {
-                    id,
-                    obj,
-                    key,
-                    action: c.action.try_into().map_err(AutomergeError::encoding)?,
-                    value: c.val.into_ref(),
-                    mark_name: c.mark_name.map(String::from).map(Cow::Owned),
-                    expand: c.expand,
-                    insert: c.insert,
-                    pred,
-                };
-                let change = ChangeOp {
-                    pos: None,
-                    subsort: 0,
-                    conflicted: false,
-                    succ: vec![],
-                    // The invariant fact for this batch: hidden by the mask
-                    // snapshot taken before the graph was updated.
-                    masked: mask.is_some_and(|m| m.hides(&id)),
-                    bld,
-                };
-                Ok(change)
-            })
-            .collect()
-    }
+    change
+        .iter_ops()
+        .enumerate()
+        .map(|(i, c)| {
+            let id = OpId::new(change.start_op().get() + i as u64, 0).map(&actors)?;
+            let key = c.key.map(&actors)?;
+            let obj = c.obj.map(&actors)?;
+            let pred = c
+                .pred
+                .into_iter()
+                .map(|id| id.map(&actors))
+                .collect::<Result<Vec<_>, _>>()?;
+            let bld = OpBuilder {
+                id,
+                obj,
+                key,
+                action: c.action.try_into().map_err(AutomergeError::encoding)?,
+                value: c.val.into_ref(),
+                mark_name: c.mark_name.map(String::from).map(Cow::Owned),
+                expand: c.expand,
+                insert: c.insert,
+                pred,
+            };
+            let change = ChangeOp {
+                pos: None,
+                subsort: 0,
+                conflicted: false,
+                succ: vec![],
+                // The invariant fact for this batch: hidden by the mask
+                // snapshot taken before the graph was updated.
+                masked: mask.is_some_and(|m| m.hides(&id)),
+                bld,
+            };
+            Ok(change)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1116,13 +987,15 @@ mod tests {
     /// ops into the same column slot.
     #[test]
     fn increment_plus_trailing_insert_keeps_group_order() {
-        let mut doc = AutoCommit::new().with_actor("aa".try_into().unwrap());
+        let mut doc = AutoCommit::new()
+            .with_actor("aa".try_into().unwrap())
+            .unwrap();
         let list = doc.put_object(&ROOT, "list", crate::ObjType::List).unwrap();
         doc.insert(&list, 0, crate::ScalarValue::counter(5))
             .unwrap();
         let heads = doc.get_heads();
 
-        let mut f = doc.fork().with_actor("bb".try_into().unwrap());
+        let mut f = doc.fork().with_actor("bb".try_into().unwrap()).unwrap();
         f.increment(&list, 0, 1).unwrap();
         f.insert(&list, 1, "x").unwrap();
 
@@ -1161,14 +1034,14 @@ mod tests {
         let actor2 = ActorId::try_from("bbbbbb").unwrap();
         let actor1 = ActorId::try_from("cccccc").unwrap();
 
-        let mut doc1 = AutoCommit::new().with_actor(actor1);
+        let mut doc1 = AutoCommit::new().with_actor(actor1).unwrap();
         let map1 = doc1.put_object(&ROOT, "map", ObjType::Map).unwrap();
         doc1.put(&map1, "key1", "val1").unwrap();
         doc1.put(&map1, "key2", "val2").unwrap();
 
         let heads1 = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(actor2);
+        let mut doc2 = doc1.fork().with_actor(actor2).unwrap();
         doc2.put(&map1, "key1", "val3a").unwrap();
         doc2.put(&map1, "key1", "val3a.1").unwrap();
         doc2.put(&map1, "key1", "val3a.2").unwrap();
@@ -1181,7 +1054,7 @@ mod tests {
         doc1.put(&map1, "key1", "val6a").unwrap();
         doc1.put(&map3, "key1", "val7a").unwrap();
 
-        let mut doc3 = doc1.fork().with_actor(actor3);
+        let mut doc3 = doc1.fork().with_actor(actor3).unwrap();
         doc3.put(&map1, "key1", "val3b").unwrap();
         doc3.put(&map1, "key3", "val4b").unwrap();
 
@@ -1206,7 +1079,7 @@ mod tests {
         let actor2 = ActorId::try_from("bbbbbb").unwrap();
         let actor1 = ActorId::try_from("cccccc").unwrap();
 
-        let mut doc1 = AutoCommit::new().with_actor(actor1);
+        let mut doc1 = AutoCommit::new().with_actor(actor1).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "val1").unwrap();
         doc1.insert(&list, 1, "val2").unwrap();
@@ -1214,7 +1087,7 @@ mod tests {
 
         let heads1 = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(actor2);
+        let mut doc2 = doc1.fork().with_actor(actor2).unwrap();
         doc2.insert(&list, 1, "val4a").unwrap();
         doc2.insert(&list, 1, "val4b").unwrap();
         doc2.insert(&list, 2, "val4c").unwrap();
@@ -1222,7 +1095,7 @@ mod tests {
         doc2.insert(&list, 0, "val4e").unwrap();
         doc2.insert(&list, 0, "val4f").unwrap();
 
-        let mut doc3 = doc1.fork().with_actor(actor3);
+        let mut doc3 = doc1.fork().with_actor(actor3).unwrap();
         doc3.insert(&list, 1, "val5a").unwrap();
         doc3.insert(&list, 1, "val5b").unwrap();
         doc3.insert(&list, 2, "val5c").unwrap();
@@ -1253,17 +1126,17 @@ mod tests {
         let actor2 = ActorId::try_from("bbbbbb").unwrap();
         let actor1 = ActorId::try_from("cccccc").unwrap();
 
-        let mut doc1 = AutoCommit::new().with_actor(actor1);
+        let mut doc1 = AutoCommit::new().with_actor(actor1).unwrap();
         let text = doc1.put_object(&ROOT, "text", ObjType::Text).unwrap();
         doc1.splice_text(&text, 0, 0, "the quick fox jumped over the lazy dog")
             .unwrap();
 
         let heads1 = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(actor2);
+        let mut doc2 = doc1.fork().with_actor(actor2).unwrap();
         doc2.splice_text(&text, 0, 0, "abc").unwrap();
 
-        let mut doc3 = doc1.fork().with_actor(actor3);
+        let mut doc3 = doc1.fork().with_actor(actor3).unwrap();
         doc3.splice_text(&text, 3, 1, "aalks").unwrap();
 
         let mut doc1_test = doc1.fork();
@@ -1285,16 +1158,16 @@ mod tests {
     #[test]
     fn multi_put_batch_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "a").unwrap();
         doc1.insert(&list, 1, "b").unwrap();
         doc1.insert(&list, 2, "c").unwrap();
         let heads = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
         for i in 0..10 {
-            let mut tmp = doc1.fork().with_actor(rng.random());
+            let mut tmp = doc1.fork().with_actor(rng.random()).unwrap();
             tmp.put(&list, 0, i).unwrap();
             doc2.merge(&mut tmp).unwrap();
         }
@@ -1307,17 +1180,17 @@ mod tests {
     #[test]
     fn multi_insert_batch_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "a").unwrap();
         doc1.insert(&list, 1, "b").unwrap();
         doc1.insert(&list, 2, "c").unwrap();
         let heads = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for i in 0..10 {
-            let mut tmp = doc1.fork().with_actor(rng.random());
+            let mut tmp = doc1.fork().with_actor(rng.random()).unwrap();
             tmp.insert(&list, 1, i).unwrap();
             //let change = tmp.get_last_local_change().unwrap();
             doc2.merge(&mut tmp).unwrap();
@@ -1332,17 +1205,17 @@ mod tests {
     #[test]
     fn multi_update_batch_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "a").unwrap();
         doc1.insert(&list, 1, "b").unwrap();
         doc1.insert(&list, 2, "c").unwrap();
         let heads = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for i in 0..3 {
-            let mut tmp = doc1.fork().with_actor(rng.random());
+            let mut tmp = doc1.fork().with_actor(rng.random()).unwrap();
             tmp.put(&list, 2, i).unwrap();
             doc2.merge(&mut tmp).unwrap();
         }
@@ -1356,7 +1229,7 @@ mod tests {
     #[test]
     fn fuzz_batch_list_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "a").unwrap();
         doc1.insert(&list, 1, "b").unwrap();
@@ -1368,12 +1241,12 @@ mod tests {
         };
         let heads = doc1.get_heads();
 
-        let mut doc1_tmp = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc1_tmp = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for _ in 0..3 {
             for _ in 0..30 {
-                let mut tmp = doc1_tmp.fork().with_actor(rng.random());
+                let mut tmp = doc1_tmp.fork().with_actor(rng.random()).unwrap();
                 let num_inserts = rng.random::<u32>() % 10 + 1;
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
@@ -1406,7 +1279,7 @@ mod tests {
     #[test]
     fn fuzz_batch_map1_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let map1 = doc1.put_object(&ROOT, "map1", ObjType::Map).unwrap();
         let map2 = doc1.put_object(&map1, "map2", ObjType::Map).unwrap();
         let map3 = doc1.put_object(&map2, "map3", ObjType::Map).unwrap();
@@ -1418,12 +1291,12 @@ mod tests {
         };
         let heads = doc1.get_heads();
 
-        let mut doc1_tmp = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc1_tmp = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for _ in 0..3 {
             for _ in 0..30 {
-                let mut tmp = doc1_tmp.fork().with_actor(rng.random());
+                let mut tmp = doc1_tmp.fork().with_actor(rng.random()).unwrap();
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
                 for _ in 0..num_updates {
@@ -1450,7 +1323,7 @@ mod tests {
     #[test]
     fn fuzz_batch_map2_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let map1 = doc1.put_object(&ROOT, "map1", ObjType::Map).unwrap();
         let map2 = doc1.put_object(&map1, "map2", ObjType::Map).unwrap();
         let map3 = doc1.put_object(&map2, "map3", ObjType::Map).unwrap();
@@ -1462,12 +1335,12 @@ mod tests {
         };
         let heads = doc1.get_heads();
 
-        let mut doc1_tmp = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc1_tmp = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for _ in 0..3 {
             for _ in 0..30 {
-                let mut tmp = doc1_tmp.fork().with_actor(rng.random());
+                let mut tmp = doc1_tmp.fork().with_actor(rng.random()).unwrap();
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
                 for _ in 0..num_updates {
@@ -1520,7 +1393,7 @@ mod tests {
     #[test]
     fn fuzz_batch_map_counter_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let map1 = doc1.put_object(&ROOT, "map1", ObjType::Map).unwrap();
         doc1.put(&map1, "key1", ScalarValue::counter(10)).unwrap();
         doc1.increment(&map1, "key1", 15).unwrap();
@@ -1543,12 +1416,12 @@ mod tests {
         };
         let heads = doc1.get_heads();
 
-        let mut doc1_tmp = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc1_tmp = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for _ in 0..4 {
             for _ in 0..30 {
-                let mut tmp = doc1_tmp.fork().with_actor(rng.random());
+                let mut tmp = doc1_tmp.fork().with_actor(rng.random()).unwrap();
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
                 for _ in 0..num_updates {
@@ -1616,22 +1489,22 @@ mod tests {
             value += 1;
             value
         };
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list1 = doc1.put_object(&ROOT, "list1", ObjType::List).unwrap();
         doc1.insert(&list1, 0, ScalarValue::counter(val())).unwrap();
         doc1.insert(&list1, 1, ScalarValue::counter(val())).unwrap();
         doc1.insert(&list1, 2, ScalarValue::counter(val())).unwrap();
 
-        let mut doc1_copy = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
-        let mut doc2_copy = doc1.fork().with_actor(rng.random());
+        let mut doc1_copy = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2_copy = doc1.fork().with_actor(rng.random()).unwrap();
 
         let mut changes = vec![];
         //for _ in 0..3 {
         for _ in 0..2 {
             //for _ in 0..10 {
             for _ in 0..2 {
-                let mut tmp = doc2.fork().with_actor(rng.random());
+                let mut tmp = doc2.fork().with_actor(rng.random()).unwrap();
                 //let num_updates = rng.gen::<usize>() % 10 + 1;
                 let num_updates = 2;
                 //let num_inserts = rng.gen::<usize>() % 10 + 1;
@@ -1670,20 +1543,20 @@ mod tests {
             value += 1;
             value
         };
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list1 = doc1.put_object(&ROOT, "list1", ObjType::List).unwrap();
         doc1.insert(&list1, 0, val()).unwrap();
         doc1.insert(&list1, 1, val()).unwrap();
         doc1.insert(&list1, 2, val()).unwrap();
 
-        let mut doc1_copy = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
-        let mut doc2_copy = doc1.fork().with_actor(rng.random());
+        let mut doc1_copy = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2_copy = doc1.fork().with_actor(rng.random()).unwrap();
 
         let mut changes = vec![];
         for _ in 0..3 {
             for _ in 0..30 {
-                let mut tmp = doc2.fork().with_actor(rng.random());
+                let mut tmp = doc2.fork().with_actor(rng.random()).unwrap();
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_inserts = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
@@ -1718,18 +1591,18 @@ mod tests {
             value += 1;
             value
         };
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let text1 = doc1.put_object(&ROOT, "text1", ObjType::Text).unwrap();
         doc1.splice_text(&text1, 0, 0, "--------").unwrap();
 
-        let mut doc1_copy = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
-        let mut doc2_copy = doc1.fork().with_actor(rng.random());
+        let mut doc1_copy = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2_copy = doc1.fork().with_actor(rng.random()).unwrap();
 
         let mut changes = vec![];
         for _ in 0..10 {
             for _ in 0..5 {
-                let mut tmp = doc2.fork().with_actor(rng.random());
+                let mut tmp = doc2.fork().with_actor(rng.random()).unwrap();
                 let num_splices = rng.random::<u32>() % 10 + 1;
                 for _ in 0..num_splices {
                     let len = tmp.length(&text1) as u32;
@@ -1759,19 +1632,19 @@ mod tests {
             value += 1;
             value
         };
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let text1 = doc1.put_object(&ROOT, "text1", ObjType::Text).unwrap();
         doc1.splice_text(&text1, 0, 0, "---------------------")
             .unwrap();
 
-        let mut doc1_copy = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
-        let mut doc2_copy = doc1.fork().with_actor(rng.random());
+        let mut doc1_copy = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2_copy = doc1.fork().with_actor(rng.random()).unwrap();
 
         let mut changes = vec![];
         for _ in 0..5 {
             for _ in 0..10 {
-                let mut tmp = doc2.fork().with_actor(rng.random());
+                let mut tmp = doc2.fork().with_actor(rng.random()).unwrap();
                 let num_splices = rng.random::<u32>() % 10 + 1;
                 for _ in 0..num_splices {
                     let len = tmp.length(&text1) as u32;
@@ -1845,7 +1718,7 @@ mod tests {
     #[test]
     fn map_key_conflict() {
         let mut rng = make_rng();
-        let mut doc = AutoCommit::new().with_actor(rng.random());
+        let mut doc = AutoCommit::new().with_actor(rng.random()).unwrap();
 
         doc.put(&ROOT, "key1", "value1").unwrap();
 
@@ -1856,7 +1729,7 @@ mod tests {
         let mut docs = vec![];
 
         for _ in 0..DOCS {
-            docs.push(doc.fork().with_actor(rng.random()));
+            docs.push(doc.fork().with_actor(rng.random()).unwrap());
         }
 
         for _ in 0..CYCLES {
@@ -1885,7 +1758,7 @@ mod tests {
     #[test]
     fn list_element_conflict() {
         let mut rng = make_rng();
-        let mut doc = AutoCommit::new().with_actor(rng.random());
+        let mut doc = AutoCommit::new().with_actor(rng.random()).unwrap();
 
         let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
 
@@ -1900,7 +1773,7 @@ mod tests {
         let mut docs = vec![];
 
         for _ in 0..DOCS {
-            docs.push(doc.fork().with_actor(rng.random()));
+            docs.push(doc.fork().with_actor(rng.random()).unwrap());
         }
 
         for _ in 0..CYCLES {
@@ -1925,7 +1798,7 @@ mod tests {
     #[test]
     fn conflicts_with_isolate() {
         let mut rng = make_rng();
-        let mut doc = AutoCommit::new().with_actor(rng.random());
+        let mut doc = AutoCommit::new().with_actor(rng.random()).unwrap();
 
         let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
         let map = doc.put_object(&ROOT, "map", ObjType::Map).unwrap();
@@ -1939,7 +1812,7 @@ mod tests {
         let mut heads = vec![doc.get_heads()];
 
         for _ in 0..DOCS {
-            docs.push(doc.fork().with_actor(rng.random()));
+            docs.push(doc.fork().with_actor(rng.random()).unwrap());
         }
 
         for _ in 0..CYCLES {
@@ -1985,7 +1858,8 @@ mod tests {
     #[test]
     fn batch_multiple_changes_same_author() {
         let author = crate::Author::try_from("aabbccdd").unwrap();
-        let mut doc1 = AutoCommit::new().with_author(Some(author.clone()));
+        let mut doc1 =
+            AutoCommit::from_config(crate::Config::default().author(Some(author.clone())));
         doc1.put(&ROOT, "key1", "value1").unwrap();
         doc1.commit();
         doc1.put(&ROOT, "key2", "value2").unwrap();

@@ -3,10 +3,21 @@ import * as Automerge from "../src/entrypoints/fullfat_node.js"
 
 type CounterDoc = { counter: number }
 
+// Timestamps affect change hashes and thus fragment levels. For 1,500 updates,
+// this timestamp gives us both nonempty boundaries and actual checkpoints.
+const FIXED_TIME = 1700000013
+
 function makeDoc(numChanges = 1500): Automerge.Doc<CounterDoc> {
-  let doc = Automerge.from<CounterDoc>({ counter: 0 }, { actor: "0123456789abcdef" })
+  // Use change rather than from so the initial commit also gets a fixed time.
+  let doc = Automerge.change(
+    Automerge.init<CounterDoc>({ actor: "0123456789abcdef" }),
+    { time: FIXED_TIME },
+    d => {
+      d.counter = 0
+    },
+  )
   for (let i = 1; i <= numChanges; i++) {
-    doc = Automerge.change(doc, d => {
+    doc = Automerge.change(doc, { time: FIXED_TIME }, d => {
       d.counter = i
     })
   }
@@ -14,6 +25,101 @@ function makeDoc(numChanges = 1500): Automerge.Doc<CounterDoc> {
 }
 
 describe("the fragments API", () => {
+  it("keeps fragment metadata and bytes independent of concurrent arrival order", () => {
+    // These are hardcoded changes that reproduce a structure like this:
+    // 
+    //
+    //           F  (level 1)
+    //          / \
+    //         H   K
+    //  (level 1) (level 2)
+    // 
+    // F = emptyChange(init({ actor: "aa" }), { time: 304 })
+    // H = emptyChange(clone(F, { actor: "cc" }), { time: 381 })
+    // K = emptyChange(clone(F, { actor: "bb" }), { time: 17758 })
+    // Each hex string is that document's own change (not its ancestors).
+    // Keeping the mined bytes avoids searching for a level-2 hash at runtime.
+    const [f, h, k] = [
+      "856f4a8300779194010a0001aa0101b002000000",
+      "856f4a8300619aad012a01007791944ed174f20cb0268401fab1528d20835916d604b0a0fe591eb690ad2201cc0101fd02000000",
+      "856f4a8300001334012b01007791944ed174f20cb0268401fab1528d20835916d604b0a0fe591eb690ad2201bb0101de8a01000000",
+    ].map(bytes => new Uint8Array(Buffer.from(bytes, "hex")))
+    const headF = Automerge.decodeChange(f).hash!
+    const headH = Automerge.decodeChange(h).hash!
+
+    function snapshot(order: Uint8Array[]) {
+      let doc = Automerge.init()
+      for (const change of order) {
+        ;[doc] = Automerge.applyChanges(doc, [change])
+      }
+      const metadata = Automerge.getFragmentMetadata(doc).sort((a, b) =>
+        a.head.localeCompare(b.head),
+      )
+      const fragment = Automerge.getFragmentMeta(doc, headH)
+      assert.deepStrictEqual(fragment, {
+        head: headH,
+        level: 1,
+        boundary: [headF],
+        checkpoints: [],
+        members: [headH],
+      })
+      const [bytes] = Automerge.bundleFragmentMetadata(doc, [fragment!])
+      const bundle = Automerge.readBundle(bytes)
+      assert.deepStrictEqual(bundle.deps, [headF])
+      assert.deepStrictEqual(bundle.changes.map(change => change.hash), [headH])
+      return {
+        metadata,
+        bundles: Automerge.bundleFragmentMetadata(doc, metadata),
+      }
+    }
+
+    assert.deepStrictEqual(snapshot([f, h, k]), snapshot([f, k, h]))
+  })
+
+  it("accepts fragments delivered out of causal order", () => {
+    // F → B → tip and F → X → tip. X is loose; B covers F.
+    const f = Automerge.emptyChange(Automerge.init({ actor: "aa" }), {
+      time: 304,
+    })
+    const b = Automerge.emptyChange(Automerge.clone(f, "cc"), { time: 381 })
+    const x = Automerge.emptyChange(Automerge.clone(f, "dd"), { time: 0 })
+    const [headF] = Automerge.getHeads(f)
+    const [headB] = Automerge.getHeads(b)
+    const [headX] = Automerge.getHeads(x)
+    const tip = Automerge.emptyChange(
+      Automerge.clone(Automerge.merge(b, x), "ee"),
+      { time: 49 },
+    )
+    const fragments = Automerge.getFragments(tip)
+    const [head] = Automerge.getHeads(tip)
+    assert.deepEqual(
+      [headF, headB, headX, head].map(leadingZeroBytes),
+      [1, 1, 0, 1],
+    )
+    assert.deepEqual(Automerge.inspectChange(tip, headB)?.deps, [headF])
+    assert.deepEqual(Automerge.inspectChange(tip, headX)?.deps, [headF])
+    assert.deepEqual(
+      Automerge.inspectChange(tip, head)?.deps.sort(),
+      [headB, headX].sort(),
+    )
+
+    const merge = fragments.find(f => f.head === head)!
+    assert.deepEqual([...merge.members].sort(), [headX, head].sort())
+    assert.deepEqual(
+      Automerge.readBundle(merge.bytes).deps.sort(),
+      [headF, headB].sort(),
+    )
+    assert.deepEqual(merge.boundary, [headB])
+    const receiver = Automerge.addFragments(Automerge.init(), [merge])
+    assert.deepEqual(Automerge.getHeads(receiver), [])
+    const loaded = Automerge.addFragments(
+      receiver,
+      fragments.filter(f => f.head !== head),
+    )
+    assert.deepEqual(Automerge.getHeads(loaded), [head])
+    assert.deepEqual(Automerge.getFragmentMeta(loaded, head)!.boundary, [headB])
+  })
+
   it("returns fragment metadata with level filtering and lookup", () => {
     const doc = makeDoc()
 
@@ -69,9 +175,14 @@ describe("the fragments API", () => {
 
     assert.ok(fragments.length > 0)
     assert.ok(fragments.some(fragment => fragment.boundary.length > 0))
+    assert.ok(fragments.some(fragment => fragment.checkpoints.length > 0))
     for (const fragment of fragments) {
       assert.ok(fragment.members.includes(fragment.head))
       assert.ok(!fragment.checkpoints.includes(fragment.head))
+      for (const checkpoint of fragment.checkpoints) {
+        const level = leadingZeroBytes(checkpoint)
+        assert.ok(level > 0 && level < fragment.level)
+      }
       for (const boundary of fragment.boundary) {
         assert.ok(!fragment.checkpoints.includes(boundary))
       }

@@ -541,6 +541,18 @@ describe("Automerge", () => {
       assert.deepEqual(C.getWithType("_root", "text"), ["text", "1@aabbcc"]);
       assert.deepEqual(C.text(At), "hell! world");
     });
+
+    it("should round floats to an int if they're exactly that integer", () => {
+      const doc: Automerge = create({ actor: "aabbcc" });
+      // Highest double that isn't 1.0
+      doc.put("_root", "almostOne", 0.9999999999999999);
+      doc.put("_root", "one", 1.0);
+      doc.put("_root", "twentysix", 26.0);
+
+      assert.deepEqual(doc.getWithType("_root", "almostOne"), ["f64", 0.9999999999999999]);
+      assert.deepEqual(doc.getWithType("_root", "one"), ["int", 1]);
+      assert.deepEqual(doc.getWithType("_root", "twentysix"), ["int", 26]);
+    });
   });
 
   describe("loadIncremental", () => {
@@ -2708,12 +2720,14 @@ describe("Automerge", () => {
     });
   });
   describe("author", () => {
-    it("author can be assigned", () => {
-      const doc = create();
-      doc.put("/", "key", "val1");
-      doc.commit();
-      const actor1 = doc.getActorId();
-      doc.setAuthor("ffff");
+    it("author is fixed at creation and changed by forking", () => {
+      const source = create();
+      source.put("/", "key", "val1");
+      source.commit();
+      const actor1 = source.getActorId();
+      const doc = source.forkWithAuthor("ffff");
+      assert.equal(source.getAuthor(), null);
+      assert.equal(doc.getAuthor(), "ffff");
       const actor2 = doc.getActorId();
       assert.notEqual(actor1, actor2)
       doc.put("/", "key", "val2");
@@ -2730,11 +2744,10 @@ describe("Automerge", () => {
     });
 
     it("authors can be masked", () => {
-      const doc = create();
-      doc.setAuthor("ffff");
+      let doc = create({ author: "ffff" });
       doc.put("/", "key1", "val1");
 
-      doc.setAuthor("aaaa");
+      doc = doc.forkWithAuthor("aaaa");
       doc.put("/", "key2", "val2");
       let heads1 = doc.getHeads();
       doc.put("/", "key3", "val3");
@@ -2753,7 +2766,7 @@ describe("Automerge", () => {
       assert.deepEqual(patches2, [{action:'put',path:['key3'],value:'val3'}])
 
       let heads2 = doc.getHeads();
-      doc.setAuthor("bbbb");
+      doc = doc.forkWithAuthor("bbbb");
       doc.put("/", "key2", "val2a");
       doc.put("/", "key3", "val3a");
 
@@ -2785,8 +2798,7 @@ describe("Automerge", () => {
         counter: 13, key1: 'val2', list: [ 1, 2, 3, 'cat', 4 ], text: 'hello big world'
       }
 
-      const doc = create();
-      doc.setAuthor("ffff");
+      let doc = create({ author: "ffff" });
       doc.put("/", "key1", "val1");
       doc.put("/", "counter", 10, "counter");
       doc.increment("/", "counter", 1);
@@ -2796,7 +2808,7 @@ describe("Automerge", () => {
 
       assert.deepEqual(doc.materialize(), d1);
 
-      doc.setAuthor("aaaa");
+      doc = doc.forkWithAuthor("aaaa");
       doc.put("/", "key1", "val2");
       doc.increment("/", "counter", 2);
       doc.insert(list, 3, "cat");

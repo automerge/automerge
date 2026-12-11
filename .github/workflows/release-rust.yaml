@@ -1,0 +1,58 @@
+name: Release Rust crates
+on:
+  push:
+    tags:
+      - 'rust/hexane-*'
+      - 'rust/automerge-*' # Also matches rust/automerge-test-*.
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  verify:
+    if: github.repository == 'automerge/automerge' && !github.event.deleted
+    runs-on: ubuntu-latest
+    outputs:
+      package: ${{ steps.select.outputs.package }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the repository Rust toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Check the release tag and wait for dependencies
+        id: select
+        run: |
+          package=$(python3 ../scripts/ci/rust-release-package.py "$GITHUB_REF_NAME")
+          printf 'package=%s\n' "$package" >> "$GITHUB_OUTPUT"
+      - name: Verify the crate builds as packaged for crates.io
+        env:
+          PACKAGE: ${{ steps.select.outputs.package }}
+        run: cargo publish --registry crates-io --dry-run --package "${PACKAGE:?No release crate selected}"
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: crates
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the repository Rust toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Authenticate to crates.io using trusted publishing
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish the selected crate
+        # The verify job ran Cargo's build check on this commit without publish credentials.
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          PACKAGE: ${{ needs.verify.outputs.package }}
+        run: cargo publish --registry crates-io --no-verify --package "${PACKAGE:?No release crate selected}"

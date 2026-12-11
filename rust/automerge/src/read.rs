@@ -5,7 +5,7 @@ use crate::{
     hydrate,
     marks::{Mark, MarkSet},
     op_set2::Parents,
-    Change, ChangeHash, Cursor, ObjType, Prop, TextEncoding, Value, ROOT,
+    Change, ChangeHash, Cursor, ObjType, Prop, TextEncoding, Value, ViewPoint, ROOT,
 };
 
 use crate::iter::{DocIter, Keys, ListRange, MapRange, Spans, Values};
@@ -15,9 +15,10 @@ use std::ops::RangeBounds;
 /// Methods for reading values from an automerge document
 ///
 /// Many of the methods on this trait have an alternate `*_at` version which
-/// takes an additional argument of `&[ChangeHash]`. This allows you to retrieve
-/// the value at a particular point in the document history identified by the
-/// given change hashes.
+/// takes an additional [`ViewPoint`] argument. This allows you to retrieve the
+/// value at a particular point in the document history. Anything that converts
+/// into a [`ViewPoint`] is accepted, including a `Vec<ChangeHash>` or
+/// `&[ChangeHash]` of heads.
 pub trait ReadDoc {
     /// Get the parents of an object in the document tree.
     ///
@@ -34,13 +35,13 @@ pub trait ReadDoc {
     /// value.
     fn parents<O: AsRef<ExId>>(&self, obj: O) -> Result<Parents<'_>, AutomergeError>;
 
-    /// Get the parents of the object `obj` as at `heads`
+    /// Get the parents of the object `obj` as at `at`
     ///
     /// See [`Self::parents()`]
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Parents<'_>, AutomergeError>;
 
     /// Get the keys of the object `obj`.
@@ -49,15 +50,15 @@ pub trait ReadDoc {
     /// For a list this returns the element ids (opids) encoded as strings.
     fn keys<O: AsRef<ExId>>(&self, obj: O) -> Keys<'_>;
 
-    /// Get the keys of the object `obj` as at `heads`
+    /// Get the keys of the object `obj` as at `at`
     ///
     /// See [`Self::keys()`]
-    fn keys_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Keys<'_>;
+    fn keys_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Keys<'_>;
 
-    /// Iterate over the object `obj` as at `heads`
+    /// Iterate over the object `obj` as at `at`
     ///
     /// See [`Self::iter()`]
-    fn iter_at<O: AsRef<ExId>>(&self, obj: O, heads: Option<&[ChangeHash]>) -> DocIter<'_>;
+    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<ViewPoint>) -> DocIter<'_>;
 
     /// Iterate over all the objects in the document
     ///
@@ -88,7 +89,7 @@ pub trait ReadDoc {
     ) -> MapRange<'a>;
 
     /// Iterate over the keys and values of the map `obj` in the given range as
-    /// at `heads`
+    /// at `at`
     ///
     /// If the object correspoding to `obj` is a list then this will return an empty iterator
     ///
@@ -100,7 +101,7 @@ pub trait ReadDoc {
         &'a self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> MapRange<'a>;
 
     /// Iterate over the indexes and values of the list or text `obj` in the given range.
@@ -109,7 +110,7 @@ pub trait ReadDoc {
     /// element is the ID of the operation which created the value.
     fn list_range<O: AsRef<ExId>, R: RangeBounds<usize>>(&self, obj: O, range: R) -> ListRange<'_>;
 
-    /// Iterate over the indexes and values of the list or text `obj` in the given range as at `heads`
+    /// Iterate over the indexes and values of the list or text `obj` in the given range as at `at`
     ///
     /// The returned iterator yields `(index, value, exid)` tuples, where the third
     /// element is the ID of the operation which created the value.
@@ -119,7 +120,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> ListRange<'_>;
 
     /// Iterate over the values in a map, list, or text object
@@ -128,25 +129,25 @@ pub trait ReadDoc {
     /// is the ID of the operation which created the value.
     fn values<O: AsRef<ExId>>(&self, obj: O) -> Values<'_>;
 
-    /// Iterate over the values in a map, list, or text object as at `heads`
+    /// Iterate over the values in a map, list, or text object as at `at`
     ///
     /// The returned iterator yields `(value, exid)` tuples, where the second element
     /// is the ID of the operation which created the value.
     ///
     /// See [`Self::values()`]
-    fn values_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Values<'_>;
+    fn values_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Values<'_>;
 
     /// Get the length of the given object.
     ///
     /// If the given object is not in this document this method will return `0`
     fn length<O: AsRef<ExId>>(&self, obj: O) -> usize;
 
-    /// Get the length of the given object as at `heads`
+    /// Get the length of the given object as at `at`
     ///
     /// If the given object is not in this document this method will return `0`
     ///
     /// See [`Self::length()`]
-    fn length_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> usize;
+    fn length_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> usize;
 
     /// Get the type of this object, if it is an object.
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError>;
@@ -154,14 +155,14 @@ pub trait ReadDoc {
     /// Get all marks on a current sequence
     fn marks<O: AsRef<ExId>>(&self, obj: O) -> Result<Vec<Mark>, AutomergeError>;
 
-    /// Get all marks on a sequence at a given heads
+    /// Get all marks on a sequence as at `at`
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<Mark>, AutomergeError>;
 
-    /// Get the marks covering `index` of a sequence, as at `heads`
+    /// Get the marks covering `index` of a sequence, as at `at`
     ///
     /// `index` counts the same units as [`Self::length()`] and the ranges
     /// [`Self::marks()`] reports.
@@ -169,28 +170,28 @@ pub trait ReadDoc {
         &self,
         obj: O,
         index: usize,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError>;
 
     /// Get the string represented by the given text object.
     fn text<O: AsRef<ExId>>(&self, obj: O) -> Result<String, AutomergeError>;
 
-    /// Get the string represented by the given text object as at `heads`, see
+    /// Get the string represented by the given text object as at `at`, see
     /// [`Self::text()`]
     fn text_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<String, AutomergeError>;
 
     /// Return the sequence of text and block markers in the text object `obj`
     fn spans<O: AsRef<ExId>>(&self, obj: O) -> Result<Spans<'_>, AutomergeError>;
 
-    /// Return the sequence of text and block markers in the text object `obj` as at `heads`
+    /// Return the sequence of text and block markers in the text object `obj` as at `at`
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Spans<'_>, AutomergeError>;
 
     /// Obtain the stable address (Cursor) for a [`usize`] position in a Sequence (either [`ObjType::List`] or [`ObjType::Text`]).
@@ -200,7 +201,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError>;
 
     /// Obtain the stable address (Cursor) for a [`usize`] position in a Sequence (either [`ObjType::List`] or [`ObjType::Text`]).
@@ -225,7 +226,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError>;
 
@@ -238,7 +239,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError>;
 
     /// Get a value out of the document.
@@ -262,18 +263,20 @@ pub trait ReadDoc {
         prop: P,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError>;
 
-    /// Get the value of the given key as at `heads`, see [`Self::get()`]
+    /// Get the value of the given key as at `at`, see [`Self::get()`]
     fn get_at<O: AsRef<ExId>, P: Into<Prop>>(
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError>;
 
+    /// Materialise the object `obj` at the given [`ViewPoint`], or its current
+    /// state when `at` is `None`.
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError>;
 
     /// Get all conflicting values out of the document at this prop that conflict.
@@ -287,14 +290,14 @@ pub trait ReadDoc {
         prop: P,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError>;
 
-    /// Get all possibly conflicting values for a key as at `heads`
+    /// Get all possibly conflicting values for a key as at `at`
     ///
     /// See [`Self::get_all()`]
     fn get_all_at<O: AsRef<ExId>, P: Into<Prop>>(
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError>;
 
     /// Get the hashes of the changes in this document that aren't transitive dependencies of the
@@ -302,6 +305,10 @@ pub trait ReadDoc {
     fn get_missing_deps(&self, heads: &[ChangeHash]) -> Vec<ChangeHash>;
 
     /// Get a change by its hash.
+    ///
+    /// An inspector over applied history (drafts included in required
+    /// signing mode); the returned change carries no proof and is not
+    /// authenticated transport.
     fn get_change_by_hash(&self, hash: &ChangeHash) -> Option<Change>;
 
     /// Return some statistics about the document
