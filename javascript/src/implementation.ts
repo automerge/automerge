@@ -329,24 +329,34 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
  * are not in the document.
  *
  * Every read through the view (including {@link toJS}, {@link spans},
- * {@link getCursor} and {@link getCursorPosition}) is at `at`. A
- * {@link ViewPoint} from {@link getViewPoint} or {@link viewAt} carries a
- * write-frontier, so the view keeps showing the same document after the
- * write-frontier of `doc` changes.
+ * {@link getCursor} and {@link getCursorPosition}) is at `at`, and keeps
+ * showing the same document after a later {@link maskAuthor} or
+ * {@link revealAuthor}.
  *
  * @typeParam T - The type of the value contained in the document
  * @param doc - The document to create a view of
  * @param at - The heads, or {@link ViewPoint}, to create a view at. Bare
- *   heads read under the document's current write-frontier.
+ *   heads, or a view point without a write-frontier, read under the
+ *   write-frontier of `doc`.
  */
 export function view<T>(doc: Doc<T>, at: Heads | ViewPoint): Doc<T> {
   const state = _state(doc)
   const handle = state.handle
-  const viewPoint = Array.isArray(at) ? { heads: at } : at
+  const viewPoint = resolveViewPoint(state, at)
+  // The patches cached for `diff` were computed under the write-frontier of
+  // `doc`, so they only hold for a view that shares it.
+  const docViewPoint = state.viewPoint ?? handle.getViewPoint()
+  const mostRecentPatch = equalsWriteFrontier(
+    viewPoint.writeFrontier ?? {},
+    docViewPoint.writeFrontier ?? {},
+  )
+    ? state.mostRecentPatch
+    : { before: undefined, after: undefined, patches: [] }
   return state.handle.materialize("/", viewPoint, {
     ...state,
     handle,
     viewPoint,
+    mostRecentPatch,
   }) as Doc<T>
 }
 
@@ -1273,9 +1283,9 @@ export function getHistory<T>(doc: Doc<T>): State<T>[] {
  * Create a set of patches representing the change from one view point to another.
  *
  * Each of `before` and `after` may be bare heads or a {@link ViewPoint}.
- *
- * A view point can be used to read the document using a different
- * write-frontier to the document's current write-frontier.
+ * Bare heads, or a view point without a write-frontier, read under the
+ * write-frontier of `doc`. A view point with a write-frontier can read the
+ * document under a different one.
  *
  * To get a snapshot of a document's view point, along with its write-frontier,
  * use {@link getViewPoint} or {@link viewAt}.
@@ -1299,7 +1309,10 @@ export function diff(
   ) {
     return state.mostRecentPatch.patches
   }
-  return state.handle.diff(before, after)
+  return state.handle.diff(
+    resolveViewPoint(state, before, "before"),
+    resolveViewPoint(state, after, "after"),
+  )
 }
 
 /**
@@ -1324,7 +1337,12 @@ export function diffPath(
   checkViewPoint(after, "after")
   const state = _state(doc)
   const objPath = absoluteObjPath(doc, path, "diff")
-  return state.handle.diffPath(objPath, before, after, opts)
+  return state.handle.diffPath(
+    objPath,
+    resolveViewPoint(state, before, "before"),
+    resolveViewPoint(state, after, "after"),
+    opts,
+  )
 }
 
 function headsEqual(heads1: Heads, heads2: Heads): boolean {
@@ -1546,9 +1564,9 @@ export function getHeads<T>(doc: Doc<T>): Heads {
 
 /**
  * Get the {@link ViewPoint} of this document: its heads together with its
- * current write-frontier. For a {@link view}, this is the view point it was
- * made at, given the document's current write-frontier if it was made at
- * bare heads.
+ * write-frontier. For a {@link view}, this is the view point it was made at.
+ * A document that has been superseded, for instance by a {@link change} or
+ * {@link maskAuthor}, keeps the view point it had.
  *
  * Unlike bare heads, a view point keeps describing the same view of the
  * document after the write-frontier changes, so it is the right thing to
@@ -1563,25 +1581,45 @@ export function getViewPoint<T>(doc: Doc<T>): ViewPoint {
 }
 
 /**
- * The view point at `at`, with the document's current write-frontier.
- *
- * Bare heads become a view point that reads under the write-frontier the
- * document has now, even if it later changes. A view point that already
- * carries a write-frontier is returned unchanged.
- */
-
-/**
  * If `at` is {@link Heads} or a {@link ViewPoint} that does not specify a
  * write-frontier, then a {@link ViewPoint} is returned that specifies the
- * document's current write-frontier.
+ * write-frontier of `doc`: for a {@link view} or a superseded document, the
+ * one it reads under, not the latest document's.
  *
  * If the {@link ViewPoint} already specifies a write-frontier, then it is
  * returned unchanged.
  */
 export function viewAt<T>(doc: Doc<T>, at: Heads | ViewPoint): ViewPoint {
   checkViewPoint(at, "at")
-  const state = _state(doc)
-  return state.handle.viewAt(at)
+  return resolveViewPoint(_state(doc), at)
+}
+
+/**
+ * `at` as a whole view point. Bare heads, or a view point without a
+ * write-frontier, take the write-frontier the document reads under.
+ *
+ * If `fieldname` is given, an invalid `at` is reported under that name.
+ */
+function resolveViewPoint<T>(
+  state: InternalState<T>,
+  at: Heads | ViewPoint,
+  fieldname?: string,
+): ViewPoint {
+  const own = state.viewPoint?.writeFrontier
+  try {
+    const resolved =
+      own === undefined || (!Array.isArray(at) && at.writeFrontier)
+        ? at
+        : { heads: viewPointHeads(at), writeFrontier: own }
+    return state.handle.viewAt(resolved)
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e)
+    throw new RangeError(
+      fieldname === undefined
+        ? `bad view point: ${message}`
+        : `invalid ${fieldname}: ${message}`,
+    )
+  }
 }
 
 /**

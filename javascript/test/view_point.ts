@@ -110,7 +110,7 @@ describe("view point", () => {
   })
 
   describe("viewAt", () => {
-    it("gives bare heads the current write-frontier", () => {
+    it("gives bare heads the document's write-frontier", () => {
       let { doc, before } = twoChanges()
       doc = Automerge.maskAuthor(doc, author, before)
       const vp = Automerge.viewAt(doc, before)
@@ -324,6 +324,40 @@ describe("view point", () => {
 
   // A view keeps the view point it was made at, so every read through it,
   // not only the first materialisation, honours the view's write-frontier.
+  describe("view with a malformed view point", () => {
+    const malformed: unknown[] = [
+      undefined,
+      ["nothex"],
+      { heads: 5 },
+      { heads: [], writeFrontier: 5 },
+    ]
+
+    it("throws a RangeError", () => {
+      const { doc } = twoChanges()
+      for (const at of malformed) {
+        assert.throws(
+          () => Automerge.view(doc, at as Automerge.Heads),
+          (e: unknown) =>
+            e instanceof RangeError && /bad view point/.test(e.message),
+          JSON.stringify(at),
+        )
+      }
+    })
+
+    it("throws a RangeError on a document with a write-frontier", () => {
+      const { doc, before } = twoChanges()
+      const masked = Automerge.maskAuthor(doc, author, before)
+      for (const at of malformed) {
+        assert.throws(
+          () => Automerge.view(masked, at as Automerge.Heads),
+          (e: unknown) =>
+            e instanceof RangeError && /bad view point/.test(e.message),
+          JSON.stringify(at),
+        )
+      }
+    })
+  })
+
   describe("view with a write-frontier", () => {
     type TextDoc = { text?: string; y?: number }
 
@@ -429,8 +463,149 @@ describe("view point", () => {
     it("accepts a view point without a write-frontier", () => {
       let { doc, before } = twoChanges()
       doc = Automerge.maskAuthor(doc, author, before)
-      const following = Automerge.view(doc, { heads: Automerge.getHeads(doc) })
-      assert.deepEqual(following, { x: 1 })
+      const view = Automerge.view(doc, { heads: Automerge.getHeads(doc) })
+      assert.deepEqual(view, { x: 1 })
+    })
+
+    it("pins a view at bare heads to the document's write-frontier", () => {
+      let { doc, before } = textChanges()
+      const heads = Automerge.getHeads(doc)
+      const view = Automerge.view(doc, heads)
+      doc = Automerge.maskAuthor(doc, author, before)
+      assert.deepEqual(reads(view), revealedReads)
+      assert.deepEqual(Automerge.getViewPoint(view), {
+        heads,
+        writeFrontier: {},
+      })
+    })
+
+    it("pins a view point without a write-frontier to the document's", () => {
+      let { doc, before } = textChanges()
+      const heads = Automerge.getHeads(doc)
+      doc = Automerge.maskAuthor(doc, author, before)
+      const view = Automerge.view(doc, { heads })
+      doc = Automerge.revealAuthor(doc, author)
+      assert.deepEqual(reads(view), maskedReads)
+      assert.deepEqual(Automerge.getViewPoint(view), {
+        heads,
+        writeFrontier: { [author]: before },
+      })
+    })
+
+    it("gives a view of a view at bare heads the outer view's write-frontier", () => {
+      let { doc, before } = textChanges()
+      const revealed = Automerge.getViewPoint(doc)
+      doc = Automerge.maskAuthor(doc, author, before)
+      const outer = Automerge.view(doc, revealed)
+      const inner = Automerge.view(outer, Automerge.getHeads(outer))
+      assert.deepEqual(reads(inner), revealedReads)
+      assert.deepEqual(Automerge.getViewPoint(inner), revealed)
+    })
+  })
+
+  // Bare heads, and view points without a write-frontier, take the
+  // write-frontier of the document they are passed with: a superseded
+  // document or a view keeps its own, whatever the live document does later.
+  describe("bare heads with a document's write-frontier", () => {
+    /** `author` puts `x` then `y`; heads after each. */
+    function puts(): {
+      doc: Automerge.Doc<Doc>
+      first: Automerge.Heads
+      second: Automerge.Heads
+    } {
+      let doc = Automerge.init<Doc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.x = 1
+      })
+      const first = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        d.y = 2
+      })
+      return { doc, first, second: Automerge.getHeads(doc) }
+    }
+
+    const putY = [{ action: "put", path: ["y"], value: 2 }]
+
+    it("viewAt uses a superseded document's write-frontier", () => {
+      const { doc: before, first } = puts()
+      const after = Automerge.maskAuthor(before, author, first)
+      assert.deepEqual(Automerge.viewAt(before, first), {
+        heads: first,
+        writeFrontier: {},
+      })
+      assert.deepEqual(Automerge.viewAt(after, first), {
+        heads: first,
+        writeFrontier: { [author]: first },
+      })
+    })
+
+    it("viewAt uses a view's write-frontier", () => {
+      const { doc, first, second } = puts()
+      const view = Automerge.view(doc, {
+        heads: second,
+        writeFrontier: { [author]: first },
+      })
+      assert.deepEqual(Automerge.viewAt(view, first), {
+        heads: first,
+        writeFrontier: { [author]: first },
+      })
+      assert.deepEqual(Automerge.viewAt(view, { heads: first }), {
+        heads: first,
+        writeFrontier: { [author]: first },
+      })
+    })
+
+    it("diff uses a superseded document's write-frontier", () => {
+      const { doc: before, first, second } = puts()
+      Automerge.maskAuthor(before, author, first)
+      assert.deepEqual(Automerge.diff(before, first, second), putY)
+      assert.deepEqual(
+        Automerge.diff(before, { heads: first }, { heads: second }),
+        putY,
+      )
+      assert.deepEqual(
+        Automerge.diff(
+          before,
+          Automerge.viewAt(before, first),
+          Automerge.viewAt(before, second),
+        ),
+        putY,
+      )
+    })
+
+    it("diff uses a view's write-frontier, not its document's", () => {
+      const { doc, first, second } = puts()
+      assert.deepEqual(Automerge.diff(doc, first, second), putY)
+      const view = Automerge.view(doc, {
+        heads: second,
+        writeFrontier: { [author]: first },
+      })
+      assert.deepEqual(Automerge.diff(view, first, second), [])
+      assert.deepEqual(
+        Automerge.diff(view, { heads: first }, { heads: second }),
+        [],
+      )
+    })
+
+    // `diff` caches the patches of a document's most recent change. A
+    // cache hit returns the very same array.
+    it("a view sharing its document's write-frontier keeps the diff cache", () => {
+      const { doc, first, second } = puts()
+      const cached = Automerge.diff(doc, first, second)
+      assert.strictEqual(Automerge.diff(doc, first, second), cached)
+      const atHeads = Automerge.view(doc, first)
+      assert.strictEqual(Automerge.diff(atHeads, first, second), cached)
+      const atViewPoint = Automerge.view(doc, {
+        heads: second,
+        writeFrontier: {},
+      })
+      assert.strictEqual(Automerge.diff(atViewPoint, first, second), cached)
+    })
+
+    it("diffPath uses a superseded document's write-frontier", () => {
+      const { doc: before, first, second } = puts()
+      Automerge.maskAuthor(before, author, first)
+      assert.deepEqual(Automerge.diffPath(before, [], first, second), putY)
     })
   })
 })
