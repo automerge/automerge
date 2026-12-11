@@ -353,16 +353,16 @@ interface Automerge {
     forkWithAuthor(author: string | null, actor?: string): Automerge;
 
     put(obj: ObjID, prop: Prop, value: Value, datatype?: Datatype): void;
-    get(obj: ObjID, prop: Prop, heads?: Heads): Value | undefined;
-    getWithType(obj: ObjID, prop: Prop, heads?: Heads): FullValue | null;
-    getAll(obj: ObjID, arg: Prop, heads?: Heads): FullValueWithId[];
+    get(obj: ObjID, prop: Prop, at?: Heads | ViewPoint): Value | undefined;
+    getWithType(obj: ObjID, prop: Prop, at?: Heads | ViewPoint): FullValue | null;
+    getAll(obj: ObjID, arg: Prop, at?: Heads | ViewPoint): FullValueWithId[];
 
-    keys(obj: ObjID, heads?: Heads): string[];
-    text(obj: ObjID, heads?: Heads): string;
+    keys(obj: ObjID, at?: Heads | ViewPoint): string[];
+    text(obj: ObjID, at?: Heads | ViewPoint): string;
     spans(obj: ObjID, at?: Heads | ViewPoint): Span[];
-    marks(obj: ObjID, heads?: Heads): Mark[];
-    marksAt(obj: ObjID, index: number, heads?: Heads): MarkSet;
-    length(obj: ObjID, heads?: Heads): number;
+    marks(obj: ObjID, at?: Heads | ViewPoint): Mark[];
+    marksAt(obj: ObjID, index: number, at?: Heads | ViewPoint): MarkSet;
+    length(obj: ObjID, at?: Heads | ViewPoint): number;
 
     objInfo(obj: ObjID, heads?: Heads): ObjInfo;
 
@@ -417,7 +417,7 @@ interface Automerge {
     // unsigned). Read-only: never commits a pending transaction.
     hasUnpublishedChanges(): boolean;
 
-    getBlock(obj: ObjID, index: number, heads?: Heads): { [key: string]: MaterializeValue } | null;
+    getBlock(obj: ObjID, index: number, at?: Heads | ViewPoint): { [key: string]: MaterializeValue } | null;
 
     getMissingDeps(heads?: Heads): Heads;
 
@@ -693,13 +693,13 @@ impl Automerge {
         self.doc.rollback() as f64
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
-    pub fn keys(&self, obj: JsValue, heads: JsValue) -> Result<Array, error::Get> {
+    pub fn keys(&self, obj: JsValue, at: JsValue) -> Result<Array, error::Get> {
         let (obj, _) = self.import(obj)?;
-        let result = if let Some(heads) = get_heads(heads)? {
+        let result = if let Some(at) = get_view_point(at)? {
             self.doc
-                .keys_at(&obj, &heads)
+                .keys_at(&obj, at)
                 .map(|s| JsValue::from_str(&s))
                 .collect()
         } else {
@@ -708,15 +708,11 @@ impl Automerge {
         Ok(result)
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
-    pub fn text(&self, obj: JsValue, heads: JsValue) -> Result<String, error::Get> {
+    pub fn text(&self, obj: JsValue, at: JsValue) -> Result<String, error::Get> {
         let (obj, _) = self.import(obj)?;
-        if let Some(heads) = get_heads(heads)? {
-            Ok(self.doc.text_at(&obj, &heads)?)
-        } else {
-            Ok(self.doc.text(&obj)?)
-        }
+        Ok(self.text_at(&obj, get_view_point(at)?)?)
     }
 
     // skip_typescript as the optional view point parameter can't be typed
@@ -918,25 +914,25 @@ impl Automerge {
         Ok(())
     }
 
-    // skip_typescript as the optional heads parameter can't be typed here
+    // skip_typescript as the optional view point parameter can't be typed here
     #[wasm_bindgen(js_name = getBlock, skip_typescript)]
     pub fn get_block(
         &mut self,
         text: JsValue,
         index: usize,
-        heads: JsValue,
+        at: JsValue,
     ) -> Result<JsValue, error::GetBlock> {
         let (text, _) = self.import(text)?;
-        let Some((Value::Object(am::ObjType::Map), id)) = self.doc.get(&text, index)? else {
+        let at = get_view_point(at)?;
+        let block = match &at {
+            Some(at) => self.doc.get_at(&text, index, at)?,
+            None => self.doc.get(&text, index)?,
+        };
+        let Some((Value::Object(am::ObjType::Map), id)) = block else {
             return Ok(JsValue::null());
         };
 
-        let heads = get_heads(heads)?;
-        let hydrated = if let Some(h) = heads {
-            self.doc.hydrate(&id, Some(am::ViewPoint::from(&h)))?
-        } else {
-            self.doc.hydrate(&id, None)?
-        };
+        let hydrated = self.doc.hydrate(&id, at)?;
 
         Ok(interop::export_hydrate(
             self,
@@ -1112,15 +1108,15 @@ impl Automerge {
         Ok(())
     }
 
-    // skip_typescript as the optional heads parameter can't be typed here
+    // skip_typescript as the optional view point parameter can't be typed here
     #[wasm_bindgen(js_name = get, skip_typescript)]
-    pub fn get(&self, obj: JsValue, prop: JsValue, heads: JsValue) -> Result<JsValue, error::Get> {
+    pub fn get(&self, obj: JsValue, prop: JsValue, at: JsValue) -> Result<JsValue, error::Get> {
         let (obj, _) = self.import(obj)?;
         let prop = to_prop(prop);
-        let heads = get_heads(heads)?;
+        let at = get_view_point(at)?;
         if let Ok(prop) = prop {
-            let value = if let Some(h) = heads {
-                self.doc.get_at(&obj, prop, &h)?
+            let value = if let Some(at) = at {
+                self.doc.get_at(&obj, prop, at)?
             } else {
                 self.doc.get(&obj, prop)?
             };
@@ -1137,20 +1133,20 @@ impl Automerge {
         }
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(js_name = getWithType, skip_typescript)]
     pub fn get_with_type(
         &self,
         obj: JsValue,
         prop: JsValue,
-        heads: JsValue,
+        at: JsValue,
     ) -> Result<JsValue, error::Get> {
         let (obj, _) = self.import(obj)?;
         let prop = to_prop(prop);
-        let heads = get_heads(heads)?;
+        let at = get_view_point(at)?;
         if let Ok(prop) = prop {
-            let value = if let Some(h) = heads {
-                self.doc.get_at(&obj, prop, &h)?
+            let value = if let Some(at) = at {
+                self.doc.get_at(&obj, prop, at)?
             } else {
                 self.doc.get(&obj, prop)?
             };
@@ -1199,15 +1195,15 @@ impl Automerge {
         Ok(result)
     }
 
-    // skip_typescript as the optional heads parameter can't be typed here
+    // skip_typescript as the optional view point parameter can't be typed here
     #[wasm_bindgen(js_name = getAll, skip_typescript)]
-    pub fn get_all(&self, obj: JsValue, arg: JsValue, heads: JsValue) -> Result<Array, error::Get> {
+    pub fn get_all(&self, obj: JsValue, arg: JsValue, at: JsValue) -> Result<Array, error::Get> {
         let (obj, _) = self.import(obj)?;
         let result = Array::new();
         let prop = to_prop(arg);
         if let Ok(prop) = prop {
-            let values = if let Some(heads) = get_heads(heads)? {
-                self.doc.get_all_at(&obj, prop, &heads)
+            let values = if let Some(at) = get_view_point(at)? {
+                self.doc.get_all_at(&obj, prop, at)
             } else {
                 self.doc.get_all(&obj, prop)
             }?;
@@ -1408,12 +1404,12 @@ impl Automerge {
         self.doc.integrate()
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
-    pub fn length(&self, obj: JsValue, heads: JsValue) -> Result<f64, error::Get> {
+    pub fn length(&self, obj: JsValue, at: JsValue) -> Result<f64, error::Get> {
         let (obj, _) = self.import(obj)?;
-        if let Some(heads) = get_heads(heads)? {
-            Ok(self.doc.length_at(&obj, &heads) as f64)
+        if let Some(at) = get_view_point(at)? {
+            Ok(self.doc.length_at(&obj, at) as f64)
         } else {
             Ok(self.doc.length(&obj) as f64)
         }
@@ -1949,13 +1945,13 @@ impl Automerge {
         self.mark(obj, range, name, JsValue::NULL, JsValue::from_str("null"))
     }
 
-    // skip_typescript as we can't type the optional heads paramater
+    // skip_typescript as we can't type the optional view point paramater
     #[wasm_bindgen(skip_typescript)]
-    pub fn marks(&mut self, obj: JsValue, heads: JsValue) -> Result<JsValue, JsValue> {
+    pub fn marks(&mut self, obj: JsValue, at: JsValue) -> Result<JsValue, JsValue> {
         let (obj, _) = self.import(obj)?;
-        let heads = get_heads(heads)?;
-        let marks = if let Some(heads) = heads {
-            self.doc.marks_at(obj, &heads).map_err(to_js_err)?
+        let at = get_view_point(at)?;
+        let marks = if let Some(at) = at {
+            self.doc.marks_at(obj, at).map_err(to_js_err)?
         } else {
             self.doc.marks(obj).map_err(to_js_err)?
         };
@@ -1972,19 +1968,14 @@ impl Automerge {
         Ok(result.into())
     }
 
-    // skip_typescript as we can't type the optional heads paramater
+    // skip_typescript as we can't type the optional view point paramater
     #[wasm_bindgen(js_name = marksAt, skip_typescript)]
-    pub fn marks_at(
-        &mut self,
-        obj: JsValue,
-        index: f64,
-        heads: JsValue,
-    ) -> Result<Object, JsValue> {
+    pub fn marks_at(&mut self, obj: JsValue, index: f64, at: JsValue) -> Result<Object, JsValue> {
         let (obj, _) = self.import(obj)?;
-        let heads = get_heads(heads)?;
+        let at = get_view_point(at)?;
         let marks = self
             .doc
-            .get_marks(obj, index as usize, heads.map(am::ViewPoint::from))
+            .get_marks(obj, index as usize, at)
             .map_err(to_js_err)?;
         let result = Object::new();
         for (mark, value) in marks.iter() {
@@ -2837,6 +2828,8 @@ pub mod error {
         #[error("bad heads: {0}")]
         BadHeads(#[from] interop::error::BadChangeHashes),
         #[error(transparent)]
+        BadViewPoint(#[from] interop::error::BadViewPoint),
+        #[error(transparent)]
         InvalidProp(#[from] interop::error::InvalidProp),
         #[error(transparent)]
         ExportError(#[from] interop::error::SetProp),
@@ -3315,7 +3308,7 @@ pub mod error {
         #[error(transparent)]
         Export(#[from] interop::error::Export),
         #[error(transparent)]
-        BadHeads(#[from] interop::error::BadChangeHashes),
+        BadViewPoint(#[from] interop::error::BadViewPoint),
     }
 
     impl From<GetBlock> for JsValue {
