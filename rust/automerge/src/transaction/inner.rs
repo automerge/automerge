@@ -404,18 +404,25 @@ impl TransactionInner {
         index: usize,
         action: OpType,
     ) -> Result<InsertedOp, AutomergeError> {
-        let id = self.next_id();
-
         let query = doc
             .ops()
             .query_insert_at(&obj.id, index, seq_type, &self.read_at(doc))?;
 
-        let marks = query.marks;
-        let pos = query.pos;
-        let index = query.index;
-        let elemid = query.elemid;
+        Ok(self.insert_at_query(doc, patch_log, obj, query, action))
+    }
 
-        let op = TxOp::insert(id, *obj, pos, index, action, elemid).masked(self.masked);
+    fn insert_at_query(
+        &mut self,
+        doc: &mut Automerge,
+        patch_log: &mut Events<'_>,
+        obj: &ObjMeta,
+        query: crate::op_set2::op_set::QueryNth,
+        action: OpType,
+    ) -> InsertedOp {
+        let id = self.next_id();
+        let marks = query.marks;
+        let op = TxOp::insert(id, *obj, query.pos, query.index, action, query.elemid)
+            .masked(self.masked);
         let inserted = InsertedOp {
             id,
             pos: op.pos,
@@ -427,7 +434,7 @@ impl TransactionInner {
 
         self.pending.push(op);
 
-        Ok(inserted)
+        inserted
     }
 
     fn insert_mark_end_after(
@@ -878,7 +885,13 @@ impl TransactionInner {
         }
 
         let action = OpType::MarkBegin(expand.before(), mark.old_data());
-        let begin = self.do_insert(doc, patch_log, &obj, SequenceType::Text, mark.start, action)?;
+        let begin_query = doc.ops().query_insert_at_without_marks(
+            &obj.id,
+            mark.start,
+            SequenceType::Text,
+            &self.read_at(doc),
+        )?;
+        let begin = self.insert_at_query(doc, patch_log, &obj, begin_query, action);
 
         let end = if mark.start == mark.end {
             self.insert_mark_end_after(doc, patch_log, &obj, &begin, expand.after())
@@ -891,19 +904,20 @@ impl TransactionInner {
             // fails to reload with "mark end before begin". In that case, anchor
             // the end immediately after the begin, exactly as the zero-width branch
             // above does.
-            let end_pos = doc
-                .ops()
-                .query_insert_at(&obj.id, mark.end, SequenceType::Text, &self.read_at(doc))?
-                .pos;
-            if end_pos > begin.pos {
-                self.do_insert(
+            let end_query = doc.ops().query_insert_at_without_marks(
+                &obj.id,
+                mark.end,
+                SequenceType::Text,
+                &self.read_at(doc),
+            )?;
+            if end_query.pos > begin.pos {
+                self.insert_at_query(
                     doc,
                     patch_log,
                     &obj,
-                    SequenceType::Text,
-                    mark.end,
+                    end_query,
                     OpType::MarkEnd(expand.after()),
-                )?
+                )
             } else {
                 self.insert_mark_end_after(doc, patch_log, &obj, &begin, expand.after())
             }
