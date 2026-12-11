@@ -59,6 +59,37 @@ impl PendingGroup {
     }
 }
 
+/// Find a path to the preceding change through the supplied members. Report
+/// edges leaving the set so admission can continue the search in applied history.
+///
+/// ## Arguments
+/// - `change`: the change whose predecessor is sought
+/// - `members`: the candidate group members to search through
+/// - `on_external`: called for each dependency which is not in `members`
+///   (i.e. a boundary edge)
+fn actor_predecessor<'a>(
+    change: &Change,
+    members: &HashMap<ChangeHash, &'a Change>,
+    mut on_external: impl FnMut(ChangeHash),
+) -> Option<&'a Change> {
+    let mut seen = HashSet::new();
+    let mut stack = change.deps().to_vec();
+    while let Some(hash) = stack.pop() {
+        if !seen.insert(hash) {
+            continue;
+        }
+        if let Some(&parent) = members.get(&hash) {
+            if parent.actor_id() == change.actor_id() && parent.seq() == change.seq() - 1 {
+                return Some(parent);
+            }
+            stack.extend_from_slice(parent.deps());
+        } else {
+            on_external(hash);
+        }
+    }
+    None
+}
+
 /// Causally blocked incoming groups retained with group-scoped proof entries.
 #[derive(Clone, Debug, Default)]
 pub(super) struct PendingGroups {
@@ -247,7 +278,7 @@ impl Incoming<'_> {
 
         let in_group = self.check_group_members(&changes, incoming_actor_seqs)?;
         let head = Self::find_single_reachable_head(&changes, &in_group)?;
-        let group_seq1_authors = Self::check_intra_group_actor_chains(&changes)?;
+        let group_seq1_authors = Self::check_intra_group_actor_chains(&in_group)?;
         let Some(signatures) = group.signatures else {
             let requirements = FragmentRequirements::for_members(
                 changes
@@ -360,11 +391,11 @@ impl Incoming<'_> {
         Ok(head)
     }
 
-    fn check_intra_group_actor_chains(
-        changes: &[Change],
-    ) -> Result<HashMap<&ActorId, Option<Author<'_>>>, AutomergeError> {
+    fn check_intra_group_actor_chains<'a>(
+        members: &HashMap<ChangeHash, &'a Change>,
+    ) -> Result<HashMap<&'a ActorId, Option<Author<'a>>>, AutomergeError> {
         let mut by_actor: BTreeMap<&ActorId, Vec<&Change>> = BTreeMap::new();
-        for change in changes {
+        for &change in members.values() {
             by_actor.entry(change.actor_id()).or_default().push(change);
         }
         let mut group_seq1_authors = HashMap::new();
@@ -374,7 +405,9 @@ impl Incoming<'_> {
                 group_seq1_authors.insert(*actor, actor_changes[0].author());
             }
             for pair in actor_changes.windows(2) {
-                if pair[1].seq() != pair[0].seq() + 1 || !pair[1].deps().contains(&pair[0].hash()) {
+                if pair[1].seq() != pair[0].seq() + 1
+                    || actor_predecessor(pair[1], members, |_| {}).is_none()
+                {
                     return Err(SigningError::from(InvalidFragment::BrokenActorChain(
                         pair[1].hash(),
                     ))
@@ -605,25 +638,20 @@ impl Incoming<'_> {
         changes_by_hash: &HashMap<ChangeHash, &Change>,
         valid_authors: &HashMap<ChangeHash, Option<Author<'static>>>,
     ) -> Option<Option<Author<'static>>> {
-        let target_seq = change.seq() - 1;
-        for dep in change.deps() {
-            if let Some((actor_idx, seq)) = self.graph.actor_seq_for_hash(dep) {
-                if u64::from(seq) == target_seq && &self.ops.actors[actor_idx] == change.actor_id()
-                {
-                    return Some(
-                        self.authors
-                            .get_author_for_actor(actor_idx)
-                            .map(Author::into_owned),
-                    );
-                }
-            } else if let Some(author) = valid_authors.get(dep) {
-                let pred = changes_by_hash[dep];
-                if pred.actor_id() == change.actor_id() && pred.seq() == target_seq {
-                    return Some(author.clone());
-                }
-            }
+        // The topological pass resolved every parent: edges leaving the
+        // candidate set lead into applied history, never to a missing change.
+        let mut applied = Vec::new();
+        if let Some(pred) = actor_predecessor(change, changes_by_hash, |dep| applied.push(dep)) {
+            return valid_authors.get(&pred.hash()).cloned();
         }
-        None
+        let actor = self.ops.lookup_actor(change.actor_id())?;
+        self.graph
+            .has_actor_predecessor(&applied, actor, change.seq() - 1)
+            .then(|| {
+                self.authors
+                    .get_author_for_actor(actor)
+                    .map(Author::into_owned)
+            })
     }
 
     // --- Stage 3: Canonical fragment & attached proof verification ---

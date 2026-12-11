@@ -325,13 +325,11 @@ fn snapshot_with_entries(
     bytes
 }
 
-/// A snapshot whose history violates the actor-chain rule (X:2 omits its
-/// direct X:1 predecessor edge) is rejected even when every frontier is
-/// signed by its author and even under `VerificationMode::DontCheck`: legacy
-/// chain-incomplete history is loadable unsigned, never as signed trust.
+/// Frontier signatures authenticate transitive history, but cannot bridge
+/// an actor sequence whose predecessor lies on an unrelated branch.
 #[test]
 #[allow(deprecated)]
-fn chain_incomplete_snapshot_signed_at_frontier_is_rejected_even_with_dont_check() {
+fn signed_snapshots_require_predecessor_ancestry_not_a_direct_edge() {
     let kx = key(1);
     let ky = key(2);
     let mut doc = Automerge::from_config(crate::Config::default().author(Some(author(&kx))))
@@ -358,7 +356,7 @@ fn chain_incomplete_snapshot_signed_at_frontier_is_rejected_even_with_dont_check
     let legacy = Automerge::load(&legacy_bytes).unwrap();
     assert_eq!(legacy.get_heads(), [legacy_x2.hash()]);
 
-    // Every loose frontier signed by its author: the only defect is the chain.
+    // X:1 is reachable via Y:1.
     let lx2 = legacy_x2.hash();
     let bytes = snapshot_with_entries(
         &legacy,
@@ -367,6 +365,32 @@ fn chain_incomplete_snapshot_signed_at_frontier_is_rejected_even_with_dont_check
             (y1, Signature::ed25519(sig(&ky, &y1))),
             (lx2, Signature::ed25519(sig(&kx, &lx2))),
         ],
+    );
+    let loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
+    assert_eq!(loaded.get_heads(), [lx2]);
+
+    // X:2 now starts an independent branch. Its actor and signature still
+    // match X:1, but neither is evidence of a causal path.
+    let mut branch = Automerge::from_config(crate::Config::default().author(Some(author(&ky))))
+        .with_actor(ActorId::from([2]))
+        .unwrap();
+    let root = append_at_level(&mut branch, None, 2, 0);
+    let tip = append_at_level(&mut branch, None, 3, 0);
+    let mut expanded = crate::ExpandedChange::from(&branch.get_change_by_hash(&tip).unwrap());
+    expanded.actor_id = ActorId::from([1]);
+    expanded.hash = None;
+    let unrelated = Change::from(expanded);
+    let mut detached = Automerge::new();
+    detached
+        .apply_changes([doc.get_change_by_hash(&x1).unwrap()])
+        .unwrap();
+    detached
+        .apply_changes([branch.get_change_by_hash(&root).unwrap(), unrelated.clone()])
+        .unwrap();
+    let bytes = snapshot_with_entries(
+        &detached,
+        [(x1, &kx), (root, &ky), (unrelated.hash(), &kx)]
+            .map(|(h, k)| (h, Signature::ed25519(sig(k, &h)))),
     );
     for mode in [
         crate::VerificationMode::Check,
@@ -379,7 +403,7 @@ fn chain_incomplete_snapshot_signed_at_frontier_is_rejected_even_with_dont_check
                 error,
                 AutomergeError::Signing(SigningError::InvalidFragment(
                     crate::signature::error::InvalidFragment::BrokenActorChain(h)
-                )) if h == lx2
+                )) if h == unrelated.hash()
             ),
             "{mode:?}: {error:?}"
         );
