@@ -290,7 +290,7 @@ fn masked_edit_at_earlier_heads_preserves_actor_chain() {
     // Forking at H3 traverses its dependencies; importing the masked
     // change must find every predecessor of its actor.
     let mut fork = doc
-        .fork_at(&[h3])
+        .fork_at([h3])
         .expect("fork_at of a head of this document must succeed");
     assert_eq!(
         fork.get_heads(),

@@ -55,6 +55,9 @@
   never equals one with a write-frontier. Pass both through `view_at` to compare
   them with respect to a document.
 * `WriteFrontier` is now public, and implements `PartialEq` and `Eq`.
+* `Automerge::fork_at` and `AutoCommit::fork_at` take `impl Into<ViewPoint>`.
+  The fork reads under the view point's write-frontier; heads, or a view point
+  without a write-frontier, carry the document's write-frontier as before.
 * `Automerge::from_config` and `Autocommit::from_config` are introduced to allow
   the construction of new documents with the given options. Currently the
   options consist of an opaque `Author` or an ED25519 public key `Author`, and
