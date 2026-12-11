@@ -3,6 +3,8 @@
 //! * [`lemma_unique`], [`lemma_unique_signed`]: a byte string starts
 //!   with at most one encoding, so a canonical decoder's answer is the
 //!   only one there is;
+//! * [`lemma_prefix_free`], [`lemma_prefix_free_signed`]: the same, for
+//!   an encoding followed by anything, as the RLE format needs;
 //! * [`lemma_u64_len`], [`lemma_i64_len`]: a 64-bit number takes at most
 //!   ten bytes, and what the tenth can be.
 use vstd::prelude::*;
@@ -84,6 +86,33 @@ pub proof fn lemma_i64_len(v: int)
                 low + g * 0x8000_0000_0000_0000int <= 0x7fff_ffff_ffff_ffffint,
                 0 <= low < 0x8000_0000_0000_0000int,
         {}
+    }
+}
+
+/// Encodings are nonempty, and whatever follows them, two strings that
+/// start with encodings and are equal start with the same one.
+pub proof fn lemma_prefix_free(v: u64, w: u64, s: Seq<u8>, t: Seq<u8>)
+    ensures
+        spec_encode(v as nat).len() > 0,
+        spec_encode(v as nat) + s == spec_encode(w as nat) + t ==> v == w,
+{
+    lemma_encode_shape(v as nat);
+    if spec_encode(v as nat) + s == spec_encode(w as nat) + t {
+        lemma_cat_prefix(spec_encode(v as nat), s, spec_encode(w as nat), t);
+        lemma_unique(v as nat, w as nat, spec_encode(v as nat) + s);
+    }
+}
+
+/// [`lemma_prefix_free`], for signed encodings.
+pub proof fn lemma_prefix_free_signed(v: i64, w: i64, s: Seq<u8>, t: Seq<u8>)
+    ensures
+        spec_encode_signed(v as int).len() > 0,
+        spec_encode_signed(v as int) + s == spec_encode_signed(w as int) + t ==> v == w,
+{
+    lemma_encode_signed_shape(v as int);
+    if spec_encode_signed(v as int) + s == spec_encode_signed(w as int) + t {
+        lemma_cat_prefix(spec_encode_signed(v as int), s, spec_encode_signed(w as int), t);
+        lemma_unique_signed(v as int, w as int, spec_encode_signed(v as int) + s);
     }
 }
 

@@ -390,4 +390,14 @@ pub proof fn lemma_framed_end(p: Seq<u8>, s: Seq<u8>, i: int)
     }
 }
 
+/// Two strings `x + s` and `y + t` that are equal start with both `x` and
+/// `y`.
+pub proof fn lemma_cat_prefix(x: Seq<u8>, s: Seq<u8>, y: Seq<u8>, t: Seq<u8>)
+    requires x + s == y + t,
+    ensures x.is_prefix_of(x + s), y.is_prefix_of(x + s),
+{
+    assert((x + s).subrange(0, x.len() as int) =~= x);
+    assert((y + t).subrange(0, y.len() as int) =~= y);
+}
+
 } // verus!
