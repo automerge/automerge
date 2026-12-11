@@ -101,19 +101,16 @@ fn snapshot(doc: &Automerge) -> Snapshot {
 
         // Independent, deliberately simple oracle using only public change
         // dependencies. No production fragment/cache traversal is reused.
-        let mut pending = dag[&f.head].clone();
-        let mut seen = BTreeSet::new();
-        let mut boundary = BTreeSet::new();
-        while let Some(hash) = pending.pop() {
-            if !seen.insert(hash) {
-                continue;
-            }
-            if level(hash) >= f.level {
-                boundary.insert(hash);
-            } else {
-                pending.extend(&dag[&hash]);
-            }
-        }
+        let boundary: BTreeSet<_> = if f.level == 0 {
+            dag[&f.head].iter().copied().collect()
+        } else {
+            let qualifying: BTreeSet<_> = ancestors(&dag, dag[&f.head].iter().copied())
+                .into_iter()
+                .filter(|h| level(*h) >= f.level)
+                .collect();
+            let dominated = ancestors(&dag, qualifying.iter().flat_map(|h| dag[h].iter().copied()));
+            qualifying.difference(&dominated).copied().collect()
+        };
         assert_eq!(
             f.boundary.iter().copied().collect::<BTreeSet<_>>(),
             boundary
@@ -369,6 +366,13 @@ proptest! {
 
         // Fragments must cover all changes and remain loadable even when the
         // bundles themselves are delivered in a different order.
+        let mut groups: Vec<_> = expected.iter()
+            .map(|(meta, bytes)| meta.parse_with_signatures(bytes).unwrap()).collect();
+        groups.shuffle(&mut rng);
+        let mut from_descriptors = Automerge::new();
+        from_descriptors.apply_changes(groups).unwrap();
+        assert_eq!(from_descriptors.get_heads(), source.get_heads());
+
         let mut bundles: Vec<_> = expected.iter().map(|(_, bytes)| bytes).collect();
         bundles.shuffle(&mut rng);
         let mut loaded = Automerge::new();

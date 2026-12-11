@@ -1,6 +1,6 @@
-//! Memoised fragment boundaries.
+//! Memoised first-hit summaries for fragment boundaries.
 //!
-//! The boundary of a fragment head `h` at level `L` is the set of ancestors
+//! The first-hit summary of a fragment head `h` at level `L` is the set of ancestors
 //! with level `>= L` that are reachable from `h` along paths whose interior
 //! nodes all have level `< L`. Defining, for any node `n`,
 //!
@@ -9,8 +9,9 @@
 //!                  { summary_L(p) otherwise        for each parent p of n }
 //! ```
 //!
-//! the boundary is just `summary_L(h)`. Summaries depend only on the immutable
-//! ancestry of a node, so they can be memoised for ever: nodes are append-only
+//! the boundary is the causally maximal subset of `summary_L(h)`: every
+//! maximal qualifying ancestor must be a first hit. Summaries depend only on
+//! immutable ancestry, so they can be memoised for ever: nodes are append-only
 //! and never renumbered. We keep one table per level, mapping each node to a
 //! shared, sorted summary. Most nodes have a single below-level parent and
 //! simply share that parent's summary, so the number of distinct summaries is
@@ -59,8 +60,8 @@ impl Graph<'_> {
 }
 
 impl BoundaryMemo {
-    /// The boundary of `head` at `level`, sorted by change hash.
-    pub(super) fn boundary(
+    /// The first qualifying ancestors along paths from `head`.
+    pub(super) fn first_hits(
         &mut self,
         graph: &Graph<'_>,
         head: NodeIdx,
@@ -72,9 +73,7 @@ impl BoundaryMemo {
         }
         let memo = &mut self.levels[level];
         let set = memo.summary(graph, head, level);
-        let mut boundary = memo.sets[set as usize].to_vec();
-        boundary.sort_unstable_by_key(|n| graph.hashes[n.0 as usize]);
-        boundary
+        memo.sets[set as usize].to_vec()
     }
 }
 

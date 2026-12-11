@@ -342,7 +342,7 @@ impl ChangeGraph {
     /// Reduce the latest included change per actor to causal heads, using the
     /// existing clock cache rather than walking every predecessor unconditionally.
     pub(crate) fn heads_at_clock(&self, clock: &SeqClock) -> Vec<ChangeHash> {
-        let mut candidates: Vec<_> = self
+        let candidates = self
             .seq_index
             .iter()
             .enumerate()
@@ -351,10 +351,22 @@ impl ChangeGraph {
                 Some(nodes[seq.get() as usize - 1])
             })
             .collect();
-        candidates.sort_unstable_by(|a, b| b.cmp(a));
-        let mut represented = clock.empty_like();
+        self.maximal_nodes(candidates)
+            .into_iter()
+            .map(|n| self.hashes[n.0 as usize])
+            .collect()
+    }
+
+    /// Discard candidates in another candidate's past. Node indices are topological;
+    /// only the final hash ordering is observable across replicas.
+    fn maximal_nodes(&self, mut candidates: Vec<NodeIdx>) -> Vec<NodeIdx> {
+        if candidates.len() < 2 {
+            return candidates;
+        }
+        candidates.sort_unstable();
+        let mut represented = self.fragment_cache.empty_clock();
         let mut heads = Vec::new();
-        for node in candidates {
+        while let Some(node) = candidates.pop() {
             let index = node.0 as usize;
             let actor: usize = self.actors[index].into();
             if represented
@@ -363,13 +375,15 @@ impl ChangeGraph {
             {
                 continue;
             }
-            heads.push(self.hashes[index]);
-            SeqClock::merge(
-                &mut represented,
-                &self.calculate_clock(BTreeSet::from([node])),
-            );
+            heads.push(node);
+            if !candidates.is_empty() {
+                SeqClock::merge(
+                    &mut represented,
+                    &self.calculate_clock(BTreeSet::from([node])),
+                );
+            }
         }
-        heads.sort_unstable();
+        heads.sort_unstable_by_key(|n| self.hashes[n.0 as usize]);
         heads
     }
 
@@ -880,7 +894,7 @@ impl ChangeGraph {
         }
     }
 
-    /// Find the first equal-or-higher-level ancestors on each path. This must
+    /// Find maximal equal-or-higher-level strict ancestors of the head. This must
     /// consult the change DAG, not the covering cache: a concurrent, higher-level
     /// fragment may have removed an ancestor's standalone cache entry.
     fn fragment_boundary(&mut self, head: NodeIdx, level: usize) -> Vec<NodeIdx> {
@@ -889,7 +903,8 @@ impl ChangeGraph {
             parents: &self.parents,
             edges: &self.edges,
         };
-        let boundary = self.boundary_memo.boundary(&graph, head, level);
+        let hits = self.boundary_memo.first_hits(&graph, head, level);
+        let boundary = self.maximal_nodes(hits);
         #[cfg(feature = "slow_path_assertions")]
         assert_eq!(boundary, self.fragment_boundary_slow(head, level));
         boundary
@@ -911,8 +926,7 @@ impl ChangeGraph {
                 pending.extend(self.parents(node));
             }
         }
-        boundary.sort_unstable_by_key(|n| self.hashes[n.0 as usize]);
-        boundary
+        self.maximal_nodes(boundary)
     }
 
     fn cache_fragment(&mut self, head: NodeIdx) {
@@ -1841,6 +1855,35 @@ mod tests {
     }
 
     #[test]
+    fn historical_fragment_keeps_the_maximal_boundary_after_compaction() {
+        let [a, b, _] = fragment_fork_changes();
+        let child = |actor: u8, deps: &[ChangeHash], level| {
+            let mut change: crate::ExpandedChange = (&a).into();
+            change.actor_id = ActorId::from([actor]);
+            change.deps = deps.to_vec();
+            change.deps.sort();
+            change_at_level(change, level)
+        };
+        let x = child(3, &[a.hash()], 0);
+        let h = child(4, &[b.hash(), x.hash()], 1);
+        let higher = child(5, &[h.hash()], 2);
+        let mut doc = Automerge::new();
+        doc.apply_changes([h.clone(), x.clone(), b.clone(), a])
+            .unwrap();
+        let expected = doc.get_fragment(h.hash()).unwrap();
+        assert_eq!(expected.boundary, [b.hash()]);
+        assert_eq!(expected.members, [h.hash(), x.hash()]);
+        doc.apply_changes([higher]).unwrap();
+        for doc in [Automerge::load(&doc.save()).unwrap(), doc] {
+            assert!(doc.get_fragment(h.hash()).is_none());
+            assert_eq!(
+                doc.change_graph.get_historical_fragment(h.hash()),
+                Some(expected.clone())
+            );
+        }
+    }
+
+    #[test]
     fn fragment_merge_boundary_is_a_causal_cut() {
         let [f, h, k] = fragment_fork_changes();
         let mut merge: crate::ExpandedChange = (&f).into();
@@ -1859,14 +1902,16 @@ mod tests {
             assert_eq!(fragment.checkpoints, vec![h.hash()]);
             // F is reachable through H, but is already in K's causal history.
             assert_eq!(fragment.members, vec![merge.hash(), h.hash()]);
-            let bundle = doc.bundle(fragment.members).unwrap();
+            let bundle = doc.bundle(fragment.members.clone()).unwrap();
             assert_eq!(
                 bundle.deps().iter().copied().collect::<BTreeSet<_>>(),
                 BTreeSet::from([f.hash(), k.hash()])
             );
             let mut loaded = Automerge::new();
             loaded.apply_changes([f.clone(), k.clone()]).unwrap();
-            loaded.load_incremental(bundle.bytes()).unwrap();
+            loaded
+                .apply_changes([fragment.parse_with_signatures(bundle.bytes()).unwrap()])
+                .unwrap();
             assert_eq!(loaded.get_heads(), doc.get_heads());
             let snapshot = fragment_snapshot(&doc);
             assert_eq!(fragment_snapshot(&loaded), snapshot);
@@ -2450,8 +2495,9 @@ pub struct Fragment {
     pub head: ChangeHash,
     /// Hash-hardness level of the head; zero for loose changes.
     pub level: usize,
-    /// The first ancestors at or above this fragment's level on each path.
-    /// They need not remain standalone heads in the covering fragment cache.
+    /// Maximal strict ancestors at or above this fragment's level (direct parents
+    /// for a loose change). Their combined causal past is excluded from `members`.
+    /// This frontier need not equal a bundle's literal external dependencies.
     pub boundary: Vec<ChangeHash>,
     /// Non-zero-level members strictly below this fragment's level.
     pub checkpoints: Vec<ChangeHash>,
@@ -2477,7 +2523,7 @@ pub enum InvalidFragmentBytes {
     HeadMissing(ChangeHash),
     #[error("fragment members do not match encoded changes")]
     MembersMismatch,
-    #[error("fragment boundary does not match encoded dependencies")]
+    #[error("fragment boundary is inconsistent with encoded dependencies")]
     BoundaryMismatch,
 }
 
@@ -2504,6 +2550,10 @@ impl Fragment {
     /// EXPERIMENTAL: Parse encoded fragment bytes (a change or bundle chunk with
     /// an optional trailing signatures chunk), validate them against this
     /// fragment's descriptor metadata, and retain any attached signatures.
+    ///
+    /// A hard fragment's boundary claim is advisory beyond its consistency
+    /// with the encoded dependencies: receivers rebuild canonical fragment
+    /// metadata from their own change graph once the members apply.
     #[doc(hidden)]
     pub fn parse_with_signatures(
         &self,
@@ -2551,7 +2601,18 @@ impl Fragment {
         if !same_unique_hashes(&actual_members, &self.members) {
             return Err(InvalidFragmentBytes::MembersMismatch);
         }
-        if !same_unique_hashes(&actual_deps, &self.boundary) {
+        // A loose change names its literal parents. A hard fragment's maximal
+        // boundary may omit encoded dependencies that another boundary change
+        // dominates, and a legacy first-hit descriptor names all of them, so
+        // only require consistency with the encoded dependencies.
+        let boundary: HashSet<_> = self.boundary.iter().copied().collect();
+        let external: HashSet<_> = actual_deps.iter().copied().collect();
+        if external.len() != actual_deps.len()
+            || boundary.len() != self.boundary.len()
+            || !boundary.is_subset(&external)
+            || boundary.is_empty() != external.is_empty()
+            || (self.level == 0 && boundary != external)
+        {
             return Err(InvalidFragmentBytes::BoundaryMismatch);
         }
         Ok(crate::LoadedGroup {
