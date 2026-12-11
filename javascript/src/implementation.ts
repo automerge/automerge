@@ -666,10 +666,10 @@ export function changeAt<T>(
 function progressDocument<T>(
   doc: Doc<T>,
   source: PatchSource,
-  heads: Heads | null,
+  viewPoint: ViewPoint | null,
   callback?: PatchCallback<T>,
 ): Doc<T> {
-  if (heads == null) {
+  if (viewPoint == null) {
     return doc
   }
   const state = _state(doc)
@@ -694,7 +694,9 @@ function progressDocument<T>(
     }
   }
 
-  state.viewPoint = { heads }
+  // Freeze the superseded document at its whole view point. With only its
+  // heads it would read under the latest document's write-frontier.
+  state.viewPoint = viewPoint
   return nextDoc
 }
 
@@ -731,14 +733,17 @@ function _change<T>(
     scope = undefined
   }
   if (scope) {
-    state.handle.isolate(scope)
     heads = scope
+  }
+  const before = state.handle.viewAt(heads)
+  if (scope) {
+    state.handle.isolate(scope)
   }
   if (!("time" in options)) {
     options.time = Math.floor(Date.now() / 1000)
   }
   try {
-    state.viewPoint = { heads }
+    state.viewPoint = before
     const root: T = rootProxy(state.handle)
     activeChanges.add(state.handle)
     try {
@@ -762,7 +767,7 @@ function _change<T>(
         newDoc: progressDocument(
           doc,
           source,
-          heads,
+          before,
           options.patchCallback || state.patchCallback,
         ),
         newHeads: newHead != null ? [newHead] : null,
@@ -811,9 +816,9 @@ export function emptyChange<T>(
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
 
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.emptyChange(options.message, options.time)
-  return progressDocument(doc, "emptyChange", heads)
+  return progressDocument(doc, "emptyChange", before)
 }
 
 /**
@@ -897,12 +902,12 @@ export function loadIncremental<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.loadIncremental(data)
   return progressDocument(
     doc,
     "loadIncremental",
-    heads,
+    before,
     opts.patchCallback || state.patchCallback,
   )
 }
@@ -993,12 +998,12 @@ function applyVisibilityMutation<T>(
     )
   }
 
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   mutate(state.handle)
   const next = progressDocument(
     doc,
     source,
-    heads,
+    before,
     opts.patchCallback || state.patchCallback,
   )
   // A write-frontier changes the visibility of historical states without moving
@@ -1048,9 +1053,9 @@ export function merge<T>(local: Doc<T>, remote: Doc<T>): Doc<T> {
       "Attempting to change an out of date document - set at: " + _trace(local),
     )
   }
-  const heads = localState.handle.getHeads()
+  const before = localState.handle.getViewPoint()
   localState.handle.merge(remoteState.handle)
-  return progressDocument(local, "merge", heads, localState.patchCallback)
+  return progressDocument(local, "merge", before, localState.patchCallback)
 }
 
 /**
@@ -1237,14 +1242,14 @@ export function applyChanges<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.applyChanges(changes)
-  state.viewPoint = { heads }
+  state.viewPoint = before
   return [
     progressDocument(
       doc,
       "applyChanges",
-      heads,
+      before,
       opts.patchCallback || state.patchCallback,
     ),
   ]
@@ -1449,14 +1454,14 @@ export function receiveSyncMessage<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.receiveSyncMessage(syncState, message)
   const outSyncState = ApiHandler.exportSyncState(syncState) as SyncState
   return [
     progressDocument(
       doc,
       "receiveSyncMessage",
-      heads,
+      before,
       opts.patchCallback || state.patchCallback,
     ),
     outSyncState,
@@ -2296,13 +2301,13 @@ export function addCommits<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.addCommits(commits)
-  state.viewPoint = { heads }
+  state.viewPoint = before
   return progressDocument(
     doc,
     "addCommits",
-    heads,
+    before,
     opts.patchCallback || state.patchCallback,
   )
 }
@@ -2334,13 +2339,13 @@ export function addFragments<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.addFragments(fragments)
-  state.viewPoint = { heads }
+  state.viewPoint = before
   return progressDocument(
     doc,
     "addFragments",
-    heads,
+    before,
     opts.patchCallback || state.patchCallback,
   )
 }
@@ -2466,7 +2471,7 @@ export function insertSignatures<T>(
       "Signature insertion cannot run inside an active change callback",
     )
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   const outcome = state.handle.insertSignatures(
     Array.isArray(inputs) ? inputs : [inputs],
   )
@@ -2474,11 +2479,11 @@ export function insertSignatures<T>(
     // Nothing was processed or mutated: the input document stays current.
     return { doc, outcome }
   }
-  state.viewPoint = { heads }
+  state.viewPoint = before
   const next = progressDocument(
     doc,
     "insertSignatures",
-    heads,
+    before,
     opts?.patchCallback || state.patchCallback,
   )
   return { doc: next, outcome }

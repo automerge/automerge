@@ -45,6 +45,61 @@ describe("view point", () => {
       })
     })
 
+    it("on a superseded document is unchanged by a later maskAuthor", () => {
+      const { doc: before, before: firstHeads } = twoChanges()
+      const heads = Automerge.getHeads(before)
+      const after = Automerge.maskAuthor(before, author, firstHeads)
+      assert.deepEqual(Automerge.getViewPoint(before), {
+        heads,
+        writeFrontier: {},
+      })
+      assert.deepEqual(Automerge.getViewPoint(after), {
+        heads,
+        writeFrontier: { [author]: firstHeads },
+      })
+    })
+
+    it("on a superseded document is unchanged by a later revealAuthor", () => {
+      const { doc, before: firstHeads } = twoChanges()
+      const heads = Automerge.getHeads(doc)
+      const before = Automerge.maskAuthor(doc, author, firstHeads)
+      const after = Automerge.revealAuthor(before, author)
+      assert.deepEqual(Automerge.getViewPoint(before), {
+        heads,
+        writeFrontier: { [author]: firstHeads },
+      })
+      assert.deepEqual(Automerge.getViewPoint(after), {
+        heads,
+        writeFrontier: {},
+      })
+    })
+
+    it("on a superseded document is unchanged by a later change", () => {
+      const { doc, before: firstHeads } = twoChanges()
+      const heads = Automerge.getHeads(doc)
+      const before = Automerge.maskAuthor(doc, author, firstHeads)
+      const after = Automerge.change(before, d => {
+        d.x = 3
+      })
+      assert.deepEqual(Automerge.getViewPoint(before), {
+        heads,
+        writeFrontier: { [author]: firstHeads },
+      })
+      const afterHeads = Automerge.getHeads(after)
+      assert.notDeepEqual(afterHeads, heads)
+      assert.deepEqual(Automerge.getViewPoint(after), {
+        heads: afterHeads,
+        writeFrontier: { [author]: firstHeads },
+      })
+    })
+
+    it("on a superseded document reads under its own write-frontier", () => {
+      const { doc: before, before: firstHeads } = twoChanges()
+      const after = Automerge.maskAuthor(before, author, firstHeads)
+      assert.deepEqual(Automerge.toJS(before), { x: 1, y: 2 })
+      assert.deepEqual(Automerge.toJS(after), { x: 1 })
+    })
+
     it("on a view is at the view heads", () => {
       const { doc, before } = twoChanges()
       const view = Automerge.view(doc, before)
