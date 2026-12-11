@@ -62,6 +62,19 @@
   write-frontier never equals one with a write-frontier, so pass both through
   `viewAt` to compare them with respect to a document.
 
+### Fixed
+
+* `marks`, `marksAt`, `block`, `getConflicts` and `getObjectId` read a view,
+  or a document a later operation superseded, at its view point rather than
+  the latest document. So do the values `getConflicts` returns, and a cursor
+  passed to `block`. The low-level
+  `get`, `getAll`, `getWithType`, `keys`, `text`, `length`, `marks`,
+  `marksAt` and `getBlock` accept a view point as well as heads, and
+  `getBlock` finds the block at those heads.
+* Reads through a nested object of a document that is not a view are at the
+  latest document. Unchanged nested objects are shared with later versions of
+  a document, so they no longer read at a version a later change superseded.
+
 ## 3.5.0
 
 Changes since 3.4.1.

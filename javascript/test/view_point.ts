@@ -674,4 +674,297 @@ describe("view point", () => {
       }
     })
   })
+
+  // Reads beyond `toJS`, `spans` and cursors must also be at the view's
+  // view point rather than the latest document.
+  describe("reads through a view", () => {
+    const other = "08".repeat(32)
+    type RichDoc = { text?: string; m?: { a?: number }; x?: number }
+    const bold = { start: 0, end: 5, expand: "none" } as const
+    const block = { parents: [], type: "p", attrs: {} }
+
+    it("marks and marksAt are at the view's heads", () => {
+      let doc = Automerge.init<RichDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.text = "hello"
+      })
+      const before = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        Automerge.mark(d, ["text"], bold, "bold", true)
+      })
+      const view = Automerge.view(doc, before)
+      assert.deepEqual(Automerge.marks(view, ["text"]), [])
+      assert.deepEqual(Automerge.marksAt(view, ["text"], 1), {})
+      assert.deepEqual(Automerge.marks(doc, ["text"]), [
+        { name: "bold", value: true, start: 0, end: 5 },
+      ])
+    })
+
+    it("marks are under the view's write-frontier", () => {
+      let doc = Automerge.init<RichDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.text = "hello"
+      })
+      const before = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        Automerge.mark(d, ["text"], bold, "bold", true)
+      })
+      const view = Automerge.view(doc, {
+        heads: Automerge.getHeads(doc),
+        writeFrontier: { [author]: before },
+      })
+      assert.deepEqual(Automerge.marks(view, ["text"]), [])
+      assert.deepEqual(Automerge.marksAt(view, ["text"], 1), {})
+    })
+
+    it("block is at the view's heads", () => {
+      let doc = Automerge.init<RichDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.text = "hello"
+      })
+      const before = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        Automerge.splitBlock(d, ["text"], 0, block)
+      })
+      assert.deepEqual(Automerge.block(doc, ["text"], 0), block)
+      assert.equal(
+        Automerge.block(Automerge.view(doc, before), ["text"], 0),
+        null,
+      )
+    })
+
+    it("block resolves a cursor at the view's heads", () => {
+      let doc = Automerge.init<RichDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.text = ""
+        Automerge.splitBlock(d, ["text"], 0, block)
+      })
+      const before = Automerge.getHeads(doc)
+      const cursor = Automerge.getCursor(doc, ["text"], 0)
+      // Once the block is deleted the cursor finds nothing at the latest
+      // document, so only resolving it at the view's heads finds the block.
+      doc = Automerge.change(doc, d => {
+        Automerge.splice(d, ["text"], 0, 1)
+      })
+      assert.equal(Automerge.block(doc, ["text"], cursor), null)
+      const view = Automerge.view(doc, before)
+      assert.deepEqual(Automerge.block(view, ["text"], cursor), block)
+    })
+
+    it("getConflicts is at the view's heads", () => {
+      let doc = Automerge.init<RichDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.x = 1
+      })
+      const before = Automerge.getHeads(doc)
+      let theirs = Automerge.clone(doc, { author: other })
+      doc = Automerge.change(doc, d => {
+        d.x = 2
+      })
+      theirs = Automerge.change(theirs, d => {
+        d.x = 3
+      })
+      doc = Automerge.merge(doc, theirs)
+      assert.equal(
+        Object.keys(Automerge.getConflicts(doc, "x") ?? {}).length,
+        2,
+      )
+      assert.equal(
+        Automerge.getConflicts(Automerge.view(doc, before), "x"),
+        undefined,
+      )
+    })
+
+    it("getConflicts reads conflicting objects at the view's heads", () => {
+      let doc = Automerge.init<RichDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.x = 1
+      })
+      let theirs = Automerge.clone(doc, { author: other })
+      doc = Automerge.change(doc, d => {
+        d.m = { a: 1 }
+      })
+      theirs = Automerge.change(theirs, d => {
+        d.m = { a: 2 }
+      })
+      doc = Automerge.merge(doc, theirs)
+      const before = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        d.m!.a = 5
+      })
+      const values = (conflicts: Automerge.Conflicts | undefined) =>
+        Object.values(conflicts ?? {})
+          .map(v => (v as { a: number }).a)
+          .sort()
+      assert.deepEqual(
+        values(Automerge.getConflicts(Automerge.view(doc, before), "m")),
+        [1, 2],
+      )
+      assert.notDeepEqual(values(Automerge.getConflicts(doc, "m")), [1, 2])
+    })
+
+    // Unchanged nested objects are shared with later versions of a document,
+    // but a view materialises its own, so they read at the view point too.
+    it("getConflicts on a nested object of a view is at the view's heads", () => {
+      type ListDoc = { users: { name: string }[] }
+      let doc = Automerge.from<ListDoc>(
+        { users: [{ name: "ignored" }] },
+        { author },
+      )
+      const before = Automerge.getHeads(doc)
+      let theirs = Automerge.clone(doc, { author: other })
+      doc = Automerge.change(doc, d => {
+        d.users[0] = { name: "bob" }
+      })
+      theirs = Automerge.change(theirs, d => {
+        d.users[0] = { name: "alice" }
+      })
+      doc = Automerge.merge(doc, theirs)
+      assert.equal(
+        Object.keys(Automerge.getConflicts(doc.users, 0) ?? {}).length,
+        2,
+      )
+      const view = Automerge.view(doc, before)
+      assert.equal(Automerge.getConflicts(view.users, 0), undefined)
+    })
+
+    // "bob" has the greatest actor, so it wins both merges. The first flags the
+    // conflict; the second only adds to it, without a patch, so `copy.users`
+    // stays shared with the version that merge superseded.
+    it("a clone of a view reads nested objects at its latest version", () => {
+      type ListDoc = { users: { name: string }[] }
+      const doc = Automerge.from<ListDoc>(
+        { users: [{ name: "ignored" }] },
+        {
+          author,
+        },
+      )
+      const view = Automerge.view(doc, Automerge.getHeads(doc))
+      let copy = Automerge.clone(view, { actor: "ee".repeat(16) })
+      const set = (by: string, actor: string, name: string) =>
+        Automerge.change(Automerge.clone(copy, { author: by, actor }), d => {
+          d.users[0] = { name }
+        })
+      const alice = set(other, "dd".repeat(16), "alice")
+      const charlie = set("09".repeat(32), "11".repeat(16), "charlie")
+      copy = Automerge.change(copy, d => {
+        d.users[0] = { name: "bob" }
+      })
+      copy = Automerge.merge(copy, alice)
+      const superseded = copy
+      copy = Automerge.merge(copy, charlie)
+      assert.strictEqual(copy.users, superseded.users)
+      assert.equal(
+        Object.keys(Automerge.getConflicts(copy.users, 0) ?? {}).length,
+        3,
+      )
+    })
+
+    // While a change callback runs, the document being changed is marked
+    // superseded. Only its root reads at that mark: its nested objects read
+    // the latest document, including the callback's edits so far, as does
+    // the proxy.
+    it("nested reads during a change callback are at the latest document", () => {
+      type NoteDoc = { note: { text: string } }
+      const doc = Automerge.from<NoteDoc>(
+        { note: { text: "hello" } },
+        {
+          author,
+        },
+      )
+      const marked = [{ name: "bold", value: true, start: 0, end: 5 }]
+      Automerge.change(doc, d => {
+        Automerge.mark(d, ["note", "text"], bold, "bold", true)
+        assert.deepEqual(Automerge.marks(d.note, ["text"]), marked)
+        assert.deepEqual(Automerge.marks(doc.note, ["text"]), marked)
+        assert.deepEqual(Automerge.marks(doc, ["note", "text"]), [])
+      })
+    })
+
+    it("getConflicts reads conflicting lists and text at the view's heads", () => {
+      type Values = { l?: number[]; t?: string; x?: number }
+      let doc = Automerge.init<Values>({ author })
+      doc = Automerge.change(doc, d => {
+        d.x = 1
+      })
+      let theirs = Automerge.clone(doc, { author: other })
+      doc = Automerge.change(doc, d => {
+        d.l = [1]
+        d.t = "a"
+      })
+      theirs = Automerge.change(theirs, d => {
+        d.l = [2]
+        d.t = "b"
+      })
+      const ours = doc
+      doc = Automerge.merge(doc, theirs)
+      const before = Automerge.getHeads(doc)
+      // Each side edits its own value, so both the winner and the value that
+      // lost change after `before`. `ours` is superseded by the merge, so
+      // its clone is at its own heads and holds only its own value.
+      const edit = (side: Automerge.Doc<Values>) =>
+        Automerge.change(Automerge.clone(side), d => {
+          d.l!.push(3)
+          Automerge.splice(d, ["t"], 1, 0, "c")
+        })
+      doc = Automerge.merge(Automerge.merge(doc, edit(ours)), edit(theirs))
+      const values = (key: "l" | "t", at: Automerge.Doc<Values>) =>
+        Object.values(Automerge.getConflicts(at, key) ?? {})
+          .map(v => JSON.stringify(v))
+          .sort()
+      assert.deepEqual(values("l", doc), ["[1,3]", "[2,3]"])
+      assert.deepEqual(values("t", doc), ['"ac"', '"bc"'])
+      const view = Automerge.view(doc, before)
+      assert.deepEqual(values("l", view), ["[1]", "[2]"])
+      assert.deepEqual(values("t", view), ['"a"', '"b"'])
+    })
+
+    // A document superseded by a later change reads at its own view point,
+    // like a view, through its root.
+    it("reads a superseded document at its own view point", () => {
+      let before = Automerge.init<RichDoc>({ author })
+      before = Automerge.change(before, d => {
+        d.text = "hello"
+        d.x = 1
+      })
+      let theirs = Automerge.clone(before, { author: other })
+      theirs = Automerge.change(theirs, d => {
+        d.x = 3
+      })
+      const after = Automerge.merge(
+        Automerge.change(before, d => {
+          Automerge.mark(d, ["text"], bold, "bold", true)
+          Automerge.splitBlock(d, ["text"], 0, block)
+          d.m = {}
+          d.x = 2
+        }),
+        theirs,
+      )
+      assert.notEqual(Automerge.marks(after, ["text"]).length, 0)
+      assert.deepEqual(Automerge.marks(before, ["text"]), [])
+      assert.deepEqual(Automerge.marksAt(before, ["text"], 1), {})
+      assert.deepEqual(Automerge.block(after, ["text"], 0), block)
+      assert.equal(Automerge.block(before, ["text"], 0), null)
+      assert.notEqual(Automerge.getObjectId(after, "m"), null)
+      assert.equal(Automerge.getObjectId(before, "m"), null)
+      assert.notEqual(Automerge.getConflicts(after, "x"), undefined)
+      assert.equal(Automerge.getConflicts(before, "x"), undefined)
+    })
+
+    it("getObjectId is at the view's heads", () => {
+      let doc = Automerge.init<RichDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.x = 1
+      })
+      const before = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        d.m = {}
+      })
+      assert.notEqual(Automerge.getObjectId(doc, "m"), null)
+      assert.equal(
+        Automerge.getObjectId(Automerge.view(doc, before), "m"),
+        null,
+      )
+    })
+  })
 })

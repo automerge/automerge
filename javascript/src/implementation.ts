@@ -127,6 +127,8 @@ import {
   _clear_cache,
   _trace,
   _obj,
+  _isOutdated,
+  _pinnedAt,
 } from "./internal_state.js"
 
 export { applyPatch, applyPatches } from "./apply_patches.js"
@@ -270,14 +272,28 @@ export function getChangesMetaSince<T>(
   return n.handle.getChangesMeta(heads)
 }
 
+/**
+ * The view point to read `doc` at, which may be a nested object. Every object
+ * of a view reads at the view's view point. A nested object of any other
+ * document may be shared with later versions of it, so it reads the latest
+ * document rather than where its state was superseded.
+ */
+function readViewPoint<T>(
+  doc: Doc<T>,
+  state: InternalState<T>,
+): ViewPoint | undefined {
+  return _obj(doc) === "_root" ? _pinnedAt(state) : state.viewedAt
+}
+
 function cursorToIndex<T>(
   state: InternalState<T>,
   value: string,
   index: number | Cursor,
+  at?: ViewPoint,
 ): number {
   if (typeof index == "string") {
     if (/^-?[0-9]+@[0-9a-zA-Z]+$|^[se]$/.test(index)) {
-      return state.handle.getCursorPosition(value, index)
+      return state.handle.getCursorPosition(value, index, at)
     } else {
       throw new RangeError("index must be a number or cursor")
     }
@@ -310,7 +326,7 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
   registerDatatypes(handle)
   const doc = handle.materialize("/", undefined, {
     handle,
-    viewPoint: undefined,
+    viewedAt: undefined,
     freeze,
     patchCallback,
   }) as Doc<T>
@@ -329,9 +345,10 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
  * are not in the document.
  *
  * Every read through the view (including {@link toJS}, {@link spans},
- * {@link getCursor} and {@link getCursorPosition}) is at `at`, and keeps
- * showing the same document after a later {@link maskAuthor} or
- * {@link revealAuthor}.
+ * {@link marks}, {@link marksAt}, {@link block}, {@link getConflicts},
+ * {@link getObjectId}, {@link getCursor} and {@link getCursorPosition}) is at
+ * `at`, and keeps showing the same document after a later {@link maskAuthor}
+ * or {@link revealAuthor}.
  *
  * @typeParam T - The type of the value contained in the document
  * @param doc - The document to create a view of
@@ -345,7 +362,7 @@ export function view<T>(doc: Doc<T>, at: Heads | ViewPoint): Doc<T> {
   const viewPoint = resolveViewPoint(state, at)
   // The patches cached for `diff` were computed under the write-frontier of
   // `doc`, so they only hold for a view that shares it.
-  const docViewPoint = state.viewPoint ?? handle.getViewPoint()
+  const docViewPoint = _pinnedAt(state) ?? handle.getViewPoint()
   const mostRecentPatch = equalsWriteFrontier(
     viewPoint.writeFrontier ?? {},
     docViewPoint.writeFrontier ?? {},
@@ -355,7 +372,8 @@ export function view<T>(doc: Doc<T>, at: Heads | ViewPoint): Doc<T> {
   return state.handle.materialize("/", viewPoint, {
     ...state,
     handle,
-    viewPoint,
+    viewedAt: viewPoint,
+    supersededAt: undefined,
     mostRecentPatch,
   }) as Doc<T>
 }
@@ -388,7 +406,7 @@ export function clone<T>(
   const state = _state(doc)
   // A view or a superseded document is copied at its whole view point, so
   // the clone reads under the same write-frontier.
-  const at = state.viewPoint
+  const at = _pinnedAt(state)
   const opts = importOpts(_opts)
   if (opts.signing !== undefined) {
     throw new RangeError(
@@ -419,11 +437,11 @@ export function clone<T>(
   handle.updateDiffCursor()
 
   // A clone has its own handle and is writable, even when cloned from a view.
-  // Writes such as `change` reject a state with a `viewPoint`, so leave it out
-  // of the clone's state.
-  const { viewPoint: _oldViewPoint, ...stateSansViewPoint } = state
-  stateSansViewPoint.patchCallback = opts.patchCallback
-  return handle.applyPatches(doc, { ...stateSansViewPoint, handle })
+  // Writes such as `change` reject an outdated state, so leave out where the
+  // source was viewed or superseded.
+  const { viewedAt: _viewedAt, supersededAt: _supersededAt, ...current } = state
+  current.patchCallback = opts.patchCallback
+  return handle.applyPatches(doc, { ...current, viewedAt: undefined, handle })
 }
 
 /**
@@ -455,8 +473,9 @@ export function anonymize<T>(doc: Doc<T>): Doc<Record<string, unknown>> {
   }
   let source = state.handle
   let temporarySource = false
-  if (state.viewPoint !== undefined) {
-    source = state.handle.fork(undefined, state.viewPoint.heads)
+  const at = _pinnedAt(state)
+  if (at !== undefined) {
+    source = state.handle.fork(undefined, at.heads)
     temporarySource = true
   }
 
@@ -472,7 +491,7 @@ export function anonymize<T>(doc: Doc<T>): Doc<Record<string, unknown>> {
   handle.enableFreeze(state.freeze)
   return handle.materialize("/", undefined, {
     handle,
-    viewPoint: undefined,
+    viewedAt: undefined,
     freeze: state.freeze,
   }) as Doc<Record<string, unknown>>
 }
@@ -688,7 +707,7 @@ function progressDocument<T>(
     return doc
   }
   const state = _state(doc)
-  const nextState = { ...state, viewPoint: undefined }
+  const nextState = { ...state, supersededAt: undefined }
 
   const { value: nextDoc, patches } = state.handle.applyAndReturnPatches(
     doc,
@@ -703,7 +722,7 @@ function progressDocument<T>(
     const newState = _state(nextDoc)
 
     newState.mostRecentPatch = {
-      before: _state(doc).viewPoint?.heads,
+      before: _state(doc).supersededAt?.heads,
       after: newState.handle.getHeads(),
       patches,
     }
@@ -711,7 +730,7 @@ function progressDocument<T>(
 
   // Freeze the superseded document at its whole view point. With only its
   // heads it would read under the latest document's write-frontier.
-  state.viewPoint = viewPoint
+  state.supersededAt = viewPoint
   return nextDoc
 }
 
@@ -735,7 +754,7 @@ function _change<T>(
   if (doc === undefined || state === undefined) {
     throw new RangeError("must be the document root")
   }
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -758,7 +777,7 @@ function _change<T>(
     options.time = Math.floor(Date.now() / 1000)
   }
   try {
-    state.viewPoint = before
+    state.supersededAt = before
     const root: T = rootProxy(state.handle)
     activeChanges.add(state.handle)
     try {
@@ -767,7 +786,7 @@ function _change<T>(
       activeChanges.delete(state.handle)
     }
     if (state.handle.pendingOps() === 0) {
-      state.viewPoint = undefined
+      state.supersededAt = undefined
       if (scope) {
         state.handle.integrate()
       }
@@ -789,7 +808,7 @@ function _change<T>(
       }
     }
   } catch (e) {
-    state.viewPoint = undefined
+    state.supersededAt = undefined
     state.handle.rollback()
     throw e
   }
@@ -822,7 +841,7 @@ export function emptyChange<T>(
 
   const state = _state(doc)
 
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -877,7 +896,7 @@ export function load<T>(
   registerDatatypes(handle)
   const doc = handle.materialize("/", undefined, {
     handle,
-    viewPoint: undefined,
+    viewedAt: undefined,
     patchCallback,
   }) as Doc<T>
   return doc
@@ -909,7 +928,7 @@ export function loadIncremental<T>(
     opts = {}
   }
   const state = _state(doc)
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an out of date document - set at: " + _trace(doc),
     )
@@ -940,7 +959,7 @@ export function loadIncremental<T>(
  */
 export function saveIncremental<T>(doc: Doc<T>): Uint8Array {
   const state = _state(doc)
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an out of date document - set at: " + _trace(doc),
     )
@@ -1002,7 +1021,7 @@ function applyVisibilityMutation<T>(
   mutate: (handle: Automerge) => void,
 ): Doc<T> {
   const state = _state(doc)
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1063,7 +1082,7 @@ export function merge<T>(local: Doc<T>, remote: Doc<T>): Doc<T> {
     throw new RangeError("Merge cannot run inside an active change callback")
   }
 
-  if (localState.viewPoint) {
+  if (_isOutdated(localState)) {
     throw new RangeError(
       "Attempting to change an out of date document - set at: " + _trace(local),
     )
@@ -1168,7 +1187,13 @@ export function getConflicts<T>(
   const objectId = _obj(doc)
   if (objectId != null) {
     const withinChangeCallback = _is_proxy(doc)
-    return conflictAt(state.handle, objectId, prop, withinChangeCallback)
+    return conflictAt(
+      state.handle,
+      objectId,
+      prop,
+      withinChangeCallback,
+      readViewPoint(doc, state),
+    )
   } else {
     return undefined
   }
@@ -1200,7 +1225,7 @@ export function getObjectId(doc: any, prop?: Prop): ObjID | null {
     if (!state || !objectId) {
       return null
     }
-    return state.handle.get(objectId, prop) as ObjID
+    return state.handle.get(objectId, prop, readViewPoint(doc, state)) as ObjID
   } else {
     return _obj(doc)
   }
@@ -1249,7 +1274,7 @@ export function applyChanges<T>(
   if (!opts) {
     opts = {}
   }
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1259,7 +1284,7 @@ export function applyChanges<T>(
   }
   const before = state.handle.getViewPoint()
   state.handle.applyChanges(changes)
-  state.viewPoint = before
+  state.supersededAt = before
   return [
     progressDocument(
       doc,
@@ -1469,7 +1494,7 @@ export function receiveSyncMessage<T>(
     opts = {}
   }
   const state = _state(doc)
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1564,7 +1589,7 @@ export function getMissingDeps<T>(doc: Doc<T>, heads: Heads): Heads {
  */
 export function getHeads<T>(doc: Doc<T>): Heads {
   const state = _state(doc)
-  return state.viewPoint?.heads ?? state.handle.getHeads()
+  return _pinnedAt(state)?.heads ?? state.handle.getHeads()
 }
 
 /**
@@ -1579,8 +1604,9 @@ export function getHeads<T>(doc: Doc<T>): Heads {
  */
 export function getViewPoint<T>(doc: Doc<T>): ViewPoint {
   const state = _state(doc)
-  if (state.viewPoint) {
-    return state.handle.viewAt(state.viewPoint)
+  const at = _pinnedAt(state)
+  if (at) {
+    return state.handle.viewAt(at)
   }
   return state.handle.getViewPoint()
 }
@@ -1610,7 +1636,7 @@ function resolveViewPoint<T>(
   at: Heads | ViewPoint,
   fieldname?: string,
 ): ViewPoint {
-  const own = state.viewPoint?.writeFrontier
+  const own = _pinnedAt(state)?.writeFrontier
   try {
     const resolved =
       own === undefined || (!Array.isArray(at) && at.writeFrontier)
@@ -1671,7 +1697,7 @@ export function dump<T>(doc: Doc<T>) {
 export function toJS<T>(doc: Doc<T>): T {
   const state = _state(doc)
   const enabled = state.handle.enableFreeze(false)
-  const result = state.handle.materialize("/", state.viewPoint)
+  const result = state.handle.materialize("/", _pinnedAt(state))
   state.handle.enableFreeze(enabled)
   return result as T
 }
@@ -1924,7 +1950,7 @@ export function spans<T>(doc: Doc<T>, path: Prop[]): Span[] {
   const objPath = absoluteObjPath(doc, path, "spans")
 
   try {
-    return state.handle.spans(objPath, state.viewPoint)
+    return state.handle.spans(objPath, readViewPoint(doc, state))
   } catch (e) {
     throw new RangeError(`Cannot splice: ${e}`)
   }
@@ -1936,11 +1962,12 @@ export function spans<T>(doc: Doc<T>, path: Prop[]): Span[] {
 export function block<T>(doc: Doc<T>, path: Prop[], index: number | Cursor) {
   const objPath = absoluteObjPath(doc, path, "splitBlock")
   const state = _state(doc, false)
+  const at = readViewPoint(doc, state)
 
-  index = cursorToIndex(state, objPath, index)
+  index = cursorToIndex(state, objPath, index, at)
 
   try {
-    return state.handle.getBlock(objPath, index)
+    return state.handle.getBlock(objPath, index, at)
   } catch (e) {
     throw new RangeError(`Cannot get block: ${e}`)
   }
@@ -2100,7 +2127,12 @@ export function getCursor<T>(
   const state = _state(doc, false)
 
   try {
-    return state.handle.getCursor(objPath, position, state.viewPoint, move)
+    return state.handle.getCursor(
+      objPath,
+      position,
+      readViewPoint(doc, state),
+      move,
+    )
   } catch (e) {
     throw new RangeError(`Cannot getCursor: ${e}`)
   }
@@ -2124,7 +2156,11 @@ export function getCursorPosition<T>(
   const state = _state(doc, false)
 
   try {
-    return state.handle.getCursorPosition(objPath, cursor, state.viewPoint)
+    return state.handle.getCursorPosition(
+      objPath,
+      cursor,
+      readViewPoint(doc, state),
+    )
   } catch (e) {
     throw new RangeError(`Cannot getCursorPosition: ${e}`)
   }
@@ -2174,7 +2210,7 @@ export function marks<T>(doc: Doc<T>, path: Prop[]): Mark[] {
   const state = _state(doc, false)
 
   try {
-    return state.handle.marks(objPath)
+    return state.handle.marks(objPath, readViewPoint(doc, state))
   } catch (e) {
     throw new RangeError(`Cannot call marks(): ${e}`)
   }
@@ -2184,7 +2220,7 @@ export function marksAt<T>(doc: Doc<T>, path: Prop[], index: number): MarkSet {
   const objPath = absoluteObjPath(doc, path, "marksAt")
   const state = _state(doc, false)
   try {
-    return state.handle.marksAt(objPath, index)
+    return state.handle.marksAt(objPath, index, readViewPoint(doc, state))
   } catch (e) {
     throw new RangeError(`Cannot call marksAt(): ${e}`)
   }
@@ -2336,7 +2372,7 @@ export function addCommits<T>(
   if (!opts) {
     opts = {}
   }
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -2346,7 +2382,7 @@ export function addCommits<T>(
   }
   const before = state.handle.getViewPoint()
   state.handle.addCommits(commits)
-  state.viewPoint = before
+  state.supersededAt = before
   return progressDocument(
     doc,
     "addCommits",
@@ -2374,7 +2410,7 @@ export function addFragments<T>(
   if (!opts) {
     opts = {}
   }
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -2384,7 +2420,7 @@ export function addFragments<T>(
   }
   const before = state.handle.getViewPoint()
   state.handle.addFragments(fragments)
-  state.viewPoint = before
+  state.supersededAt = before
   return progressDocument(
     doc,
     "addFragments",
@@ -2501,7 +2537,7 @@ export function insertSignatures<T>(
   opts?: ApplyOptions<T>,
 ): { doc: Doc<T>; outcome: SignatureBatchOutcome } {
   const state = _state(doc)
-  if (state.viewPoint) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -2522,7 +2558,7 @@ export function insertSignatures<T>(
     // Nothing was processed or mutated: the input document stays current.
     return { doc, outcome }
   }
-  state.viewPoint = before
+  state.supersededAt = before
   const next = progressDocument(
     doc,
     "insertSignatures",
