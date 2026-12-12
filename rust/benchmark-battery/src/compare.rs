@@ -101,6 +101,10 @@ pub struct SeriesComparison {
     pub after_median: u64,
     pub total_change_percent: f64,
     pub last_window_change_percent: Option<f64>,
+    /// Bootstrap CI of `total_change_percent`, resampling steps in
+    /// before/after pairs. `None` when the runs have different step counts.
+    pub bootstrap_ci_percent: Option<ConfidenceInterval>,
+    pub significant: bool,
     pub graph: Option<String>,
 }
 
@@ -279,7 +283,7 @@ fn paired_entries(
             Ok(vec![sampled_entry(name, before, after, options)?])
         }
         (BenchResult::Series(before), BenchResult::Series(after)) => {
-            Ok(vec![series_entry(name, before, after)])
+            Ok(vec![series_entry(name, before, after, options)?])
         }
         (BenchResult::Memory(before), BenchResult::Memory(after)) => {
             Ok(memory_entries(name, before, after))
@@ -338,15 +342,7 @@ fn sampled_entry(
     )
     .with_context(|| format!("computing bootstrap CI for benchmark {name}"))?;
     let significant = ci.low > 0.0 || ci.high < 0.0;
-    let large_enough = change_percent.abs() >= options.min_change_percent;
-    let is_real_change = large_enough && significant;
-    let status = if is_real_change {
-        status_for_change(change_percent)
-    } else if change_percent == 0.0 {
-        ComparisonStatus::Same
-    } else {
-        ComparisonStatus::Noise
-    };
+    let status = change_status(change_percent, options.min_change_percent, significant);
     Ok(ComparisonEntry {
         name: name.to_string(),
         status,
@@ -360,23 +356,53 @@ fn sampled_entry(
     })
 }
 
-fn series_entry(name: &str, before: &SeriesResult, after: &SeriesResult) -> ComparisonEntry {
+/// A series runs once per side, so unlike a sampled benchmark there is no
+/// set of repeated measurements to compare. Both sides replay the same
+/// steps, though, so step `i` before and after measure the same work: the
+/// confidence interval resamples steps in pairs. Like a sampled change, a
+/// series change counts only if it is at least `min_change_percent` and its
+/// interval excludes zero; otherwise it is noise.
+fn series_entry(
+    name: &str,
+    before: &SeriesResult,
+    after: &SeriesResult,
+    options: CompareOptions,
+) -> anyhow::Result<ComparisonEntry> {
     let total_change = percent_change(before.summary.total, after.summary.total).unwrap_or(0.0);
     let last_window_change = percent_change(
         before.summary.last_window_median,
         after.summary.last_window_median,
     );
-    ComparisonEntry {
+    let ci = if before.points.len() == after.points.len() && before.points.len() >= 2 {
+        let mut rng = StdRng::seed_from_u64(stable_seed(name));
+        Some(
+            bootstrap_paired_total_change_ci(
+                &mut rng,
+                &before.points,
+                &after.points,
+                options.alpha,
+                options.bootstrap_resamples,
+            )
+            .with_context(|| format!("computing bootstrap CI for benchmark {name}"))?,
+        )
+    } else {
+        None
+    };
+    // Without a paired CI only the size threshold applies.
+    let significant = ci.is_none_or(|ci| ci.low > 0.0 || ci.high < 0.0);
+    Ok(ComparisonEntry {
         name: name.to_string(),
-        status: status_for_change(total_change),
+        status: change_status(total_change, options.min_change_percent, significant),
         data: ComparisonData::Series(SeriesComparison {
             before_median: before.summary.median,
             after_median: after.summary.median,
             total_change_percent: total_change,
             last_window_change_percent: last_window_change,
+            bootstrap_ci_percent: ci,
+            significant,
             graph: Some(graph::series_graph_png_path(name).display().to_string()),
         }),
-    }
+    })
 }
 
 fn memory_entries(name: &str, before: &MemoryResult, after: &MemoryResult) -> Vec<ComparisonEntry> {
@@ -403,6 +429,21 @@ fn memory_entries(name: &str, before: &MemoryResult, after: &MemoryResult) -> Ve
         }
     })
     .collect()
+}
+
+/// A change is reported only if it is large enough and significant.
+fn change_status(
+    change_percent: f64,
+    min_change_percent: f64,
+    significant: bool,
+) -> ComparisonStatus {
+    if change_percent.abs() >= min_change_percent && significant {
+        status_for_change(change_percent)
+    } else if change_percent == 0.0 {
+        ComparisonStatus::Same
+    } else {
+        ComparisonStatus::Noise
+    }
 }
 
 fn status_for_change(change_percent: f64) -> ComparisonStatus {
@@ -577,6 +618,45 @@ fn bootstrap_median_change_ci<R: rand::RngExt>(
     anyhow::ensure!(
         !changes.is_empty(),
         "all bootstrap resamples had zero before median"
+    );
+    changes.sort_by(f64::total_cmp);
+    Ok(ConfidenceInterval {
+        low: percentile(&changes, alpha / 2.0),
+        high: percentile(&changes, 1.0 - (alpha / 2.0)),
+    })
+}
+
+/// Bootstrap CI of the percent change in total (the sum of all points),
+/// resampling step indices so each step's before and after stay paired.
+fn bootstrap_paired_total_change_ci<R: rand::RngExt>(
+    rng: &mut R,
+    before: &[u64],
+    after: &[u64],
+    alpha: f64,
+    resamples: usize,
+) -> anyhow::Result<ConfidenceInterval> {
+    anyhow::ensure!(
+        before.len() == after.len() && before.len() >= 2,
+        "paired bootstrap CI requires two series of the same length (at least 2 points); got {} and {}",
+        before.len(),
+        after.len()
+    );
+    let mut changes = Vec::with_capacity(resamples);
+    for _ in 0..resamples {
+        let (mut before_total, mut after_total) = (0_u128, 0_u128);
+        for _ in 0..before.len() {
+            let step = rng.random_range(0..before.len());
+            before_total += u128::from(before[step]);
+            after_total += u128::from(after[step]);
+        }
+        if before_total == 0 {
+            continue;
+        }
+        changes.push(((after_total as f64 - before_total as f64) / before_total as f64) * 100.0);
+    }
+    anyhow::ensure!(
+        !changes.is_empty(),
+        "all bootstrap resamples had a zero before total"
     );
     changes.sort_by(f64::total_cmp);
     Ok(ConfidenceInterval {
@@ -792,6 +872,10 @@ fn format_ci(entry: &ComparisonEntry) -> String {
         ComparisonData::Sampled(SampledComparison {
             bootstrap_ci_percent: ci,
             ..
+        })
+        | ComparisonData::Series(SeriesComparison {
+            bootstrap_ci_percent: Some(ci),
+            ..
         }) => format!("[{:+.1}%, {:+.1}%]", ci.low, ci.high),
         _ => "-".to_string(),
     }
@@ -807,10 +891,11 @@ fn format_result_value(entry: &ComparisonEntry, value: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        bootstrap_median_change_ci, memory_entries, paired_entries, percent_change, to_markdown,
-        CompareOptions, Comparison, ComparisonData, ComparisonStatus, MemoryMetric,
+        bootstrap_median_change_ci, memory_entries, paired_entries, percent_change, series_entry,
+        to_markdown, CompareOptions, Comparison, ComparisonData, ComparisonEntry, ComparisonStatus,
+        MemoryMetric, SeriesComparison,
     };
-    use crate::runner::{BenchResult, MemoryResult, NotRunResult};
+    use crate::runner::{BenchResult, MemoryResult, NotRunResult, SeriesResult};
     use crate::scenarios::BenchmarkKind;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
@@ -833,6 +918,84 @@ mod tests {
         )
         .unwrap();
         assert!(ci.low > 0.0, "ci={ci:?}");
+    }
+
+    fn series(points: Vec<u64>) -> SeriesResult {
+        SeriesResult {
+            name: "series/test".to_string(),
+            group: "series".to_string(),
+            unit: "ns".to_string(),
+            setup_duration_ns: 0,
+            summary: crate::runner::SeriesSummary::from_points(&points),
+            points,
+        }
+    }
+
+    /// 200 steps of about 1ms with deterministic jitter.
+    fn jittery_steps() -> Vec<u64> {
+        (0..200_u64)
+            .map(|i| 1_000_000 + (i * 7_919 % 50_000))
+            .collect()
+    }
+
+    fn series_options() -> CompareOptions {
+        CompareOptions {
+            min_change_percent: 5.0,
+            alpha: 0.05,
+            bootstrap_resamples: 1_000,
+            show_all: false,
+        }
+    }
+
+    fn series_comparison(entry: &ComparisonEntry) -> &SeriesComparison {
+        let ComparisonData::Series(series) = &entry.data else {
+            panic!("expected a series comparison");
+        };
+        series
+    }
+
+    #[test]
+    fn series_change_below_threshold_is_noise() {
+        let before = jittery_steps();
+        let after = before.iter().map(|v| v * 98 / 100).collect();
+        let entry = series_entry("s", &series(before), &series(after), series_options()).unwrap();
+        assert!(matches!(entry.status, ComparisonStatus::Noise), "{entry:?}");
+    }
+
+    #[test]
+    fn series_consistent_change_is_reported() {
+        let before = jittery_steps();
+        let after = before.iter().map(|v| v * 120 / 100).collect();
+        let entry = series_entry("s", &series(before), &series(after), series_options()).unwrap();
+        assert!(
+            matches!(entry.status, ComparisonStatus::Slower),
+            "{entry:?}"
+        );
+        let ci = series_comparison(&entry).bootstrap_ci_percent.unwrap();
+        assert!(ci.low > 0.0, "ci={ci:?}");
+    }
+
+    #[test]
+    fn series_change_from_one_noisy_step_is_noise() {
+        let before = jittery_steps();
+        let mut after = before.clone();
+        after[100] += 76_000_000; // one step ~77x slower: total +38%
+        let entry = series_entry("s", &series(before), &series(after), series_options()).unwrap();
+        assert!(series_comparison(&entry).total_change_percent > 30.0);
+        assert!(matches!(entry.status, ComparisonStatus::Noise), "{entry:?}");
+    }
+
+    #[test]
+    fn series_with_different_step_counts_uses_threshold_only() {
+        let before = jittery_steps();
+        let mut after: Vec<u64> = before.iter().map(|v| v * 120 / 100).collect();
+        after.push(1_200_000);
+        let entry = series_entry("s", &series(before), &series(after), series_options()).unwrap();
+        assert!(series_comparison(&entry).bootstrap_ci_percent.is_none());
+        assert!(
+            matches!(entry.status, ComparisonStatus::Slower),
+            "{entry:?}"
+        );
     }
 
     #[test]
