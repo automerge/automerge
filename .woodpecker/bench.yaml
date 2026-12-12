@@ -1,0 +1,22 @@
+# Benchmarks on multimeter (https://github.com/inkandswitch/multimeter).
+#
+# On a pull request, after a maintainer approves it in multimeter's
+# Woodpecker, this compares the PR with its target branch using the
+# benchmark battery (fast tier) and posts the results as a comment, with
+# graphs and a full report. Pipelines are always read from `main`, so a PR
+# cannot change what runs.
+#
+# Manual runs: "Run pipeline" with PIPELINE=bench, and optionally
+# BENCH_BASE, BENCH_HEAD (branch, tag or SHA; default main), TIER, FILTER.
+when:
+  - event: pull_request
+  - event: manual
+    evaluate: 'PIPELINE == "bench"'
+
+skip_clone: true
+
+steps:
+  - name: bench
+    image: multimeter
+    commands:
+      - multimeter-bench-automerge
