@@ -18,5 +18,7 @@ skip_clone: true
 steps:
   - name: bench
     image: multimeter
+    environment:
+      MULTIMETER_MEASURE: "1" # poll instead of halting while measuring
     commands:
       - multimeter-bench-automerge

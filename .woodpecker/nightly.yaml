@@ -16,6 +16,7 @@ steps:
   - name: nightly
     image: multimeter
     environment:
+      MULTIMETER_MEASURE: "1" # poll instead of halting while measuring
       BENCH_MODE: nightly
       TIER: all
       # The whole battery at 30 samples takes ~2 h per side on this machine.
