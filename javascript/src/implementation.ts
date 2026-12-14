@@ -708,6 +708,10 @@ function progressDocument<T>(
   }
   const state = _state(doc)
   const nextState = { ...state, supersededAt: undefined }
+  // Freeze the superseded document at its whole view point, before the patch
+  // callback reads it as `before`. With only its heads it would read under the
+  // latest document's write-frontier.
+  state.supersededAt = viewPoint
 
   const { value: nextDoc, patches } = state.handle.applyAndReturnPatches(
     doc,
@@ -729,9 +733,6 @@ function progressDocument<T>(
     }
   }
 
-  // Freeze the superseded document at its whole view point. With only its
-  // heads it would read under the latest document's write-frontier.
-  state.supersededAt = viewPoint
   return nextDoc
 }
 
@@ -774,6 +775,7 @@ function _change<T>(
   if (!("time" in options)) {
     options.time = Math.floor(Date.now() / 1000)
   }
+  let newHead: string | null
   try {
     state.supersededAt = before
     const root: T = rootProxy(state.handle)
@@ -792,23 +794,24 @@ function _change<T>(
         newDoc: doc,
         newHeads: null,
       }
-    } else {
-      const newHead = state.handle.commit(options.message, options.time)
-      state.handle.integrate()
-      return {
-        newDoc: progressDocument(
-          doc,
-          source,
-          before,
-          options.patchCallback || state.patchCallback,
-        ),
-        newHeads: newHead != null ? [newHead] : null,
-      }
     }
+    newHead = state.handle.commit(options.message, options.time)
+    state.handle.integrate()
   } catch (e) {
     state.supersededAt = undefined
     state.handle.rollback()
     throw e
+  }
+  // The change is committed, so `doc` stays superseded even if the patch
+  // callback throws.
+  return {
+    newDoc: progressDocument(
+      doc,
+      source,
+      before,
+      options.patchCallback || state.patchCallback,
+    ),
+    newHeads: newHead != null ? [newHead] : null,
   }
 }
 
@@ -1282,7 +1285,6 @@ export function applyChanges<T>(
   }
   const before = state.handle.getViewPoint()
   state.handle.applyChanges(changes)
-  state.supersededAt = before
   return [
     progressDocument(
       doc,
@@ -2380,7 +2382,6 @@ export function addCommits<T>(
   }
   const before = state.handle.getViewPoint()
   state.handle.addCommits(commits)
-  state.supersededAt = before
   return progressDocument(
     doc,
     "addCommits",
@@ -2418,7 +2419,6 @@ export function addFragments<T>(
   }
   const before = state.handle.getViewPoint()
   state.handle.addFragments(fragments)
-  state.supersededAt = before
   return progressDocument(
     doc,
     "addFragments",
@@ -2556,7 +2556,6 @@ export function insertSignatures<T>(
     // Nothing was processed or mutated: the input document stays current.
     return { doc, outcome }
   }
-  state.supersededAt = before
   const next = progressDocument(
     doc,
     "insertSignatures",
