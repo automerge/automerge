@@ -1253,7 +1253,8 @@ impl TransactionInner {
                 }
             }
         }
-        for i in (0..to_delete).rev() {
+        let new_len = new_value.len();
+        for i in (new_len..new_len + to_delete).rev() {
             self.delete(doc, patch_log, list, Prop::Seq(i))?;
         }
         Ok(())
