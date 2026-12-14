@@ -1349,7 +1349,8 @@ export function diff(
  * Create a set of patches representing the change from one set of heads to another at a given path
  * @experimental
  * @param doc - The document to update
- * @param path - path of the object to diff
+ * @param path - path of the object to diff, followed at `after`, or at `before`
+ *               if it names nothing at `after`
  * @param before - before Heads for the diff
  * @param after - after Heads for the diff
  * @param opts - Options is { recursive: bool } to diff sub objects as well.  Default is true
