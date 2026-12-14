@@ -1586,14 +1586,46 @@ impl Automerge {
     }
 
     pub(crate) fn import(&self, id: JsValue) -> Result<(ObjId, am::ObjType), error::ImportObj> {
+        self.import_at(id, None)
+    }
+
+    /// Import an object ID or path, following a path as it was at `at`, or at
+    /// the latest document if `at` is `None`.
+    pub(crate) fn import_at(
+        &self,
+        id: JsValue,
+        at: Option<&am::ViewPoint>,
+    ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
         if let Some(s) = id.as_string() {
-            self.import_str(&s)
+            self.import_str(&s, at)
         } else {
             Err(error::ImportObj::NotString)
         }
     }
 
-    pub(crate) fn import_str(&self, s: &str) -> Result<(ObjId, am::ObjType), error::ImportObj> {
+    /// Import the object `id` names at `at`, or at the latest document if `at`
+    /// is `None`, reading the root when `id` is not a string.
+    ///
+    /// Without a view point, an `id` that names nothing also reads the root.
+    /// With one, it is an error, so a read at an earlier version never
+    /// silently reads the root instead.
+    pub(crate) fn import_or_root(
+        &self,
+        id: JsValue,
+        at: Option<&am::ViewPoint>,
+    ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
+        match (self.import_at(id, at), at) {
+            (Ok(obj), _) => Ok(obj),
+            (Err(error::ImportObj::NotString), _) | (Err(_), None) => Ok((ROOT, am::ObjType::Map)),
+            (Err(e), Some(_)) => Err(e),
+        }
+    }
+
+    fn import_str(
+        &self,
+        s: &str,
+        at: Option<&am::ViewPoint>,
+    ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
         // valid formats are
         // 123@aabbcc
         // 123@aabccc/prop1/prop2/prop3
@@ -1607,28 +1639,33 @@ impl Automerge {
                 .import(obj.unwrap_or_default())
                 .map_err(error::ImportObj::BadImport)?
         };
-        self.import_path(id, obj_type, components)
+        self.import_path(id, obj_type, components, at)
             .map_err(|e| error::ImportObj::InvalidPath(s.to_string(), Box::new(e)))
     }
 
-    pub(crate) fn import_path<'a, I: Iterator<Item = &'a str>>(
+    fn import_path<'a, I: Iterator<Item = &'a str>>(
         &self,
         mut obj: ObjId,
         mut obj_type: am::ObjType,
         components: I,
+        at: Option<&am::ViewPoint>,
     ) -> Result<(ObjId, am::ObjType), error::ImportPath> {
+        let get = |obj: &ObjId, prop: am::Prop| match at {
+            Some(at) => self.doc.get_at(obj, prop, at),
+            None => self.doc.get(obj, prop),
+        };
         for (i, prop) in components.enumerate() {
             if prop.is_empty() {
                 break;
             }
             let is_map = matches!(obj_type, am::ObjType::Map | am::ObjType::Table);
             let val = if is_map {
-                self.doc.get(obj, prop)?
+                get(&obj, prop.into())?
             } else {
                 let idx = prop
                     .parse()
                     .map_err(|_| error::ImportPath::IndexNotInteger(i, prop.to_string()))?;
-                self.doc.get(obj, am::Prop::Seq(idx))?
+                get(&obj, am::Prop::Seq(idx))?
             };
             match val {
                 Some((am::Value::Object(am::ObjType::Map), id)) => {

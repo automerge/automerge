@@ -951,6 +951,50 @@ describe("view point", () => {
       assert.equal(Automerge.getConflicts(before, "x"), undefined)
     })
 
+    // A path is followed at the view's heads, so it names the object it
+    // named there even after the document replaced it.
+    it("follows a path at the view's heads", () => {
+      let doc = Automerge.init<RichDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.text = "hello"
+        Automerge.splitBlock(d, ["text"], 0, block)
+        Automerge.mark(d, ["text"], { ...bold, start: 1, end: 6 }, "bold", true)
+      })
+      const before = Automerge.getHeads(doc)
+      const cursor = Automerge.getCursor(doc, ["text"], 1)
+      doc = Automerge.change(doc, d => {
+        d.text = "other"
+      })
+      const view = Automerge.view(doc, before)
+      assert.equal(view.text, "\ufffchello")
+      assert.deepEqual(Automerge.marks(view, ["text"]), [
+        { name: "bold", value: true, start: 1, end: 6 },
+      ])
+      assert.deepEqual(Automerge.marksAt(view, ["text"], 1), { bold: true })
+      assert.equal(Automerge.spans(view, ["text"]).length, 2)
+      assert.deepEqual(Automerge.block(view, ["text"], 0), block)
+      assert.equal(Automerge.getCursorPosition(view, ["text"], cursor), 1)
+      assert.equal(Automerge.getCursor(view, ["text"], 1), cursor)
+    })
+
+    it("diffPath follows its path at after", () => {
+      let doc = Automerge.init<RichDoc>({ author })
+      doc = Automerge.change(doc, d => {
+        d.m = {}
+      })
+      const before = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        d.m!.a = 1
+      })
+      const after = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, d => {
+        d.m = { a: 2 }
+      })
+      assert.deepEqual(Automerge.diffPath(doc, ["m"], before, after), [
+        { action: "put", path: ["m", "a"], value: 1 },
+      ])
+    })
+
     it("getObjectId is at the view's heads", () => {
       let doc = Automerge.init<RichDoc>({ author })
       doc = Automerge.change(doc, d => {

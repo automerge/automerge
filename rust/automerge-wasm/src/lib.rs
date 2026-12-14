@@ -696,8 +696,9 @@ impl Automerge {
     // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
     pub fn keys(&self, obj: JsValue, at: JsValue) -> Result<Array, error::Get> {
-        let (obj, _) = self.import(obj)?;
-        let result = if let Some(at) = get_view_point(at)? {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        let result = if let Some(at) = at {
             self.doc
                 .keys_at(&obj, at)
                 .map(|s| JsValue::from_str(&s))
@@ -711,15 +712,17 @@ impl Automerge {
     // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
     pub fn text(&self, obj: JsValue, at: JsValue) -> Result<String, error::Get> {
-        let (obj, _) = self.import(obj)?;
-        Ok(self.text_at(&obj, get_view_point(at)?)?)
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        Ok(self.text_at(&obj, at)?)
     }
 
     // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
     pub fn spans(&self, obj: JsValue, at: JsValue) -> Result<Array, error::GetSpans> {
-        let (obj, _) = self.import(obj)?;
-        let spans = if let Some(at) = get_view_point(at)? {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        let spans = if let Some(at) = at {
             self.doc.spans_at(&obj, at)?
         } else {
             self.doc.spans(&obj)?
@@ -922,8 +925,8 @@ impl Automerge {
         index: usize,
         at: JsValue,
     ) -> Result<JsValue, error::GetBlock> {
-        let (text, _) = self.import(text)?;
         let at = get_view_point(at)?;
+        let (text, _) = self.import_at(text, at.as_ref())?;
         let block = match &at {
             Some(at) => self.doc.get_at(&text, index, at)?,
             None => self.doc.get(&text, index)?,
@@ -1111,9 +1114,9 @@ impl Automerge {
     // skip_typescript as the optional view point parameter can't be typed here
     #[wasm_bindgen(js_name = get, skip_typescript)]
     pub fn get(&self, obj: JsValue, prop: JsValue, at: JsValue) -> Result<JsValue, error::Get> {
-        let (obj, _) = self.import(obj)?;
-        let prop = to_prop(prop);
         let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        let prop = to_prop(prop);
         if let Ok(prop) = prop {
             let value = if let Some(at) = at {
                 self.doc.get_at(&obj, prop, at)?
@@ -1141,9 +1144,9 @@ impl Automerge {
         prop: JsValue,
         at: JsValue,
     ) -> Result<JsValue, error::Get> {
-        let (obj, _) = self.import(obj)?;
-        let prop = to_prop(prop);
         let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        let prop = to_prop(prop);
         if let Ok(prop) = prop {
             let value = if let Some(at) = at {
                 self.doc.get_at(&obj, prop, at)?
@@ -1177,11 +1180,12 @@ impl Automerge {
     // skip_typescript as we can't type the optional heads parameter
     #[wasm_bindgen(js_name = objInfo, skip_typescript)]
     pub fn obj_info(&self, obj: JsValue, heads: JsValue) -> Result<Object, error::Get> {
-        // fixme - import takes a path - needs heads to be accurate
-        let (obj, _) = self.import(obj)?;
+        let heads = get_heads(heads)?;
+        let at = heads.as_ref().map(am::ViewPoint::from);
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
         let typ = self.doc.object_type(&obj)?;
         let result = Object::new();
-        let parents = if let Some(heads) = get_heads(heads)? {
+        let parents = if let Some(heads) = heads {
             self.doc.parents_at(&obj, &heads)
         } else {
             self.doc.parents(&obj)
@@ -1198,11 +1202,12 @@ impl Automerge {
     // skip_typescript as the optional view point parameter can't be typed here
     #[wasm_bindgen(js_name = getAll, skip_typescript)]
     pub fn get_all(&self, obj: JsValue, arg: JsValue, at: JsValue) -> Result<Array, error::Get> {
-        let (obj, _) = self.import(obj)?;
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
         let result = Array::new();
         let prop = to_prop(arg);
         if let Ok(prop) = prop {
-            let values = if let Some(at) = get_view_point(at)? {
+            let values = if let Some(at) = at {
                 self.doc.get_all_at(&obj, prop, at)
             } else {
                 self.doc.get_all(&obj, prop)
@@ -1370,7 +1375,6 @@ impl Automerge {
         #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] after: JsValue,
         options: JsValue,
     ) -> Result<Array, error::Diff> {
-        let obj = self.import(path)?.0;
         let recursive = js_get(&options, "recursive")
             .ok()
             .and_then(|a| a.as_bool())
@@ -1382,6 +1386,12 @@ impl Automerge {
         let after = get_view_point(after)
             .map_err(error::Diff::InvalidAfter)?
             .ok_or(error::Diff::MissingAfter)?;
+        // The path names the object as it is at `after`, or at `before` if it
+        // names nothing at `after`.
+        let obj = match self.import_at(path.clone(), Some(&after)) {
+            Ok((obj, _)) => obj,
+            Err(_) => self.import_at(path, Some(&before))?.0,
+        };
 
         let patches = self.doc.diff_obj(&obj, before, after, recursive)?;
 
@@ -1407,8 +1417,9 @@ impl Automerge {
     // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
     pub fn length(&self, obj: JsValue, at: JsValue) -> Result<f64, error::Get> {
-        let (obj, _) = self.import(obj)?;
-        if let Some(at) = get_view_point(at)? {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        if let Some(at) = at {
             Ok(self.doc.length_at(&obj, at) as f64)
         } else {
             Ok(self.doc.length(&obj) as f64)
@@ -1816,8 +1827,8 @@ impl Automerge {
         heads: JsValue,
         meta: JsValue,
     ) -> Result<JsValue, error::Materialize> {
-        let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
         let at = get_view_point(heads)?;
+        let (obj, obj_type) = self.import_or_root(obj, at.as_ref())?;
         self.doc.update_diff_cursor();
         let mut cache = interop::ExportCache::new(self)?;
         Ok(cache.materialize(obj, obj_type.into(), at, &meta)?)
@@ -1833,12 +1844,11 @@ impl Automerge {
         at: JsValue,
         move_cursor: JsValue,
     ) -> Result<String, error::Cursor> {
-        let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
+        let at = get_view_point(at)?;
+        let (obj, obj_type) = self.import_or_root(obj, at.as_ref())?;
         if obj_type != am::ObjType::Text {
             return Err(error::Cursor::InvalidObjType(obj_type));
         }
-
-        let at = get_view_point(at)?;
 
         let position: CursorPosition = JS(position)
             .try_into()
@@ -1880,13 +1890,13 @@ impl Automerge {
         cursor: JsValue,
         at: JsValue,
     ) -> Result<f64, error::Cursor> {
-        let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
+        let at = get_view_point(at)?;
+        let (obj, obj_type) = self.import_or_root(obj, at.as_ref())?;
         if obj_type != am::ObjType::Text {
             return Err(error::Cursor::InvalidObjType(obj_type));
         }
         let cursor = cursor.as_string().ok_or(error::Cursor::InvalidCursor)?;
         let cursor = am::Cursor::try_from(cursor)?;
-        let at = get_view_point(at)?;
         let position = self.doc.get_cursor_position(obj, &cursor, at)?;
         Ok(position as f64)
     }
@@ -1948,8 +1958,8 @@ impl Automerge {
     // skip_typescript as we can't type the optional view point paramater
     #[wasm_bindgen(skip_typescript)]
     pub fn marks(&mut self, obj: JsValue, at: JsValue) -> Result<JsValue, JsValue> {
-        let (obj, _) = self.import(obj)?;
         let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
         let marks = if let Some(at) = at {
             self.doc.marks_at(obj, at).map_err(to_js_err)?
         } else {
@@ -1971,8 +1981,8 @@ impl Automerge {
     // skip_typescript as we can't type the optional view point paramater
     #[wasm_bindgen(js_name = marksAt, skip_typescript)]
     pub fn marks_at(&mut self, obj: JsValue, index: f64, at: JsValue) -> Result<Object, JsValue> {
-        let (obj, _) = self.import(obj)?;
         let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
         let marks = self
             .doc
             .get_marks(obj, index as usize, at)
@@ -3133,6 +3143,8 @@ pub mod error {
     pub enum Materialize {
         #[error(transparent)]
         Export(#[from] interop::error::Export),
+        #[error("invalid object ID: {0}")]
+        ImportObj(#[from] interop::error::ImportObj),
         #[error("bad view point: {0}")]
         ViewPoint(#[from] interop::error::BadViewPoint),
     }
@@ -3155,6 +3167,8 @@ pub mod error {
         InvalidMoveCursor,
         #[error("cursors only valid on text - obj type: {0}")]
         InvalidObjType(ObjType),
+        #[error("invalid object ID: {0}")]
+        ImportObj(#[from] interop::error::ImportObj),
         #[error("bad view point: {0}")]
         ViewPoint(#[from] interop::error::BadViewPoint),
         #[error(transparent)]

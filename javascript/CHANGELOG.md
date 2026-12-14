@@ -89,6 +89,17 @@
   `load(save(doc))` recovers them. Previously, a throwing callback of `change`
   left the document writable at the new heads, and a later change to it
   dropped the first change from its properties.
+* `marks`, `marksAt`, `block`, `spans`, `getCursor` and `getCursorPosition`
+  follow a path through a view, or a superseded document, as it was at that
+  view point. Before, they followed it in the latest document, so they read
+  the wrong object, or threw, if it had since been replaced or deleted.
+* `diffPath` follows its path at `after`, or at `before` if the path names
+  nothing at `after`. It throws if the path names nothing at either, even if
+  it names an object in the latest document.
+* The low-level reads that take a view point, and `objInfo` given heads,
+  follow their path there, and throw if it names nothing. `materialize`,
+  `getCursor` and `getCursorPosition` used to read the root in that case,
+  and still do without a view point.
 
 ## 3.5.0
 
