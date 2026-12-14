@@ -4,6 +4,185 @@ import { Patch, type List } from "../src/index.js"
 
 describe("patches", () => {
   describe("the patchCallback", () => {
+    // `info.before` is the document the operation superseded, so it reads at
+    // its own view point, as it does once the operation returns.
+    describe("its before document", () => {
+      type Doc = { x?: number; y?: number }
+      const author = "07".repeat(32)
+
+      /** `ours` has `x`, `theirs` also `y`. */
+      function diverged(patchCallback?: Automerge.PatchCallback<Doc>) {
+        const ours = Automerge.from<Doc>({ x: 1 }, { author, patchCallback })
+        const theirs = Automerge.change(Automerge.clone(ours), d => {
+          d.y = 2
+        })
+        return { ours, theirs }
+      }
+
+      /** A callback that records what `info.before` reads. */
+      function recorder() {
+        const seen: { heads?: Automerge.Heads; value?: Doc } = {}
+        const callback: Automerge.PatchCallback<Doc> = (_, info) => {
+          seen.heads = Automerge.getHeads(info.before)
+          seen.value = Automerge.toJS(info.before)
+        }
+        return { seen, callback }
+      }
+
+      it("is at its own heads during merge", () => {
+        const { seen, callback } = recorder()
+        const { ours, theirs } = diverged(callback)
+        Automerge.merge(ours, theirs)
+        assert.deepEqual(seen.heads, Automerge.getHeads(ours))
+        assert.deepEqual(seen.value, { x: 1 })
+      })
+
+      it("is at its own heads during loadIncremental", () => {
+        const { seen, callback } = recorder()
+        const { ours, theirs } = diverged()
+        const bytes = Automerge.saveSince(theirs, Automerge.getHeads(ours))
+        Automerge.loadIncremental(ours, bytes, { patchCallback: callback })
+        assert.deepEqual(seen.heads, Automerge.getHeads(ours))
+        assert.deepEqual(seen.value, { x: 1 })
+      })
+
+      it("is at its own heads during receiveSyncMessage", () => {
+        const { seen, callback } = recorder()
+        let { ours, theirs } = diverged()
+        let ourSync = Automerge.initSyncState()
+        let theirSync = Automerge.initSyncState()
+        for (let round = 0; round < 10 && !seen.heads; round++) {
+          let message: Automerge.SyncMessage | null
+          ;[ourSync, message] = Automerge.generateSyncMessage(ours, ourSync)
+          if (message) {
+            ;[theirs, theirSync] = Automerge.receiveSyncMessage(
+              theirs,
+              theirSync,
+              message,
+            )
+          }
+          ;[theirSync, message] = Automerge.generateSyncMessage(
+            theirs,
+            theirSync,
+          )
+          if (message) {
+            const before = ours
+            ;[ours, ourSync] = Automerge.receiveSyncMessage(
+              ours,
+              ourSync,
+              message,
+              { patchCallback: callback },
+            )
+            if (seen.heads) {
+              assert.deepEqual(seen.heads, Automerge.getHeads(before))
+              assert.deepEqual(seen.value, { x: 1 })
+            }
+          }
+        }
+        assert.ok(seen.heads, "sync never delivered the change")
+      })
+
+      it("is under its own write-frontier during maskAuthor", () => {
+        const { seen, callback } = recorder()
+        let doc = Automerge.from<Doc>({ x: 1 }, { author })
+        const first = Automerge.getHeads(doc)
+        doc = Automerge.change(doc, d => {
+          d.y = 2
+        })
+        Automerge.maskAuthor(doc, author, first, { patchCallback: callback })
+        assert.deepEqual(seen.value, { x: 1, y: 2 })
+      })
+
+      it("is under its own write-frontier during revealAuthor", () => {
+        const { seen, callback } = recorder()
+        let doc = Automerge.from<Doc>({ x: 1 }, { author })
+        const first = Automerge.getHeads(doc)
+        doc = Automerge.change(doc, d => {
+          d.y = 2
+        })
+        doc = Automerge.maskAuthor(doc, author, first)
+        Automerge.revealAuthor(doc, author, { patchCallback: callback })
+        assert.deepEqual(seen.value, { x: 1 })
+      })
+
+      // The change is committed before the callback runs, so `doc` is
+      // superseded even though `change` throws.
+      it("stays at its own heads when the callback of change throws", () => {
+        const doc = Automerge.from<Doc>(
+          { x: 1 },
+          {
+            patchCallback: (_, info) => {
+              if (info.source === "change") throw new Error("callback failed")
+            },
+          },
+        )
+        const heads = Automerge.getHeads(doc)
+        assert.throws(
+          () =>
+            Automerge.change(doc, d => {
+              d.y = 2
+            }),
+          /callback failed/,
+        )
+        assert.deepEqual(Automerge.getHeads(doc), heads)
+        assert.deepEqual(Automerge.toJS(doc), { x: 1 })
+        assert.throws(
+          () =>
+            Automerge.change(doc, d => {
+              d.y = 3
+            }),
+          /outdated document/,
+        )
+        // The committed change is still saved with the document.
+        const recovered = Automerge.load<Doc>(Automerge.save(doc))
+        assert.deepEqual(Automerge.toJS(recovered), { x: 1, y: 2 })
+      })
+
+      it("stays at its own heads when the callback of changeAt throws", () => {
+        let doc = Automerge.from<Doc>(
+          { x: 1 },
+          {
+            patchCallback: (_, info) => {
+              if (info.source === "changeAt") {
+                throw new Error("callback failed")
+              }
+            },
+          },
+        )
+        const first = Automerge.getHeads(doc)
+        doc = Automerge.change(doc, d => {
+          d.y = 2
+        })
+        const heads = Automerge.getHeads(doc)
+        assert.throws(
+          () =>
+            Automerge.changeAt(doc, first, d => {
+              d.x = 3
+            }),
+          /callback failed/,
+        )
+        assert.deepEqual(Automerge.getHeads(doc), heads)
+        assert.deepEqual(Automerge.toJS(doc), { x: 1, y: 2 })
+        assert.throws(
+          () =>
+            Automerge.change(doc, d => {
+              d.y = 3
+            }),
+          /outdated document/,
+        )
+      })
+
+      it("stays at its own heads when the callback throws", () => {
+        const { ours, theirs } = diverged((_, info) => {
+          if (info.source === "merge") throw new Error("callback failed")
+        })
+        const heads = Automerge.getHeads(ours)
+        assert.throws(() => Automerge.merge(ours, theirs), /callback failed/)
+        assert.deepEqual(Automerge.getHeads(ours), heads)
+        assert.deepEqual(Automerge.toJS(ours), { x: 1 })
+      })
+    })
+
     it("should provide access to before and after states", () => {
       const doc = Automerge.init<{ count: number }>()
       const headsBefore = Automerge.getHeads(doc)

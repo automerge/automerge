@@ -81,6 +81,14 @@
 * `diff` reuses the patches of the most recent `merge`, `loadIncremental` or
   `receiveSyncMessage`, as it already did after `change` and
   `applyChanges`, instead of always recomputing them.
+* In a patch callback, `info.before` is the document as it was before the
+  operation. Previously, for `merge`, `loadIncremental`, `receiveSyncMessage`,
+  `maskAuthor` and `revealAuthor`, it already showed the operation's changes.
+* If a patch callback throws, the document the operation was given stays as it
+  was and can no longer be changed. The operation's changes are kept, and
+  `load(save(doc))` recovers them. Previously, a throwing callback of `change`
+  left the document writable at the new heads, and a later change to it
+  dropped the first change from its properties.
 
 ## 3.5.0
 
