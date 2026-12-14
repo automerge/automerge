@@ -53,9 +53,14 @@ pub fn write_series_png(report_dir: &Path, name: &str, svg: &[u8]) -> anyhow::Re
             .with_context(|| format!("creating graph directory {}", parent.display()))?;
     }
 
-    let mut options = usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
-    let tree = usvg::Tree::from_data(svg, &options).context("parsing series graph SVG")?;
+    let options = usvg::Options::default();
+    let fonts = usvg::FontdbResolver::system();
+    let resolvers = usvg::Resolvers {
+        font: &fonts,
+        ..usvg::Resolvers::default()
+    };
+    let tree =
+        usvg::Tree::from_data(svg, &options, &resolvers).context("parsing series graph SVG")?;
     let pixmap_size = tree.size().to_int_size();
     let mut pixmap = tiny_skia::Pixmap::new(pixmap_size.width(), pixmap_size.height())
         .context("allocating series graph PNG pixmap")?;
