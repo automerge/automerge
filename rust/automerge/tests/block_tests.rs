@@ -355,6 +355,25 @@ fn text_complex_block_properties() {
 }
 
 #[test]
+fn update_spans_keeps_the_prefix_when_shortening_block_parents() {
+    let mut doc = AutoCommit::new();
+    let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+    let block = Span::Block(hydrate_map! {
+        "parents" => hydrate_list![hydrate_text!("blockquote"), hydrate_text!("unordered-list-item")],
+    });
+    doc.update_spans(&text, UpdateSpansConfig::default(), [block])
+        .unwrap();
+
+    let shortened = Span::Block(hydrate_map! {
+        "parents" => hydrate_list![hydrate_text!("blockquote")],
+    });
+    doc.update_spans(&text, UpdateSpansConfig::default(), [shortened.clone()])
+        .unwrap();
+
+    assert_eq!(doc.spans(&text).unwrap().collect::<Vec<_>>(), [shortened]);
+}
+
+#[test]
 fn update_spans_delete_attribute() {
     let mut doc = automerge::AutoCommit::new();
     let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
