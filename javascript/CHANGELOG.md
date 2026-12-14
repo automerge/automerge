@@ -78,6 +78,9 @@
   moving it to the heads the change was made at, where it read differently
   from its own properties. The new document's cached `diff` patches start
   from those heads, as the patches themselves do.
+* `diff` reuses the patches of the most recent `merge`, `loadIncremental` or
+  `receiveSyncMessage`, as it already did after `change` and
+  `applyChanges`, instead of always recomputing them.
 
 ## 3.5.0
 

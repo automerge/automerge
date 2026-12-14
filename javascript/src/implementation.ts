@@ -722,7 +722,8 @@ function progressDocument<T>(
     const newState = _state(nextDoc)
 
     newState.mostRecentPatch = {
-      before: _state(doc).supersededAt?.heads,
+      // The patches start where `doc` is left, which is `viewPoint`.
+      before: viewPoint.heads,
       after: newState.handle.getHeads(),
       patches,
     }
