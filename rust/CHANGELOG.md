@@ -102,6 +102,8 @@ Certain methods are affected by a document that is being attested:
 
 ### Fixed
 
+* `update_spans` and `update_object` on lists now diff against the
+  transaction's view in isolated/historical transactions (#1802).
 * `update_object` and `update_spans` now remove trailing elements when
   shortening a list, preserving the updated prefix.
 * `ReadDoc::get_marks` is now much faster (a benchmark on a 100,000 character

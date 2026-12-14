@@ -7,7 +7,7 @@ use crate::{
     iter::{SpanInternal, SpansInternal},
     patches::Events,
     transaction::TransactionInner,
-    ObjId as ExId, ReadDoc, TextEncoding,
+    ObjId as ExId, TextEncoding,
 };
 mod myers;
 mod replace;
@@ -142,8 +142,8 @@ pub(crate) fn myers_block_diff<'a, I: IntoIterator<Item = Span>>(
     new: I,
     config: &crate::marks::UpdateSpansConfig,
 ) -> Result<(), crate::AutomergeError> {
-    let text_obj_meta = doc.exid_to_obj(text_obj)?;
-    let old = spans_as_grapheme(doc, &text_obj_meta.id, doc.read_current())?;
+    let text_obj_meta = tx.exid_to_obj(doc, text_obj)?;
+    let old = spans_as_grapheme(doc, &text_obj_meta.id, tx.read_at(doc))?;
     let new_spans: Vec<Span> = new.into_iter().collect();
     let new = span_as_grapheme(new_spans.iter().cloned());
 
@@ -199,7 +199,7 @@ fn apply_marks_diff(
     }
 
     // Get current marks on the text
-    let current_marks = doc.marks_for(text_obj, doc.read_current())?;
+    let current_marks = doc.marks_for(text_obj, tx.read_at(doc))?;
 
     // Determine which marks to remove (those not in the new set)
     let mut marks_to_remove = Vec::new();
@@ -228,12 +228,9 @@ fn apply_marks_diff(
 
     // Add new marks that don't already exist
     for (mark_name, mark_value, start, end) in new_marks {
-        let already_exists = doc
-            .marks_for(text_obj, doc.read_current())?
-            .iter()
-            .any(|m| {
-                m.name == mark_name && m.value == mark_value && m.start == start && m.end == end
-            });
+        let already_exists = doc.marks_for(text_obj, tx.read_at(doc))?.iter().any(|m| {
+            m.name == mark_name && m.value == mark_value && m.start == start && m.end == end
+        });
 
         if !already_exists {
             let expand = config
@@ -510,7 +507,9 @@ fn update_block(
     index: usize,
     new_block: &crate::hydrate::Map,
 ) -> Result<(), crate::error::AutomergeError> {
-    let Some((crate::Value::Object(crate::ObjType::Map), block_id)) = doc.get(obj, index)? else {
+    let Some((crate::Value::Object(crate::ObjType::Map), block_id)) =
+        doc.get_for(obj, index.into(), tx.read_at(doc))?
+    else {
         return Err(crate::error::AutomergeError::InvalidIndex(index));
     };
 

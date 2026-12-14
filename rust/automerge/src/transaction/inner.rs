@@ -18,7 +18,7 @@ use crate::op_set2::{Op, OpSet, PropRef, SuccInsert, TxOp};
 use crate::patches::Events;
 use crate::types::{ElemId, ObjMeta, OpId, ScalarValue, SequenceType, TextEncoding, HEAD};
 use crate::Automerge;
-use crate::{hydrate, AutomergeError, ObjType, OpType, ReadDoc};
+use crate::{hydrate, AutomergeError, ObjType, OpType};
 use crate::{Change, ChangeHash, Prop};
 
 #[derive(Debug, Clone)]
@@ -128,7 +128,11 @@ impl TransactionInner {
         self.pending.len()
     }
 
-    fn exid_to_obj(&self, doc: &Automerge, id: &ExId) -> Result<ObjMeta, AutomergeError> {
+    pub(crate) fn exid_to_obj(
+        &self,
+        doc: &Automerge,
+        id: &ExId,
+    ) -> Result<ObjMeta, AutomergeError> {
         let obj = doc.exid_to_obj(id)?;
         let created_in_transaction = obj.id.0.actor() == self.actor
             && obj.id.0.counter() >= self.start_op.get()
@@ -1220,7 +1224,7 @@ impl TransactionInner {
         new_value: &crate::hydrate::List,
     ) -> Result<(), AutomergeError> {
         let old_items = doc
-            .list_range(list, ..)
+            .list_range_for(list, .., self.read_at(doc))
             .map(|item| Some((item.value.to_value(), item.id())))
             .collect::<Vec<_>>()
             .into_iter()
