@@ -73,6 +73,90 @@ describe("patches", () => {
   })
 
   describe("the diff function", () => {
+    // `diff` caches the patches of the operation that made a document. A
+    // cache hit returns the very same array.
+    describe("cache of the most recent patches", () => {
+      type Doc = { x?: number; y?: number }
+
+      /** `ours` has `x`, `theirs` also `y`. */
+      function diverged() {
+        const ours = Automerge.from<Doc>({ x: 1 })
+        const theirs = Automerge.change(Automerge.clone(ours), d => {
+          d.y = 2
+        })
+        return { ours, theirs }
+      }
+
+      function assertCached(
+        before: Automerge.Doc<Doc>,
+        after: Automerge.Doc<Doc>,
+      ) {
+        const from = Automerge.getHeads(before)
+        const to = Automerge.getHeads(after)
+        const patches = Automerge.diff(after, from, to)
+        assert.deepEqual(patches, [{ action: "put", path: ["y"], value: 2 }])
+        assert.strictEqual(Automerge.diff(after, from, to), patches)
+      }
+
+      it("holds after change", () => {
+        const { ours } = diverged()
+        const after = Automerge.change(ours, d => {
+          d.y = 2
+        })
+        assertCached(ours, after)
+      })
+
+      it("holds after merge", () => {
+        const { ours, theirs } = diverged()
+        assertCached(ours, Automerge.merge(ours, theirs))
+      })
+
+      it("holds after loadIncremental", () => {
+        const { ours, theirs } = diverged()
+        const bytes = Automerge.saveSince(theirs, Automerge.getHeads(ours))
+        assertCached(ours, Automerge.loadIncremental(ours, bytes))
+      })
+
+      it("holds after receiveSyncMessage", () => {
+        let { ours, theirs } = diverged()
+        let ourSync = Automerge.initSyncState()
+        let theirSync = Automerge.initSyncState()
+        for (let round = 0; round < 10; round++) {
+          let message: Automerge.SyncMessage | null
+          ;[ourSync, message] = Automerge.generateSyncMessage(ours, ourSync)
+          if (message) {
+            ;[theirs, theirSync] = Automerge.receiveSyncMessage(
+              theirs,
+              theirSync,
+              message,
+            )
+          }
+          ;[theirSync, message] = Automerge.generateSyncMessage(
+            theirs,
+            theirSync,
+          )
+          if (message) {
+            const before = ours
+            ;[ours, ourSync] = Automerge.receiveSyncMessage(
+              ours,
+              ourSync,
+              message,
+            )
+            if (
+              !Automerge.equals(
+                Automerge.getHeads(before),
+                Automerge.getHeads(ours),
+              )
+            ) {
+              assertCached(before, ours)
+              return
+            }
+          }
+        }
+        assert.fail("sync never delivered the change")
+      })
+    })
+
     it("should return a set of patches", () => {
       const doc = Automerge.from<{ birds: string[]; fish?: string[] }>({
         birds: ["goldfinch"],
