@@ -91,6 +91,8 @@ Certain methods are affected by a document that is being attested:
 
 ### Fixed
 
+* `update_object` and `update_spans` now remove trailing elements when
+  shortening a list, preserving the updated prefix.
 * `ReadDoc::get_marks` is now much faster (a benchmark on a 100,000 character
   text went from 9ms to 1.6us).
 * `ReadDoc::get_marks` uses the same units as `length`, `marks`, and `get`
