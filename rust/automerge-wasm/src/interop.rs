@@ -2418,7 +2418,7 @@ pub(crate) mod error {
     pub struct BadMoveCursor;
 
     #[derive(Debug, thiserror::Error)]
-    #[error("expand must be 'left', 'right', 'both', or 'none' - is 'right' by default")]
+    #[error("expand must be 'before', 'after', 'both', or 'none' - is 'after' by default")]
     pub struct BadExpand;
 
     #[derive(Debug, thiserror::Error)]
