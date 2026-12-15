@@ -415,7 +415,11 @@ impl TryFrom<JS> for am::sync::State {
                         match s.as_str() {
                             "message-v1" => caps.push(am::sync::Capability::MessageV1),
                             "message-v2" => caps.push(am::sync::Capability::MessageV2),
-                            "supports-sync-reset" => caps.push(am::sync::Capability::SyncReset),
+                            // exportSyncState writes "sync-reset", so accept it alongside
+                            // the "supports-sync-reset" message flag name.
+                            "sync-reset" | "supports-sync-reset" => {
+                                caps.push(am::sync::Capability::SyncReset)
+                            }
                             _ => {}
                         }
                     }
