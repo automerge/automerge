@@ -67,7 +67,7 @@ export function applyPatch(doc: unknown, patch: Patch) {
     return
   }
 
-  let path = resolvePath(doc, patch.path)
+  const path = resolvePath(doc, patch.path)
   if (patch.action === "put") {
     applyPutPatch(doc, path, patch)
   } else if (patch.action === "insert") {
@@ -94,7 +94,7 @@ function applyPutPatch(
   path: ResolvedPathElem[],
   patch: PutPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  const { obj: parent, prop } = pathElemAt(path, -1)
   parent[prop] = patch.value
 }
 
@@ -103,7 +103,7 @@ function applyInsertPatch(
   path: ResolvedPathElem[],
   patch: InsertPatch,
 ) {
-  let { obj: parent, prop, parentPath } = pathElemAt(path, -1)
+  const { obj: parent, prop, parentPath } = pathElemAt(path, -1)
 
   if (!(typeof prop === "number")) {
     throw new RangeError(`index is not a number for patch`)
@@ -145,7 +145,7 @@ function applyDelPatch(
   path: ResolvedPathElem[],
   patch: DelPatch,
 ) {
-  let { obj: parent, prop, parentPath } = pathElemAt(path, -1)
+  const { obj: parent, prop, parentPath } = pathElemAt(path, -1)
 
   if (!(typeof prop === "number")) {
     throw new RangeError(`index is not a number for patch`)
@@ -156,15 +156,15 @@ function applyDelPatch(
     if (isAutomerge(doc)) {
       splice(doc as Doc<unknown>, parentPath, prop, patch.length || 1)
     } else {
-      let { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
+      const { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
       if (typeof prop !== "number") {
         throw new RangeError(`index is not a number for patch`)
       }
-      let target = grandParent[grandParentProp]
+      const target = grandParent[grandParentProp]
       if (target == null || typeof target !== "string") {
         throw new RangeError(`target is not a string for patch`)
       }
-      let newString =
+      const newString =
         target.slice(0, prop) + target.slice(prop + (patch.length || 1))
       grandParent[grandParentProp] = newString
     }
@@ -179,22 +179,22 @@ function applySplicePatch(
   patch: SpliceTextPatch,
 ) {
   if (isAutomerge(doc)) {
-    let { obj: parent, prop, parentPath } = pathElemAt(path, -1)
+    const { obj: parent, prop, parentPath } = pathElemAt(path, -1)
     if (!(typeof prop === "number")) {
       throw new RangeError(`index is not a number for patch`)
     }
     splice(doc as Doc<unknown>, parentPath, prop, 0, patch.value)
   } else {
-    let { obj: parent, prop } = pathElemAt(path, -1)
-    let { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
+    const { obj: parent, prop } = pathElemAt(path, -1)
+    const { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
     if (typeof prop !== "number") {
       throw new RangeError(`index is not a number for patch`)
     }
-    let target = grandParent[grandParentProp]
+    const target = grandParent[grandParentProp]
     if (target == null || typeof target !== "string") {
       throw new RangeError(`target is not a string for patch`)
     }
-    let newString = target.slice(0, prop) + patch.value + target.slice(prop)
+    const newString = target.slice(0, prop) + patch.value + target.slice(prop)
     grandParent[grandParentProp] = newString
   }
 }
@@ -204,7 +204,7 @@ function applyIncPatch(
   path: ResolvedPathElem[],
   patch: IncPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  const { obj: parent, prop } = pathElemAt(path, -1)
   const counter = parent[prop]
   if (isAutomerge(doc)) {
     if (!isCounter(counter)) {
@@ -224,7 +224,7 @@ function applyMarkPatch(
   path: ResolvedPathElem[],
   patch: MarkPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  const { obj: parent, prop } = pathElemAt(path, -1)
   if (!isAutomerge(doc)) {
     return
   }
@@ -381,7 +381,7 @@ type ResolvedPathElem = {
 function resolvePath(doc: unknown, path: Prop[]): ResolvedPathElem[] {
   const result: ResolvedPathElem[] = []
   let current = doc
-  let currentPath: Prop[] = []
+  const currentPath: Prop[] = []
 
   for (const [index, prop] of path.entries()) {
     result.push({ obj: current, prop, parentPath: currentPath.slice() })
@@ -411,7 +411,7 @@ function pathElemAt(
   resolved: ResolvedPathElem[],
   index: number,
 ): ResolvedPathElem {
-  let result = resolved.at(index)
+  const result = resolved.at(index)
   if (result == undefined) {
     throw new Error("invalid path")
   }
