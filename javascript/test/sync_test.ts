@@ -1203,5 +1203,24 @@ describe("Data sync protocol", () => {
       assert.strictEqual((doc1 as any).from2, "world")
       assert.deepStrictEqual(Automerge.getHeads(doc1), Automerge.getHeads(doc2))
     })
+
+    it("keeps the peer's sync-reset capability across sync calls", () => {
+      let doc1 = Automerge.init()
+      let doc2 = Automerge.init()
+      let s1 = initSyncState()
+      let s2 = initSyncState()
+      // SyncState does not declare theirCapabilities yet
+      const caps = (s: Automerge.SyncState) => (s as any).theirCapabilities
+
+      let msg: Automerge.SyncMessage | null
+      ;[s2, msg] = Automerge.generateSyncMessage(doc2, s2)
+      assert.ok(msg)
+      ;[doc1, s1] = Automerge.receiveSyncMessage(doc1, s1, msg)
+      assert.ok(caps(s1).includes("sync-reset"))
+
+      // Each call imports the previous state, so the capability must survive
+      ;[s1] = Automerge.generateSyncMessage(doc1, s1)
+      assert.ok(caps(s1)?.includes("sync-reset"))
+    })
   })
 })
