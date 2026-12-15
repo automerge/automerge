@@ -48,6 +48,9 @@
         "addToApiReportFile": true
       },
 
+      // Every public item, members included, must have a doc comment.
+      "ae-undocumented": { "logLevel": "error" },
+
       // This package does not use TSDoc release tags (@public/@beta/...).
       "ae-missing-release-tag": { "logLevel": "none" },
 

@@ -217,6 +217,8 @@
  * let doc1 = automerge.init()
  * let doc2 = automerge.change(automerge.clone(doc1), d => (d.key = "value"))
  * ```
+ *
+ * @packageDocumentation
  */
 
 export * from "./implementation.js"

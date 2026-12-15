@@ -104,7 +104,12 @@ export type {
   ConflictPatch,
 } from "./wasm_types.js"
 
-/** @hidden **/
+/**
+ * The low-level interface implemented by the WebAssembly module, as passed to
+ * {@link use}.
+ *
+ * @hidden
+ **/
 type API = WasmAPI
 
 const _SyncStateSymbol = Symbol("_syncstate")
@@ -168,7 +173,15 @@ export type ApplyOptions<T> = { patchCallback?: PatchCallback<T> }
  * A List is an extended Array that adds the two helper methods `deleteAt` and `insertAt`.
  */
 export interface List<T> extends Array<T> {
+  /**
+   * Insert `args` into the list at `index`, inside a {@link change} callback.
+   * Returns the list. See also {@link insertAt}.
+   */
   insertAt(index: number, ...args: T[]): List<T>
+  /**
+   * Delete `numDelete` values, defaulting to 1, starting at `index`, inside a
+   * {@link change} callback. Returns the list. See also {@link deleteAt}.
+   */
   deleteAt(index: number, numDelete?: number): List<T>
 }
 
@@ -209,13 +222,32 @@ export function deleteAt<T>(list: T[], index: number, numDelete?: number) {
  */
 export type ChangeFn<T> = (doc: T) => void
 
-/** @hidden **/
+/**
+ * One entry of the history returned by {@link getHistory}.
+ *
+ * @hidden
+ **/
 export interface State<T> {
+  /** The change at this point in the history, decoded. */
   change: DecodedChange
+  /**
+   * The document's value after applying every change up to and including
+   * this one. It is computed, by replaying those changes into a new
+   * document, each time it is read.
+   */
   snapshot: T
 }
 
-/** @hidden **/
+/**
+ * Set the low-level WebAssembly interface that the library calls into.
+ *
+ * @remarks
+ * The library's entry points do this when they load the WebAssembly module
+ * (with the `/slim` entry point, {@link initializeWasm} does it), so
+ * applications do not normally call it.
+ *
+ * @hidden
+ **/
 export function use(api: API) {
   UseApi(api)
 }
@@ -255,7 +287,15 @@ export type InitOptions<T> = {
   convertImmutableStringsToText?: boolean
 }
 
-/** @hidden */
+/**
+ * Get the low-level WebAssembly document that backs `doc`.
+ *
+ * @remarks
+ * Mutating the returned object bypasses this library's bookkeeping, so the
+ * functions in this package may no longer see a consistent document.
+ *
+ * @hidden
+ */
 export function getBackend<T>(doc: Doc<T>): Automerge {
   return _state(doc).handle
 }
@@ -268,11 +308,30 @@ function importOpts<T>(_actor?: ActorId | InitOptions<T>): InitOptions<T> {
   }
 }
 
+/**
+ * Get the changes in `state` which are not in the history of `heads`, encoded
+ * as binary changes.
+ *
+ * @remarks
+ * Pass an empty array of heads to get every change. The result can be
+ * applied to another document with {@link applyChanges}.
+ *
+ * @param state - The document to get changes from
+ * @param heads - The heads the recipient already has
+ */
 export function getChangesSince<T>(state: Doc<T>, heads: Heads): Change[] {
   const n = _state(state)
   return n.handle.getChanges(heads)
 }
 
+/**
+ * Like {@link getChangesSince}, but returns the metadata of each change (its
+ * hash, actor, dependencies, message, time and so on) rather than the encoded
+ * change.
+ *
+ * @param state - The document to get changes from
+ * @param heads - The heads to get changes since
+ */
 export function getChangesMetaSince<T>(
   state: Doc<T>,
   heads: Heads,
@@ -991,6 +1050,16 @@ export function save<T>(doc: Doc<T>): Uint8Array {
   return _state(doc).handle.save()
 }
 
+/**
+ * Options passed to {@link maskAuthor} and {@link revealAuthor}.
+ *
+ * @remarks
+ * `patchCallback` is called with the patches describing how the document's
+ * view changed. If it is not given, the document's own patch callback, if
+ * any, is used.
+ *
+ * @typeParam T - The type of value contained in the document
+ */
 export type WriteFrontierOptions<T> = { patchCallback?: PatchCallback<T> }
 
 /** Mask all changes by `author` after `heads` from the document view. */
@@ -1110,16 +1179,36 @@ export function getActorId<T>(doc: Doc<T>): ActorId {
   return state.handle.getActorId()
 }
 
+/**
+ * Get the author of this document, which is attributed with the changes it
+ * makes, or `null` if it has none.
+ *
+ * @remarks
+ * The author is set with the `author` option of {@link init}, {@link from},
+ * {@link load} or {@link clone}, and does not change for the lifetime of the
+ * document.
+ */
 export function getAuthor<T>(doc: Doc<T>): Author | null {
   const state = _state(doc)
   return state.handle.getAuthor()
 }
 
+/**
+ * Get every author known to this document, including authors of changes
+ * merged in from other documents.
+ */
 export function getAuthors<T>(doc: Doc<T>): Author[] {
   const state = _state(doc)
   return state.handle.getAuthors()
 }
 
+/**
+ * Get the author that `actor` belongs to, or `null` if the actor has no
+ * author in this document.
+ *
+ * @param doc - The document
+ * @param actor - The actor ID, as returned by {@link getActorId}
+ */
 export function getAuthorForActor<T>(
   doc: Doc<T>,
   actor: ActorId,
@@ -1128,6 +1217,12 @@ export function getAuthorForActor<T>(
   return state.handle.getAuthorForActor(actor)
 }
 
+/**
+ * Get the actor IDs this document has seen for `author`.
+ *
+ * @param doc - The document
+ * @param author - The author to look up
+ */
 export function getActorsForAuthor<T>(doc: Doc<T>, author: Author): ActorId[] {
   const state = _state(doc)
   return state.handle.getActorsForAuthor(author)
@@ -1304,7 +1399,16 @@ export function applyChanges<T>(
   ]
 }
 
-/** @hidden */
+/**
+ * Get the history of `doc` as a list of states, one per change, in the order
+ * of {@link getAllChanges}.
+ *
+ * @remarks
+ * Each state's `snapshot` replays the history into a new document when it is
+ * read, so reading many snapshots of a long history is slow.
+ *
+ * @hidden
+ */
 export function getHistory<T>(doc: Doc<T>): State<T>[] {
   const history = getAllChanges(doc)
   return history.map((change, index) => ({
@@ -1411,7 +1515,12 @@ function viewPointHeads(at: Heads | ViewPoint): Heads {
   return Array.isArray(at) ? at : at.heads
 }
 
-/** @hidden */
+/**
+ * Compare two values for deep equality: objects are equal when they have the
+ * same keys with equal values, and anything else is compared with `===`.
+ *
+ * @hidden
+ */
 // FIXME : no tests
 // FIXME can we just use deep equals now?
 export function equals(val1: unknown, val2: unknown): boolean {
@@ -1566,22 +1675,43 @@ export function initSyncState(options?: { readOnly?: boolean }): SyncState {
   return ApiHandler.exportSyncState(ApiHandler.initSyncState()) as SyncState
 }
 
-/** @hidden */
+/**
+ * Encode a change described as a plain object into the binary change format.
+ * This is the inverse of {@link decodeChange}.
+ *
+ * @hidden
+ */
 export function encodeChange(change: ChangeToEncode): Change {
   return ApiHandler.encodeChange(change)
 }
 
-/** @hidden */
+/**
+ * Decode a binary change, such as one returned by {@link getAllChanges}, into
+ * a plain object describing its metadata and operations.
+ *
+ * @hidden
+ */
 export function decodeChange(data: Change): DecodedChange {
   return ApiHandler.decodeChange(data)
 }
 
-/** @hidden */
+/**
+ * Encode a sync message described as a plain object into the binary format
+ * sent between peers. This is the inverse of {@link decodeSyncMessage}.
+ *
+ * @hidden
+ */
 export function encodeSyncMessage(message: DecodedSyncMessage): SyncMessage {
   return ApiHandler.encodeSyncMessage(message)
 }
 
-/** @hidden */
+/**
+ * Decode a binary sync message, such as one returned by
+ * {@link generateSyncMessage}, into a plain object, for example to inspect it
+ * while debugging.
+ *
+ * @hidden
+ */
 export function decodeSyncMessage(message: SyncMessage): DecodedSyncMessage {
   return ApiHandler.decodeSyncMessage(message)
 }
@@ -1697,13 +1827,27 @@ function equalsWriteFrontier(a: WriteFrontier, b: WriteFrontier): boolean {
   return authorsA.every(author => equalsHeads(a[author], b[author]))
 }
 
-/** @hidden */
+/**
+ * Log the internal operations of `doc`, for debugging the library itself. The
+ * output is unspecified and may change.
+ *
+ * @hidden
+ */
 export function dump<T>(doc: Doc<T>) {
   const state = _state(doc)
   state.handle.dump()
 }
 
-/** @hidden */
+/**
+ * Copy the value of `doc` into a plain JavaScript object.
+ *
+ * @remarks
+ * The result is not frozen, even if the document is, and is not an Automerge
+ * document: changing it does not affect `doc`. It has the same value as
+ * `doc`, including when `doc` is a view of an earlier point in history.
+ *
+ * @hidden
+ */
 export function toJS<T>(doc: Doc<T>): T {
   const state = _state(doc)
   const enabled = state.handle.enableFreeze(false)
@@ -1712,6 +1856,13 @@ export function toJS<T>(doc: Doc<T>): T {
   return result as T
 }
 
+/**
+ * Check whether `doc` is an Automerge document.
+ *
+ * @remarks
+ * Returns `false` for objects nested inside a document, and for plain
+ * objects such as the result of {@link toJS}.
+ */
 export function isAutomerge(doc: unknown): boolean {
   if (typeof doc == "object" && doc !== null) {
     return getObjectId(doc) === "_root" && !!Reflect.get(doc, STATE)
@@ -1724,6 +1875,19 @@ function isObject(obj: unknown): obj is Record<string, unknown> {
   return typeof obj === "object" && obj !== null
 }
 
+/**
+ * Save the changes in `doc` which are not in the history of `heads`.
+ *
+ * @remarks
+ * Like {@link saveIncremental}, the result is a series of individual changes
+ * rather than a compacted document, and can be passed to
+ * {@link loadIncremental}. Unlike `saveIncremental`, the caller chooses the
+ * starting point: saving since the heads of the last `saveIncremental` gives
+ * the same bytes as calling `saveIncremental` again.
+ *
+ * @param doc - The document to save
+ * @param heads - The heads the recipient already has
+ */
 export function saveSince(doc: Doc<unknown>, heads: Heads): Uint8Array {
   const state = _state(doc)
   const result = state.handle.saveSince(heads)
@@ -1786,6 +1950,9 @@ function registerDatatypes(handle: Automerge) {
 }
 
 /**
+ * Get the hashes of every change in `doc`, in a topological order: each
+ * change comes after all of its dependencies.
+ *
  * @hidden
  */
 export function topoHistoryTraversal(doc: Doc<unknown>): string[] {
@@ -1834,10 +2001,19 @@ export function stats(doc: Doc<unknown>): {
   }
 }
 
+/**
+ * Release information about the JavaScript part of the library, part of
+ * {@link ReleaseInfo}. `gitHead` is the git commit it was built from.
+ */
 export type JsReleaseInfo = {
   gitHead: string
 }
 
+/**
+ * Release information about the WebAssembly module, part of
+ * {@link ReleaseInfo}: the git commit it was built from, the name and version
+ * of the Rust crate, and the version of the Rust compiler used.
+ */
 export type WasmReleaseInfo = {
   gitHead: string
   cargoPackageName: string
@@ -1845,6 +2021,10 @@ export type WasmReleaseInfo = {
   rustcVersion: string
 }
 
+/**
+ * Release information about the library, as returned by {@link releaseInfo}.
+ * `wasm` is `null` if the WebAssembly module has not been initialized.
+ */
 export type ReleaseInfo = {
   js: JsReleaseInfo
   wasm: WasmReleaseInfo | null
@@ -2178,6 +2358,24 @@ export function getCursorPosition<T>(
   }
 }
 
+/**
+ * Add a mark, a named formatting span such as bold or a link, to a range of a
+ * string.
+ *
+ * @remarks
+ * Marks can only be added inside a {@link change} callback. A mark covers
+ * the characters from `range.start` up to but not including `range.end`.
+ * `range.expand` says whether text inserted at the start or end of the range
+ * later is covered by the mark too: `"before"`, `"after"` (the default),
+ * `"both"` or `"none"`.
+ *
+ * @typeParam T - The type of the value contained in the document
+ * @param doc - The document to modify
+ * @param path - The path to the string
+ * @param range - The range of characters to mark
+ * @param name - The name of the mark
+ * @param value - The value of the mark
+ */
 export function mark<T>(
   doc: Doc<T>,
   path: Prop[],
@@ -2198,6 +2396,19 @@ export function mark<T>(
   }
 }
 
+/**
+ * Remove the mark called `name` from a range of a string, as added by
+ * {@link mark}. Parts of the mark outside `range` are kept.
+ *
+ * @remarks
+ * Marks can only be removed inside a {@link change} callback.
+ *
+ * @typeParam T - The type of the value contained in the document
+ * @param doc - The document to modify
+ * @param path - The path to the string
+ * @param range - The range of characters to remove the mark from
+ * @param name - The name of the mark to remove
+ */
 export function unmark<T>(
   doc: Doc<T>,
   path: Prop[],
@@ -2217,6 +2428,14 @@ export function unmark<T>(
   }
 }
 
+/**
+ * Get the marks on a string, each with its name, value and the range of
+ * characters it covers.
+ *
+ * @typeParam T - The type of the value contained in the document
+ * @param doc - The document
+ * @param path - The path to the string
+ */
 export function marks<T>(doc: Doc<T>, path: Prop[]): Mark[] {
   const objPath = absoluteObjPath(doc, path, "marks")
   const state = _state(doc, false)
@@ -2228,6 +2447,15 @@ export function marks<T>(doc: Doc<T>, path: Prop[]): Mark[] {
   }
 }
 
+/**
+ * Get the marks which apply to the character at `index` of a string, as an
+ * object mapping each mark's name to its value.
+ *
+ * @typeParam T - The type of the value contained in the document
+ * @param doc - The document
+ * @param path - The path to the string
+ * @param index - The index of the character
+ */
 export function marksAt<T>(doc: Doc<T>, path: Prop[], index: number): MarkSet {
   const objPath = absoluteObjPath(doc, path, "marksAt")
   const state = _state(doc, false)
@@ -2253,10 +2481,14 @@ function absoluteObjPath(
 }
 
 /**
+ * The former name of {@link isImmutableString}.
+ *
  * @deprecated This method has been renamed to {@link isImmutableString}
  */
 export const isRawString = isImmutableString
 /**
+ * The former name of {@link ImmutableString}.
+ *
  * @deprecated This type has been renamed to {@link ImmutableString}
  */
 export const RawString = ImmutableString
