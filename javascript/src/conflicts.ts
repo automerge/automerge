@@ -98,7 +98,7 @@ function reifyFullValue(
   at?: ViewPoint,
 ): AutomergeValue {
   switch (fullValue[0]) {
-    case "map":
+    case "map": {
       const mapResult = {}
       for (const key of context.keys(fullValue[1], at)) {
         const subVal = context.getWithType(fullValue[1], key, at)
@@ -108,7 +108,8 @@ function reifyFullValue(
         mapResult[key] = reifyFullValue(context, subVal, at)
       }
       return Object.freeze(mapResult)
-    case "list":
+    }
+    case "list": {
       const listResult: AutomergeValue[] = []
       const length = context.length(fullValue[1], at)
       for (let i = 0; i < length; i++) {
@@ -119,6 +120,7 @@ function reifyFullValue(
         listResult.push(reifyFullValue(context, subVal, at))
       }
       return Object.freeze(listResult) as AutomergeValue
+    }
     case "text":
       return context.text(fullValue[1], at)
     case "str":
