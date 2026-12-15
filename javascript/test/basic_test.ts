@@ -826,7 +826,7 @@ describe("Automerge", () => {
     })
   })
 
-  describe("the stats function", () => {
+  ;(describe("the stats function", () => {
     it("should return stats about the document", () => {
       let doc = Automerge.init<{ a: number }>()
       doc = Automerge.change(doc, d => (d.a = 1))
@@ -851,7 +851,7 @@ describe("Automerge", () => {
         assert.deepStrictEqual(Automerge.toJS(doc), { x: 1 })
         assert.deepStrictEqual(Automerge.toJS(doc1), { a: 123, b: 456, x: 1 })
       })
-    })
+    }))
 
   describe("When handling ImmutableString", () => {
     it("should treat any class which has the correct symbol as a ImmutableString", () => {
@@ -923,19 +923,19 @@ describe("Automerge", () => {
     let umax = BigInt("18446744073709551615")
     let inf = Infinity
     let ninf = -Infinity
-    let nan = NaN;
+    let nan = NaN
     let base = { nan, inf, ninf, imax, imin, umax }
     let doc1 = Automerge.from<any>(base)
     assert.deepEqual(doc1, base)
-    let doc2 = Automerge.load<any>(Automerge.save(doc1));
+    let doc2 = Automerge.load<any>(Automerge.save(doc1))
     assert.deepEqual(doc2, base)
     let doc3 = Automerge.change(Automerge.init<any>(), d => {
-        d.imax = imax;
-        d.umax = umax;
-        d.imin = imin;
-        d.nan = nan;
-        d.inf = inf;
-        d.ninf = ninf;
+      d.imax = imax
+      d.umax = umax
+      d.imin = imin
+      d.nan = nan
+      d.inf = inf
+      d.ninf = ninf
     })
     assert.deepEqual(doc3, base)
     assert.throws(() => {
@@ -955,10 +955,10 @@ describe("Automerge", () => {
     let doc4 = Automerge.clone(doc2, { author: "ffaa00" })
     assert.equal(Automerge.getAuthor(doc4), "ffaa00")
     let doc5 = Automerge.change(doc4, d => (d.foo = "bar"))
-    let doc6 = Automerge.merge(doc5,doc2)
+    let doc6 = Automerge.merge(doc5, doc2)
     assert.equal(Automerge.getAuthor(doc6), "ffaa00")
     assert.deepEqual(Automerge.getAuthors(doc6), ["aabbcc", "ffaa00"])
-    let actor = Automerge.getActorId(doc6);
+    let actor = Automerge.getActorId(doc6)
     assert.equal(Automerge.getAuthorForActor(doc6, actor), "ffaa00")
     assert.deepEqual(Automerge.getActorsForAuthor(doc6, "ffaa00"), [actor])
   })
