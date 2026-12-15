@@ -26,7 +26,7 @@ export class Int {
         value >= Number.MIN_SAFE_INTEGER
       )
     ) {
-      throw new RangeError(`Value ${value} cannot be a uint`)
+      throw new RangeError(`Value ${value} cannot be an int`)
     }
     this.value = value
     Reflect.defineProperty(this, INT, { value: true })
