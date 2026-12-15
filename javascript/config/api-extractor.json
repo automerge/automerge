@@ -48,12 +48,14 @@
       // This package does not use TSDoc release tags (@public/@beta/...).
       "ae-missing-release-tag": { "logLevel": "none" },
 
-      // Pre-existing broken {@link} references in the source docs.
-      "ae-unresolved-link": { "logLevel": "none" }
+      // A {@link} that does not resolve to an export renders as dead text.
+      "ae-unresolved-link": { "logLevel": "error" }
     },
 
+    // Malformed doc comments. TypeDoc's tags (@hidden, @group, ...) are
+    // declared via ../tsdoc.json, which extends typedoc/tsdoc.json.
     "tsdocMessageReporting": {
-      "default": { "logLevel": "none" }
+      "default": { "logLevel": "error" }
     }
   }
 }
