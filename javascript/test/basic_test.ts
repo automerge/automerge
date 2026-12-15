@@ -180,6 +180,11 @@ describe("Automerge", () => {
       assert.deepEqual(doc7, t2)
     })
 
+    it("names the type a number does not fit", () => {
+      assert.throws(() => new Automerge.Int(1.5), /cannot be an int/)
+      assert.throws(() => new Automerge.Uint(-1), /cannot be a uint/)
+    })
+
     it("handle overwrites to values", () => {
       let doc1 = Automerge.init<any>()
       let doc2 = Automerge.change(doc1, d => {
