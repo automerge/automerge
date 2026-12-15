@@ -515,14 +515,20 @@ export interface JsSyncState {
   sharedHeads: Heads;
   /** The heads we last sent to the peer. */
   lastSentHeads: Heads;
-  /** The heads the peer last told us it has. */
-  theirHeads: Heads | undefined;
-  /** The change hashes the peer last asked us for. */
-  theirHeed: Heads | undefined;
-  /** The summaries of the changes the peer last told us it has. */
-  theirHave: SyncHave[] | undefined;
-  /** The hashes of the changes we have sent to the peer in this session. */
-  sentHashes: Heads;
+  /** The heads the peer last told us it has, or `null` before it has told us. */
+  theirHeads: Heads | null;
+  /** The change hashes the peer last asked us for, or `null` before it has asked. */
+  theirNeed: Heads | null;
+  /** The summaries of the changes the peer last told us it has, or `null` before it has told us. */
+  theirHave: SyncHave[] | null;
+  /** The hashes of the changes we have sent to the peer in this session, as an object keyed by hash. */
+  sentHashes: { [hash: Hash]: true };
+  /** Whether changes we sent are still unacknowledged, so the next sync message is held back. */
+  inFlight: boolean;
+  /** Whether we have sent the peer at least one sync message, so it knows our heads. */
+  haveResponded: boolean;
+  /** The sync protocol capabilities the peer has advertised, if any. */
+  theirCapabilities?: Array<"message-v1" | "message-v2" | "sync-reset">;
   /** Whether we do not apply changes received from the peer, while still sending it ours. */
   readOnly: boolean;
   /** Whether the peer said it is read-only, so does not apply changes we send it. */

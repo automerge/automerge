@@ -1065,11 +1065,10 @@ describe("Data sync protocol", () => {
       decodedMsg = decodeSyncMessage(msg)
       decodedMsg.changes = [change5, change6]
       msg = encodeSyncMessage(decodedMsg)
-      const sentHashes = [
-        Automerge.decodeChange(change5!).hash,
-        Automerge.decodeChange(change6!).hash,
-      ]
-      s2.sentHashes = sentHashes
+      s2.sentHashes = {
+        [Automerge.decodeChange(change5!).hash]: true,
+        [Automerge.decodeChange(change6!).hash]: true,
+      }
       ;[n1, s1] = Automerge.receiveSyncMessage(n1, s1, msg)
       assert.deepStrictEqual(s1.sharedHeads, [c2, c6].sort())
 
