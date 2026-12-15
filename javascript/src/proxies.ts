@@ -641,7 +641,9 @@ function listMethods(target: Target) {
           validateForBatchInsert(vals[i], context, [...path, index + i])
         } catch (e) {
           if (e instanceof RangeError) {
-            throw new RangeError(`${e.message} (at index ${i} in the input)`)
+            throw new RangeError(`${e.message} (at index ${i} in the input)`, {
+              cause: e,
+            })
           } else {
             throw e
           }

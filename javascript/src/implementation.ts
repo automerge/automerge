@@ -1781,6 +1781,7 @@ function resolveViewPoint<T>(
       fieldname === undefined
         ? `bad view point: ${message}`
         : `invalid ${fieldname}: ${message}`,
+      { cause: e },
     )
   }
 }
@@ -2081,7 +2082,7 @@ export function splice<T>(
   try {
     return state.handle.splice(objPath, index, del, newText)
   } catch (e) {
-    throw new RangeError(`Cannot splice: ${e}`)
+    throw new RangeError(`Cannot splice: ${e}`, { cause: e })
   }
 }
 
@@ -2115,7 +2116,7 @@ export function updateText(doc: Doc<unknown>, path: Prop[], newText: string) {
   try {
     return state.handle.updateText(objPath, newText)
   } catch (e) {
-    throw new RangeError(`Cannot updateText: ${e}`)
+    throw new RangeError(`Cannot updateText: ${e}`, { cause: e })
   }
 }
 
@@ -2136,7 +2137,7 @@ export function spans<T>(doc: Doc<T>, path: Prop[]): Span[] {
   try {
     return state.handle.spans(objPath, readViewPoint(doc, state))
   } catch (e) {
-    throw new RangeError(`Cannot splice: ${e}`)
+    throw new RangeError(`Cannot splice: ${e}`, { cause: e })
   }
 }
 
@@ -2153,7 +2154,7 @@ export function block<T>(doc: Doc<T>, path: Prop[], index: number | Cursor) {
   try {
     return state.handle.getBlock(objPath, index, at)
   } catch (e) {
-    throw new RangeError(`Cannot get block: ${e}`)
+    throw new RangeError(`Cannot get block: ${e}`, { cause: e })
   }
 }
 
@@ -2178,7 +2179,7 @@ export function splitBlock<T>(
   try {
     state.handle.splitBlock(objPath, index, block)
   } catch (e) {
-    throw new RangeError(`Cannot splice: ${e}`)
+    throw new RangeError(`Cannot splice: ${e}`, { cause: e })
   }
 }
 
@@ -2202,7 +2203,7 @@ export function joinBlock<T>(
   try {
     state.handle.joinBlock(objPath, index)
   } catch (e) {
-    throw new RangeError(`Cannot joinBlock: ${e}`)
+    throw new RangeError(`Cannot joinBlock: ${e}`, { cause: e })
   }
 }
 
@@ -2227,7 +2228,7 @@ export function updateBlock<T>(
   try {
     state.handle.updateBlock(objPath, index, block)
   } catch (e) {
-    throw new RangeError(`Cannot updateBlock: ${e}`)
+    throw new RangeError(`Cannot updateBlock: ${e}`, { cause: e })
   }
 }
 
@@ -2263,7 +2264,7 @@ export function updateSpans<T>(
   try {
     state.handle.updateSpans(objPath, newSpans, config)
   } catch (e) {
-    throw new RangeError(`Cannot updateSpans: ${e}`)
+    throw new RangeError(`Cannot updateSpans: ${e}`, { cause: e })
   }
 }
 
@@ -2318,7 +2319,7 @@ export function getCursor<T>(
       move,
     )
   } catch (e) {
-    throw new RangeError(`Cannot getCursor: ${e}`)
+    throw new RangeError(`Cannot getCursor: ${e}`, { cause: e })
   }
 }
 
@@ -2346,7 +2347,7 @@ export function getCursorPosition<T>(
       readViewPoint(doc, state),
     )
   } catch (e) {
-    throw new RangeError(`Cannot getCursorPosition: ${e}`)
+    throw new RangeError(`Cannot getCursorPosition: ${e}`, { cause: e })
   }
 }
 
@@ -2384,7 +2385,7 @@ export function mark<T>(
   try {
     return state.handle.mark(objPath, range, name, value)
   } catch (e) {
-    throw new RangeError(`Cannot mark: ${e}`)
+    throw new RangeError(`Cannot mark: ${e}`, { cause: e })
   }
 }
 
@@ -2416,7 +2417,7 @@ export function unmark<T>(
   try {
     return state.handle.unmark(objPath, range, name)
   } catch (e) {
-    throw new RangeError(`Cannot unmark: ${e}`)
+    throw new RangeError(`Cannot unmark: ${e}`, { cause: e })
   }
 }
 
@@ -2435,7 +2436,7 @@ export function marks<T>(doc: Doc<T>, path: Prop[]): Mark[] {
   try {
     return state.handle.marks(objPath, readViewPoint(doc, state))
   } catch (e) {
-    throw new RangeError(`Cannot call marks(): ${e}`)
+    throw new RangeError(`Cannot call marks(): ${e}`, { cause: e })
   }
 }
 
@@ -2454,7 +2455,7 @@ export function marksAt<T>(doc: Doc<T>, path: Prop[], index: number): MarkSet {
   try {
     return state.handle.marksAt(objPath, index, readViewPoint(doc, state))
   } catch (e) {
-    throw new RangeError(`Cannot call marksAt(): ${e}`)
+    throw new RangeError(`Cannot call marksAt(): ${e}`, { cause: e })
   }
 }
 
