@@ -12,9 +12,12 @@
   //
   // The report also records "forgotten exports": types that are reachable
   // through the public API but not themselves exported from the entry point
-  // (see the trailing comments in etc/automerge.api.md). These are recorded
-  // as a baseline for now rather than failing the build; the intent is to burn
-  // that list down and then promote `ae-forgotten-export` to an error.
+  // (see the `ae-forgotten-export` comments in etc/automerge.api.md). These are recorded
+  // in the report rather than failing the build, because two are deliberate:
+  // `API_2` and `Automerge`, the raw wasm module and backend that `use()` and
+  // `getBackend()` expose. Exporting them would publish the whole low-level
+  // wasm API. Any other forgotten export still changes the report, so
+  // `api-check` fails until it is fixed or knowingly accepted in review.
 
   "projectFolder": "..",
 
@@ -38,8 +41,8 @@
     "extractorMessageReporting": {
       "default": { "logLevel": "warning" },
 
-      // Recorded as a baseline in the report rather than failing the build.
-      // Burn this list down, then switch to "error" + addToApiReportFile:false.
+      // Recorded in the report, which `api-check` diffs, so a new one cannot
+      // slip in unreviewed. Only API_2 and Automerge are expected (see above).
       "ae-forgotten-export": {
         "logLevel": "warning",
         "addToApiReportFile": true

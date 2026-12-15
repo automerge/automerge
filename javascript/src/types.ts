@@ -13,11 +13,10 @@ export type {
   Mark,
   MarkRange,
   MarkPatch,
+  MarkValue,
   Patch,
   UnmarkPatch,
 } from "./wasm_types.js"
-
-export type MarkValue = string | number | null | boolean | Date | Uint8Array
 
 /**
  * An automerge document.
