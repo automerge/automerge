@@ -179,13 +179,13 @@ function applySplicePatch(
   patch: SpliceTextPatch,
 ) {
   if (isAutomerge(doc)) {
-    const { obj: parent, prop, parentPath } = pathElemAt(path, -1)
+    const { prop, parentPath } = pathElemAt(path, -1)
     if (!(typeof prop === "number")) {
       throw new RangeError(`index is not a number for patch`)
     }
     splice(doc as Doc<unknown>, parentPath, prop, 0, patch.value)
   } else {
-    const { obj: parent, prop } = pathElemAt(path, -1)
+    const { prop } = pathElemAt(path, -1)
     const { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
     if (typeof prop !== "number") {
       throw new RangeError(`index is not a number for patch`)
@@ -224,7 +224,8 @@ function applyMarkPatch(
   path: ResolvedPathElem[],
   patch: MarkPatch,
 ) {
-  const { obj: parent, prop } = pathElemAt(path, -1)
+  // Throws if the path does not resolve
+  pathElemAt(path, -1)
   if (!isAutomerge(doc)) {
     return
   }
@@ -416,8 +417,4 @@ function pathElemAt(
     throw new Error("invalid path")
   }
   return result
-}
-
-function reversed<T>(array: T[]): T[] {
-  return array.slice().reverse()
 }
