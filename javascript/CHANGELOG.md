@@ -66,6 +66,11 @@
 
 ### Fixed
 
+* The `SyncState` type now matches the object at runtime. `theirHeed` is
+  `theirNeed`, `sentHashes` is an object keyed by hash rather than an array,
+  `theirHeads`, `theirNeed` and `theirHave` are `null` when unknown, and
+  `inFlight`, `haveResponded` and `theirCapabilities` are declared. Only
+  TypeScript code that relied on the old, incorrect type is affected.
 * `marks`, `marksAt`, `block`, `getConflicts` and `getObjectId` read a view,
   or a document a later operation superseded, at its view point rather than
   the latest document. So do the values `getConflicts` returns, and a cursor

@@ -423,14 +423,17 @@ export type JsReleaseInfo = {
 
 // @public
 export interface JsSyncState {
+    haveResponded: boolean;
+    inFlight: boolean;
     lastSentHeads: Heads;
     peerReadOnly: boolean;
     readOnly: boolean;
-    sentHashes: Heads;
+    sentHashes: { [hash: Hash]: true };
     sharedHeads: Heads;
-    theirHave: SyncHave[] | undefined;
-    theirHeads: Heads | undefined;
-    theirHeed: Heads | undefined;
+    theirCapabilities?: Array<"message-v1" | "message-v2" | "sync-reset">;
+    theirHave: SyncHave[] | null;
+    theirHeads: Heads | null;
+    theirNeed: Heads | null;
 }
 
 // @public
