@@ -27,13 +27,13 @@ function makeDoc(numChanges = 1500): Automerge.Doc<CounterDoc> {
 describe("the fragments API", () => {
   it("keeps fragment metadata and bytes independent of concurrent arrival order", () => {
     // These are hardcoded changes that reproduce a structure like this:
-    // 
+    //
     //
     //           F  (level 1)
     //          / \
     //         H   K
     //  (level 1) (level 2)
-    // 
+    //
     // F = emptyChange(init({ actor: "aa" }), { time: 304 })
     // H = emptyChange(clone(F, { actor: "cc" }), { time: 381 })
     // K = emptyChange(clone(F, { actor: "bb" }), { time: 17758 })
@@ -66,7 +66,10 @@ describe("the fragments API", () => {
       const [bytes] = Automerge.bundleFragmentMetadata(doc, [fragment!])
       const bundle = Automerge.readBundle(bytes)
       assert.deepStrictEqual(bundle.deps, [headF])
-      assert.deepStrictEqual(bundle.changes.map(change => change.hash), [headH])
+      assert.deepStrictEqual(
+        bundle.changes.map(change => change.hash),
+        [headH],
+      )
       return {
         metadata,
         bundles: Automerge.bundleFragmentMetadata(doc, metadata),
@@ -159,13 +162,23 @@ describe("the fragments API", () => {
     for (let i = 0; i < commits.length; i++) {
       assert.equal(commits[i].head, commitFragments[i].head)
       assert.deepEqual(commits[i].parents, commitFragments[i].boundary)
-      assert.deepEqual(commits[i].bytes, Automerge.getBackend(doc).bundleFragmentMetadata([commitFragments[i]])[0])
+      assert.deepEqual(
+        commits[i].bytes,
+        Automerge.getBackend(doc).bundleFragmentMetadata([
+          commitFragments[i],
+        ])[0],
+      )
     }
 
     for (let i = 0; i < fragments.length; i++) {
       const { bytes, ...metadata } = fragments[i]
       assert.deepEqual(metadata, fragmentMetadata[i])
-      assert.deepEqual(bytes, Automerge.getBackend(doc).bundleFragmentMetadata([fragmentMetadata[i]])[0])
+      assert.deepEqual(
+        bytes,
+        Automerge.getBackend(doc).bundleFragmentMetadata([
+          fragmentMetadata[i],
+        ])[0],
+      )
     }
   })
 
@@ -202,7 +215,10 @@ describe("the fragments API", () => {
     loaded = Automerge.addFragments(loaded, fragments)
     loaded = Automerge.addCommits(loaded, commits)
 
-    assert.deepEqual(Automerge.getHeads(loaded).sort(), Automerge.getHeads(doc).sort())
+    assert.deepEqual(
+      Automerge.getHeads(loaded).sort(),
+      Automerge.getHeads(doc).sort(),
+    )
     assert.equal(loaded.counter, 1500)
   })
 

@@ -19,13 +19,11 @@ export class Int {
   value: number
 
   constructor(value: number) {
-    if (
-      !(
-        Number.isInteger(value) &&
-        value <= Number.MAX_SAFE_INTEGER &&
-        value >= Number.MIN_SAFE_INTEGER
-      )
-    ) {
+    if (!(
+      Number.isInteger(value) &&
+      value <= Number.MAX_SAFE_INTEGER &&
+      value >= Number.MIN_SAFE_INTEGER
+    )) {
       throw new RangeError(`Value ${value} cannot be an int`)
     }
     this.value = value
@@ -47,13 +45,11 @@ export class Uint {
   value: number
 
   constructor(value: number) {
-    if (
-      !(
-        Number.isInteger(value) &&
-        value <= Number.MAX_SAFE_INTEGER &&
-        value >= 0
-      )
-    ) {
+    if (!(
+      Number.isInteger(value) &&
+      value <= Number.MAX_SAFE_INTEGER &&
+      value >= 0
+    )) {
       throw new RangeError(`Value ${value} cannot be a uint`)
     }
     this.value = value

@@ -185,7 +185,7 @@ describe("Data sync protocol", () => {
         for (let i = 0; i < 5; i++)
           n2 = Automerge.change(n2, { time: 0 }, doc => (doc.y = i))
 
-          // n1 reports what it has
+        // n1 reports what it has
         ;[s1, message] = Automerge.generateSyncMessage(n1, s1)
 
         // n2 receives that message and sends changes along with what it has
@@ -897,7 +897,7 @@ describe("Data sync protocol", () => {
 
       for (let i = 0; i < 3; i++)
         n1 = Automerge.change(n1, { time: 0 }, doc => (doc.x = i))
-        // sync all 3 nodes
+      // sync all 3 nodes
       ;[n1, n2, ,] = sync(n1, n2) // eslint-disable-line no-unused-vars -- kept for consistency
       ;[n1, n3, s13, s31] = sync(n1, n3)
       ;[n3, n2, s32, s23] = sync(n3, n2)
@@ -1136,8 +1136,16 @@ describe("Data sync protocol", () => {
 
   describe("read-only sync", () => {
     it("should not apply incoming changes when read-only", () => {
-      let doc1 = Automerge.change<any>(Automerge.init(), { time: 0 }, doc => (doc.from1 = "hello"))
-      let doc2 = Automerge.change<any>(Automerge.init(), { time: 0 }, doc => (doc.from2 = "world"))
+      let doc1 = Automerge.change<any>(
+        Automerge.init(),
+        { time: 0 },
+        doc => (doc.from1 = "hello"),
+      )
+      let doc2 = Automerge.change<any>(
+        Automerge.init(),
+        { time: 0 },
+        doc => (doc.from2 = "world"),
+      )
 
       // doc1 is read-only: sends changes but ignores doc2's
       let [a, b] = sync(doc1, doc2, initSyncState({ readOnly: true }))
@@ -1169,8 +1177,16 @@ describe("Data sync protocol", () => {
     })
 
     it("should allow switching from read-only to read-write", () => {
-      let doc1 = Automerge.change<any>(Automerge.init(), { time: 0 }, doc => (doc.from1 = "hello"))
-      let doc2 = Automerge.change<any>(Automerge.init(), { time: 0 }, doc => (doc.from2 = "world"))
+      let doc1 = Automerge.change<any>(
+        Automerge.init(),
+        { time: 0 },
+        doc => (doc.from1 = "hello"),
+      )
+      let doc2 = Automerge.change<any>(
+        Automerge.init(),
+        { time: 0 },
+        doc => (doc.from2 = "world"),
+      )
 
       let s1 = initSyncState({ readOnly: true })
       let s2 = initSyncState()
@@ -1185,10 +1201,7 @@ describe("Data sync protocol", () => {
       // Second sync: doc1 should now receive doc2's changes
       ;[doc1, doc2, s1, s2] = sync(doc1, doc2, s1, s2)
       assert.strictEqual((doc1 as any).from2, "world")
-      assert.deepStrictEqual(
-        Automerge.getHeads(doc1),
-        Automerge.getHeads(doc2),
-      )
+      assert.deepStrictEqual(Automerge.getHeads(doc1), Automerge.getHeads(doc2))
     })
   })
 })
