@@ -91,24 +91,49 @@ git add etc/automerge.api.md
 If `api-check` fails in CI it means the committed report is stale: run
 `npm run api-update`, review the diff, and commit it.
 
+### Documentation comments
+
+Every public item - each export, and each member of an exported class,
+interface or object type - must have a TSDoc comment. API Extractor reports a
+missing one as `ae-undocumented`, and `api-check` fails. Comments are also
+parsed as [TSDoc](https://tsdoc.org/), and malformed ones fail the check too.
+The usual mistakes:
+
+- `@param name - description`: the hyphen is required, and dotted names such
+  as `@param opts.foo` are not supported (describe the field under `opts`).
+- A literal `{` or `}` must be escaped (`\{`) or put in backticks.
+- `{@link foo}` must name something exported from the entry point
+  (`ae-unresolved-link`).
+
+TypeDoc's own tags (`@hidden`, `@group`, ...) are declared in `tsdoc.json`,
+which extends `typedoc/tsdoc.json`.
+
+Types that come from the wasm layer (`src/wasm_types.d.ts`) are generated, so
+document them where they are written: `../rust/automerge-wasm/src/types.d.ts`.
+wasm-bindgen copies that file, comments included, into the generated output.
+
 ### Forgotten exports
 
 API Extractor also flags "forgotten exports": types that are reachable through
-the public API but are not themselves exported from the entry point. These are
-recorded as comments at the bottom of `etc/automerge.api.md`, for example:
+the public API but are not themselves exported from the entry point, so callers
+can use them but cannot name them. They are recorded in `etc/automerge.api.md`
+next to the item that leaks them, for example:
 
 ```
-// (ae-forgotten-export) The symbol "Author" needs to be exported by the entry point index.d.ts
+// Warning: (ae-forgotten-export) The symbol "API_2" needs to be exported by the entry point index.d.ts
 ```
 
-Today these are recorded as a baseline rather than failing the build, because
-there is a pre-existing backlog. Some of them are types that should be public
-(and simply need adding to an `export type { ... }` block in
-`src/implementation.ts`), while others are genuine internals leaking into a
-public signature (which should instead be refactored out or marked `@internal`).
-Once the list is empty, promote `ae-forgotten-export` to a hard error by setting
-it to `"logLevel": "error"` with `"addToApiReportFile": false` in
-`config/api-extractor.json`.
+A `_2` suffix means the leaked type clashes with an exported type of the same
+name, usually because the wasm layer declares its own version of it.
+
+Two are expected: `API_2` and `Automerge`, the raw wasm module that `use()`
+takes and the backend that `getBackend()` returns. Exporting either one would
+publish the whole low-level wasm API. Because of them `ae-forgotten-export`
+stays a warning instead of an error. Any new one still changes the report and
+so fails `api-check`. Fix it by exporting the type (add it to the
+`export type { ... }` block in `src/implementation.ts`), or by keeping the
+type out of the public signature. Marking the leaking item `@internal` does not
+silence the warning.
 
 Note: API Extractor bundles its own TypeScript, which may be older than the one
 this package uses. When that happens it prints a "newer than the bundled
