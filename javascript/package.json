@@ -87,6 +87,7 @@
     "watch-docs": "typedoc src/index.ts --watch --readme none"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@microsoft/api-extractor": "^7.59.1",
     "@types/expect": "^24.3.0",
     "@types/mocha": "^10.0.1",
