@@ -4,7 +4,7 @@
 
 ```ts
 
-// @public (undocumented)
+// @public
 export type ActorId = string;
 
 // @public
@@ -35,7 +35,7 @@ export function applyPatch(doc: unknown, patch: Patch): void;
 // @public (undocumented)
 export function applyPatches(doc: unknown, patches: Patch[]): void;
 
-// @public (undocumented)
+// @public
 export type Author = string;
 
 // @public (undocumented)
@@ -51,7 +51,7 @@ export function block<T>(doc: Doc<T>, path: Prop[], index: number | Cursor): {
 // @public
 export function bundleFragmentMetadata(doc: Doc<unknown>, fragments: FragmentMeta[]): Uint8Array[];
 
-// @public (undocumented)
+// @public
 export type Change = Uint8Array;
 
 // @public
@@ -69,7 +69,7 @@ export type ChangeAtResult<T> = {
 // @public
 export type ChangeFn<T> = (doc: T) => void;
 
-// @public (undocumented)
+// @public
 export type ChangeMetadata = {
     actor: ActorId;
     author: Author | null;
@@ -90,20 +90,20 @@ export type ChangeOptions<T> = {
     patchCallback?: PatchCallback<T>;
 };
 
-// @public (undocumented)
+// @public
 export type ChangeToEncode = Omit<DecodedChange, "hash"> & { hash?: Hash };
 
 // @public
 export function clone<T>(doc: Doc<T>, _opts?: ActorId | InitOptions<T>): Doc<T>;
 
-// @public (undocumented)
+// @public
 export type Commit = {
     head: Hash;
     parents: Heads;
     bytes: Uint8Array;
 };
 
-// @public (undocumented)
+// @public
 export type ConflictPatch = {
     action: "conflict";
     path: Prop[];
@@ -126,16 +126,16 @@ export class Counter {
     valueOf(): number;
 }
 
-// @public (undocumented)
+// @public
 export type Cursor = string;
 
-// @public (undocumented)
+// @public
 export type CursorPosition = number | "start" | "end";
 
 // @public (undocumented)
 export function decodeChange(data: Change): DecodedChange;
 
-// @public (undocumented)
+// @public
 export type DecodedChange = {
     actor: ActorId;
     author: Author | null;
@@ -148,7 +148,7 @@ export type DecodedChange = {
     ops: Op[];
 };
 
-// @public (undocumented)
+// @public
 export type DecodedSyncMessage = {
     heads: Heads;
     need: Heads;
@@ -165,7 +165,7 @@ export function decodeSyncState(state: Uint8Array): SyncState;
 // @public
 export function deleteAt<T>(list: T[], index: number, numDelete?: number): void;
 
-// @public (undocumented)
+// @public
 export type DelPatch = {
     action: "del";
     path: Prop[];
@@ -175,7 +175,7 @@ export type DelPatch = {
 // @public
 export function diff(doc: Doc<unknown>, before: Heads | ViewPoint, after: Heads | ViewPoint): Patch[];
 
-// @public (undocumented)
+// @public
 export type DiffOptions = {
     recursive?: boolean;
 };
@@ -216,15 +216,15 @@ export class Float64 {
     value: number;
 }
 
-// @public (undocumented)
+// @public
 export type Fragment = FragmentMeta & {
     bytes: Uint8Array;
 };
 
-// @public (undocumented)
+// @public
 export type FragmentLevelRange = number | { start?: number; end?: number } | null | undefined;
 
-// @public (undocumented)
+// @public
 export type FragmentMeta = {
     head: Hash;
     level: number;
@@ -313,7 +313,7 @@ export function getObjectId(doc: any, prop?: Prop): ObjID | null;
 // @public
 export function getViewPoint<T>(doc: Doc<T>): ViewPoint;
 
-// @public (undocumented)
+// @public
 export type Hash = string;
 
 // @public
@@ -325,7 +325,7 @@ export function hasOurChanges<T>(doc: Doc<T>, remoteState: SyncState): boolean;
 // @public
 export function hasUnpublishedChanges<T>(doc: Doc<T>): boolean;
 
-// @public (undocumented)
+// @public
 export type Heads = Hash[];
 
 // @public (undocumented)
@@ -340,7 +340,7 @@ export class ImmutableString {
     val: string;
 }
 
-// @public (undocumented)
+// @public
 export type IncPatch = {
     action: "inc";
     path: Prop[];
@@ -376,7 +376,7 @@ export function initSyncState(options?: {
 // @public
 export function insertAt<T>(list: T[], index: number, ...values: T[]): void;
 
-// @public (undocumented)
+// @public
 export type InsertPatch = {
     action: "insert";
     path: Prop[];
@@ -427,23 +427,15 @@ export type JsReleaseInfo = {
     gitHead: string;
 };
 
-// @public (undocumented)
+// @public
 export interface JsSyncState {
-    // (undocumented)
     lastSentHeads: Heads;
-    // (undocumented)
     peerReadOnly: boolean;
-    // (undocumented)
     readOnly: boolean;
-    // (undocumented)
     sentHashes: Heads;
-    // (undocumented)
     sharedHeads: Heads;
-    // (undocumented)
     theirHave: SyncHave[] | undefined;
-    // (undocumented)
     theirHeads: Heads | undefined;
-    // (undocumented)
     theirHeed: Heads | undefined;
 }
 
@@ -461,7 +453,7 @@ export function load<T>(data: Uint8Array, _opts?: ActorId | InitOptions<T>): Doc
 // @public
 export function loadIncremental<T>(doc: Doc<T>, data: Uint8Array, opts?: ApplyOptions<T>): Doc<T>;
 
-// @public (undocumented)
+// @public
 export type Mark = {
     name: string;
     value: MarkValue;
@@ -472,14 +464,14 @@ export type Mark = {
 // @public (undocumented)
 export function mark<T>(doc: Doc<T>, path: Prop[], range: MarkRange, name: string, value: MarkValue): void;
 
-// @public (undocumented)
+// @public
 export type MarkPatch = {
     action: "mark";
     path: Prop[];
     marks: Mark[];
 };
 
-// @public (undocumented)
+// @public
 export type MarkRange = {
     expand?: "before" | "after" | "both" | "none";
     start: number;
@@ -492,19 +484,18 @@ export function marks<T>(doc: Doc<T>, path: Prop[]): Mark[];
 // @public (undocumented)
 export function marksAt<T>(doc: Doc<T>, path: Prop[], index: number): MarkSet;
 
-// @public (undocumented)
+// @public
 export interface MarkSet {
-    // (undocumented)
     [name: string]: MarkValue;
 }
 
-// @public (undocumented)
+// @public
 export type MarkValue = string | number | boolean | null | Date | Uint8Array;
 
 // @public
 export function maskAuthor<T>(doc: Doc<T>, author: string, heads: Heads, opts?: WriteFrontierOptions<T>): Doc<T>;
 
-// @public (undocumented)
+// @public
 export type MaterializeValue =
 | { [key: string]: MaterializeValue }
 | Array<MaterializeValue>
@@ -513,7 +504,7 @@ export type MaterializeValue =
 // @public
 export function merge<T>(local: Doc<T>, remote: Doc<T>): Doc<T>;
 
-// @public (undocumented)
+// @public
 export type MoveCursor = "before" | "after";
 
 declare namespace next {
@@ -692,10 +683,10 @@ declare namespace next {
     }
 }
 
-// @public (undocumented)
+// @public
 export type ObjID = string;
 
-// @public (undocumented)
+// @public
 export type Op = {
     action: string;
     obj: ObjID;
@@ -705,7 +696,7 @@ export type Op = {
     pred: string[];
 };
 
-// @public (undocumented)
+// @public
 export type Patch =
 | PutPatch
 | DelPatch
@@ -729,7 +720,7 @@ export type PatchInfo<T> = {
 // @public (undocumented)
 export type PatchSource = "from" | "emptyChange" | "change" | "changeAt" | "merge" | "loadIncremental" | "applyChanges" | "maskAuthor" | "revealAuthor" | "addCommits" | "addFragments" | "insertSignatures" | "receiveSyncMessage";
 
-// @public (undocumented)
+// @public
 export type PatchValue =
 | string
 | number
@@ -740,10 +731,10 @@ export type PatchValue =
 | {}
 | [];
 
-// @public (undocumented)
+// @public
 export type Prop = string | number;
 
-// @public (undocumented)
+// @public
 export type PutPatch = {
     action: "put";
     path: Prop[];
@@ -790,7 +781,7 @@ export function saveSince(doc: Doc<unknown>, heads: Heads): Uint8Array;
 // @public (undocumented)
 export type ScalarValue = string | number | null | boolean | Date | Counter | Uint8Array | ImmutableString;
 
-// @public (undocumented)
+// @public
 export type SignatureBatchOutcome =
 | { status: "rejected"; reason: string }
 | { status: "completed"; insertions: SignatureInsertion[] }
@@ -800,19 +791,19 @@ export type SignatureBatchOutcome =
     error: string;
 };
 
-// @public (undocumented)
+// @public
 export type SignatureInput = {
     message: Uint8Array;
     signature: Uint8Array;
 };
 
-// @public (undocumented)
+// @public
 export type SignatureInsert =
 | "stored"
 | "duplicate"
 | "droppedOverflow";
 
-// @public (undocumented)
+// @public
 export type SignatureInsertion = {
     hash: Hash;
     message: Uint8Array;
@@ -820,7 +811,7 @@ export type SignatureInsertion = {
     result: { ok: true; insert: SignatureInsert } | { ok: false; error: string };
 };
 
-// @public (undocumented)
+// @public
 export type SigningRequest = {
     hash: Hash;
     message: Uint8Array;
@@ -829,7 +820,7 @@ export type SigningRequest = {
 // @public
 export function signingRequests<T>(doc: Doc<T>): SigningRequest[];
 
-// @public (undocumented)
+// @public
 export type Span =
 | { type: "text"; value: string; marks?: MarkSet }
 | { type: "block"; value: { [key: string]: MaterializeValue } };
@@ -840,7 +831,7 @@ export function spans<T>(doc: Doc<T>, path: Prop[]): Span[];
 // @public
 export function splice<T>(doc: Doc<T>, path: Prop[], index: number | Cursor, del: number, newText?: string): void;
 
-// @public (undocumented)
+// @public
 export type SpliceTextPatch = {
     action: "splice";
     path: Prop[];
@@ -871,13 +862,13 @@ export function stats(doc: Doc<unknown>): {
     rustcVersion: string;
 };
 
-// @public (undocumented)
+// @public
 export type SyncHave = {
     lastSync: Heads;
     bloom: Uint8Array;
 };
 
-// @public (undocumented)
+// @public
 export type SyncMessage = Uint8Array;
 
 // @public
@@ -901,7 +892,7 @@ export class Uint {
 // @public (undocumented)
 export function unmark<T>(doc: Doc<T>, path: Prop[], range: MarkRange, name: string): void;
 
-// @public (undocumented)
+// @public
 export type UnmarkPatch = {
     action: "unmark";
     path: Prop[];
@@ -918,7 +909,7 @@ export function updateBlock<T>(doc: Doc<T>, path: Prop[], index: number | Cursor
 // @public
 export function updateSpans<T>(doc: Doc<T>, path: Prop[], newSpans: Span[], config?: UpdateSpansConfig): void;
 
-// @public (undocumented)
+// @public
 export type UpdateSpansConfig = {
     defaultExpand?: "before" | "after" | "both" | "none";
     perMarkExpand?: {[key: string]: "before" | "after" | "both" | "none" }
@@ -930,7 +921,7 @@ export function updateText(doc: Doc<unknown>, path: Prop[], newText: string): vo
 // @public (undocumented)
 export function use(api: API): void;
 
-// @public (undocumented)
+// @public
 export type Value = string | number | boolean | null | Date | Uint8Array | object;
 
 // @public
@@ -939,7 +930,7 @@ export function view<T>(doc: Doc<T>, at: Heads | ViewPoint): Doc<T>;
 // @public
 export function viewAt<T>(doc: Doc<T>, at: Heads | ViewPoint): ViewPoint;
 
-// @public (undocumented)
+// @public
 export type ViewPoint = { heads: Heads; writeFrontier?: WriteFrontier };
 
 // @public
@@ -953,7 +944,7 @@ export type WasmReleaseInfo = {
     rustcVersion: string;
 };
 
-// @public (undocumented)
+// @public
 export type WriteFrontier = { [author: Author]: Heads };
 
 // @public (undocumented)

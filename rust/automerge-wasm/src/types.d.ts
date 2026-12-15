@@ -1,22 +1,52 @@
+/** The hex-encoded ID of an actor, the identity that creates changes in a document. */
 export type Actor = string;
+/** The hex-encoded ID of an author, the identity that changes are written as and, in an attested document, signed by. */
 export type Author = string;
+/** The ID of an object in a document: `"_root"` for the root map, otherwise a string such as `"1@abc123"`. */
 export type ObjID = string;
+/** A single change in its binary encoding. */
 export type Change = Uint8Array;
+/** A sync protocol message in its binary encoding, as exchanged between peers. */
 export type SyncMessage = Uint8Array;
+/**
+ * The fragment levels to select. A number selects that one level, `{ start, end }`
+ * selects the half-open range `[start, end)` (a missing `start` is 0 and a
+ * missing `end` is unbounded), and `null` or `undefined` selects every level.
+ */
 export type FragmentLevelRange = number | { start?: number; end?: number } | null | undefined;
+/** A property in an object: a key in a map, or an index in a list or text. */
 export type Prop = string | number;
+/** The hex-encoded hash of a change, which identifies the change. */
 export type Hash = string;
+/** A set of change hashes identifying a point in a document's history: the state containing those changes and all of their dependencies. */
 export type Heads = Hash[];
+/**
+ * Per-author bounds on what a document shows: for each author, only that
+ * author's changes up to and including the given heads are visible, and their
+ * later changes are hidden.
+ */
 export type WriteFrontier = { [author: Author]: Heads };
+/**
+ * A position from which a document is read: its `heads`, together with the
+ * `writeFrontier` that applies there. Without a `writeFrontier` the view point
+ * uses the write-frontier of the document it is read from.
+ */
 export type ViewPoint = { heads: Heads; writeFrontier?: WriteFrontier };
+/** The value a mark can carry on a range of text. */
 export type MarkValue = string | number | boolean | null | Date | Uint8Array;
+/** A value that can be stored in a document. An `object` stands for a nested map or list. */
 export type Value = string | number | boolean | null | Date | Uint8Array | object;
+/** A document value as plain JavaScript data, with nested objects materialized as objects and arrays. */
 export type MaterializeValue =
   | { [key: string]: MaterializeValue }
   | Array<MaterializeValue>
   | Value;
 export type MapObjType = { [key: string]: ObjType | Value };
 export type ObjInfo = { id: ObjID; type: ObjTypeName; path?: Prop[] };
+/**
+ * A segment of a text object: either a run of text with the marks that apply
+ * to it, or a block marker together with the block's properties.
+ */
 export type Span =
   | { type: "text"; value: string; marks?: MarkSet }
   | { type: "block"; value: { [key: string]: MaterializeValue } };
@@ -37,8 +67,14 @@ export type FullValue =
   | ["text", ObjID]
   | ["table", ObjID];
 
+/** A stable reference to a position in a text or list, which keeps tracking that position as the sequence is edited. */
 export type Cursor = string;
+/** Where to place a cursor: an index into the sequence, or `"start"` or `"end"` to always resolve to the start or end. */
 export type CursorPosition = number | "start" | "end";
+/**
+ * Where a cursor resolves to once the item it points at is deleted: `"before"`
+ * moves it towards the start, `"after"` (the default) towards the end.
+ */
 export type MoveCursor = "before" | "after";
 
 export type FullValueWithId =
@@ -77,11 +113,17 @@ export type Datatype =
   | "text"
   | "list";
 
+/** A summary of the changes a peer has: the heads at its last sync with us, and a Bloom filter of the changes it has added since. */
 export type SyncHave = {
   lastSync: Heads;
   bloom: Uint8Array;
 };
 
+/**
+ * A sync message decoded into its parts: the sender's `heads`, the change
+ * hashes it `need`s, `have`s as the summaries of what it already has, and the
+ * encoded `changes` it is sending.
+ */
 export type DecodedSyncMessage = {
   heads: Heads;
   need: Heads;
@@ -89,6 +131,7 @@ export type DecodedSyncMessage = {
   changes: Change[];
 };
 
+/** A change decoded into its metadata and the operations it contains. */
 export type DecodedChange = {
   actor: Actor;
   author: Author | null;
@@ -101,6 +144,7 @@ export type DecodedChange = {
   ops: Op[];
 };
 
+/** The metadata of a change, without its operations. */
 export type ChangeMetadata = {
   actor: Actor;
   author: Author | null;
@@ -114,6 +158,15 @@ export type ChangeMetadata = {
   extraBytes: string | null;
 };
 
+/**
+ * EXPERIMENTAL: Describes a fragment, a group of changes that together form a
+ * contiguous part of a document's history.
+ *
+ * `head` is the newest change of the fragment and `level` the level of its
+ * hash (0 for a loose change). `boundary` lists the ancestors where the
+ * fragment stops, `checkpoints` the members of a non-zero level below the
+ * fragment's level, and `members` every change it contains.
+ */
 export type FragmentMeta = {
   head: Hash;
   level: number;
@@ -122,37 +175,53 @@ export type FragmentMeta = {
   members: Heads;
 };
 
+/**
+ * EXPERIMENTAL: A single encoded change (`bytes`) with its hash (`head`) and
+ * dependencies (`parents`), in the shape used to add commits to a document.
+ * The bytes must match the given hash and parents.
+ */
 export type Commit = {
   head: Hash;
   parents: Heads;
   bytes: Uint8Array;
 };
 
+/** EXPERIMENTAL: A fragment's description together with its encoded `bytes`, in the shape used to add fragments to a document. */
 export type Fragment = FragmentMeta & {
   bytes: Uint8Array;
 };
 
-// One signature the fixed local author should produce. `message` is the
-// exact domain-separated byte string to sign with Ed25519; `hash` is the
-// applied change it covers and `author` the key expected to sign it.
+/**
+ * One signature the document's local author should produce. `message` is the
+ * exact byte string to sign with Ed25519 and `hash` is the change it covers.
+ */
 export type SigningRequest = {
   hash: Hash;
   message: Uint8Array;
 };
 
-// One `{message, signature}` entry for `insertSignatures`.
+/** A signed message to attach to a document: the signing request's `message` and its Ed25519 `signature`. */
 export type SignatureInput = {
   message: Uint8Array;
   signature: Uint8Array;
 };
 
-// How a verified signature was retained.
+/**
+ * What happened to a verified signature: `"stored"` if it was kept,
+ * `"duplicate"` if it was already kept, or `"droppedOverflow"` if the change
+ * already had as many signatures as are kept, leaving the existing ones
+ * unchanged.
+ */
 export type SignatureInsert =
   | "stored"
   | "duplicate"
   | "droppedOverflow";
 
-// Owned result for one batch entry (duplicates included), in input order.
+/**
+ * The result for one entry of a signature batch: the change it covers, the
+ * message and signature given, and either how the signature was kept or why
+ * it was refused.
+ */
 export type SignatureInsertion = {
   hash: Hash;
   message: Uint8Array;
@@ -160,12 +229,21 @@ export type SignatureInsertion = {
   result: { ok: true; insert: SignatureInsert } | { ok: false; error: string };
 };
 
-// `rejected`: nothing was processed and nothing changed (wrong mode or a
-// malformed batch; `reason` names the offending index). `completed`: every
-// entry has a result and publication settled; this does not mean every
-// change is published. `publicationFailed`: entries were processed and local
-// publication kept, but applying causally enabled incoming groups hit a
-// recoverable conflict described by `error`.
+/**
+ * The outcome of inserting a batch of signatures.
+ *
+ * - `rejected`: nothing was processed and nothing changed, because the
+ *   document is not attested or the batch is malformed. `reason`
+ *   says why, naming the offending index.
+ *
+ * - `completed`: every entry has a result in `insertions`, in input order,
+ *   and publication has settled. This does not mean every change is
+ *   published.
+ *
+ * - `publicationFailed`: every entry was processed and local publication
+ *   kept, but applying incoming changes that became applicable hit a
+ *   recoverable conflict, described by `error`.
+ */
 export type SignatureBatchOutcome =
   | { status: "rejected"; reason: string }
   | { status: "completed"; insertions: SignatureInsertion[] }
@@ -175,8 +253,10 @@ export type SignatureBatchOutcome =
       error: string;
     };
 
+/** A decoded change to encode into binary. Its `hash` is optional because encoding computes it. */
 export type ChangeToEncode = Omit<DecodedChange, "hash"> & { hash?: Hash };
 
+/** A single operation within a decoded change. */
 export type Op = {
   action: string;
   obj: ObjID;
@@ -186,6 +266,7 @@ export type Op = {
   pred: string[];
 };
 
+/** The value carried by a patch. `{}` and `[]` stand for a newly created, empty map or list. */
 export type PatchValue =
   | string
   | number
@@ -195,6 +276,26 @@ export type PatchValue =
   | Uint8Array
   | {}
   | [];
+/**
+ * A description of one change to a document, located by its `path` from the
+ * root. Its `action` tells which kind it is:
+ *
+ * - `put`: a value was set at a map key or list index.
+ *
+ * - `del`: a map key was removed, or list items were deleted.
+ *
+ * - `splice`: text was inserted into a text object.
+ *
+ * - `inc`: a counter was incremented.
+ *
+ * - `insert`: values were inserted into a list.
+ *
+ * - `mark`: marks were added to a text object.
+ *
+ * - `unmark`: a mark was removed from a range of text.
+ *
+ * - `conflict`: a property gained a conflict.
+ */
 export type Patch =
   | PutPatch
   | DelPatch
@@ -205,6 +306,7 @@ export type Patch =
   | UnmarkPatch
   | ConflictPatch;
 
+/** A patch setting `value` at `path`. `conflict` is set when the property has conflicting values. */
 export type PutPatch = {
   action: "put";
   path: Prop[];
@@ -212,22 +314,30 @@ export type PutPatch = {
   conflict?: boolean;
 };
 
+/** The marks that apply at a position in text, by mark name. */
 export interface MarkSet {
+  /** The value of the mark with this name. */
   [name: string]: MarkValue;
 }
 
+/** A patch adding `marks` to the text object at `path`. */
 export type MarkPatch = {
   action: "mark";
   path: Prop[];
   marks: Mark[];
 };
 
+/**
+ * The range of text to mark, from `start` to `end`. `expand` says whether text
+ * inserted at the start or end of the range takes on the mark too.
+ */
 export type MarkRange = {
   expand?: "before" | "after" | "both" | "none";
   start: number;
   end: number;
 };
 
+/** A patch removing the mark `name` from `start` to `end` in the text object at `path`. */
 export type UnmarkPatch = {
   action: "unmark";
   path: Prop[];
@@ -236,18 +346,21 @@ export type UnmarkPatch = {
   end: number;
 };
 
+/** A patch incrementing the counter at `path` by `value`, which may be negative. */
 export type IncPatch = {
   action: "inc";
   path: Prop[];
   value: number;
 };
 
+/** A patch deleting the map key at `path`, or `length` list items (1 if absent) starting at the index at `path`. */
 export type DelPatch = {
   action: "del";
   path: Prop[];
   length?: number;
 };
 
+/** A patch inserting the text `value` at the index at `path`, with the `marks` that apply to it. */
 export type SpliceTextPatch = {
   action: "splice";
   path: Prop[];
@@ -255,6 +368,10 @@ export type SpliceTextPatch = {
   marks?: MarkSet;
 };
 
+/**
+ * A patch inserting `values` into a list starting at the index at `path`.
+ * `conflicts`, if present, flags each inserted value that has conflicts.
+ */
 export type InsertPatch = {
   action: "insert";
   path: Prop[];
@@ -263,11 +380,13 @@ export type InsertPatch = {
   conflicts?: boolean[];
 };
 
+/** A patch signalling that the property at `path` now has conflicting values. */
 export type ConflictPatch = {
   action: "conflict";
   path: Prop[];
 };
 
+/** A mark: a named value applied to the range from `start` to `end` of a text object. */
 export type Mark = {
   name: string;
   value: MarkValue;
@@ -374,7 +493,7 @@ export type LoadOptions = {
   author?: Author;
 };
 
-// if recursive is false do not diff child objects
+/** Options for a diff. Set `recursive` to `false` to leave out changes to child objects. It defaults to `true`. */
 export type DiffOptions = {
   recursive?: boolean;
 };
@@ -390,14 +509,23 @@ export type InitOptions = {
 export function create(options?: InitOptions): Automerge;
 export function load(data: Uint8Array, options?: LoadOptions): Automerge;
 
+/** The state of sync with a peer as plain data, for inspecting or rebuilding a sync state. */
 export interface JsSyncState {
+  /** The heads that both we and the peer are known to have. */
   sharedHeads: Heads;
+  /** The heads we last sent to the peer. */
   lastSentHeads: Heads;
+  /** The heads the peer last told us it has. */
   theirHeads: Heads | undefined;
+  /** The change hashes the peer last asked us for. */
   theirHeed: Heads | undefined;
+  /** The summaries of the changes the peer last told us it has. */
   theirHave: SyncHave[] | undefined;
+  /** The hashes of the changes we have sent to the peer in this session. */
   sentHashes: Heads;
+  /** Whether we do not apply changes received from the peer, while still sending it ours. */
   readOnly: boolean;
+  /** Whether the peer said it is read-only, so does not apply changes we send it. */
   peerReadOnly: boolean;
 }
 
@@ -435,6 +563,10 @@ export interface WasmReleaseInfo {
   rustcVersion: string;
 }
 
+/**
+ * How marks created when updating spans expand: `defaultExpand` for every mark
+ * (default `"after"`), or `perMarkExpand` for marks by name.
+ */
 export type UpdateSpansConfig = {
     defaultExpand?: "before" | "after" | "both" | "none";
     perMarkExpand?: {[key: string]: "before" | "after" | "both" | "none" }
