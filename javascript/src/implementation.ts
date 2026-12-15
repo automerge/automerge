@@ -174,9 +174,9 @@ export interface List<T> extends Array<T> {
 
 /**
  * Function for use in {@link change} which inserts values into a list at a given index
- * @param list
- * @param index
- * @param values
+ * @param list - The list to insert into
+ * @param index - The index to insert at
+ * @param values - The values to insert
  */
 export function insertAt<T>(list: T[], index: number, ...values: T[]) {
   if (!_is_proxy(list)) {
@@ -188,9 +188,9 @@ export function insertAt<T>(list: T[], index: number, ...values: T[]) {
 
 /**
  * Function for use in {@link change} which deletes values from a list at a given index
- * @param list
- * @param index
- * @param numDelete
+ * @param list - The list to delete from
+ * @param index - The index of the first value to delete
+ * @param numDelete - The number of values to delete, defaults to 1
  */
 export function deleteAt<T>(list: T[], index: number, numDelete?: number) {
   if (!_is_proxy(list)) {
@@ -666,7 +666,7 @@ export type ChangeAtResult<T> = {
  * // The heads of the document will now be (headsOnFork, headsOnOriginal)
  * ```
  *
- * {@link ChangeAt} produces an equivalent history, but without having to
+ * {@link changeAt} produces an equivalent history, but without having to
  * create a fork of the document. In particular the `newHeads` field of the
  * returned {@link ChangeAtResult} will be the same as `headsOnFork`.
  *
@@ -1256,7 +1256,7 @@ export function getChanges<T>(oldState: Doc<T>, newState: Doc<T>): Change[] {
  * Get all the changes in a document
  *
  * This is different to {@link save} because the output is an array of changes
- * which can be individually applied via {@link applyChanges}`
+ * which can be individually applied via {@link applyChanges}
  *
  */
 export function getAllChanges<T>(doc: Doc<T>): Change[] {
@@ -1362,7 +1362,7 @@ export function diff(
  *               if it names nothing at `after`
  * @param before - before Heads for the diff
  * @param after - after Heads for the diff
- * @param opts - Options is { recursive: bool } to diff sub objects as well.  Default is true
+ * @param opts - Options is `{ recursive: bool }` to diff sub objects as well. Default is true
  *
  * This is an experimental API
  */
@@ -1480,7 +1480,7 @@ export function generateSyncMessage<T>(
  * @param doc     - The doc the sync message is about
  * @param inState - The {@link SyncState} for the peer we are communicating with
  * @param message - The message which was received
- * @param opts    - Any {@link ApplyOption}s, used for passing a
+ * @param opts    - Any {@link ApplyOptions}, used for passing a
  *                  {@link PatchCallback} which will be informed of any changes
  *                  in `doc` which occur because of the received sync message.
  *
@@ -1549,9 +1549,9 @@ export function hasOurChanges<T>(doc: Doc<T>, remoteState: SyncState): boolean {
  * When communicating with a peer for the first time use this to generate a new
  * {@link SyncState} for them
  *
- * @param options - Optional configuration for the sync state
- * @param options.readOnly - If true, incoming changes from the peer will not be
- *   applied to the document. Our changes are still sent to the peer.
+ * @param options - Optional configuration for the sync state. If `readOnly` is
+ *   true, incoming changes from the peer will not be applied to the document.
+ *   Our changes are still sent to the peer.
  *
  * @group sync
  */
