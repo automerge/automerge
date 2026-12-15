@@ -278,6 +278,7 @@ export function applyPatches(doc: unknown, patches: Patch[]) {
 type EmbeddedBlock = {
   textPath: Prop[]
   index: number
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- patches walk arbitrary objects
   value: { [key: string]: any }
   relativePath: Prop[]
 }
@@ -304,6 +305,7 @@ function resolveEmbeddedBlock(
   doc: unknown,
   path: Prop[],
 ): EmbeddedBlock | "ignore" | null {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- patches walk arbitrary objects
   let current: any = doc
   const currentPath: Prop[] = []
 
@@ -343,6 +345,7 @@ function resolveEmbeddedBlock(
 }
 
 type ResolvedPathElem = {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- patches walk arbitrary objects
   obj: any
   prop: Prop
   parentPath: Prop[]
