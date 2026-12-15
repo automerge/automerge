@@ -101,7 +101,7 @@ function reifyFullValue(
     case "map":
       const mapResult = {}
       for (const key of context.keys(fullValue[1], at)) {
-        let subVal = context.getWithType(fullValue[1], key, at)
+        const subVal = context.getWithType(fullValue[1], key, at)
         if (!subVal) {
           throw new Error("unexpected null map value")
         }
@@ -112,7 +112,7 @@ function reifyFullValue(
       const listResult: AutomergeValue[] = []
       const length = context.length(fullValue[1], at)
       for (let i = 0; i < length; i++) {
-        let subVal = context.getWithType(fullValue[1], i, at)
+        const subVal = context.getWithType(fullValue[1], i, at)
         if (!subVal) {
           throw new Error("unexpected null list element")
         }

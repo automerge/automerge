@@ -28,7 +28,7 @@ import { default as initWasm } from "./wasm_bindgen_output/web/automerge_wasm.js
 import * as WasmApi from "./wasm_bindgen_output/web/automerge_wasm.js"
 
 let _initialized = false
-let _initializeListeners: (() => void)[] = []
+const _initializeListeners: (() => void)[] = []
 
 export function UseApi(api: API) {
   for (const k in api) {
