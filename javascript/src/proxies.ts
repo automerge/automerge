@@ -903,8 +903,12 @@ function printPath(path: Prop[]): string {
   }
 }
 
-/*
- * Check if an object is a {@link ImmutableString}
+/**
+ * Check if a value is an {@link ImmutableString}.
+ *
+ * @remarks
+ * Prefer this to an `instanceof` check, which fails if more than one copy of
+ * the library is loaded.
  */
 export function isImmutableString(obj: any): obj is ImmutableString {
   // We used to determine whether something was a ImmutableString by doing an instanceof check, but
@@ -918,6 +922,13 @@ export function isImmutableString(obj: any): obj is ImmutableString {
   )
 }
 
+/**
+ * Check if a value is a {@link Counter}.
+ *
+ * @remarks
+ * Prefer this to an `instanceof` check, which fails if more than one copy of
+ * the library is loaded.
+ */
 export function isCounter(obj: any): obj is Counter {
   // We used to determine whether something was a Counter by doing an instanceof check, but
   // this doesn't work if the automerge module is loaded twice somehow. Instead, use the presence

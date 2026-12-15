@@ -22,6 +22,22 @@ import {
   UnmarkPatch,
 } from "./wasm_types.js"
 
+/**
+ * Apply a single {@link Patch} to `doc`, mutating it in place.
+ *
+ * @remarks
+ * `doc` may be a plain JavaScript object, such as a copy of a document's
+ * value kept by an application, or an Automerge document inside a
+ * {@link change} callback. The patch's path is resolved from `doc`, so `doc`
+ * must have the same shape as the document the patch was produced for.
+ * Patches with action `"conflict"` are ignored.
+ *
+ * A value returned by {@link block} is detached from the document: after
+ * applying a patch to it, write it back with {@link updateBlock}.
+ *
+ * @param doc - The object or document to modify
+ * @param patch - The patch to apply, as passed to a {@link PatchCallback}
+ */
 export function applyPatch(doc: unknown, patch: Patch) {
   const embeddedBlock = resolveEmbeddedBlock(doc, patch.path)
   if (embeddedBlock === "ignore") {
@@ -241,6 +257,17 @@ function applyUnmarkPatch(
   )
 }
 
+/**
+ * Apply each of `patches` to `doc` in order, as with {@link applyPatch}.
+ *
+ * @remarks
+ * This can be used to keep a plain JavaScript copy of a document up to date
+ * from the patches passed to a {@link PatchCallback}, or to replay patches
+ * inside a {@link change} callback.
+ *
+ * @param doc - The object or document to modify
+ * @param patches - The patches to apply, in the order they were produced
+ */
 export function applyPatches(doc: unknown, patches: Patch[]) {
   for (const patch of patches) {
     applyPatch(doc, patch)

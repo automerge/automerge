@@ -18,7 +18,7 @@ export function anonymize<T>(doc: Doc<T>): Doc<Record<string, unknown>>;
 
 // Warning: (ae-forgotten-export) The symbol "API_2" needs to be exported by the entry point index.d.ts
 //
-// @public (undocumented)
+// @public
 export type API = API_2;
 
 // @public
@@ -29,16 +29,16 @@ export type ApplyOptions<T> = {
     patchCallback?: PatchCallback<T>;
 };
 
-// @public (undocumented)
+// @public
 export function applyPatch(doc: unknown, patch: Patch): void;
 
-// @public (undocumented)
+// @public
 export function applyPatches(doc: unknown, patches: Patch[]): void;
 
 // @public
 export type Author = string;
 
-// @public (undocumented)
+// @public
 export type AutomergeValue = ScalarValue | {
     [key: string]: AutomergeValue;
 } | Array<AutomergeValue>;
@@ -121,7 +121,6 @@ export class Counter {
     increment(_delta: number): number;
     toJSON(): number;
     toString(): string;
-    // (undocumented)
     value: number;
     valueOf(): number;
 }
@@ -132,7 +131,7 @@ export type Cursor = string;
 // @public
 export type CursorPosition = number | "start" | "end";
 
-// @public (undocumented)
+// @public
 export function decodeChange(data: Change): DecodedChange;
 
 // @public
@@ -156,7 +155,7 @@ export type DecodedSyncMessage = {
     changes: Change[];
 };
 
-// @public (undocumented)
+// @public
 export function decodeSyncMessage(message: SyncMessage): DecodedSyncMessage;
 
 // @public
@@ -188,31 +187,30 @@ export type Doc<T> = {
     readonly [P in keyof T]: T[P];
 };
 
-// @public (undocumented)
+// @public
 export function dump<T>(doc: Doc<T>): void;
 
 // @public
 export function emptyChange<T>(doc: Doc<T>, options: string | ChangeOptions<T> | void): Doc<T>;
 
-// @public (undocumented)
+// @public
 export function encodeChange(change: ChangeToEncode): Change;
 
-// @public (undocumented)
+// @public
 export function encodeSyncMessage(message: DecodedSyncMessage): SyncMessage;
 
 // @public
 export function encodeSyncState(state: SyncState): Uint8Array;
 
-// @public (undocumented)
+// @public
 export function equals(val1: unknown, val2: unknown): boolean;
 
 // @public
 export function equalsViewPoint(a: Heads | ViewPoint, b: Heads | ViewPoint): boolean;
 
-// @public (undocumented)
+// @public
 export class Float64 {
     constructor(value: number);
-    // (undocumented)
     value: number;
 }
 
@@ -245,33 +243,33 @@ export function generateSyncMessage<T>(doc: Doc<T>, inState: SyncState): [SyncSt
 // @public
 export function getActorId<T>(doc: Doc<T>): ActorId;
 
-// @public (undocumented)
+// @public
 export function getActorsForAuthor<T>(doc: Doc<T>, author: Author): ActorId[];
 
 // @public
 export function getAllChanges<T>(doc: Doc<T>): Change[];
 
-// @public (undocumented)
+// @public
 export function getAuthor<T>(doc: Doc<T>): Author | null;
 
-// @public (undocumented)
+// @public
 export function getAuthorForActor<T>(doc: Doc<T>, actor: ActorId): Author | null;
 
-// @public (undocumented)
+// @public
 export function getAuthors<T>(doc: Doc<T>): Author[];
 
 // Warning: (ae-forgotten-export) The symbol "Automerge" needs to be exported by the entry point index.d.ts
 //
-// @public (undocumented)
+// @public
 export function getBackend<T>(doc: Doc<T>): Automerge;
 
 // @public
 export function getChanges<T>(oldState: Doc<T>, newState: Doc<T>): Change[];
 
-// @public (undocumented)
+// @public
 export function getChangesMetaSince<T>(state: Doc<T>, heads: Heads): ChangeMetadata[];
 
-// @public (undocumented)
+// @public
 export function getChangesSince<T>(state: Doc<T>, heads: Heads): Change[];
 
 // @public
@@ -298,7 +296,7 @@ export function getFragments(doc: Doc<unknown>, levels?: FragmentLevelRange): Fr
 // @public
 export function getHeads<T>(doc: Doc<T>): Heads;
 
-// @public (undocumented)
+// @public
 export function getHistory<T>(doc: Doc<T>): State<T>[];
 
 // @public
@@ -328,15 +326,12 @@ export function hasUnpublishedChanges<T>(doc: Doc<T>): boolean;
 // @public
 export type Heads = Hash[];
 
-// @public (undocumented)
+// @public
 export class ImmutableString {
-    // (undocumented)
     [IMMUTABLE_STRING]: boolean;
     constructor(val: string);
-    // (undocumented)
     toJSON(): string;
     toString(): string;
-    // (undocumented)
     val: string;
 }
 
@@ -394,26 +389,25 @@ export function insertSignatures<T>(doc: Doc<T>, inputs: SignatureInput | Signat
 // @public
 export function inspectChange(doc: Doc<unknown>, changeHash: string): DecodedChange | null;
 
-// @public (undocumented)
+// @public
 export class Int {
     constructor(value: number);
-    // (undocumented)
     value: number;
 }
 
 // @public
 export function isAuthorMasked<T>(doc: Doc<T>, author: string): boolean;
 
-// @public (undocumented)
+// @public
 export function isAutomerge(doc: unknown): boolean;
 
-// @public (undocumented)
+// @public
 export function isCounter(obj: any): obj is Counter;
 
-// @public (undocumented)
+// @public
 export function isImmutableString(obj: any): obj is ImmutableString;
 
-// @public @deprecated (undocumented)
+// @public @deprecated
 export const isRawString: typeof isImmutableString;
 
 // @public
@@ -422,7 +416,7 @@ export function isWasmInitialized(): boolean;
 // @public
 export function joinBlock<T>(doc: Doc<T>, path: Prop[], index: number | Cursor): void;
 
-// @public (undocumented)
+// @public
 export type JsReleaseInfo = {
     gitHead: string;
 };
@@ -441,9 +435,7 @@ export interface JsSyncState {
 
 // @public
 export interface List<T> extends Array<T> {
-    // (undocumented)
     deleteAt(index: number, numDelete?: number): List<T>;
-    // (undocumented)
     insertAt(index: number, ...args: T[]): List<T>;
 }
 
@@ -461,7 +453,7 @@ export type Mark = {
     end: number;
 };
 
-// @public (undocumented)
+// @public
 export function mark<T>(doc: Doc<T>, path: Prop[], range: MarkRange, name: string, value: MarkValue): void;
 
 // @public
@@ -478,10 +470,10 @@ export type MarkRange = {
     end: number;
 };
 
-// @public (undocumented)
+// @public
 export function marks<T>(doc: Doc<T>, path: Prop[]): Mark[];
 
-// @public (undocumented)
+// @public
 export function marksAt<T>(doc: Doc<T>, path: Prop[], index: number): MarkSet;
 
 // @public
@@ -710,14 +702,14 @@ export type Patch =
 // @public
 export type PatchCallback<T> = (patches: Array<Patch>, info: PatchInfo<T>) => void;
 
-// @public (undocumented)
+// @public
 export type PatchInfo<T> = {
     before: Doc<T>;
     after: Doc<T>;
     source: PatchSource;
 };
 
-// @public (undocumented)
+// @public
 export type PatchSource = "from" | "emptyChange" | "change" | "changeAt" | "merge" | "loadIncremental" | "applyChanges" | "maskAuthor" | "revealAuthor" | "addCommits" | "addFragments" | "insertSignatures" | "receiveSyncMessage";
 
 // @public
@@ -742,7 +734,7 @@ export type PutPatch = {
     conflict?: boolean;
 };
 
-// @public @deprecated (undocumented)
+// @public @deprecated
 export const RawString: typeof ImmutableString;
 
 // @public
@@ -754,7 +746,7 @@ export function readBundle(bundle: Uint8Array): {
 // @public
 export function receiveSyncMessage<T>(doc: Doc<T>, inState: SyncState, message: SyncMessage, opts?: ApplyOptions<T>): [Doc<T>, SyncState, null];
 
-// @public (undocumented)
+// @public
 export type ReleaseInfo = {
     js: JsReleaseInfo;
     wasm: WasmReleaseInfo | null;
@@ -775,10 +767,10 @@ export function saveBundle(doc: Doc<unknown>, hashes: string[]): Uint8Array;
 // @public
 export function saveIncremental<T>(doc: Doc<T>): Uint8Array;
 
-// @public (undocumented)
+// @public
 export function saveSince(doc: Doc<unknown>, heads: Heads): Uint8Array;
 
-// @public (undocumented)
+// @public
 export type ScalarValue = string | number | null | boolean | Date | Counter | Uint8Array | ImmutableString;
 
 // @public
@@ -844,11 +836,9 @@ export function splitBlock<T>(doc: Doc<T>, path: Prop[], index: number | Cursor,
     [key: string]: MaterializeValue;
 }): void;
 
-// @public (undocumented)
+// @public
 export interface State<T> {
-    // (undocumented)
     change: DecodedChange;
-    // (undocumented)
     snapshot: T;
 }
 
@@ -876,20 +866,19 @@ export type SyncState = JsSyncState & {
     _opaque: typeof _SyncStateSymbol;
 };
 
-// @public (undocumented)
+// @public
 export function toJS<T>(doc: Doc<T>): T;
 
-// @public (undocumented)
+// @public
 export function topoHistoryTraversal(doc: Doc<unknown>): string[];
 
-// @public (undocumented)
+// @public
 export class Uint {
     constructor(value: number);
-    // (undocumented)
     value: number;
 }
 
-// @public (undocumented)
+// @public
 export function unmark<T>(doc: Doc<T>, path: Prop[], range: MarkRange, name: string): void;
 
 // @public
@@ -918,7 +907,7 @@ export type UpdateSpansConfig = {
 // @beta
 export function updateText(doc: Doc<unknown>, path: Prop[], newText: string): void;
 
-// @public (undocumented)
+// @public
 export function use(api: API): void;
 
 // @public
@@ -936,7 +925,7 @@ export type ViewPoint = { heads: Heads; writeFrontier?: WriteFrontier };
 // @public
 export function wasmInitialized(): Promise<void>;
 
-// @public (undocumented)
+// @public
 export type WasmReleaseInfo = {
     gitHead: string;
     cargoPackageName: string;
@@ -947,11 +936,9 @@ export type WasmReleaseInfo = {
 // @public
 export type WriteFrontier = { [author: Author]: Heads };
 
-// @public (undocumented)
+// @public
 export type WriteFrontierOptions<T> = {
     patchCallback?: PatchCallback<T>;
 };
-
-// (No @packageDocumentation comment for this package)
 
 ```
