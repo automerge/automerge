@@ -1,5 +1,4 @@
 import {
-  isCounter,
   isImmutableString,
   rootProxy,
   validateForBatchInsert,
@@ -9,13 +8,10 @@ import { STATE } from "./constants.js"
 
 import {
   type AutomergeValue,
-  type ConflictPatch,
   Counter,
   type Cursor,
   type CursorPosition,
   type Mark,
-  type MarkPatch,
-  type UnmarkPatch,
   type MarkSet,
   type MarkRange,
   type MarkValue,
@@ -590,8 +586,6 @@ export function from<T extends Record<string, unknown>>(
   initialState: T | Doc<T>,
   _opts?: ActorId | InitOptions<T>,
 ): Doc<T> {
-  const opts = importOpts(_opts)
-
   if (typeof initialState !== "object" || Array.isArray(initialState)) {
     initialState = Object.assign({}, initialState)
   }

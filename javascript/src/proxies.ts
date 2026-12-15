@@ -64,7 +64,6 @@ import {
   UINT,
   F64,
   IMMUTABLE_STRING,
-  TEXT,
 } from "./constants.js"
 import { ImmutableString } from "./immutable_string.js"
 
@@ -827,57 +826,6 @@ function listMethods(target: Target) {
         yield value
         i += 1
         value = valueAt(target, i)
-      }
-    },
-  }
-  return methods
-}
-
-function textMethods(target: Target) {
-  const { context, objectId } = target
-  const methods = {
-    set(index: number, value: any) {
-      return (this[index] = value)
-    },
-    get(index: number): AutomergeValue {
-      return this[index]
-    },
-    toString(): string {
-      return context.text(objectId).replace(/￼/g, "")
-    },
-    toSpans(): AutomergeValue[] {
-      const spans: AutomergeValue[] = []
-      let chars = ""
-      const length = context.length(objectId)
-      for (let i = 0; i < length; i++) {
-        const value = this[i]
-        if (typeof value === "string") {
-          chars += value
-        } else {
-          if (chars.length > 0) {
-            spans.push(chars)
-            chars = ""
-          }
-          spans.push(value)
-        }
-      }
-      if (chars.length > 0) {
-        spans.push(chars)
-      }
-      return spans
-    },
-    toJSON(): string {
-      return this.toString()
-    },
-    indexOf(o: any, start = 0) {
-      const text = context.text(objectId)
-      return text.indexOf(o, start)
-    },
-    insertAt(index: number, ...values: any[]) {
-      if (values.every(v => typeof v === "string")) {
-        context.splice(objectId, index, 0, values.join(""))
-      } else {
-        listMethods(target).insertAt(index, ...values)
       }
     },
   }

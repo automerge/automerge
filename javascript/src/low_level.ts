@@ -12,10 +12,6 @@ import type {
   InitOptions,
   DecodedBundle,
   WasmReleaseInfo,
-  FragmentMeta,
-  Commit,
-  Fragment,
-  FragmentLevelRange,
 } from "./wasm_types.js"
 export type {
   ChangeToEncode,
