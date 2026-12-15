@@ -504,7 +504,6 @@ export function listProxy(
 }
 
 export function rootProxy<T>(context: Automerge): T {
-  /* eslint-disable-next-line */
   return <any>mapProxy(context, "_root", [])
 }
 
