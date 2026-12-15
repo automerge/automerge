@@ -90,6 +90,9 @@ export type ChangeOptions<T> = {
     patchCallback?: PatchCallback<T>;
 };
 
+// @public (undocumented)
+export type ChangeToEncode = Omit<DecodedChange, "hash"> & { hash?: Hash };
+
 // @public
 export function clone<T>(doc: Doc<T>, _opts?: ActorId | InitOptions<T>): Doc<T>;
 
@@ -191,8 +194,6 @@ export function dump<T>(doc: Doc<T>): void;
 // @public
 export function emptyChange<T>(doc: Doc<T>, options: string | ChangeOptions<T> | void): Doc<T>;
 
-// Warning: (ae-forgotten-export) The symbol "ChangeToEncode" needs to be exported by the entry point index.d.ts
-//
 // @public (undocumented)
 export function encodeChange(change: ChangeToEncode): Change;
 
@@ -426,6 +427,26 @@ export type JsReleaseInfo = {
     gitHead: string;
 };
 
+// @public (undocumented)
+export interface JsSyncState {
+    // (undocumented)
+    lastSentHeads: Heads;
+    // (undocumented)
+    peerReadOnly: boolean;
+    // (undocumented)
+    readOnly: boolean;
+    // (undocumented)
+    sentHashes: Heads;
+    // (undocumented)
+    sharedHeads: Heads;
+    // (undocumented)
+    theirHave: SyncHave[] | undefined;
+    // (undocumented)
+    theirHeads: Heads | undefined;
+    // (undocumented)
+    theirHeed: Heads | undefined;
+}
+
 // @public
 export interface List<T> extends Array<T> {
     // (undocumented)
@@ -443,7 +464,7 @@ export function loadIncremental<T>(doc: Doc<T>, data: Uint8Array, opts?: ApplyOp
 // @public (undocumented)
 export type Mark = {
     name: string;
-    value: ScalarValue_2;
+    value: MarkValue;
     start: number;
     end: number;
 };
@@ -474,11 +495,11 @@ export function marksAt<T>(doc: Doc<T>, path: Prop[], index: number): MarkSet;
 // @public (undocumented)
 export interface MarkSet {
     // (undocumented)
-    [name: string]: ScalarValue_2;
+    [name: string]: MarkValue;
 }
 
 // @public (undocumented)
-export type MarkValue = string | number | null | boolean | Date | Uint8Array;
+export type MarkValue = string | number | boolean | null | Date | Uint8Array;
 
 // @public
 export function maskAuthor<T>(doc: Doc<T>, author: string, heads: Heads, opts?: WriteFrontierOptions<T>): Doc<T>;
@@ -649,6 +670,8 @@ declare namespace next {
         WriteFrontierOptions,
         API,
         SyncState,
+        JsSyncState,
+        ChangeToEncode,
         ActorId,
         Author,
         Conflicts,
@@ -857,8 +880,6 @@ export type SyncHave = {
 // @public (undocumented)
 export type SyncMessage = Uint8Array;
 
-// Warning: (ae-forgotten-export) The symbol "JsSyncState" needs to be exported by the entry point index.d.ts
-//
 // @public
 export type SyncState = JsSyncState & {
     _opaque: typeof _SyncStateSymbol;
@@ -910,7 +931,7 @@ export function updateText(doc: Doc<unknown>, path: Prop[], newText: string): vo
 export function use(api: API): void;
 
 // @public (undocumented)
-export type Value = ScalarValue_2 | object;
+export type Value = string | number | boolean | null | Date | Uint8Array | object;
 
 // @public
 export function view<T>(doc: Doc<T>, at: Heads | ViewPoint): Doc<T>;
@@ -939,10 +960,6 @@ export type WriteFrontier = { [author: Author]: Heads };
 export type WriteFrontierOptions<T> = {
     patchCallback?: PatchCallback<T>;
 };
-
-// Warnings were encountered during analysis:
-//
-// dist/wasm_types.d.ts:277:5 - (ae-forgotten-export) The symbol "ScalarValue_2" needs to be exported by the entry point index.d.ts
 
 // (No @packageDocumentation comment for this package)
 

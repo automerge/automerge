@@ -1746,6 +1746,8 @@ export function hasHeads(doc: Doc<unknown>, heads: Heads): boolean {
 export type {
   API,
   SyncState,
+  JsSyncState,
+  ChangeToEncode,
   ActorId,
   Author,
   Conflicts,

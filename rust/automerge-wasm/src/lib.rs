@@ -73,8 +73,8 @@ export type Hash = string;
 export type Heads = Hash[];
 export type WriteFrontier = { [author: Author]: Heads };
 export type ViewPoint = { heads: Heads; writeFrontier?: WriteFrontier };
-export type ScalarValue = string | number | boolean | null | Date | Uint8Array;
-export type Value = ScalarValue | object;
+export type MarkValue = string | number | boolean | null | Date | Uint8Array;
+export type Value = string | number | boolean | null | Date | Uint8Array | object;
 export type MaterializeValue =
   | { [key: string]: MaterializeValue }
   | Array<MaterializeValue>
@@ -239,8 +239,7 @@ export type SignatureBatchOutcome =
       error: string;
     };
 
-type PartialBy<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
-export type ChangeToEncode = PartialBy<DecodedChange, "hash">;
+export type ChangeToEncode = Omit<DecodedChange, "hash"> & { hash?: Hash };
 
 export type Op = {
   action: string;
@@ -278,7 +277,7 @@ export type PutPatch = {
 };
 
 export interface MarkSet {
-  [name: string]: ScalarValue;
+  [name: string]: MarkValue;
 }
 
 export type MarkPatch = {
@@ -335,7 +334,7 @@ export type ConflictPatch = {
 
 export type Mark = {
   name: string;
-  value: ScalarValue;
+  value: MarkValue;
   start: number;
   end: number;
 };
