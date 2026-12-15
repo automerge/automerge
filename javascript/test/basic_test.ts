@@ -185,6 +185,22 @@ describe("Automerge", () => {
       assert.throws(() => new Automerge.Uint(-1), /cannot be a uint/)
     })
 
+    it("lists the valid expand values when given an invalid one", () => {
+      let doc = Automerge.from({ text: "hello" })
+      assert.throws(() => {
+        Automerge.change(doc, d => {
+          Automerge.mark(
+            d,
+            ["text"],
+            // @ts-expect-error: testing an invalid value
+            { expand: "left", start: 0, end: 2 },
+            "bold",
+            true,
+          )
+        })
+      }, /'before', 'after', 'both', or 'none' - is 'after' by default/)
+    })
+
     it("handle overwrites to values", () => {
       let doc1 = Automerge.init<any>()
       let doc2 = Automerge.change(doc1, d => {
