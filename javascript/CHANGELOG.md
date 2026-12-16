@@ -70,6 +70,7 @@
   `theirNeed`, `sentHashes` is an object keyed by hash rather than an array,
   `theirHeads`, `theirNeed` and `theirHave` are `null` when unknown, and
   `inFlight`, `haveResponded` and `theirCapabilities` are declared. Only
+  TypeScript code that relied on the old, incorrect type is affected.
 * A sync state keeps the peer's sync-reset capability between sync calls.
   It was dropped each time the state was passed back in, so a peer that
   supports sync reset was treated as one that does not.
