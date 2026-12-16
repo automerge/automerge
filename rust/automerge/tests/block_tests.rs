@@ -975,6 +975,50 @@ fn merge_produces_block_insertion_diffs() {
 }
 
 #[test]
+fn update_spans_preserves_typing_at_overlapping_mark_boundaries() {
+    let mut doc = AutoCommit::new();
+    let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+    doc.splice_text(&text, 0, 0, "abcdef").unwrap();
+    for (name, start, end) in [("bold", 0, 6), ("italic", 2, 4)] {
+        doc.mark(
+            &text,
+            Mark::new(name.into(), true, start, end),
+            ExpandMark::None,
+        )
+        .unwrap();
+    }
+
+    // Exercise both an unchanged replay and an edit outside the marks.
+    for append in [false, true] {
+        let mut updated = doc.fork();
+        let mut spans = updated.spans(&text).unwrap().collect::<Vec<_>>();
+        if append {
+            spans.push(Span::Text {
+                text: "!".into(),
+                marks: None,
+            });
+        }
+        let config = UpdateSpansConfig::default().with_default_expand(ExpandMark::None);
+        updated.update_spans(&text, config, spans.clone()).unwrap();
+        updated.commit();
+        assert_eq!(updated.spans(&text).unwrap().collect::<Vec<_>>(), spans);
+
+        // Both edges of italic are inside one continuous bold mark. Splitting
+        // bold at either edge would look the same until the next insertion.
+        for index in [2, 4] {
+            let mut edited = updated.fork();
+            edited.splice_text(&text, index, 0, "X").unwrap();
+            let marks = edited.get_marks(&text, index, None).unwrap();
+            assert_eq!(
+                marks.iter().collect::<Vec<_>>(),
+                [("bold", &ScalarValue::Boolean(true))],
+                "append = {append}, index = {index}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_splice_with_mark() {
     // Reproduces the issue in https://github.com/automerge/automerge/issues/935
     // The problem was that replacing some marked text using `splice_text` would
