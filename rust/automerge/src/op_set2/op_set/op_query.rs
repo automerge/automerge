@@ -188,7 +188,9 @@ mod tests {
         let am = doc.document();
         let obj = am.exid_to_obj(&ROOT).unwrap();
         let range = am.ops().prop_range(&obj.id, "k");
-        let read = am.read_at(Some(&heads)).unwrap();
+        let read = am
+            .read_at(Some(&crate::automerge::view::Viewpoint::from(&heads)))
+            .unwrap();
         let visible = am.ops().iter_range(&range).visible(am.ops(), &read);
         assert!(matches!(visible.inner().skipper(), VisIter::Scan(_)));
     }

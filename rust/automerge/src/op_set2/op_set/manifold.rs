@@ -2,7 +2,7 @@
 //! change ops lands, and which document rows it succeeds, without
 //! walking the whole document.
 
-use crate::op_set2::op::DocSucc;
+use crate::op_set2::op::{DocSucc, SuccPlacer};
 use crate::op_set2::types::{Action, ScalarValue};
 use crate::storage::bundle::{ManifoldOp, ManifoldOps};
 use crate::types::{Clock, ElemId, ObjId, ObjType, OpId};
@@ -751,6 +751,9 @@ impl SuccCache {
         // value_iter cannot re-read a row, so a second increment of the
         // same pred needs the memo
         let mut counter_memo: Option<(OpId, bool)> = None;
+        // a pred's new successors are adjacent and ascending, so one walk
+        // of its existing ones places them all
+        let mut placer: Option<(OpId, SuccPlacer<'_>)> = None;
         for (pred, succ, mut inc, masked) in self.preds.drain(..) {
             let r = pred_iter.seek_to_value(&pred);
             if r.len() != 1 {
@@ -773,8 +776,12 @@ impl SuccCache {
                     inc = None;
                 }
             }
-            let s = succ_iter.add_succ_at(r.start, succ, inc, masked).unwrap();
-            self.doc_succ.push(s);
+            if placer.as_ref().is_none_or(|(p, _)| *p != pred) {
+                let existing = succ_iter.cursors_at(r.start).unwrap();
+                placer = Some((pred, SuccPlacer::new(r.start, existing)));
+            }
+            let (_, placer) = placer.as_mut().unwrap();
+            self.doc_succ.push(placer.place(succ, inc, masked));
         }
         true
     }

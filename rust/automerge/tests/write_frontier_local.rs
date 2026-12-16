@@ -5,6 +5,7 @@
 //! the same write-frontier looks identical for everyone, so a masked local
 //! author's own edits are indexed as hidden from the moment they are made.
 
+use automerge::ViewPoint;
 use automerge::{
     marks::{ExpandMark, Mark},
     transaction::Transactable,
@@ -286,7 +287,7 @@ fn masked_edit_at_earlier_heads_preserves_actor_chain() {
     // Forking at H3 traverses its dependencies; importing the masked
     // change must find every predecessor of its actor.
     let mut fork = doc
-        .fork_at(&[h3])
+        .fork_at([h3])
         .expect("fork_at of a head of this document must succeed");
     assert_eq!(
         fork.get_heads(),
@@ -313,7 +314,7 @@ fn hydrate_inside_isolated_transaction_sees_isolated_view() {
     tx.put(ROOT, "x", 2).unwrap();
     tx.commit();
 
-    let at_h1 = doc.hydrate(Some(&h1));
+    let at_h1 = doc.hydrate(Some(ViewPoint::from(&h1)));
     let current = doc.hydrate(None);
     assert_ne!(at_h1, current, "the two states must differ for this test");
 

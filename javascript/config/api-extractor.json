@@ -1,0 +1,67 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/api-extractor/v7/api-extractor.schema.json",
+
+  // API Extractor guards the public type surface of `@automerge/automerge`.
+  //
+  // It analyses the built entry point (`dist/index.d.ts`) and writes a report
+  // of the entire reachable public API to `etc/automerge.api.md`, which is
+  // committed to git. CI runs `npm run api-check`, which fails if the report
+  // is out of date - so any change to the public surface (a new method, a
+  // changed signature, a newly re-exported type) must be reviewed and the
+  // report regenerated with `npm run api-update`.
+  //
+  // The report also records "forgotten exports": types that are reachable
+  // through the public API but not themselves exported from the entry point
+  // (see the `ae-forgotten-export` comments in etc/automerge.api.md). These are recorded
+  // in the report rather than failing the build, because two are deliberate:
+  // `API_2` and `Automerge`, the raw wasm module and backend that `use()` and
+  // `getBackend()` expose. Exporting them would publish the whole low-level
+  // wasm API. Any other forgotten export still changes the report, so
+  // `api-check` fails until it is fixed or knowingly accepted in review.
+
+  "projectFolder": "..",
+
+  "mainEntryPointFilePath": "<projectFolder>/dist/index.d.ts",
+
+  "apiReport": {
+    "enabled": true,
+    "reportFolder": "<projectFolder>/etc/",
+    "reportTempFolder": "<projectFolder>/temp/"
+  },
+
+  "docModel": { "enabled": false },
+  "dtsRollup": { "enabled": false },
+  "tsdocMetadata": { "enabled": false },
+
+  "messages": {
+    "compilerMessageReporting": {
+      "default": { "logLevel": "warning" }
+    },
+
+    "extractorMessageReporting": {
+      "default": { "logLevel": "warning" },
+
+      // Recorded in the report, which `api-check` diffs, so a new one cannot
+      // slip in unreviewed. Only API_2 and Automerge are expected (see above).
+      "ae-forgotten-export": {
+        "logLevel": "warning",
+        "addToApiReportFile": true
+      },
+
+      // Every public item, members included, must have a doc comment.
+      "ae-undocumented": { "logLevel": "error" },
+
+      // This package does not use TSDoc release tags (@public/@beta/...).
+      "ae-missing-release-tag": { "logLevel": "none" },
+
+      // A {@link} that does not resolve to an export renders as dead text.
+      "ae-unresolved-link": { "logLevel": "error" }
+    },
+
+    // Malformed doc comments. TypeDoc's tags (@hidden, @group, ...) are
+    // declared via ../tsdoc.json, which extends typedoc/tsdoc.json.
+    "tsdocMessageReporting": {
+      "default": { "logLevel": "error" }
+    }
+  }
+}

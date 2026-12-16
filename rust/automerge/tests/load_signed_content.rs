@@ -35,7 +35,7 @@ fn is_signed_content(error: &AutomergeError) -> bool {
     matches!(error, AutomergeError::Load(_))
         && error
             .to_string()
-            .contains("attached signatures require loading in signing mode")
+            .contains("attached signatures require loading as an attested document")
 }
 
 fn is_parse(error: &AutomergeError) -> bool {

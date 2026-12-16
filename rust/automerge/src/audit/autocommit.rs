@@ -102,16 +102,26 @@ impl AutoCommit {
 
     /// Return a copy of this document with its data anonymized.
     ///
-    /// A signing document's copy is unsigned: a diagnostic without proofs or
+    /// An attested document's copy is unsigned: a diagnostic without proofs or
     /// drafts.
     pub fn anonymize(&mut self) -> Result<Self, AnonymizeError> {
         Ok(Self::wrap(self.0.anonymize()?))
+    }
+
+    /// Like [`Self::anonymize`], but deterministic: anonymizing the same
+    /// document with the same `seed` always produces the same result,
+    /// including the same rewritten change hashes.
+    pub fn anonymize_with_seed(&mut self, seed: [u8; 32]) -> Result<Self, AnonymizeError> {
+        Ok(Self::wrap(self.0.anonymize_with_seed(seed)?))
     }
 
     pub fn load(data: &[u8]) -> Result<Self, AutomergeError> {
         Self::load_with_options(data, LoadOptions::default())
     }
 
+    /// Load a document without checking it is well formed. See
+    /// [`Automerge::load_unverified_heads`]: the result is only intended
+    /// for inspection, and [`Self::save`] may panic.
     pub fn load_unverified_heads(data: &[u8]) -> Result<Self, AutomergeError> {
         Self::load_with_options(
             data,
@@ -159,9 +169,13 @@ impl AutoCommit {
     }
 
     /// Returns the cursor set by [`Self::update_diff_cursor()`]
-    pub fn diff_cursor(&self) -> Vec<ChangeHash> {
-        let ids = self.0.diff_cursor();
-        super::hashes_of(&self.0.doc, &ids)
+    pub fn diff_cursor(&self) -> crate::ViewPoint {
+        let cursor = self.0.diff_cursor_viewpoint();
+        let view = crate::ViewPoint::new(super::hashes_of(&self.0.doc, cursor.heads()));
+        match &cursor.write_frontier {
+            Some(frontier) => view.with_write_frontier(super::hash_frontier(&self.0.doc, frontier)),
+            None => view,
+        }
     }
 
     /// Generates a diff from `before` to `after`
@@ -201,11 +215,11 @@ impl AutoCommit {
     /// See [`Self::diff_incremental()`] for encapsulating this pattern.
     pub fn diff(
         &mut self,
-        before: impl crate::HeadsOrViewpoint,
-        after: impl crate::HeadsOrViewpoint,
+        before: impl Into<crate::ViewPoint>,
+        after: impl Into<crate::ViewPoint>,
     ) -> Vec<Patch> {
-        let before = before.into_viewpoint(&self.0.doc);
-        let after = after.into_viewpoint(&self.0.doc);
+        let before = super::core_viewpoint(&self.0.doc, &before.into());
+        let after = super::core_viewpoint(&self.0.doc, &after.into());
         self.0.diff(before, after).unwrap_or_default()
     }
 
@@ -223,20 +237,20 @@ impl AutoCommit {
     /// # Arguments
     ///
     /// * `obj` - The object to start the diff at.
-    /// * `before` - heads or a [`Viewpoint`](crate::Viewpoint) at the beginning point
-    /// * `after` - heads or a [`Viewpoint`](crate::Viewpoint) at the ending point
+    /// * `before` - a [`ViewPoint`](crate::ViewPoint) or heads at the beginning point
+    /// * `after` - a [`ViewPoint`](crate::ViewPoint) or heads at the ending point
     /// * `recursive` - if false, do not also diff child objects
     ///
     /// Note: `before` and `after` do not have to be chronological.  Document state can move backward.
     pub fn diff_obj(
         &mut self,
         obj: &ExId,
-        before: impl crate::HeadsOrViewpoint,
-        after: impl crate::HeadsOrViewpoint,
+        before: impl Into<crate::ViewPoint>,
+        after: impl Into<crate::ViewPoint>,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
-        let before = before.into_viewpoint(&self.0.doc);
-        let after = after.into_viewpoint(&self.0.doc);
+        let before = super::core_viewpoint(&self.0.doc, &before.into());
+        let after = super::core_viewpoint(&self.0.doc, &after.into());
         self.0.diff_obj(obj, before, after, recursive)
     }
 
@@ -257,22 +271,22 @@ impl AutoCommit {
     /// Fork this document at the current point for use by `author`.
     ///
     /// The fork is a full copy with a fresh actor, like `fork`, whose local
-    /// author is `author` instead of this document's. Unsigned documents
+    /// author is `author` instead of this document's. Unattested documents
     /// accept any author, including `None`. Historical authors, proofs and the
     /// source document are never changed. Requesting this document's own
     /// author behaves exactly like `fork`.
     ///
     /// # Errors
     ///
-    /// In required signing mode the new author must be a usable Ed25519 key
-    /// ([`SigningAuthorError`]), and switching to a *different* author is only
+    /// In an attested document the new author must be a usable Ed25519 key
+    /// ([`AttestationAuthorError`]), and switching to a *different* author is only
     /// allowed once no local draft remains unpublished
-    /// ([`SigningError::UnpublishedLocalChanges`]); retained incoming groups
+    /// ([`AttestationError::UnpublishedLocalChanges`]); retained incoming groups
     /// do not block. Publish the drafts first (see `signing_requests`) or keep
     /// the current author.
     ///
-    /// [`SigningAuthorError`]: crate::SigningAuthorError
-    /// [`SigningError::UnpublishedLocalChanges`]: crate::signature::error::SigningError::UnpublishedLocalChanges
+    /// [`AttestationAuthorError`]: crate::AttestationAuthorError
+    /// [`AttestationError::UnpublishedLocalChanges`]: crate::signature::error::AttestationError::UnpublishedLocalChanges
     pub fn fork_with_author(
         &mut self,
         author: Option<Author<'static>>,
@@ -295,16 +309,23 @@ impl AutoCommit {
 
     /// Fork this document at the given heads, with a new actor ID.
     ///
+    /// The fork reads under the write-frontier of `at`; heads, or a view
+    /// point without a write-frontier, carry the document's.
+    ///
     /// # Errors
     ///
-    /// Fails in required signing mode
-    /// ([`SigningError::ForkAtNotSupported`]): a historical view can't be
+    /// Fails in an attested document
+    /// ([`AttestationError::ForkAtNotSupported`]): a historical view can't be
     /// signed.
     ///
-    /// [`SigningError::ForkAtNotSupported`]: crate::signature::error::SigningError::ForkAtNotSupported
-    pub fn fork_at(&mut self, heads: &[ChangeHash]) -> Result<Self, AutomergeError> {
-        let ids = super::strict_ids(&self.0.doc, heads)?;
-        Ok(Self::wrap(self.0.fork_at(&ids)?))
+    /// [`AttestationError::ForkAtNotSupported`]: crate::signature::error::AttestationError::ForkAtNotSupported
+    pub fn fork_at(&mut self, at: impl Into<crate::ViewPoint>) -> Result<Self, AutomergeError> {
+        let at = at.into();
+        let ids = super::strict_ids(&self.0.doc, at.heads())?;
+        let write_frontier = at
+            .write_frontier()
+            .map(|frontier| frontier.get_write_frontier().clone().into());
+        Ok(Self::wrap(self.0.fork_at_under(&ids, write_frontier)?))
     }
 
     /// Get the inner document.
@@ -365,7 +386,7 @@ impl AutoCommit {
     /// Until every one of `heads` is in the document the author is hidden
     /// entirely. Hidden changes, including this document's own author's, are
     /// still recorded, saved and synced; sequence positions refer to the
-    /// visible document. Take a [`Self::viewpoint`] beforehand and call
+    /// visible document. Take a [`Self::view_point`] beforehand and call
     /// [`Self::diff`] to get the resulting patches.
     ///
     /// Rebuilds the document's indexes when the visible set changes.
@@ -400,11 +421,6 @@ impl AutoCommit {
         &self,
     ) -> std::collections::HashMap<Author<'static>, Vec<ChangeHash>> {
         self.__document().get_write_frontier()
-    }
-
-    /// The document's current [`Viewpoint`](crate::Viewpoint).
-    pub fn viewpoint(&mut self) -> crate::Viewpoint {
-        self.0.viewpoint()
     }
 
     pub fn get_authors(&self) -> &[Author<'static>] {
@@ -466,12 +482,12 @@ impl AutoCommit {
     /// Apply changes, or groups of changes each with its attached proof.
     ///
     /// Accepts anything convertible into a [`LoadedGroup`](crate::LoadedGroup):
-    /// a [`Change`], or the bytes of one encoded group. In signing mode each
+    /// a [`Change`], or the bytes of one encoded group. In an attested document each
     /// group must carry its own complete proof; bare changes fail with
-    /// [`SigningError::UnauthenticatedChanges`]. Unsigned documents reject
+    /// [`AttestationError::UnauthenticatedChanges`]. Unattested documents reject
     /// signed input whole rather than strip its proof.
     ///
-    /// [`SigningError::UnauthenticatedChanges`]: crate::signature::error::SigningError::UnauthenticatedChanges
+    /// [`AttestationError::UnauthenticatedChanges`]: crate::signature::error::AttestationError::UnauthenticatedChanges
     pub fn apply_changes<I>(&mut self, changes: I) -> Result<(), AutomergeError>
     where
         I: IntoIterator,
@@ -486,7 +502,7 @@ impl AutoCommit {
     }
 
     /// Verify and insert signatures for applied changes, then complete
-    /// publication once. See [`crate::signing`].
+    /// publication once. See [`crate::attestation`].
     pub fn insert_signatures(
         &mut self,
         inputs: impl IntoIterator<Item = (ChangeHash, crate::signature::ed25519::Signature)>,
@@ -494,13 +510,13 @@ impl AutoCommit {
         self.0.insert_signatures(inputs)
     }
 
-    /// Owned messages for every unsigned local draft. See [`crate::signing`].
+    /// Owned messages for every unsigned local draft. See [`crate::attestation`].
     ///
     /// # Errors
-    /// Returns a mode error for unsigned documents.
+    /// Returns a mode error for unattested documents.
     pub fn signing_requests(
         &mut self,
-    ) -> Result<crate::SigningRequests, crate::signing::error::SigningMode> {
+    ) -> Result<crate::SigningRequests, crate::attestation::error::NotAttested> {
         self.0.signing_requests()
     }
 
@@ -509,9 +525,9 @@ impl AutoCommit {
         self.0.has_unpublished_changes()
     }
 
-    /// Whether the document is in required signing mode.
-    pub fn is_signing(&self) -> bool {
-        self.0.is_signing()
+    /// Whether the document is in an attested document.
+    pub fn is_attested(&self) -> bool {
+        self.0.is_attested()
     }
 
     /// [`Self::apply_changes`].
@@ -526,12 +542,12 @@ impl AutoCommit {
 
     /// Takes all the changes in `other` which are not in `self` and applies them
     ///
-    /// Both documents must share a signing mode
-    /// ([`SigningError::MergeModeMismatch`] otherwise). Between signing
+    /// Both documents must agree on attestation
+    /// ([`AttestationError::MergeModeMismatch`] otherwise). Between signing
     /// documents only `other`'s published history moves, with its proof;
     /// its local drafts stay with it.
     ///
-    /// [`SigningError::MergeModeMismatch`]: crate::signature::error::SigningError::MergeModeMismatch
+    /// [`AttestationError::MergeModeMismatch`]: crate::signature::error::AttestationError::MergeModeMismatch
     pub fn merge(&mut self, other: &mut AutoCommit) -> Result<Vec<ChangeHash>, AutomergeError> {
         self.0.merge(&mut other.0)?;
         Ok(self.get_heads())
@@ -545,13 +561,13 @@ impl AutoCommit {
 
     /// Save the entirety of this document in a compact form.
     ///
-    /// In required signing mode only *published* history is saved: its
+    /// In an attested document only *published* history is saved: its
     /// fragments, oldest first, each followed by the signatures chunk proving
     /// it (no bytes for an empty document). Local drafts and pending incoming
     /// groups are not saved and remain in the live document; check
     /// [`Self::has_unpublished_changes`] before shutdown. Neither the signing
     /// mode nor the published clock is saved: load with
-    /// [`LoadOptions::signing`](crate::LoadOptions::signing) and the loader
+    /// [`LoadOptions::attested`](crate::LoadOptions::attested) and the loader
     /// re-derives publication from the proofs. Unsigned loaders reject signed
     /// bytes.
     pub fn save_with_options(&mut self, options: SaveOptions) -> Vec<u8> {
@@ -593,7 +609,7 @@ impl AutoCommit {
     /// Save everything which is not a (transitive) dependency of `heads`, as
     /// one bundle.
     ///
-    /// In required signing mode the output holds only *published* history, as
+    /// In an attested document the output holds only *published* history, as
     /// whole fragments each followed by its signatures chunk. A fragment is
     /// sent whole whenever any of its members lies outside the causal past of
     /// `heads`, so already-known changes and proofs may be resent; receivers
@@ -617,8 +633,8 @@ impl AutoCommit {
     /// Get every applied change that is not a transitive dependency of
     /// `have_deps`.
     ///
-    /// An inspector: in required signing mode it includes unpublished drafts
-    /// and carries no proof, and a signing receiver rejects the bare changes.
+    /// An inspector: in an attested document it includes unpublished drafts
+    /// and carries no proof, and an attested receiver rejects the bare changes.
     /// Transfer published history with [`Self::save`], [`Self::save_after`],
     /// [`Self::merge`] or fragments instead.
     pub fn get_changes(&mut self, have_deps: &[ChangeHash]) -> Vec<Change> {
@@ -736,6 +752,18 @@ impl AutoCommit {
         self.__document().get_fragment_meta(head)
     }
 
+    /// The [`ViewPoint`](crate::ViewPoint) of the current state of this
+    /// document, committing any pending transaction first.
+    pub fn view_point(&mut self) -> crate::ViewPoint {
+        let heads = self.get_heads();
+        crate::ViewPoint::new(heads).with_write_frontier(self.__document().write_frontier())
+    }
+
+    /// See [`Automerge::view_at`].
+    pub fn view_at(&mut self, at: impl Into<crate::ViewPoint>) -> crate::ViewPoint {
+        self.__document().view_at(at)
+    }
+
     /// Get the current heads of the document.
     ///
     /// This closes the transaction first, if one is in progress.
@@ -826,8 +854,8 @@ impl AutoCommit {
     ///
     /// # Errors
     ///
-    /// [`SigningError::AuditModeRequired`](crate::signature::error::SigningError::AuditModeRequired)
-    /// for a signing document, which comes back unchanged inside the error.
+    /// [`AttestationError::AuditModeRequired`](crate::signature::error::AttestationError::AuditModeRequired)
+    /// for an attested document, which comes back unchanged inside the error.
     pub fn into_next(self) -> Result<crate::next::AutoCommit, DisableAuditModeError<Self>> {
         self.0
             .disable_audit_mode()
@@ -884,5 +912,167 @@ impl crate::autocommit::AutoCommit<Retained> {
     /// the error.
     pub fn into_audit(self) -> Result<AutoCommit, EnableAuditModeError<Self>> {
         self.enable_audit_mode().map(AutoCommit::wrap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AutoCommit;
+    use crate::transaction::Transactable;
+    use crate::{Author, ChangeHash, ViewPoint, WriteFrontier, ROOT};
+
+    /// A document with two committed changes; returns the heads after the first.
+    fn doc_with_history() -> (AutoCommit, Vec<ChangeHash>) {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "a", 1).unwrap();
+        doc.commit();
+        let before = doc.get_heads();
+        doc.put(ROOT, "b", 2).unwrap();
+        doc.commit();
+        (doc, before)
+    }
+
+    #[test]
+    fn view_point_is_current_heads() {
+        let (mut doc, _) = doc_with_history();
+        let inner = doc.document();
+        assert_eq!(
+            inner.view_point(),
+            inner.view_at(ViewPoint::from(inner.get_heads()))
+        );
+        let view = ViewPoint::from(doc.get_heads());
+        assert_eq!(doc.view_point(), doc.view_at(view));
+    }
+
+    #[test]
+    fn view_point_closes_open_transaction() {
+        let (mut doc, _) = doc_with_history();
+        let committed = doc.get_heads();
+        doc.put(ROOT, "pending", 1).unwrap();
+        let vp = doc.view_point();
+        assert_ne!(vp.heads(), committed.as_slice());
+        assert_eq!(vp.heads(), doc.get_heads().as_slice());
+    }
+
+    #[test]
+    fn view_point_follows_isolation() {
+        let (mut doc, before) = doc_with_history();
+        let after = doc.get_heads();
+        doc.isolate(&before);
+        assert_eq!(doc.view_point(), doc.view_at(ViewPoint::from(&before)));
+        doc.integrate();
+        assert_eq!(doc.view_point(), doc.view_at(ViewPoint::from(&after)));
+    }
+
+    /// The same heads in a different order denote the same [`ViewPoint`], so
+    /// the `before == after` short-circuit in `diff` fires.
+    #[test]
+    fn diff_equal_short_circuit_is_order_independent() {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "a", 1).unwrap();
+        doc.commit();
+        let mut other = doc.fork();
+        other.put(ROOT, "b", 2).unwrap();
+        other.commit();
+        doc.put(ROOT, "c", 3).unwrap();
+        doc.commit();
+        doc.merge(&mut other).unwrap();
+        let heads = doc.get_heads();
+        assert_eq!(heads.len(), 2, "need two heads to permute");
+        let reversed = vec![heads[1], heads[0]];
+        assert!(doc.diff(heads.clone(), reversed.clone()).is_empty());
+        assert!(doc.document().diff(heads, reversed).is_empty());
+    }
+
+    #[test]
+    fn diff_cursor_is_a_view_point() {
+        let (mut doc, _) = doc_with_history();
+        doc.update_diff_cursor();
+        assert_eq!(doc.diff_cursor(), doc.view_point());
+
+        doc.put(ROOT, "later", 1).unwrap();
+        doc.commit();
+        assert_ne!(doc.diff_cursor(), doc.view_point());
+        let _ = doc.diff_incremental();
+        assert_eq!(doc.diff_cursor(), doc.view_point());
+
+        doc.reset_diff_cursor();
+        assert_eq!(doc.diff_cursor(), ViewPoint::default());
+    }
+
+    #[test]
+    fn view_point_carries_the_write_frontier() {
+        let (mut doc, _) = doc_with_history();
+        let vp = doc.view_point();
+        assert_eq!(vp.write_frontier(), Some(&doc.document().write_frontier()));
+        assert_eq!(vp.heads(), doc.get_heads().as_slice());
+    }
+
+    #[test]
+    fn view_at_gives_heads_the_current_write_frontier() {
+        let (mut doc, before) = doc_with_history();
+        let vp = doc.view_at(&before);
+        assert_eq!(vp.heads(), before.as_slice());
+        assert_eq!(vp.write_frontier(), Some(&doc.document().write_frontier()));
+        // at the current heads it is exactly view_point()
+        let heads = doc.get_heads();
+        assert_eq!(doc.view_at(&heads), doc.view_point());
+    }
+
+    #[test]
+    fn view_at_keeps_an_existing_write_frontier() {
+        let (mut doc, before) = doc_with_history();
+        let view = ViewPoint::from(&before).with_write_frontier(WriteFrontier::new());
+        // mask someone so the document's frontier differs from the view's
+        doc.mask_author(Author::from(vec![9u8; 4]), &[]);
+        assert_ne!(doc.document().write_frontier(), WriteFrontier::new());
+        assert_eq!(doc.view_at(view.clone()), view);
+    }
+
+    #[test]
+    fn view_point_is_stable_across_frontier_changes() {
+        let (mut doc, _) = doc_with_history();
+        let taken = doc.view_point();
+        doc.mask_author(Author::from(vec![9u8; 4]), &[]);
+        assert_ne!(taken, doc.view_point());
+        assert_eq!(taken.heads(), doc.view_point().heads());
+    }
+
+    #[test]
+    fn following_view_point_is_not_structurally_equal_to_view_point() {
+        let (mut doc, _) = doc_with_history();
+        let heads = doc.get_heads();
+        assert_ne!(ViewPoint::from(&heads), doc.view_point());
+        assert!(
+            ViewPoint::from(&heads).eq_under(&doc.view_point(), || doc.document().write_frontier())
+        );
+    }
+
+    /// `diff(&heads, &heads)` has two following view points and
+    /// `diff(view_point(), view_point())` two with a write-frontier. Both must
+    /// still short-circuit, and so must the mixed case.
+    #[test]
+    fn diff_short_circuit_holds_with_and_without_a_write_frontier() {
+        let (mut doc, _) = doc_with_history();
+        let heads = doc.get_heads();
+        let vp = doc.view_point();
+        assert!(doc.diff(&heads, &heads).is_empty());
+        assert!(doc.diff(vp.clone(), vp.clone()).is_empty());
+        assert!(doc.diff(&heads, vp.clone()).is_empty());
+        assert!(doc.diff(vp, &heads).is_empty());
+    }
+
+    /// The empty-to-current fast path must fire whether `after` follows the
+    /// document or carries its current write-frontier. Both routes must agree
+    /// with the historical path on `Automerge`.
+    #[test]
+    fn diff_fast_path_fires_with_and_without_a_write_frontier() {
+        let (mut doc, _) = doc_with_history();
+        let heads = doc.get_heads();
+        let vp = doc.view_point();
+        let expected = doc.document().clone().diff([], &heads);
+        assert!(!expected.is_empty());
+        assert_eq!(doc.diff([], &heads), expected);
+        assert_eq!(doc.diff([], vp), expected);
     }
 }

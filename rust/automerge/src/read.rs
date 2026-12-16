@@ -1,3 +1,4 @@
+use crate::automerge::view::Viewpoint;
 use crate::{
     cursor::{CursorPosition, MoveCursor},
     error::AutomergeError,
@@ -44,7 +45,7 @@ pub trait ReadDoc {
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Parents<'_>, AutomergeError>;
 
     /// Get the keys of the object `obj`.
@@ -59,7 +60,7 @@ pub trait ReadDoc {
     fn keys_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Keys<'_>, AutomergeError>;
 
     /// Iterate over the object `obj` as at `heads`
@@ -68,7 +69,7 @@ pub trait ReadDoc {
     fn iter_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<DocIter<'_>, AutomergeError>;
 
     /// Iterate over all the objects in the document
@@ -113,7 +114,7 @@ pub trait ReadDoc {
         &'a self,
         obj: O,
         range: R,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<MapRange<'a>, AutomergeError>;
 
     /// Iterate over the indexes and values of the list or text `obj` in the given range.
@@ -132,7 +133,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         range: R,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<ListRange<'_>, AutomergeError>;
 
     /// Iterate over the values in a map, list, or text object
@@ -150,7 +151,7 @@ pub trait ReadDoc {
     fn values_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Values<'_>, AutomergeError>;
 
     /// Get the length of the given object.
@@ -166,7 +167,7 @@ pub trait ReadDoc {
     fn length_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<usize, AutomergeError>;
 
     /// Get the type of this object, if it is an object.
@@ -179,7 +180,7 @@ pub trait ReadDoc {
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Vec<Mark>, AutomergeError>;
 
     /// Get the marks covering `index` of a sequence, as at `heads`
@@ -190,7 +191,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         index: usize,
-        heads: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<MarkSet, AutomergeError>;
 
     /// Get the string represented by the given text object.
@@ -198,8 +199,11 @@ pub trait ReadDoc {
 
     /// Get the string represented by the given text object as at `heads`, see
     /// [`Self::text()`]
-    fn text_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeId])
-        -> Result<String, AutomergeError>;
+    fn text_at<O: AsRef<ExId>>(
+        &self,
+        obj: O,
+        at: impl Into<Viewpoint>,
+    ) -> Result<String, AutomergeError>;
 
     /// Return the sequence of text and block markers in the text object `obj`
     fn spans<O: AsRef<ExId>>(&self, obj: O) -> Result<Spans<'_>, AutomergeError>;
@@ -208,7 +212,7 @@ pub trait ReadDoc {
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Spans<'_>, AutomergeError>;
 
     /// Obtain the stable address (Cursor) for a [`usize`] position in a Sequence (either [`ObjType::List`] or [`ObjType::Text`]).
@@ -218,7 +222,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<Cursor, AutomergeError>;
 
     /// Obtain the stable address (Cursor) for a [`usize`] position in a Sequence (either [`ObjType::List`] or [`ObjType::Text`]).
@@ -243,7 +247,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError>;
 
@@ -256,7 +260,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<usize, AutomergeError>;
 
     /// Get a value out of the document.
@@ -285,13 +289,13 @@ pub trait ReadDoc {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError>;
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<hydrate::Value, AutomergeError>;
 
     /// Get all conflicting values out of the document at this prop that conflict.
@@ -312,7 +316,7 @@ pub trait ReadDoc {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError>;
 
     /// Get the hashes of the changes in this document that aren't transitive dependencies of the

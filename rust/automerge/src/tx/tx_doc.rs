@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::automerge::view::ReadAt;
+use crate::automerge::view::{ReadAt, Viewpoint};
 use crate::automerge::{Automerge, Parents};
 use crate::cursor::{CursorPosition, MoveCursor};
 use crate::error::UpdateObjectError;
@@ -36,11 +36,11 @@ pub trait TxDoc {
         f(tx, doc)
     }
 
-    fn get_scope(&self, heads: Option<&[ChangeId]>) -> Result<ReadAt<'_>, AutomergeError> {
+    fn get_scope(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError> {
         let doc = self.doc();
-        if let Some(h) = heads {
+        if let Some(view) = at {
             // with a transaction in flight the current-heads shortcut is unsound
-            return Ok(doc.read_scoped(Cow::Owned(doc.visible(h)?)));
+            return Ok(doc.read_scoped(Cow::Owned(doc.visible_for_viewpoint(view)?)));
         }
         Ok(match self.inner().and_then(|i| i.get_scope().as_ref()) {
             Some(scope) => doc.read_scoped(Cow::Borrowed(scope)),
@@ -54,7 +54,7 @@ pub trait ScopedRead {
 
     fn doc(&self) -> &Automerge<Self::Retention>;
 
-    fn get_scope(&self, heads: Option<&[ChangeId]>) -> Result<ReadAt<'_>, AutomergeError>;
+    fn get_scope(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError>;
 }
 
 impl<T: TxDoc> ScopedRead for T {
@@ -64,8 +64,8 @@ impl<T: TxDoc> ScopedRead for T {
         TxDoc::doc(self)
     }
 
-    fn get_scope(&self, heads: Option<&[ChangeId]>) -> Result<ReadAt<'_>, AutomergeError> {
-        TxDoc::get_scope(self, heads)
+    fn get_scope(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError> {
+        TxDoc::get_scope(self, at)
     }
 }
 
@@ -80,19 +80,21 @@ impl<T: ScopedRead> ReadDoc for T {
     fn keys_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Keys<'_>, AutomergeError> {
         Ok(self
             .doc()
-            .keys_for(obj.as_ref(), self.get_scope(Some(heads))?))
+            .keys_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
     }
 
     fn iter_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<DocIter<'_>, AutomergeError> {
-        Ok(self.doc().iter_for(obj.as_ref(), self.get_scope(heads)?))
+        Ok(self
+            .doc()
+            .iter_for(obj.as_ref(), self.get_scope(at.as_ref())?))
     }
 
     fn map_range<'b, O: AsRef<ExId>, R: std::ops::RangeBounds<String> + 'b>(
@@ -111,11 +113,11 @@ impl<T: ScopedRead> ReadDoc for T {
         &'b self,
         obj: O,
         range: R,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<MapRange<'b>, AutomergeError> {
         Ok(self
             .doc()
-            .map_range_for(obj.as_ref(), range, self.get_scope(Some(heads))?))
+            .map_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into()))?))
     }
 
     fn list_range<O: AsRef<ExId>, R: std::ops::RangeBounds<usize>>(
@@ -134,11 +136,11 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         range: R,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<ListRange<'_>, AutomergeError> {
         Ok(self
             .doc()
-            .list_range_for(obj.as_ref(), range, self.get_scope(Some(heads))?))
+            .list_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into()))?))
     }
 
     fn values<O: AsRef<ExId>>(&self, obj: O) -> Values<'_> {
@@ -151,11 +153,11 @@ impl<T: ScopedRead> ReadDoc for T {
     fn values_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Values<'_>, AutomergeError> {
         Ok(self
             .doc()
-            .values_for(obj.as_ref(), self.get_scope(Some(heads))?))
+            .values_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
     }
 
     fn length<O: AsRef<ExId>>(&self, obj: O) -> usize {
@@ -168,11 +170,11 @@ impl<T: ScopedRead> ReadDoc for T {
     fn length_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<usize, AutomergeError> {
         Ok(self
             .doc()
-            .length_for(obj.as_ref(), self.get_scope(Some(heads))?))
+            .length_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
     }
 
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {
@@ -189,10 +191,10 @@ impl<T: ScopedRead> ReadDoc for T {
     fn text_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<String, AutomergeError> {
         self.doc()
-            .text_for(obj.as_ref(), self.get_scope(Some(heads))?)
+            .text_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
     }
 
     fn spans<O: AsRef<ExId>>(&self, obj: O) -> Result<Spans<'_>, AutomergeError> {
@@ -205,22 +207,22 @@ impl<T: ScopedRead> ReadDoc for T {
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Spans<'_>, AutomergeError> {
         self.doc()
-            .spans_for(obj.as_ref(), self.get_scope(Some(heads))?)
+            .spans_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
     }
 
     fn get_cursor<O: AsRef<ExId>, I: Into<CursorPosition>>(
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<Cursor, AutomergeError> {
         self.doc().get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at)?,
+            self.get_scope(at.as_ref())?,
             MoveCursor::After,
         )
     }
@@ -229,13 +231,13 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
         self.doc().get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at)?,
+            self.get_scope(at.as_ref())?,
             move_cursor,
         )
     }
@@ -244,10 +246,10 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         address: &Cursor,
-        at: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<usize, AutomergeError> {
         self.doc()
-            .get_cursor_position_for(obj.as_ref(), address, self.get_scope(at)?)
+            .get_cursor_position_for(obj.as_ref(), address, self.get_scope(at.as_ref())?)
     }
 
     fn marks<O: AsRef<ExId>>(&self, obj: O) -> Result<Vec<Mark>, AutomergeError> {
@@ -260,29 +262,29 @@ impl<T: ScopedRead> ReadDoc for T {
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Vec<Mark>, AutomergeError> {
         self.doc()
-            .marks_for(obj.as_ref(), self.get_scope(Some(heads))?)
+            .marks_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
     }
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
         self.doc()
-            .hydrate_obj_for(obj.as_ref(), self.get_scope(heads)?)
+            .hydrate_obj_for(obj.as_ref(), self.get_scope(at.as_ref())?)
     }
 
     fn get_marks<O: AsRef<ExId>>(
         &self,
         obj: O,
         index: usize,
-        heads: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<MarkSet, AutomergeError> {
         self.doc()
-            .get_marks_for(obj.as_ref(), index, self.get_scope(heads)?)
+            .get_marks_for(obj.as_ref(), index, self.get_scope(at.as_ref())?)
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(
@@ -301,10 +303,10 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError> {
         self.doc()
-            .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(heads))?)
+            .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into()))?)
     }
 
     fn get_all<O: AsRef<ExId>, P: Into<Prop>>(
@@ -323,10 +325,10 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError> {
         self.doc()
-            .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(heads))?)
+            .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into()))?)
     }
 
     fn parents<O: AsRef<ExId>>(&self, obj: O) -> Result<Parents<'_>, AutomergeError> {
@@ -339,10 +341,10 @@ impl<T: ScopedRead> ReadDoc for T {
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Parents<'_>, AutomergeError> {
         self.doc()
-            .parents_for(obj.as_ref(), self.get_scope(Some(heads))?)
+            .parents_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
     }
 
     fn get_missing_deps(&self, heads: &[ChangeId]) -> Result<Vec<ChangeHash>, AutomergeError> {

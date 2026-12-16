@@ -349,13 +349,13 @@ fn history_queries_at_freed_heads_never_panic() {
         .fragments_after_meta(&old, false)
         .map(|_| ()));
     probe!("hydrate at", |d: &mut AutoCommit| d
-        .hydrate(ROOT, Some(&old))
+        .hydrate(ROOT, Some(old.as_slice().into()))
         .map(|_| ()));
     probe!("text_at", |d: &mut AutoCommit| d
         .text_at(&text, &old)
         .map(|_| ()));
     probe!("get_cursor at", |d: &mut AutoCommit| d
-        .get_cursor(&text, 3, Some(&old))
+        .get_cursor(&text, 3, Some(old.as_slice().into()))
         .map(|_| ()));
     probe!("get_change_by_id", |d: &mut AutoCommit| d
         .get_change_by_id(&old[0])

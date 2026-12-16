@@ -1,4 +1,4 @@
-use crate::doc::Heads;
+use crate::doc::View;
 use crate::interop::error;
 use crate::interop::{ExternalTypeConstructor, SAFE_INT, SAFE_UINT};
 use crate::value::Datatype;
@@ -126,7 +126,7 @@ impl<'a> ExportCache<'a> {
         &mut self,
         obj: ObjId,
         datatype: Datatype,
-        heads: Option<&Heads>,
+        heads: Option<&View>,
         meta: &JsValue,
     ) -> Result<JsValue, error::Export> {
         if datatype == Datatype::Text {

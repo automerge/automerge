@@ -1,7 +1,7 @@
-//! Signing documents transfer published history by save/load or merge; the
+//! Attested documents transfer published history by save/load or merge; the
 //! sync protocol refuses them.
 
-use automerge::signature::error::SigningError;
+use automerge::signature::error::AttestationError;
 use automerge::transaction::Transactable;
 use automerge::{Author, AutoCommit, Automerge, AutomergeError, Config, ROOT};
 use automerge_sync::{AutoCommitSync, AutomergeSync, State, SyncDoc};
@@ -10,13 +10,13 @@ use ed25519_dalek::SigningKey;
 fn signing_config() -> Config {
     let key = SigningKey::from_bytes(&[1; 32]);
     let author = Author::from(key.verifying_key().to_bytes().to_vec());
-    Config::default().signing(author).unwrap()
+    Config::default().attested(author).unwrap()
 }
 
 fn refused<T>(result: Result<T, AutomergeError>) -> bool {
     matches!(
         result,
-        Err(AutomergeError::Signing(SigningError::SyncNotSupported))
+        Err(AutomergeError::Signing(AttestationError::SyncNotSupported))
     )
 }
 

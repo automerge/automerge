@@ -97,7 +97,7 @@ pub(super) fn replay(mut doc: Automerge, text: &ObjId, changes: Vec<Change>) -> 
     let mut view = observe(&doc, text);
     let before = doc.get_heads();
     doc.apply_changes(changes).unwrap();
-    let patches = doc.diff(&before, &doc.get_heads());
+    let patches = doc.diff(&before, doc.get_heads());
     apply(&mut view, text, doc.text_encoding(), &patches);
     assert_eq!(
         view,

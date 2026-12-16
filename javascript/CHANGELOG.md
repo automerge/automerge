@@ -4,6 +4,9 @@
 
 ### Changed
 
+* New changes no longer add a dependency on the previous change by the same
+  actor if it is already reachable through the transaction heads. Attested
+  documents accept either history shape; existing hashes are unchanged.
 * The local author is fixed at creation or load. Use an authored `clone` to
   write with another identity; historical author metadata is preserved.
 * Patches describe the net change between two states of the document. Their
@@ -28,34 +31,37 @@
 * `getChangesAdded` throws for two documents in different audit modes, and a
   malformed hash passed to `hasHeads` throws an `Error` rather than a
   `RangeError`.
-* Every new change depends directly on its actor's previous change, including
-  one made with `changeAt` on older heads.
 * In `@automerge/automerge-wasm`, `npm run build` builds only the Node target;
   `npm run build-all-targets` builds the rest.
+* `view` throws a `RangeError` when given neither heads nor a view point,
+  rather than returning a view of the latest document.
 
 ### Added
 
-* Experimental required signing mode (`init`/`load` with
-  `{ signing: true, author }`; it needs audit mode, the default):
-  `signingRequests` returns owned `{ hash, message }` entries for every
-  unsigned local draft, even while causal publication is blocked. The
-  application routes messages to the fixed author's signer.
-  `insertSignatures(doc, inputOrArray, opts?)` returns `{ doc, outcome }` where
-  `outcome` is a `rejected` / `completed` / `publicationFailed` union with an
-  owned result per entry, and `hasUnpublishedChanges` reports publication
-  status. `save` writes only published history with its proofs, and fragment
-  exports list only proved fragments; `merge` between signing documents moves
-  published history only and mixed-mode merges throw. Signed documents reject
+* Experimental attestation (`init`/`load` with
+  `{ attested: true, author }`; it needs audit mode, the default):
+  `signingRequests` returns owned
+  `{ hash, message }` entries for every unsigned local draft, even while causal
+  publication is blocked. The application routes messages to the fixed author’s
+  signer. `insertSignatures(doc, inputOrArray, opts?)`
+  returns `{ doc, outcome }` where `outcome` is a `rejected` /
+  `completed` / `publicationFailed` union with an owned result per entry, and
+  `hasUnpublishedChanges` reports publication status. `save` writes only
+  published history with its proofs, and fragment exports list only proved
+  fragments; `merge` between attested documents moves
+  published history only and merging an attested document with an unattested
+  one throws. Attested documents reject
   `generateSyncMessage`/`receiveSyncMessage` and historical clones. A document
-  in either mode never writes through an actor bound to another identity:
-  `load`/`clone` reject conflicting actor choices. If later imports bind a
-  manually selected actor to another identity, a subsequent local change
-  raises an invariant panic rather than continuing that identity's chain.
+  never writes through an actor bound to another identity, attested or not:
+  `load`/`clone` reject conflicting actor choices. If later imports
+  bind a manually selected actor to another identity, a subsequent local change
+  raises an invariant panic rather than continuing that identity’s chain.
   Signature insertion and merge reject active change callbacks, including
-  captured outer documents and either merge handle. `anonymize` of a signing
-  document is a new unsigned diagnostic copy with no proofs, drafts or
-  publication state. Malformed `insertSignatures` entries are rejected by
-  length before their bytes are copied.
+  captured outer documents and either merge handle. `anonymize` of an attested
+  document is a new unattested diagnostic copy with no proofs, drafts or
+  publication state.
+  Malformed `insertSignatures` entries are rejected by length before their
+  bytes are copied.
 
 * `Automerge.maskAuthor(doc, author, heads)`, `Automerge.revealAuthor(doc,
   author)` and `Automerge.isAuthorMasked(doc, author)` hide and restore an
@@ -67,6 +73,33 @@
   (`"seq@actor"`, the new `ChangeId` type), `save` and `saveIncremental` write
   the bundle format, and the sync functions throw. `Heads` is now
   `(Hash | ChangeId)[]`, and `inspectChange` also takes a change ID.
+* `ViewPoint`, `{ heads, writeFrontier? }`, identifies the view from which a
+  document is read. `view`, `diff` and `diffPath` accept `Heads | ViewPoint`.
+  Bare heads, or a view point without a write-frontier, read under the
+  write-frontier of the document they are passed with: for a view or a
+  superseded document, the one it reads under, not the latest document's.
+  `getViewPoint(doc)` returns the document's view point, and
+  `viewAt(doc, at)` combines heads described in `at` with the document's
+  write-frontier. A view, and every read through it (`toJS`, `spans`,
+  `getCursor`, `getCursorPosition`), keeps showing the same document after a
+  later `maskAuthor` or `revealAuthor`.
+  Take a fresh view point to read under the new write-frontier. `diff` between
+  view points with different write-frontiers reports what the difference hides
+  or reveals, even at the same heads.
+* A view point's write-frontier may name a boundary the document has not
+  received yet. That author is hidden entirely until a merge delivers the
+  boundary, after which the view shows their changes up to it.
+* `clone` of a view or a superseded document reads under the write-frontier
+  that document reads under. A boundary in that write-frontier after the
+  clone's heads is not in the clone, so, as above, the clone hides that
+  author entirely, even where the document shows their changes. The
+  low-level `fork` accepts a view point, and throws for malformed heads
+  rather than forking the whole document.
+* `anonymize` ignores write-frontiers: the copy has no authors, so it holds
+  every change up to the document's heads, including those of masked authors.
+* `equalsViewPoint(a, b)` compares two view points. A view point without a
+  write-frontier never equals one with a write-frontier, so pass both through
+  `viewAt` to compare them with respect to a document.
 
 ### Removed
 
@@ -77,6 +110,53 @@
   the bundles `bundleFragmentMetadata` produces, not the BundleV0 format
   `saveBundle` wrote in 3.2 to 3.5; `load` and `loadIncremental` still load
   those.
+
+### Fixed
+
+* The `SyncState` type now matches the object at runtime. `theirHeed` is
+  `theirNeed`, `sentHashes` is an object keyed by hash rather than an array,
+  `theirHeads`, `theirNeed` and `theirHave` are `null` when unknown, and
+  `inFlight`, `haveResponded` and `theirCapabilities` are declared. Only
+  TypeScript code that relied on the old, incorrect type is affected.
+* A sync state keeps the peer's sync-reset capability between sync calls.
+  It was dropped each time the state was passed back in, so a peer that
+  supports sync reset was treated as one that does not.
+* `marks`, `marksAt`, `block`, `getConflicts` and `getObjectId` read a view,
+  or a document a later operation superseded, at its view point rather than
+  the latest document. So do the values `getConflicts` returns, and a cursor
+  passed to `block`. The low-level
+  `get`, `getAll`, `getWithType`, `keys`, `text`, `length`, `marks`,
+  `marksAt` and `getBlock` accept a view point as well as heads, and
+  `getBlock` finds the block at those heads.
+* Reads through a nested object of a document that is not a view are at the
+  latest document. Unchanged nested objects are shared with later versions of
+  a document, so they no longer read at a version a later change superseded.
+* `changeAt` leaves the document it is given at its own heads, rather than
+  moving it to the heads the change was made at, where it read differently
+  from its own properties. The new document's cached `diff` patches start
+  from those heads, as the patches themselves do.
+* `diff` reuses the patches of the most recent `merge`, `loadIncremental` or
+  `receiveSyncMessage`, as it already did after `change` and
+  `applyChanges`, instead of always recomputing them.
+* In a patch callback, `info.before` is the document as it was before the
+  operation. Previously, for `merge`, `loadIncremental`, `receiveSyncMessage`,
+  `maskAuthor` and `revealAuthor`, it already showed the operation's changes.
+* If a patch callback throws, the document the operation was given stays as it
+  was and can no longer be changed. The operation's changes are kept, and
+  `load(save(doc))` recovers them. Previously, a throwing callback of `change`
+  left the document writable at the new heads, and a later change to it
+  dropped the first change from its properties.
+* `marks`, `marksAt`, `block`, `spans`, `getCursor` and `getCursorPosition`
+  follow a path through a view, or a superseded document, as it was at that
+  view point. Before, they followed it in the latest document, so they read
+  the wrong object, or threw, if it had since been replaced or deleted.
+* `diffPath` follows its path at `after`, or at `before` if the path names
+  nothing at `after`. It throws if the path names nothing at either, even if
+  it names an object in the latest document.
+* The low-level reads that take a view point, and `objInfo` given heads,
+  follow their path there, and throw if it names nothing. `materialize`,
+  `getCursor` and `getCursorPosition` used to read the root in that case,
+  and still do without a view point.
 
 ## 3.5.0
 

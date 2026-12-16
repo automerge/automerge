@@ -112,29 +112,21 @@ fn snapshot(doc: &Automerge) -> Snapshot {
 
         // Independent, deliberately simple oracle using only public change
         // dependencies. No production fragment/cache traversal is reused.
-        let mut pending = dag[&f.head].clone();
-        let mut seen = BTreeSet::new();
-        let mut boundary = BTreeSet::new();
-        while let Some(hash) = pending.pop() {
-            if !seen.insert(hash) {
-                continue;
-            }
-            if level(hash) >= f.level {
-                boundary.insert(hash);
-            } else {
-                pending.extend(&dag[&hash]);
-            }
-        }
-        // hashless may leave out entries another entry's ancestry covers,
-        // never an uncovered one
-        let redundant: BTreeSet<_> = boundary
-            .iter()
-            .flat_map(|b| ancestors(&dag, dag[b].iter().copied()))
-            .collect();
-        let maximal: BTreeSet<_> = boundary.difference(&redundant).copied().collect();
-        let named: BTreeSet<_> = f.boundary.iter().copied().collect();
-        assert_eq!(named.len(), f.boundary.len());
-        assert!(maximal.is_subset(&named) && named.is_subset(&boundary));
+        let boundary: BTreeSet<_> = if f.level == 0 {
+            dag[&f.head].iter().copied().collect()
+        } else {
+            let qualifying: BTreeSet<_> = ancestors(&dag, dag[&f.head].iter().copied())
+                .into_iter()
+                .filter(|h| level(*h) >= f.level)
+                .collect();
+            let dominated = ancestors(&dag, qualifying.iter().flat_map(|h| dag[h].iter().copied()));
+            qualifying.difference(&dominated).copied().collect()
+        };
+        assert_eq!(
+            f.boundary.iter().copied().collect::<BTreeSet<_>>(),
+            boundary
+        );
+        assert_eq!(f.boundary.len(), boundary.len());
         let members = if f.level == 0 {
             // A loose commit has only itself as a member. Avoid traversing
             // the entire history twice per loose commit in this slow oracle.
@@ -389,6 +381,18 @@ proptest! {
 
         // Fragments must cover all changes and remain loadable even when the
         // bundles themselves are delivered in a different order.
+        let mut fragments: Vec<_> = expected
+            .iter()
+            .map(|(meta, bytes)| automerge::Fragment {
+                meta: meta.clone(),
+                bytes: bytes.clone(),
+            })
+            .collect();
+        fragments.shuffle(&mut rng);
+        let mut from_descriptors = Automerge::new();
+        from_descriptors.apply_fragments(&fragments).unwrap();
+        assert_eq!(from_descriptors.get_heads(), source.get_heads());
+
         let mut bundles: Vec<_> = expected.iter().map(|(_, bytes)| bytes).collect();
         bundles.shuffle(&mut rng);
         let mut loaded = Automerge::new();

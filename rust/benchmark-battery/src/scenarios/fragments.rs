@@ -1,4 +1,4 @@
-//! Matched unsigned and required-signing benchmarks over identical fragment
+//! Matched unattested and attested benchmarks over identical fragment
 //! histories.
 //!
 //! Both modes use the same actors, author keys, operations and commit times,
@@ -249,7 +249,7 @@ impl Stream {
 
 fn load(signed: bool, bytes: &[u8]) -> Automerge {
     if signed {
-        Automerge::load_with_options(bytes, signing_load()).unwrap()
+        Automerge::load_with_options(bytes, attested_load()).unwrap()
     } else {
         Automerge::load(bytes).unwrap()
     }
@@ -285,13 +285,13 @@ fn unsigned_doc(author: &Author<'static>) -> Automerge {
 }
 
 fn signing_doc(author: &Author<'static>) -> Automerge {
-    Automerge::from_config(Config::default().signing(author.clone()).unwrap())
+    Automerge::from_config(Config::default().attested(author.clone()).unwrap())
 }
 
 /// Receiving replicas take a key of their own that never signs.
-fn signing_load() -> LoadOptions {
+fn attested_load() -> LoadOptions {
     LoadOptions::new()
-        .signing(credentials(u64::MAX / 2).1)
+        .attested(credentials(u64::MAX / 2).1)
         .unwrap()
 }
 

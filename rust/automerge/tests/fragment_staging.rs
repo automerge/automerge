@@ -50,8 +50,8 @@ fn assert_merge_matches_raw(
     assert_eq!(merged.hydrate(None), raw.hydrate(None));
     assert_eq!(merged.get_missing_deps(&[]), raw.get_missing_deps(&[]));
     assert_eq!(source.save_nocompress(), source_before);
-    let patches = merged.diff(&merged_before, &merged.get_heads());
-    assert_eq!(patches, raw.diff(&raw_before, &raw.get_heads()));
+    let patches = merged.diff(&merged_before, merged.get_heads());
+    assert_eq!(patches, raw.diff(&raw_before, raw.get_heads()));
     view.apply_patches(merged.text_encoding(), patches.iter().cloned())
         .unwrap();
     assert_eq!(view, merged.hydrate(None));

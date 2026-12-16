@@ -1,6 +1,12 @@
 import { Counter, AutomergeValue } from "./types.js"
 import { mapProxy, listProxy } from "./proxies.js"
-import type { Automerge, Prop, ObjID, FullValue } from "./wasm_types.js"
+import type {
+  Automerge,
+  Prop,
+  ObjID,
+  FullValue,
+  ViewPoint,
+} from "./wasm_types.js"
 
 export type Conflicts = { [key: string]: AutomergeValue }
 
@@ -21,6 +27,7 @@ export type Conflicts = { [key: string]: AutomergeValue }
  * @param objectId The object ID within which we are looking up conflicts
  * @param prop The property inside the object which we are looking up conflicts for
  * @param withinChangeCallback Whether we are inside a currently running change callback
+ * @param at The view point to read at, or `undefined` for the current document
  *
  * @returns A map from op ID to the value for that op ID
  */
@@ -29,8 +36,9 @@ export function conflictAt(
   objectId: ObjID,
   prop: Prop,
   withinChangeCallback: boolean,
+  at?: ViewPoint,
 ): Conflicts | undefined {
-  const values = context.getAll(objectId, prop)
+  const values = context.getAll(objectId, prop, at)
   if (values.length <= 1) {
     return
   }
@@ -41,18 +49,26 @@ export function conflictAt(
         if (withinChangeCallback) {
           result[fullVal[1]] = mapProxy(context, fullVal[1], [prop])
         } else {
-          result[fullVal[1]] = reifyFullValue(context, [fullVal[0], fullVal[1]])
+          result[fullVal[1]] = reifyFullValue(
+            context,
+            [fullVal[0], fullVal[1]],
+            at,
+          )
         }
         break
       case "list":
         if (withinChangeCallback) {
           result[fullVal[1]] = listProxy(context, fullVal[1], [prop])
         } else {
-          result[fullVal[1]] = reifyFullValue(context, [fullVal[0], fullVal[1]])
+          result[fullVal[1]] = reifyFullValue(
+            context,
+            [fullVal[0], fullVal[1]],
+            at,
+          )
         }
         break
       case "text":
-        result[fullVal[1]] = context.text(fullVal[1] as ObjID)
+        result[fullVal[1]] = context.text(fullVal[1] as ObjID, at)
         break
       case "str":
       case "uint":
@@ -79,31 +95,34 @@ export function conflictAt(
 function reifyFullValue(
   context: Automerge,
   fullValue: FullValue,
+  at?: ViewPoint,
 ): AutomergeValue {
   switch (fullValue[0]) {
-    case "map":
+    case "map": {
       const mapResult = {}
-      for (const key of context.keys(fullValue[1])) {
-        let subVal = context.getWithType(fullValue[1], key)
+      for (const key of context.keys(fullValue[1], at)) {
+        const subVal = context.getWithType(fullValue[1], key, at)
         if (!subVal) {
           throw new Error("unexpected null map value")
         }
-        mapResult[key] = reifyFullValue(context, subVal)
+        mapResult[key] = reifyFullValue(context, subVal, at)
       }
       return Object.freeze(mapResult)
-    case "list":
+    }
+    case "list": {
       const listResult: AutomergeValue[] = []
-      const length = context.length(fullValue[1])
+      const length = context.length(fullValue[1], at)
       for (let i = 0; i < length; i++) {
-        let subVal = context.getWithType(fullValue[1], i)
+        const subVal = context.getWithType(fullValue[1], i, at)
         if (!subVal) {
           throw new Error("unexpected null list element")
         }
-        listResult.push(reifyFullValue(context, subVal))
+        listResult.push(reifyFullValue(context, subVal, at))
       }
       return Object.freeze(listResult) as AutomergeValue
+    }
     case "text":
-      return context.text(fullValue[1])
+      return context.text(fullValue[1], at)
     case "str":
     case "uint":
     case "int":

@@ -464,7 +464,8 @@ mod tests {
         let obj = am.exid_to_obj(&text).unwrap();
         let range = am.ops().scope_to_obj(&obj.id);
         let read = if historical {
-            am.read_at(Some(&heads)).unwrap()
+            am.read_at(Some(&crate::automerge::view::Viewpoint::from(&heads)))
+                .unwrap()
         } else {
             am.read_current()
         };

@@ -180,6 +180,27 @@ describe("Automerge", () => {
       assert.deepEqual(doc7, t2)
     })
 
+    it("names the type a number does not fit", () => {
+      assert.throws(() => new Automerge.Int(1.5), /cannot be an int/)
+      assert.throws(() => new Automerge.Uint(-1), /cannot be a uint/)
+    })
+
+    it("lists the valid expand values when given an invalid one", () => {
+      let doc = Automerge.from({ text: "hello" })
+      assert.throws(() => {
+        Automerge.change(doc, d => {
+          Automerge.mark(
+            d,
+            ["text"],
+            // @ts-expect-error: testing an invalid value
+            { expand: "left", start: 0, end: 2 },
+            "bold",
+            true,
+          )
+        })
+      }, /'before', 'after', 'both', or 'none' - is 'after' by default/)
+    })
+
     it("handle overwrites to values", () => {
       let doc1 = Automerge.init<any>()
       let doc2 = Automerge.change(doc1, d => {
@@ -805,7 +826,7 @@ describe("Automerge", () => {
     })
   })
 
-  describe("the stats function", () => {
+  ;(describe("the stats function", () => {
     it("should return stats about the document", () => {
       let doc = Automerge.init<{ a: number }>()
       doc = Automerge.change(doc, d => (d.a = 1))
@@ -830,7 +851,7 @@ describe("Automerge", () => {
         assert.deepStrictEqual(Automerge.toJS(doc), { x: 1 })
         assert.deepStrictEqual(Automerge.toJS(doc1), { a: 123, b: 456, x: 1 })
       })
-    })
+    }))
 
   describe("When handling ImmutableString", () => {
     it("should treat any class which has the correct symbol as a ImmutableString", () => {
@@ -902,19 +923,19 @@ describe("Automerge", () => {
     let umax = BigInt("18446744073709551615")
     let inf = Infinity
     let ninf = -Infinity
-    let nan = NaN;
+    let nan = NaN
     let base = { nan, inf, ninf, imax, imin, umax }
     let doc1 = Automerge.from<any>(base)
     assert.deepEqual(doc1, base)
-    let doc2 = Automerge.load<any>(Automerge.save(doc1));
+    let doc2 = Automerge.load<any>(Automerge.save(doc1))
     assert.deepEqual(doc2, base)
     let doc3 = Automerge.change(Automerge.init<any>(), d => {
-        d.imax = imax;
-        d.umax = umax;
-        d.imin = imin;
-        d.nan = nan;
-        d.inf = inf;
-        d.ninf = ninf;
+      d.imax = imax
+      d.umax = umax
+      d.imin = imin
+      d.nan = nan
+      d.inf = inf
+      d.ninf = ninf
     })
     assert.deepEqual(doc3, base)
     assert.throws(() => {
@@ -934,10 +955,10 @@ describe("Automerge", () => {
     let doc4 = Automerge.clone(doc2, { author: "ffaa00" })
     assert.equal(Automerge.getAuthor(doc4), "ffaa00")
     let doc5 = Automerge.change(doc4, d => (d.foo = "bar"))
-    let doc6 = Automerge.merge(doc5,doc2)
+    let doc6 = Automerge.merge(doc5, doc2)
     assert.equal(Automerge.getAuthor(doc6), "ffaa00")
     assert.deepEqual(Automerge.getAuthors(doc6), ["aabbcc", "ffaa00"])
-    let actor = Automerge.getActorId(doc6);
+    let actor = Automerge.getActorId(doc6)
     assert.equal(Automerge.getAuthorForActor(doc6, actor), "ffaa00")
     assert.deepEqual(Automerge.getActorsForAuthor(doc6, "ffaa00"), [actor])
   })

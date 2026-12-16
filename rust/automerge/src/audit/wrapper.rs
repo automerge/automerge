@@ -1,4 +1,4 @@
-use super::known_ids;
+use super::core_viewpoint;
 use crate::automerge::Automerge;
 use crate::error::UpdateObjectError;
 use crate::exid::ExId;
@@ -10,7 +10,7 @@ use crate::read::{ReadDoc, Stats};
 use crate::tx::Transactable;
 use crate::{
     AutomergeError, Change, ChangeHash, Cursor, CursorPosition, MoveCursor, ObjType, Parents, Prop,
-    ScalarValue, TextEncoding, Value,
+    ScalarValue, TextEncoding, Value, ViewPoint,
 };
 
 pub trait AuditWrapper {
@@ -33,26 +33,26 @@ impl<T: AuditWrapper> super::ReadDoc for T {
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Parents<'_>, AutomergeError> {
-        let ids = known_ids(self.doc(), heads);
-        self.next().parents_at(obj, &ids)
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().parents_at(obj, at)
     }
 
     fn keys<O: AsRef<ExId>>(&self, obj: O) -> Keys<'_> {
         self.next().keys(obj)
     }
 
-    fn keys_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Keys<'_> {
-        let ids = known_ids(self.doc(), heads);
-        self.next().keys_at(obj, &ids).unwrap_or_default()
+    fn keys_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Keys<'_> {
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().keys_at(obj, at).unwrap_or_default()
     }
 
-    fn iter_at<O: AsRef<ExId>>(&self, obj: O, heads: Option<&[ChangeHash]>) -> DocIter<'_> {
-        let ids = heads.map(|h| known_ids(self.doc(), h));
+    fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<ViewPoint>) -> DocIter<'_> {
+        let at = at.map(|at| core_viewpoint(self.doc(), &at));
         let encoding = self.next().text_encoding();
         self.next()
-            .iter_at(obj, ids.as_deref())
+            .iter_at(obj, at)
             .unwrap_or_else(|_| DocIter::empty(encoding))
     }
 
@@ -68,12 +68,10 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         &'a self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> MapRange<'a> {
-        let ids = known_ids(self.doc(), heads);
-        self.next()
-            .map_range_at(obj, range, &ids)
-            .unwrap_or_default()
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().map_range_at(obj, range, at).unwrap_or_default()
     }
 
     fn list_range<O: AsRef<ExId>, R: std::ops::RangeBounds<usize>>(
@@ -88,11 +86,11 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         &self,
         obj: O,
         range: R,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> ListRange<'_> {
-        let ids = known_ids(self.doc(), heads);
+        let at = core_viewpoint(self.doc(), &at.into());
         self.next()
-            .list_range_at(obj, range, &ids)
+            .list_range_at(obj, range, at)
             .unwrap_or_default()
     }
 
@@ -100,18 +98,18 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         self.next().values(obj)
     }
 
-    fn values_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> Values<'_> {
-        let ids = known_ids(self.doc(), heads);
-        self.next().values_at(obj, &ids).unwrap_or_default()
+    fn values_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Values<'_> {
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().values_at(obj, at).unwrap_or_default()
     }
 
     fn length<O: AsRef<ExId>>(&self, obj: O) -> usize {
         self.next().length(obj)
     }
 
-    fn length_at<O: AsRef<ExId>>(&self, obj: O, heads: &[ChangeHash]) -> usize {
-        let ids = known_ids(self.doc(), heads);
-        self.next().length_at(obj, &ids).unwrap_or(0)
+    fn length_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> usize {
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().length_at(obj, at).unwrap_or(0)
     }
 
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {
@@ -125,20 +123,20 @@ impl<T: AuditWrapper> super::ReadDoc for T {
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<Mark>, AutomergeError> {
-        let ids = known_ids(self.doc(), heads);
-        self.next().marks_at(obj, &ids)
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().marks_at(obj, at)
     }
 
     fn get_marks<O: AsRef<ExId>>(
         &self,
         obj: O,
         index: usize,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError> {
-        let ids = heads.map(|h| known_ids(self.doc(), h));
-        self.next().get_marks(obj, index, ids.as_deref())
+        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        self.next().get_marks(obj, index, at)
     }
 
     fn text<O: AsRef<ExId>>(&self, obj: O) -> Result<String, AutomergeError> {
@@ -148,10 +146,10 @@ impl<T: AuditWrapper> super::ReadDoc for T {
     fn text_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<String, AutomergeError> {
-        let ids = known_ids(self.doc(), heads);
-        self.next().text_at(obj, &ids)
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().text_at(obj, at)
     }
 
     fn spans<O: AsRef<ExId>>(&self, obj: O) -> Result<Spans<'_>, AutomergeError> {
@@ -161,42 +159,42 @@ impl<T: AuditWrapper> super::ReadDoc for T {
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Spans<'_>, AutomergeError> {
-        let ids = known_ids(self.doc(), heads);
-        self.next().spans_at(obj, &ids)
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().spans_at(obj, at)
     }
 
     fn get_cursor<O: AsRef<ExId>, I: Into<CursorPosition>>(
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError> {
-        let ids = at.map(|h| known_ids(self.doc(), h));
-        self.next().get_cursor(obj, position, ids.as_deref())
+        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        self.next().get_cursor(obj, position, at)
     }
 
     fn get_cursor_moving<O: AsRef<ExId>, I: Into<CursorPosition>>(
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
-        let ids = at.map(|h| known_ids(self.doc(), h));
+        let at = at.map(|at| core_viewpoint(self.doc(), &at));
         self.next()
-            .get_cursor_moving(obj, position, ids.as_deref(), move_cursor)
+            .get_cursor_moving(obj, position, at, move_cursor)
     }
 
     fn get_cursor_position<O: AsRef<ExId>>(
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        let ids = at.map(|h| known_ids(self.doc(), h));
-        self.next().get_cursor_position(obj, cursor, ids.as_deref())
+        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        self.next().get_cursor_position(obj, cursor, at)
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(
@@ -211,19 +209,19 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError> {
-        let ids = known_ids(self.doc(), heads);
-        self.next().get_at(obj, prop, &ids)
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().get_at(obj, prop, at)
     }
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeHash]>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
-        let ids = heads.map(|h| known_ids(self.doc(), h));
-        self.next().hydrate(obj, ids.as_deref())
+        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        self.next().hydrate(obj, at)
     }
 
     fn get_all<O: AsRef<ExId>, P: Into<Prop>>(
@@ -238,10 +236,10 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeHash],
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError> {
-        let ids = known_ids(self.doc(), heads);
-        self.next().get_all_at(obj, prop, &ids)
+        let at = core_viewpoint(self.doc(), &at.into());
+        self.next().get_all_at(obj, prop, at)
     }
 
     fn get_missing_deps(&self, heads: &[ChangeHash]) -> Vec<ChangeHash> {

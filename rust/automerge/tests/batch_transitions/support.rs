@@ -139,7 +139,7 @@ impl Replay {
     pub(super) fn apply(&mut self, changes: Vec<Change>, label: &str) -> Vec<Patch> {
         let before = self.doc.get_heads();
         self.doc.apply_changes(changes).unwrap();
-        let patches = self.doc.diff(&before, &self.doc.get_heads());
+        let patches = self.doc.diff(&before, self.doc.get_heads());
         let result = self
             .view
             .apply_patches(self.doc.text_encoding(), patches.clone());

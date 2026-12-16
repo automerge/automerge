@@ -27,9 +27,9 @@ describe("Automerge", () => {
       })
 
       // make sure the block is escaped
-      assert.deepStrictEqual(doc.text, "aaa\u{FFFC}bbbccc");
+      assert.deepStrictEqual(doc.text, "aaa\u{FFFC}bbbccc")
       // ensure round-tripping works
-      assert.deepStrictEqual(doc, Automerge.load(Automerge.save(doc)));
+      assert.deepStrictEqual(doc, Automerge.load(Automerge.save(doc)))
 
       assert.deepStrictEqual(Automerge.block(doc, ["text"], 3), block)
 
@@ -402,8 +402,10 @@ describe("Automerge", () => {
     // was converted to 0 when stored in a list
     const almostOne = 0.9999999999999999
     let doc = Automerge.from<any>({ nested: { almostOne }, list: [] })
-    doc = Automerge.change(doc, d => { d.list.push(almostOne) })
+    doc = Automerge.change(doc, d => {
+      d.list.push(almostOne)
+    })
     assert.strictEqual(doc.nested.almostOne, almostOne)
-    assert.strictEqual(doc.list[0], almostOne)    
+    assert.strictEqual(doc.list[0], almostOne)
   })
 })

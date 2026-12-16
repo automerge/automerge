@@ -1,6 +1,6 @@
-//! A signing document's author is fixed at construction; forks decide before closing edits.
+//! An attested document's author is fixed at construction; forks decide before closing edits.
 
-use automerge::signature::error::SigningError;
+use automerge::signature::error::AttestationError;
 use automerge::signature::{ed25519, signing_message};
 use automerge::transaction::Transactable;
 use automerge::{
@@ -62,7 +62,7 @@ fn unsigned_author_configuration_does_not_infer_signing_from_key_bytes() {
 #[test]
 fn signing_configuration_validates_once_and_constructs_without_an_error_channel() {
     let author = author(7);
-    let config = Config::default().signing(author.clone()).unwrap();
+    let config = Config::default().attested(author.clone()).unwrap();
     let mut doc: Automerge = Automerge::from_config(config);
     assert_eq!(doc.get_author(), Some(&author));
     assert!(doc.signing_requests().unwrap().is_empty());
@@ -71,7 +71,7 @@ fn signing_configuration_validates_once_and_constructs_without_an_error_channel(
     let mut auto = AutoCommit::from_config(
         Config::default()
             .text_encoding(TextEncoding::Utf8CodeUnit)
-            .signing(author.clone())
+            .attested(author.clone())
             .unwrap(),
     );
     assert_eq!(auto.get_author(), Some(&author));
@@ -84,18 +84,18 @@ fn signing_configuration_validates_once_and_constructs_without_an_error_channel(
 fn load_options_establish_signing_without_a_separate_mode_flag() {
     let local = author(7);
     let mut doc =
-        Automerge::load_with_options(&[], LoadOptions::default().signing(local.clone()).unwrap())
+        Automerge::load_with_options(&[], LoadOptions::default().attested(local.clone()).unwrap())
             .unwrap();
     assert_eq!(doc.get_author(), Some(&local));
     assert!(doc.signing_requests().unwrap().is_empty());
     assert!(LoadOptions::default()
-        .signing(Author::from(vec![1, 2, 3]))
+        .attested(Author::from(vec![1, 2, 3]))
         .is_err());
 
     let mut unsigned = Automerge::load_with_options(
         &[],
         LoadOptions::default()
-            .signing(local.clone())
+            .attested(local.clone())
             .unwrap()
             .author(local.clone()),
     )
@@ -107,7 +107,7 @@ fn load_options_establish_signing_without_a_separate_mode_flag() {
 #[test]
 fn author_builders_replace_configuration_intent() {
     let mut unsigned =
-        Automerge::from_config(Config::default().signing(author(7)).unwrap().author(None));
+        Automerge::from_config(Config::default().attested(author(7)).unwrap().author(None));
     assert!(unsigned.get_author().is_none());
     assert!(unsigned.signing_requests().is_err());
 
@@ -115,7 +115,7 @@ fn author_builders_replace_configuration_intent() {
     let mut signed = Automerge::from_config(
         Config::default()
             .author(Some(Author::from(vec![1])))
-            .signing(author.clone())
+            .attested(author.clone())
             .unwrap(),
     );
     assert_eq!(signed.get_author(), Some(&author));
@@ -132,7 +132,7 @@ fn rejected_author_fork_does_not_close_an_open_transaction() {
         Some(Author::from(weak)),
         Some(author(8)),
     ] {
-        let mut doc = AutoCommit::from_config(Config::default().signing(author(7)).unwrap());
+        let mut doc = AutoCommit::from_config(Config::default().attested(author(7)).unwrap());
         doc.put(ROOT, "pending", 1).unwrap();
         assert_eq!(doc.pending_ops(), 1);
         let before = format!("{doc:?}");
@@ -140,7 +140,7 @@ fn rejected_author_fork_does_not_close_an_open_transaction() {
         match proposed {
             Some(candidate) if candidate == author(8) => assert!(matches!(
                 error,
-                AutomergeError::Signing(SigningError::UnpublishedLocalChanges)
+                AutomergeError::Signing(AttestationError::UnpublishedLocalChanges)
             )),
             _ => assert!(matches!(error, AutomergeError::SigningAuthor(_))),
         }
@@ -153,7 +153,7 @@ fn rejected_author_fork_does_not_close_an_open_transaction() {
 
 #[test]
 fn rolled_back_transaction_permits_a_different_author_fork_of_published_work() {
-    let mut doc = AutoCommit::from_config(Config::default().signing(author(7)).unwrap());
+    let mut doc = AutoCommit::from_config(Config::default().attested(author(7)).unwrap());
     doc.put(ROOT, "x", 1).unwrap();
     let hash = doc.commit().unwrap();
     doc.insert_signatures([(hash, signature(7, &hash))]);
@@ -171,7 +171,7 @@ fn rolled_back_transaction_permits_a_different_author_fork_of_published_work() {
 
 #[test]
 fn same_author_fork_commits_pending_work_and_rotates_only_the_fork_actor() {
-    let mut doc = AutoCommit::from_config(Config::default().signing(author(7)).unwrap());
+    let mut doc = AutoCommit::from_config(Config::default().attested(author(7)).unwrap());
     doc.put(ROOT, "pending", 1).unwrap();
     let actor = doc.get_actor().clone();
     let mut fork = doc.fork_with_author(Some(author(7))).unwrap();
@@ -191,7 +191,7 @@ fn same_author_fork_commits_pending_work_and_rotates_only_the_fork_actor() {
 #[test]
 fn same_author_pending_fork_keeps_newly_committed_draft_state() {
     let local = author(1);
-    let mut source = AutoCommit::from_config(Config::default().signing(local.clone()).unwrap());
+    let mut source = AutoCommit::from_config(Config::default().attested(local.clone()).unwrap());
     source.put(ROOT, "pending", 1).unwrap();
     let mut fork = source
         .fork_with_options(ForkOptions::default().author(Some(local)))
@@ -209,7 +209,7 @@ fn same_author_pending_fork_keeps_newly_committed_draft_state() {
 #[allow(deprecated)]
 fn changed_author_fork_after_empty_transaction_keeps_aligned_publication() {
     let key = SigningKey::from_bytes(&[1; 32]);
-    let mut peer = AutoCommit::from_config(Config::default().signing(author(1)).unwrap());
+    let mut peer = AutoCommit::from_config(Config::default().attested(author(1)).unwrap());
     peer.set_actor(ActorId::from([0xff; 16])).unwrap();
     peer.put(ROOT, "peer", 1).unwrap();
     let requests = peer.signing_requests().unwrap();
@@ -220,7 +220,7 @@ fn changed_author_fork_after_empty_transaction_keeps_aligned_publication() {
         )
     }));
     let bytes = peer.save();
-    let mut source = AutoCommit::from_config(Config::default().signing(author(2)).unwrap());
+    let mut source = AutoCommit::from_config(Config::default().attested(author(2)).unwrap());
     source.set_actor(ActorId::from([0; 16])).unwrap();
     source.load_incremental(&bytes).unwrap();
     let _ = source.delete(ROOT, "missing");
@@ -228,9 +228,11 @@ fn changed_author_fork_after_empty_transaction_keeps_aligned_publication() {
     let mut fork = source
         .fork_with_options(ForkOptions::default().author(Some(author(3))))
         .unwrap();
-    let loaded =
-        Automerge::load_with_options(&fork.save(), LoadOptions::new().signing(author(4)).unwrap())
-            .unwrap();
+    let loaded = Automerge::load_with_options(
+        &fork.save(),
+        LoadOptions::new().attested(author(4)).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         loaded.get_changes(&[]).len(),
         1,

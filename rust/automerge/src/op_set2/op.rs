@@ -401,6 +401,7 @@ impl OpLike for &TxOp {
     fn id_actor(op: &Self) -> ActorIdx {
         op.as_builder().id.actoridx()
     }
+
     fn id_ctr(op: &Self) -> i64 {
         op.as_builder().id.icounter()
     }
@@ -417,9 +418,11 @@ impl OpLike for &TxOp {
     fn id(&self) -> OpId {
         self.as_builder().id
     }
+
     fn obj(&self) -> ObjId {
         self.as_builder().obj
     }
+
     fn action(o: &Self) -> Action {
         o.as_builder().action
     }
@@ -442,15 +445,19 @@ impl OpLike for &TxOp {
     fn raw_value(&self) -> Option<Cow<'_, [u8]>> {
         self.as_builder().value.as_raw()
     }
+
     fn meta_value(&self) -> ValueMeta {
         ValueMeta::from(&self.as_builder().value)
     }
+
     fn insert(o: &Self) -> bool {
         o.as_builder().insert
     }
+
     fn mark_name(o: &Self) -> Option<&str> {
         o.as_builder().mark_name.as_deref()
     }
+
     fn expand(o: &Self) -> bool {
         o.as_builder().expand
     }
@@ -496,9 +503,11 @@ impl OpLike for TxOp {
     fn id(&self) -> OpId {
         self.as_builder().id
     }
+
     fn obj(&self) -> ObjId {
         self.as_builder().obj
     }
+
     fn action(o: &Self) -> Action {
         o.as_builder().action
     }
@@ -521,15 +530,19 @@ impl OpLike for TxOp {
     fn raw_value(&self) -> Option<Cow<'_, [u8]>> {
         self.as_builder().value.as_raw()
     }
+
     fn meta_value(&self) -> ValueMeta {
         ValueMeta::from(&self.as_builder().value)
     }
+
     fn insert(o: &Self) -> bool {
         o.as_builder().insert
     }
+
     fn mark_name(o: &Self) -> Option<&str> {
         o.as_builder().mark_name.as_deref()
     }
+
     fn expand(o: &Self) -> bool {
         o.as_builder().expand
     }
@@ -567,6 +580,7 @@ impl OpLike for ChangeOp {
     fn id_actor(op: &Self) -> ActorIdx {
         op.as_builder().id.actoridx()
     }
+
     fn id_ctr(op: &Self) -> i64 {
         op.as_builder().id.icounter()
     }
@@ -582,9 +596,11 @@ impl OpLike for ChangeOp {
     fn id(&self) -> OpId {
         self.as_builder().id
     }
+
     fn obj(&self) -> ObjId {
         self.as_builder().obj
     }
+
     fn action(o: &Self) -> Action {
         o.as_builder().action
     }
@@ -607,15 +623,19 @@ impl OpLike for ChangeOp {
     fn raw_value(&self) -> Option<Cow<'_, [u8]>> {
         self.as_builder().value.as_raw()
     }
+
     fn meta_value(&self) -> ValueMeta {
         ValueMeta::from(&self.as_builder().value)
     }
+
     fn insert(o: &Self) -> bool {
         o.as_builder().insert
     }
+
     fn mark_name(o: &Self) -> Option<&str> {
         o.as_builder().mark_name.as_deref()
     }
+
     fn expand(o: &Self) -> bool {
         o.as_builder().expand
     }
@@ -712,6 +732,10 @@ impl<'a> OpLike for Op<'a> {
         self.succ()
     }
 
+    /// Sums every increment successor, masked or not: a stored doc op carries
+    /// no per-successor mask flag. Only `IndexBuilder` sees ops under a mask,
+    /// and it gates increments on the clock itself, so the one caller that
+    /// reaches here — `Columns::splice` — is never masked.
     fn insert(o: &Self) -> bool {
         o.insert
     }
@@ -757,26 +781,71 @@ impl<'a> SuccCursors<'a> {
     }
 
     pub(crate) fn add_succ(
-        mut self,
+        self,
         pos: usize,
         id: OpId,
         inc: Option<i64>,
         masked: bool,
     ) -> SuccInsert {
-        let len = self.len() as u64;
-        let mut sub_pos = self.pos();
-        while let Some(i) = self.next() {
+        // a local op is newer than every successor, and `nth` skips whole
+        // runs where the walk decodes each one
+        if self.last_id().is_some_and(|last| last < id) {
+            return SuccInsert {
+                id,
+                pos,
+                inc,
+                len: self.len as u64,
+                sub_pos: self.pos() + self.len,
+                masked,
+            };
+        }
+        SuccPlacer::new(pos, self).place(id, inc, masked)
+    }
+
+    fn last_id(&self) -> Option<OpId> {
+        let n = self.len.checked_sub(1)?;
+        let counter = self.succ_counter.clone().nth(n)?;
+        let actor = self.succ_actor.clone().nth(n)?;
+        Some(OpId::new(counter.into(), actor.into()))
+    }
+}
+
+/// Places new successors of one op, given in ascending order, in a single
+/// walk over its existing ones.
+pub(crate) struct SuccPlacer<'a> {
+    existing: SuccCursors<'a>,
+    /// read from `existing` and greater than every successor placed so far
+    held: Option<OpId>,
+    pos: usize,
+    len: u64,
+    sub_pos: usize,
+}
+
+impl<'a> SuccPlacer<'a> {
+    pub(crate) fn new(pos: usize, existing: SuccCursors<'a>) -> Self {
+        Self {
+            len: existing.len() as u64,
+            sub_pos: existing.pos(),
+            existing,
+            held: None,
+            pos,
+        }
+    }
+
+    pub(crate) fn place(&mut self, id: OpId, inc: Option<i64>, masked: bool) -> SuccInsert {
+        while let Some(i) = self.held.take().or_else(|| self.existing.next()) {
             if i > id {
+                self.held = Some(i);
                 break;
             }
-            sub_pos = self.pos();
+            self.sub_pos = self.existing.pos();
         }
         SuccInsert {
             id,
-            pos,
+            pos: self.pos,
             inc,
-            len,
-            sub_pos,
+            len: self.len,
+            sub_pos: self.sub_pos,
             masked,
         }
     }

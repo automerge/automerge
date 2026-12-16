@@ -1,7 +1,7 @@
 //! Hash-named views of the graph for signing: canonical fragments at any
 //! leveled change, their proof requirements, and published projections.
 //!
-//! Signing documents retain every change hash, so these return `None` only
+//! Attested documents retain every change hash, so these return `None` only
 //! for changes the graph does not hold.
 
 use std::collections::HashSet;

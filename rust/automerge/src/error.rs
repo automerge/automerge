@@ -7,19 +7,20 @@ use thiserror::Error;
 
 pub use crate::change_graph::{MissingDep, UnretainedHashes};
 
-/// A signing-mode current author is absent or cannot supply a usable Ed25519 key.
+/// An attested document's current author is absent or cannot supply a usable
+/// Ed25519 key.
 ///
-/// Returned by signing-mode construction, loading and forking. Rejection
+/// Returned by attested construction, loading and forking. Rejection
 /// leaves the source document unchanged. No signing key is required.
 #[derive(Error, Debug)]
 #[error("{0}")]
-pub struct SigningAuthorError(#[source] pub(crate) SigningAuthorErrorInner);
+pub struct AttestationAuthorError(#[source] pub(crate) AttestationAuthorErrorInner);
 
 #[derive(Error, Debug)]
-pub(crate) enum SigningAuthorErrorInner {
-    #[error("signing mode needs an author")]
+pub(crate) enum AttestationAuthorErrorInner {
+    #[error("an attested document needs an author")]
     MissingAuthor,
-    #[error("signing author is unusable: {0}")]
+    #[error("attested author is unusable: {0}")]
     InvalidKey(#[source] crate::signature::ed25519::error::VerifyingAuthor),
 }
 
@@ -107,9 +108,9 @@ pub enum AutomergeError {
     #[error(transparent)]
     MalformedBundle(#[from] crate::MalformedBundle),
     #[error(transparent)]
-    Signing(#[from] crate::signature::error::SigningError),
+    Signing(#[from] crate::signature::error::AttestationError),
     #[error(transparent)]
-    SigningAuthor(#[from] SigningAuthorError),
+    SigningAuthor(#[from] AttestationAuthorError),
 }
 
 impl AutomergeError {

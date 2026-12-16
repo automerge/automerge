@@ -22,7 +22,7 @@ pub struct LoadOptions {
     text_encoding: TextEncoding,
     author: Option<Author<'static>>,
     write_frontier: std::collections::HashMap<Author<'static>, Vec<ChangeHash>>,
-    signing: Option<crate::signature::ed25519::VerifyingAuthor<'static>>,
+    attested: Option<crate::signature::ed25519::VerifyingAuthor<'static>>,
 }
 
 impl LoadOptions {
@@ -68,7 +68,7 @@ impl LoadOptions {
     /// through all visible [`ScalarValue::Str`](crate::ScalarValue::Str) values and emit a change which creates a new
     /// [`ObjType::Text`] at the same path with the same content.
     ///
-    /// Under [`LoadOptions::signing`] the migration change is ordinary new
+    /// Under [`LoadOptions::attested`] the migration change is ordinary new
     /// local work authored by the configured author: an unpublished draft
     /// with a signing request, omitted from saves until signed, while the
     /// loaded history remains published.
@@ -93,27 +93,29 @@ impl LoadOptions {
     pub fn author(self, author: Author<'static>) -> Self {
         Self {
             author: Some(author),
-            signing: None,
+            attested: None,
             ..self
         }
     }
 
-    /// Load in required signing mode with `author` as the local author,
+    /// Load as an attested document with `author` as the local author,
     /// admitting only canonical groups with complete proof. Replaces a
     /// previous [`Self::author`] choice.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::SigningAuthorError`] if `author` is not a usable
+    /// Returns [`crate::AttestationAuthorError`] if `author` is not a usable
     /// Ed25519 key.
-    pub fn signing(self, author: Author<'static>) -> Result<Self, crate::SigningAuthorError> {
+    pub fn attested(self, author: Author<'static>) -> Result<Self, crate::AttestationAuthorError> {
         let verifier =
             crate::signature::ed25519::VerifyingAuthor::new(author.clone()).map_err(|e| {
-                crate::SigningAuthorError(crate::error::SigningAuthorErrorInner::InvalidKey(e))
+                crate::AttestationAuthorError(
+                    crate::error::AttestationAuthorErrorInner::InvalidKey(e),
+                )
             })?;
         Ok(Self {
             author: Some(author),
-            signing: Some(verifier),
+            attested: Some(verifier),
             ..self
         })
     }
@@ -146,7 +148,7 @@ impl LoadOptions {
             Some(author) => options.author(author),
             None => options,
         };
-        options.signing = self.signing;
+        options.attested = self.attested;
         options
     }
 }
@@ -160,7 +162,7 @@ impl std::default::Default for LoadOptions {
             text_encoding: TextEncoding::platform_default(),
             author: None,
             write_frontier: std::collections::HashMap::new(),
-            signing: None,
+            attested: None,
         }
     }
 }
@@ -363,10 +365,17 @@ impl Automerge {
 
     /// Return a copy of this document with its data anonymized.
     ///
-    /// A signing document's copy is unsigned: a diagnostic without proofs or
+    /// An attested document's copy is unsigned: a diagnostic without proofs or
     /// drafts.
     pub fn anonymize(&self) -> Result<Self, crate::AnonymizeError> {
         Ok(Self(self.0.anonymize()?))
+    }
+
+    /// Like [`Self::anonymize`], but deterministic: anonymizing the same
+    /// document with the same `seed` always produces the same result,
+    /// including the same rewritten change hashes.
+    pub fn anonymize_with_seed(&self, seed: [u8; 32]) -> Result<Self, crate::AnonymizeError> {
+        Ok(Self(self.0.anonymize_with_seed(seed)?))
     }
 
     /// Overwrite the keys of the root object with the values from `value`
@@ -435,7 +444,7 @@ impl Automerge {
     /// Until every one of `heads` is in the document the author is hidden
     /// entirely. Hidden changes, including this document's own author's, are
     /// still recorded, saved and synced; sequence positions refer to the
-    /// visible document. Take a [`Self::viewpoint`] beforehand and call
+    /// visible document. Take a [`Self::view_point`] beforehand and call
     /// [`Self::diff`] to get the resulting patches.
     ///
     /// Rebuilds the document's indexes when the visible set changes.
@@ -482,20 +491,12 @@ impl Automerge {
     pub fn get_write_frontier(
         &self,
     ) -> std::collections::HashMap<Author<'static>, Vec<ChangeHash>> {
-        let doc = &self.0;
-        doc.write_frontier()
-            .iter()
-            .map(|(author, heads)| {
-                let hashes = heads
-                    .iter()
-                    .filter_map(|boundary| match boundary {
-                        FrontierHead::Hash(hash) => Some(*hash),
-                        FrontierHead::Id(id) => doc.change_id_to_hash(id).ok().flatten(),
-                    })
-                    .collect();
-                (author.clone(), hashes)
-            })
-            .collect()
+        self.write_frontier().get_write_frontier().clone()
+    }
+
+    /// Return the current [`WriteFrontier`](crate::WriteFrontier) policy.
+    pub fn write_frontier(&self) -> crate::WriteFrontier {
+        super::hash_frontier(&self.0, self.0.write_frontier())
     }
 
     /// Test oracle: the current view read through the filtered, non-indexed
@@ -505,9 +506,22 @@ impl Automerge {
         self.0.read_forced_slow_hydrate()
     }
 
-    /// The document's current [`Viewpoint`](crate::Viewpoint).
-    pub fn viewpoint(&self) -> crate::Viewpoint {
-        self.0.viewpoint()
+    /// The [`ViewPoint`](crate::ViewPoint) of the current state of this
+    /// document: its current heads and write-frontier.
+    ///
+    /// This provides a way to snapshot the document before later changes. That
+    /// is, if the document undergoes further changes, the previous state could
+    /// be read again by using the view point.
+    pub fn view_point(&self) -> crate::ViewPoint {
+        crate::ViewPoint::new(self.get_heads()).with_write_frontier(self.write_frontier())
+    }
+
+    /// A [`ViewPoint`](crate::ViewPoint) built from heads alone follows the
+    /// document's write-frontier at whatever time it is read. This pins such
+    /// a view point to the document's current write-frontier; one which
+    /// already has a write-frontier is returned unchanged.
+    pub fn view_at(&self, at: impl Into<crate::ViewPoint>) -> crate::ViewPoint {
+        at.into().or_write_frontier(|| self.write_frontier())
     }
 
     pub fn get_actors_for_author(&self, author: &Author<'_>) -> Vec<ActorId> {
@@ -588,22 +602,22 @@ impl Automerge {
     /// Fork this document at the current point for use by `author`.
     ///
     /// The fork is a full copy with a fresh actor, like `fork`, whose local
-    /// author is `author` instead of this document's. Unsigned documents
+    /// author is `author` instead of this document's. Unattested documents
     /// accept any author, including `None`. Historical authors, proofs and the
     /// source document are never changed. Requesting this document's own
     /// author behaves exactly like `fork`.
     ///
     /// # Errors
     ///
-    /// In required signing mode the new author must be a usable Ed25519 key
-    /// ([`SigningAuthorError`]), and switching to a *different* author is only
+    /// In an attested document the new author must be a usable Ed25519 key
+    /// ([`AttestationAuthorError`]), and switching to a *different* author is only
     /// allowed once no local draft remains unpublished
-    /// ([`SigningError::UnpublishedLocalChanges`]); retained incoming groups
+    /// ([`AttestationError::UnpublishedLocalChanges`]); retained incoming groups
     /// do not block. Publish the drafts first (see `signing_requests`) or keep
     /// the current author.
     ///
-    /// [`SigningAuthorError`]: crate::SigningAuthorError
-    /// [`SigningError::UnpublishedLocalChanges`]: crate::signature::error::SigningError::UnpublishedLocalChanges
+    /// [`AttestationAuthorError`]: crate::AttestationAuthorError
+    /// [`AttestationError::UnpublishedLocalChanges`]: crate::signature::error::AttestationError::UnpublishedLocalChanges
     pub fn fork_with_author(
         &self,
         author: Option<Author<'static>>,
@@ -630,16 +644,24 @@ impl Automerge {
     ///
     /// This will create a new actor ID for the forked document.
     ///
+    /// The fork reads under the write-frontier of `at`; heads, or a view
+    /// point without a write-frontier, carry the document's.
+    ///
     /// # Errors
     ///
-    /// Fails in required signing mode
-    /// ([`SigningError::ForkAtNotSupported`]): a historical view can't be
+    /// Fails in an attested document
+    /// ([`AttestationError::ForkAtNotSupported`]): a historical view can't be
     /// signed.
     ///
-    /// [`SigningError::ForkAtNotSupported`]: crate::signature::error::SigningError::ForkAtNotSupported
-    pub fn fork_at(&self, heads: &[ChangeHash]) -> Result<Self, AutomergeError> {
-        let ids = super::strict_ids(&self.0, heads)?;
-        Ok(Self(self.0.fork_at(&ids)?))
+    /// [`AttestationError::ForkAtNotSupported`]: crate::signature::error::AttestationError::ForkAtNotSupported
+    pub fn fork_at(&self, at: impl Into<crate::ViewPoint>) -> Result<Self, AutomergeError> {
+        let at = at.into();
+        let ids = super::strict_ids(&self.0, at.heads())?;
+        let write_frontier = match at.write_frontier() {
+            Some(frontier) => frontier.get_write_frontier().clone().into(),
+            None => self.0.write_frontier().clone(),
+        };
+        Ok(Self(self.0.fork_at_under(&ids, write_frontier)?))
     }
 
     pub fn diff_opset(&self, other: &Self) -> Result<(), AutomergeError> {
@@ -655,6 +677,10 @@ impl Automerge {
     /// can be loaded: see [`VerificationMode::DontCheck`].
     ///
     /// This is useful for debugging as it allows you to examine a corrupted document.
+    ///
+    /// The resulting document is only intended for inspection (e.g. with
+    /// [`crate::ReadDoc`] methods): there is no guarantee that other operations
+    /// will work on it. In particular, [`Automerge::save`] may panic.
     pub fn load_unverified_heads(data: &[u8]) -> Result<Self, AutomergeError> {
         Self::load_with_options(
             data,
@@ -678,10 +704,10 @@ impl Automerge {
     /// Best-effort rescue for documents which fail strict loading.
     ///
     /// This returns only the current hydrated value and does not preserve the original change graph.
-    /// Signed data fails with [`SigningError::RescueNotSupported`] rather than being presented as
+    /// Signed data fails with [`AttestationError::RescueNotSupported`] rather than being presented as
     /// if it had loaded without its guarantees.
     ///
-    /// [`SigningError::RescueNotSupported`]: crate::signature::error::SigningError::RescueNotSupported
+    /// [`AttestationError::RescueNotSupported`]: crate::signature::error::AttestationError::RescueNotSupported
     pub fn rescue(data: &[u8]) -> Result<hydrate::Value, AutomergeError> {
         crate::automerge::Automerge::rescue(data)
     }
@@ -744,12 +770,12 @@ impl Automerge {
     /// Idempotent: changes already applied are ignored.
     ///
     /// Accepts anything convertible into a [`LoadedGroup`](crate::LoadedGroup):
-    /// a [`Change`], or the bytes of one encoded group. In signing mode each
+    /// a [`Change`], or the bytes of one encoded group. In an attested document each
     /// group must carry its own complete proof; bare changes fail with
-    /// [`SigningError::UnauthenticatedChanges`]. Unsigned documents reject
+    /// [`AttestationError::UnauthenticatedChanges`]. Unattested documents reject
     /// signed input whole rather than strip its proof.
     ///
-    /// [`SigningError::UnauthenticatedChanges`]: crate::signature::error::SigningError::UnauthenticatedChanges
+    /// [`AttestationError::UnauthenticatedChanges`]: crate::signature::error::AttestationError::UnauthenticatedChanges
     pub fn apply_changes<I>(&mut self, changes: I) -> Result<(), AutomergeError>
     where
         I: IntoIterator,
@@ -764,7 +790,7 @@ impl Automerge {
     }
 
     /// Verify and insert signatures for applied changes, then complete
-    /// publication once. See [`crate::signing`].
+    /// publication once. See [`crate::attestation`].
     pub fn insert_signatures(
         &mut self,
         inputs: impl IntoIterator<Item = (ChangeHash, crate::signature::ed25519::Signature)>,
@@ -772,13 +798,13 @@ impl Automerge {
         self.0.insert_signatures(inputs)
     }
 
-    /// Owned messages for every unsigned local draft. See [`crate::signing`].
+    /// Owned messages for every unsigned local draft. See [`crate::attestation`].
     ///
     /// # Errors
-    /// Returns a mode error for unsigned documents.
+    /// Returns a mode error for unattested documents.
     pub fn signing_requests(
         &mut self,
-    ) -> Result<crate::SigningRequests, crate::signing::error::SigningMode> {
+    ) -> Result<crate::SigningRequests, crate::attestation::error::NotAttested> {
         self.0.signing_requests()
     }
 
@@ -787,19 +813,19 @@ impl Automerge {
         self.0.has_unpublished_changes()
     }
 
-    /// Whether the document is in required signing mode.
-    pub fn is_signing(&self) -> bool {
-        self.0.is_signing()
+    /// Whether the document is in an attested document.
+    pub fn is_attested(&self) -> bool {
+        self.0.is_attested()
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
     ///
-    /// Both documents must share a signing mode
-    /// ([`SigningError::MergeModeMismatch`] otherwise). Between signing
+    /// Both documents must agree on attestation
+    /// ([`AttestationError::MergeModeMismatch`] otherwise). Between signing
     /// documents only `other`'s published history moves, with its proof;
     /// its local drafts stay with it.
     ///
-    /// [`SigningError::MergeModeMismatch`]: crate::signature::error::SigningError::MergeModeMismatch
+    /// [`AttestationError::MergeModeMismatch`]: crate::signature::error::AttestationError::MergeModeMismatch
     pub fn merge(&mut self, other: &mut Self) -> Result<Vec<ChangeHash>, AutomergeError> {
         self.0.merge(&mut other.0)?;
         Ok(self.get_heads())
@@ -807,13 +833,13 @@ impl Automerge {
 
     /// Save the entirety of this document in a compact form.
     ///
-    /// In required signing mode only *published* history is saved: its
+    /// In an attested document only *published* history is saved: its
     /// fragments, oldest first, each followed by the signatures chunk proving
     /// it (no bytes for an empty document). Local drafts and pending incoming
     /// groups are not saved and remain in the live document; check
     /// [`Self::has_unpublished_changes`] before shutdown. Neither the signing
     /// mode nor the published clock is saved: load with
-    /// [`LoadOptions::signing`](crate::LoadOptions::signing) and the loader
+    /// [`LoadOptions::attested`](crate::LoadOptions::attested) and the loader
     /// re-derives publication from the proofs. Unsigned loaders reject signed
     /// bytes.
     pub fn save_with_options(&self, options: SaveOptions) -> Vec<u8> {
@@ -849,7 +875,7 @@ impl Automerge {
     /// Save the changes since the given heads, as one bundle: cheap to send
     /// right after a small edit.
     ///
-    /// In required signing mode the output holds only *published* history, as
+    /// In an attested document the output holds only *published* history, as
     /// whole fragments each followed by its signatures chunk. A fragment is
     /// sent whole whenever any of its members lies outside the causal past of
     /// `heads`, so already-known changes and proofs may be resent; receivers
@@ -881,16 +907,15 @@ impl Automerge {
     }
 
     /// Create patches representing the change in the current state of the document between
-    /// `before` and `after`, each heads or a [`Viewpoint`](crate::Viewpoint) (see
-    /// [`HeadsOrViewpoint`](crate::HeadsOrViewpoint)). If the arguments are reverse it will
-    /// observe the same changes in the opposite order.
+    /// `before` and `after`, each a [`ViewPoint`](crate::ViewPoint) or heads. If the
+    /// arguments are reverse it will observe the same changes in the opposite order.
     pub fn diff(
         &self,
-        before: impl crate::HeadsOrViewpoint,
-        after: impl crate::HeadsOrViewpoint,
+        before: impl Into<crate::ViewPoint>,
+        after: impl Into<crate::ViewPoint>,
     ) -> Vec<Patch> {
-        let before = before.into_viewpoint(&self.0);
-        let after = after.into_viewpoint(&self.0);
+        let before = super::core_viewpoint(&self.0, &before.into());
+        let after = super::core_viewpoint(&self.0, &after.into());
         self.0.diff(before, after).unwrap_or_default()
     }
 
@@ -899,12 +924,12 @@ impl Automerge {
     pub fn diff_obj(
         &self,
         obj: &ExId,
-        before: impl crate::HeadsOrViewpoint,
-        after: impl crate::HeadsOrViewpoint,
+        before: impl Into<crate::ViewPoint>,
+        after: impl Into<crate::ViewPoint>,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
-        let before = before.into_viewpoint(&self.0);
-        let after = after.into_viewpoint(&self.0);
+        let before = super::core_viewpoint(&self.0, &before.into());
+        let after = super::core_viewpoint(&self.0, &after.into());
         self.0.diff_obj(obj, before, after, recursive)
     }
 
@@ -1009,8 +1034,8 @@ impl Automerge {
     /// Get every applied change that is not a transitive dependency of
     /// `have_deps`.
     ///
-    /// An inspector: in required signing mode it includes unpublished drafts
-    /// and carries no proof, and a signing receiver rejects the bare changes.
+    /// An inspector: in an attested document it includes unpublished drafts
+    /// and carries no proof, and an attested receiver rejects the bare changes.
     /// Transfer published history with [`Self::save`], [`Self::save_after`],
     /// [`Self::merge`] or fragments instead.
     pub fn get_changes(&self, have_deps: &[ChangeHash]) -> Vec<Change> {
@@ -1041,11 +1066,11 @@ impl Automerge {
         self.0.hash_for_opid(exid).ok().flatten()
     }
 
-    pub fn hydrate(&self, heads: Option<&[ChangeHash]>) -> hydrate::Value {
-        let ids = heads.map(|h| super::known_ids(&self.0, h));
-        self.0
-            .hydrate(ids.as_deref())
-            .expect("known heads always resolve")
+    /// Materialise the whole document at the given [`ViewPoint`](crate::ViewPoint),
+    /// or the current document when `at` is `None`.
+    pub fn hydrate(&self, at: Option<crate::ViewPoint>) -> hydrate::Value {
+        let at = at.map(|at| super::core_viewpoint(&self.0, &at));
+        self.0.hydrate(at).expect("known heads always resolve")
     }
 
     pub fn text_encoding(&self) -> TextEncoding {
@@ -1082,8 +1107,8 @@ impl Automerge {
     ///
     /// # Errors
     ///
-    /// [`SigningError::AuditModeRequired`](crate::signature::error::SigningError::AuditModeRequired)
-    /// for a signing document, which comes back unchanged inside the error.
+    /// [`AttestationError::AuditModeRequired`](crate::signature::error::AttestationError::AuditModeRequired)
+    /// for an attested document, which comes back unchanged inside the error.
     pub fn into_next(self) -> Result<crate::next::Automerge, DisableAuditModeError<Self>> {
         self.0
             .disable_audit_mode()

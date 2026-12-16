@@ -36,6 +36,26 @@ pub(crate) fn anonymize_doc<H: HashRetention>(
     Anonymization::new(rand::make_rng()).anonymize_doc(document)
 }
 
+/// Return a new document anonymized deterministically from `seed`.
+///
+/// Anonymizing the same document with the same seed always produces the same
+/// result, including the same rewritten change hashes. This is useful for
+/// reproducing an anonymized document, or for tests which depend on the
+/// shape of the anonymized history.
+pub fn anonymize_with_seed(
+    document: &crate::Automerge,
+    seed: [u8; 32],
+) -> Result<crate::Automerge, AnonymizeError> {
+    Anonymization::from_seed(seed).anonymize(document)
+}
+
+pub(crate) fn anonymize_doc_with_seed<H: HashRetention>(
+    document: &Automerge<H>,
+    seed: [u8; 32],
+) -> Result<Automerge<H>, AnonymizeError> {
+    Anonymization::from_seed(seed).anonymize_doc(document)
+}
+
 struct Anonymization {
     rng: StdRng,
     structural_permutations: StructuralPermutations,
@@ -58,7 +78,6 @@ impl Anonymization {
         }
     }
 
-    #[cfg(test)]
     fn from_seed(seed: [u8; 32]) -> Self {
         use rand::SeedableRng as _;
 
@@ -403,7 +422,7 @@ mod shape;
 
 #[cfg(test)]
 mod tests {
-    use super::{shape::ShapeSignature, Anonymization, Key, OpType};
+    use super::{anonymize_with_seed, shape::ShapeSignature, Anonymization, Key, OpType};
     use crate::transaction::{CommitOptions, Transactable};
     use crate::{AutoCommit, Automerge, ObjType, ReadDoc, ScalarValue, ROOT};
     use std::collections::{HashMap, HashSet};
@@ -478,15 +497,9 @@ mod tests {
         source.commit();
 
         let source = Automerge::load(&source.save()).unwrap();
-        let anonymized = Anonymization::from_seed([7; 32])
-            .anonymize(&source)
-            .unwrap();
-        let anonymized_again = Anonymization::from_seed([7; 32])
-            .anonymize(&source)
-            .unwrap();
-        let differently_anonymized = Anonymization::from_seed([8; 32])
-            .anonymize(&source)
-            .unwrap();
+        let anonymized = anonymize_with_seed(&source, [7; 32]).unwrap();
+        let anonymized_again = anonymize_with_seed(&source, [7; 32]).unwrap();
+        let differently_anonymized = anonymize_with_seed(&source, [8; 32]).unwrap();
 
         assert_eq!(anonymized.save(), anonymized_again.save());
         assert_ne!(anonymized.save(), differently_anonymized.save());

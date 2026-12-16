@@ -309,18 +309,16 @@ pub use audit::transaction;
 pub mod next;
 mod types;
 mod value;
+mod view_point;
 mod write_frontier;
 
 pub use crate::anonymize::AnonymizeError;
-pub use crate::audit::{
-    AutoCommit, Automerge, HeadsOrViewpoint, LoadOptions, ReadDoc, SaveOptions,
-};
-pub use crate::automerge::signing::{
+pub use crate::audit::{AutoCommit, Automerge, LoadOptions, ReadDoc, SaveOptions};
+pub use crate::automerge::attestation::{
     PublicationError, SignatureBatchOutcome, SignatureInsertError, SignatureInsertOutcome,
     SignatureRejection, SigningRequest, SigningRequests,
 };
-pub use crate::automerge::view::Viewpoint;
-pub use crate::automerge::{signing, OnPartialLoad, StringMigration};
+pub use crate::automerge::{attestation, OnPartialLoad, StringMigration};
 #[doc(hidden)]
 pub use audit::{Fragment, FragmentMeta};
 pub use author::Author;
@@ -331,7 +329,7 @@ pub use config::{Config, ForkOptions};
 pub use cursor::{Cursor, CursorPosition, MoveCursor, OpCursor};
 pub use error::InvalidActorId;
 pub use error::InvalidChangeHashSlice;
-pub use error::{AutomergeError, SigningAuthorError};
+pub use error::{AttestationAuthorError, AutomergeError};
 pub use exid::{ExId as ObjId, ObjIdFromBytesError};
 pub use legacy::Change as ExpandedChange;
 pub use op_set2::{ChangeMetadata, Parent, Parents, ScalarValue as ScalarValueRef, ValueRef};
@@ -349,6 +347,7 @@ pub use text_value::ConcreteTextValue;
 pub use tx::BlockOrText;
 pub use types::{ActorId, ChangeHash, ObjType, OpType, ParseChangeHashError, Prop, TextEncoding};
 pub use value::{ScalarValue, Value};
+pub use view_point::{ViewPoint, WriteFrontier};
 
 /// The object ID for the root map of a document
 pub const ROOT: ObjId = ObjId::Root;

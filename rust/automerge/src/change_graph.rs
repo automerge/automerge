@@ -345,6 +345,29 @@ impl<H: HashRetention> ChangeGraph<H> {
         clock
     }
 
+    /// Whether `actor`'s change at `predecessor_seq` is in the history of
+    /// `deps`. By sequence clock, not op visibility, so empty changes count.
+    pub(crate) fn has_actor_predecessor(
+        &self,
+        deps: &[ChangeHash],
+        actor: usize,
+        predecessor_seq: u64,
+    ) -> bool {
+        let Some(predecessor) = u32::try_from(predecessor_seq)
+            .ok()
+            .and_then(|seq| self.hash_for_actor_seq(actor, seq))
+        else {
+            return false;
+        };
+        if deps.contains(&predecessor) {
+            return true;
+        }
+        let nodes: Vec<NodeIdx> = deps.iter().filter_map(|h| self.node_by_hash(h)).collect();
+        self.calculate_clock(nodes)
+            .get_for_actor(&actor)
+            .is_some_and(|seq| u64::from(seq.get()) == predecessor_seq)
+    }
+
     fn deps_iter(&self) -> impl Iterator<Item = NodeIdx> + '_ {
         self.node_ids().flat_map(|n| self.parents(n))
     }

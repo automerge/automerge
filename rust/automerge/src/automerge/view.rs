@@ -83,6 +83,18 @@ impl From<&[ChangeId]> for Viewpoint {
     }
 }
 
+impl From<Vec<ChangeId>> for Viewpoint {
+    fn from(heads: Vec<ChangeId>) -> Self {
+        Viewpoint::at_heads(heads)
+    }
+}
+
+impl<const N: usize> From<[ChangeId; N]> for Viewpoint {
+    fn from(heads: [ChangeId; N]) -> Self {
+        Viewpoint::at_heads(heads.to_vec())
+    }
+}
+
 impl From<&Vec<ChangeId>> for Viewpoint {
     fn from(heads: &Vec<ChangeId>) -> Self {
         Viewpoint::at_heads(heads.clone())

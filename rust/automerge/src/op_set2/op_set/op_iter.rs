@@ -7,7 +7,7 @@ use crate::{
     op_set2::{
         op::SuccCursors,
         types::{Action, ActorIdx, KeyRef, ScalarValue},
-        OpSet, SuccInsert,
+        OpSet,
     },
     types::{ElemId, ObjId, OpId, TextEncoding},
 };
@@ -1469,17 +1469,13 @@ impl<'a> SuccIterIter<'a> {
         }
     }
 
-    pub(crate) fn add_succ_at(
-        &mut self,
-        pos: usize,
-        id: OpId,
-        inc: Option<i64>,
-        masked: bool,
-    ) -> Option<SuccInsert> {
+    /// The successors of the op at row `pos`, which must not precede a row
+    /// already asked for.
+    pub(crate) fn cursors_at(&mut self, pos: usize) -> Option<SuccCursors<'a>> {
         if pos > self.count.pos() {
             let _ = self.nth(pos - self.count.pos() - 1);
         }
-        Some(self.clone().next()?.add_succ(pos, id, inc, masked))
+        self.clone().next()
     }
 }
 

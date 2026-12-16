@@ -12,8 +12,29 @@ pub(crate) enum FrontierHead {
     Hash(ChangeHash),
 }
 
+impl FrontierHead {
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (FrontierHead::Id(a), FrontierHead::Id(b)) => {
+                a.actor().cmp(b.actor()).then_with(|| a.seq().cmp(&b.seq()))
+            }
+            (FrontierHead::Hash(a), FrontierHead::Hash(b)) => a.cmp(b),
+            (FrontierHead::Id(_), FrontierHead::Hash(_)) => Ordering::Less,
+            (FrontierHead::Hash(_), FrontierHead::Id(_)) => Ordering::Greater,
+        }
+    }
+}
+
+fn normalized(mut heads: Vec<FrontierHead>) -> Vec<FrontierHead> {
+    heads.sort_unstable_by(FrontierHead::order);
+    heads.dedup();
+    heads
+}
+
 /// For each masked [`Author`], the inclusive heads beyond which their
-/// changes are hidden.
+/// changes are hidden. Each author's heads are kept sorted and unique, so
+/// frontiers naming the same changes compare equal.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct WriteFrontier {
     author_frontier: HashMap<Author<'static>, Vec<FrontierHead>>,
@@ -28,7 +49,10 @@ impl WriteFrontier {
         Self {
             author_frontier: frontier
                 .into_iter()
-                .map(|(author, ids)| (author, ids.into_iter().map(FrontierHead::Id).collect()))
+                .map(|(author, ids)| {
+                    let heads = ids.into_iter().map(FrontierHead::Id).collect();
+                    (author, normalized(heads))
+                })
                 .collect(),
         }
     }
@@ -64,11 +88,27 @@ impl WriteFrontier {
             .collect()
     }
 
-    pub(crate) fn heads_mut(&mut self) -> impl Iterator<Item = &mut FrontierHead> {
-        self.author_frontier.values_mut().flatten()
+    /// Rewrites every boundary `resolve` returns a replacement for.
+    pub(crate) fn resolve_heads(
+        &mut self,
+        mut resolve: impl FnMut(&FrontierHead) -> Option<FrontierHead>,
+    ) {
+        for heads in self.author_frontier.values_mut() {
+            let mut changed = false;
+            for head in heads.iter_mut() {
+                if let Some(resolved) = resolve(head) {
+                    *head = resolved;
+                    changed = true;
+                }
+            }
+            if changed {
+                *heads = normalized(std::mem::take(heads));
+            }
+        }
     }
 
     pub(crate) fn mask_author(&mut self, author: Author<'static>, heads: Vec<FrontierHead>) {
+        let heads = normalized(heads);
         self.author_frontier.insert(author, heads);
     }
 
@@ -83,7 +123,8 @@ impl From<HashMap<Author<'static>, Vec<ChangeHash>>> for WriteFrontier {
             author_frontier: write_frontier
                 .into_iter()
                 .map(|(author, hashes)| {
-                    (author, hashes.into_iter().map(FrontierHead::Hash).collect())
+                    let heads = hashes.into_iter().map(FrontierHead::Hash).collect();
+                    (author, normalized(heads))
                 })
                 .collect(),
         }

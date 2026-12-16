@@ -414,7 +414,9 @@ impl TryFrom<JS> for automerge_sync::State {
                         match s.as_str() {
                             "message-v1" => caps.push(automerge_sync::Capability::MessageV1),
                             "message-v2" => caps.push(automerge_sync::Capability::MessageV2),
-                            "supports-sync-reset" => {
+                            // exportSyncState writes "sync-reset", so accept it alongside
+                            // the "supports-sync-reset" message flag name.
+                            "sync-reset" | "supports-sync-reset" => {
                                 caps.push(automerge_sync::Capability::SyncReset)
                             }
                             _ => {}
@@ -1500,14 +1502,46 @@ impl Automerge {
     }
 
     pub(crate) fn import(&self, id: JsValue) -> Result<(ObjId, am::ObjType), error::ImportObj> {
+        self.import_at(id, None)
+    }
+
+    /// Import an object ID or path, following a path as it was at `at`, or at
+    /// the latest document if `at` is `None`.
+    pub(crate) fn import_at(
+        &self,
+        id: JsValue,
+        at: Option<&crate::doc::View>,
+    ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
         if let Some(s) = id.as_string() {
-            self.import_str(&s)
+            self.import_str(&s, at)
         } else {
             Err(error::ImportObj::NotString)
         }
     }
 
-    pub(crate) fn import_str(&self, s: &str) -> Result<(ObjId, am::ObjType), error::ImportObj> {
+    /// Import the object `id` names at `at`, or at the latest document if `at`
+    /// is `None`, reading the root when `id` is not a string.
+    ///
+    /// Without a view point, an `id` that names nothing also reads the root.
+    /// With one, it is an error, so a read at an earlier version never
+    /// silently reads the root instead.
+    pub(crate) fn import_or_root(
+        &self,
+        id: JsValue,
+        at: Option<&crate::doc::View>,
+    ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
+        match (self.import_at(id, at), at) {
+            (Ok(obj), _) => Ok(obj),
+            (Err(error::ImportObj::NotString), _) | (Err(_), None) => Ok((ROOT, am::ObjType::Map)),
+            (Err(e), Some(_)) => Err(e),
+        }
+    }
+
+    fn import_str(
+        &self,
+        s: &str,
+        at: Option<&crate::doc::View>,
+    ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
         // valid formats are
         // 123@aabbcc
         // 123@aabccc/prop1/prop2/prop3
@@ -1521,15 +1555,16 @@ impl Automerge {
                 .import(obj.unwrap_or_default())
                 .map_err(error::ImportObj::BadImport)?
         };
-        self.import_path(id, obj_type, components)
+        self.import_path(id, obj_type, components, at)
             .map_err(|e| error::ImportObj::InvalidPath(s.to_string(), Box::new(e)))
     }
 
-    pub(crate) fn import_path<'a, I: Iterator<Item = &'a str>>(
+    fn import_path<'a, I: Iterator<Item = &'a str>>(
         &self,
         mut obj: ObjId,
         mut obj_type: am::ObjType,
         components: I,
+        at: Option<&crate::doc::View>,
     ) -> Result<(ObjId, am::ObjType), error::ImportPath> {
         for (i, prop) in components.enumerate() {
             if prop.is_empty() {
@@ -1537,12 +1572,12 @@ impl Automerge {
             }
             let is_map = matches!(obj_type, am::ObjType::Map | am::ObjType::Table);
             let val = if is_map {
-                self.doc.get(&obj, prop.into(), None)?
+                self.doc.get(&obj, prop.into(), at)?
             } else {
                 let idx = prop
                     .parse()
                     .map_err(|_| error::ImportPath::IndexNotInteger(i, prop.to_string()))?;
-                self.doc.get(&obj, am::Prop::Seq(idx), None)?
+                self.doc.get(&obj, am::Prop::Seq(idx), at)?
             };
             match val {
                 Some((am::Value::Object(am::ObjType::Map), id)) => {
@@ -2004,6 +2039,48 @@ pub(crate) mod error {
     }
 
     #[derive(Debug, thiserror::Error)]
+    pub enum BadViewPoint {
+        #[error("a view point must be an array of heads or an object with a `heads` property")]
+        NotHeadsOrObject,
+        #[error("a view point object must have a `heads` property")]
+        MissingHeads,
+        #[error(transparent)]
+        GetProp(#[from] GetProp),
+        #[error(transparent)]
+        BadHeads(#[from] BadChangeHashes),
+        #[error("invalid `writeFrontier`: {0}")]
+        BadWriteFrontier(#[from] BadWriteFrontier),
+    }
+
+    impl From<BadViewPoint> for JsValue {
+        fn from(e: BadViewPoint) -> Self {
+            JsValue::from(e.to_string())
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    pub enum BadWriteFrontier {
+        #[error("a write frontier must be an object mapping authors to heads")]
+        NotObject,
+        #[error("write frontier keys must be author strings")]
+        KeyNotString,
+        #[error(transparent)]
+        GetProp(#[from] GetProp),
+        #[error("author {0}: {1}")]
+        BadAuthor(String, automerge::error::InvalidAuthor),
+        #[error("heads for author {0}: {1}")]
+        BadHeads(String, BadChangeHashes),
+        #[error("heads for author {0} were missing")]
+        MissingHeads(String),
+    }
+
+    impl From<BadWriteFrontier> for JsValue {
+        fn from(e: BadWriteFrontier) -> Self {
+            JsValue::from(e.to_string())
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
     pub enum BadChangeHashSet {
         #[error("not an object")]
         NotObject,
@@ -2255,7 +2332,7 @@ pub(crate) mod error {
     pub struct BadMoveCursor;
 
     #[derive(Debug, thiserror::Error)]
-    #[error("expand must be 'left', 'right', 'both', or 'none' - is 'right' by default")]
+    #[error("expand must be 'before', 'after', 'both', or 'none' - is 'after' by default")]
     pub struct BadExpand;
 
     #[derive(Debug, thiserror::Error)]

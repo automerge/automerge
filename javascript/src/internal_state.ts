@@ -1,4 +1,4 @@
-import type { Automerge, Heads, ObjID, Patch } from "./wasm_types.js"
+import type { Automerge, Heads, ObjID, Patch, ViewPoint } from "./wasm_types.js"
 
 import { CLEAR_CACHE, IS_PROXY, OBJECT_ID, STATE, TRACE } from "./constants.js"
 
@@ -6,7 +6,17 @@ import { Doc, PatchCallback } from "./types.js"
 
 export interface InternalState<T> {
   handle: Automerge
-  heads: Heads | undefined
+  /** For a view, the whole view point (heads and write-frontier) it was made
+   *  at. Set when the state is made and never changed, so every object of the
+   *  view reads at it.
+   */
+  viewedAt: ViewPoint | undefined
+  /** For a document that a later operation has superseded, or whose change
+   *  callback is running, the view point it stays at. It is written into a
+   *  state that nested objects share with later versions of the document, so
+   *  only the document's root reads at it.
+   */
+  supersededAt?: ViewPoint
   freeze: boolean
   mostRecentPatch: {
     before: Heads | undefined
@@ -14,6 +24,18 @@ export interface InternalState<T> {
     patches: Patch[]
   }
   patchCallback?: PatchCallback<T>
+}
+
+/** Whether a document can no longer be changed: it is a view, or a later
+ *  operation has superseded it. */
+export function _isOutdated<T>(state: InternalState<T>): boolean {
+  return state.viewedAt !== undefined || state.supersededAt !== undefined
+}
+
+/** The view point a document's root reads at, or `undefined` for the current
+ *  document. */
+export function _pinnedAt<T>(state: InternalState<T>): ViewPoint | undefined {
+  return state.viewedAt ?? state.supersededAt
 }
 
 export function _state<T>(doc: Doc<T>, checkroot = true): InternalState<T> {

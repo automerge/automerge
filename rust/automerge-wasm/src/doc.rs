@@ -13,10 +13,12 @@ use automerge::{
     AutomergeError, Change, ChangeHash, ChangeId, ChangeMetadata, Cursor, CursorPosition,
     MoveCursor, ObjId, Parents, Patch, Prop, ReadDoc as _, Value,
 };
-use js_sys::Array;
+use js_sys::{Array, Object};
+use std::collections::HashMap;
 use wasm_bindgen::{JsCast, JsValue};
 
-use crate::interop::{error::BadChangeHashes, JS};
+use crate::interop::error::{BadChangeHashes, BadViewPoint, BadWriteFrontier, Export};
+use crate::interop::{js_get, js_set, JS};
 
 /// Runs `$body` against whichever document `$doc` holds, for calls that
 /// have the same shape in both modes.
@@ -61,6 +63,29 @@ impl Heads {
     }
 }
 
+/// A read position in the form the document's mode names history by. Only
+/// [`Doc::parse_view`] makes them, so they always match the document.
+pub(crate) enum View {
+    Audit(am::ViewPoint),
+    Next(am::next::Viewpoint),
+}
+
+impl View {
+    fn audit(&self) -> &am::ViewPoint {
+        match self {
+            View::Audit(v) => v,
+            View::Next(_) => unreachable!("{MODE_MISMATCH}"),
+        }
+    }
+
+    fn next(&self) -> &am::next::Viewpoint {
+        match self {
+            View::Next(v) => v,
+            View::Audit(_) => unreachable!("{MODE_MISMATCH}"),
+        }
+    }
+}
+
 /// A change named by hash or by id; either form is accepted in either mode.
 pub(crate) enum ChangeRef {
     Hash(ChangeHash),
@@ -98,6 +123,43 @@ fn ids_to_js(ids: &[ChangeId]) -> Array {
         .collect()
 }
 
+fn export_view(heads: Array, frontier: Option<Object>) -> Result<JsValue, Export> {
+    let result = Object::new();
+    js_set(&result, "heads", heads)?;
+    if let Some(frontier) = frontier {
+        js_set(&result, "writeFrontier", frontier)?;
+    }
+    Ok(result.into())
+}
+
+fn export_audit_view(view: &am::ViewPoint) -> Result<JsValue, Export> {
+    let frontier = view
+        .write_frontier()
+        .map(|frontier| {
+            let result = Object::new();
+            for (author, heads) in frontier.get_write_frontier() {
+                js_set(&result, author.to_string(), hashes_to_js(heads))?;
+            }
+            Ok::<_, Export>(result)
+        })
+        .transpose()?;
+    export_view(hashes_to_js(view.heads()), frontier)
+}
+
+fn export_next_view(view: &am::next::Viewpoint) -> Result<JsValue, Export> {
+    let frontier = view
+        .write_frontier()
+        .map(|frontier| {
+            let result = Object::new();
+            for (author, heads) in &frontier {
+                js_set(&result, author.to_string(), ids_to_js(heads))?;
+            }
+            Ok::<_, Export>(result)
+        })
+        .transpose()?;
+    export_view(ids_to_js(view.heads()), frontier)
+}
+
 fn hashes_to_js(hashes: &[ChangeHash]) -> Array {
     hashes
         .iter()
@@ -111,7 +173,7 @@ impl Doc {
     }
 
     /// Fails if a hash the document already held does not match the change
-    /// it names, or when leaving audit mode in signing mode, leaving the
+    /// it names, or when leaving audit mode in an attested document, leaving the
     /// document as it was.
     pub(crate) fn set_audit_mode(&mut self, enable: bool) -> Result<(), AutomergeError> {
         if enable == self.audit_mode() {
@@ -160,6 +222,93 @@ impl Doc {
         }
     }
 
+    /// `undefined` or `null` is no view. `Heads` follow the document's
+    /// write-frontier, as does `{ heads }`; `{ heads, writeFrontier }` reads
+    /// under its own.
+    pub(crate) fn parse_view(&self, value: JsValue) -> Result<Option<View>, BadViewPoint> {
+        if value.is_undefined() || value.is_null() {
+            return Ok(None);
+        }
+        let (heads, frontier) = if value.is_array() {
+            (value, JsValue::UNDEFINED)
+        } else {
+            let Some(obj) = value.dyn_ref::<Object>() else {
+                return Err(BadViewPoint::NotHeadsOrObject);
+            };
+            (js_get(obj, "heads")?.0, js_get(obj, "writeFrontier")?.0)
+        };
+        let heads = self.parse_heads(heads)?.ok_or(BadViewPoint::MissingHeads)?;
+        let frontier = if frontier.is_undefined() || frontier.is_null() {
+            None
+        } else {
+            Some(self.parse_write_frontier(frontier)?)
+        };
+        Ok(Some(match (heads, frontier) {
+            (Heads::Hashes(heads), None) => View::Audit(heads.into()),
+            (Heads::Hashes(heads), Some(frontier)) => {
+                let frontier = frontier
+                    .into_iter()
+                    .map(|(author, heads)| (author, heads.hashes().to_vec()))
+                    .collect::<HashMap<_, _>>();
+                View::Audit(am::ViewPoint::from(heads).with_write_frontier(frontier.into()))
+            }
+            (Heads::Ids(heads), None) => View::Next(heads.as_slice().into()),
+            (Heads::Ids(heads), Some(frontier)) => {
+                let frontier = frontier
+                    .into_iter()
+                    .map(|(author, heads)| (author, heads.ids().to_vec()))
+                    .collect();
+                View::Next(am::next::Viewpoint::new(heads, frontier))
+            }
+        }))
+    }
+
+    fn parse_write_frontier(
+        &self,
+        value: JsValue,
+    ) -> Result<Vec<(am::Author<'static>, Heads)>, BadWriteFrontier> {
+        let Some(obj) = value.dyn_ref::<Object>() else {
+            return Err(BadWriteFrontier::NotObject);
+        };
+        Object::keys(obj)
+            .iter()
+            .map(|key| {
+                let name = key.as_string().ok_or(BadWriteFrontier::KeyNotString)?;
+                let heads = self
+                    .parse_heads(js_get(obj, key)?.0)
+                    .map_err(|e| BadWriteFrontier::BadHeads(name.clone(), e))?
+                    .ok_or_else(|| BadWriteFrontier::MissingHeads(name.clone()))?;
+                let author = am::Author::try_from(name.clone())
+                    .map_err(|e| BadWriteFrontier::BadAuthor(name, e))?;
+                Ok((author, heads))
+            })
+            .collect()
+    }
+
+    /// The document's heads with its current write-frontier.
+    pub(crate) fn view_point(&mut self) -> Result<JsValue, Export> {
+        match self {
+            Doc::Audit(d) => export_audit_view(&d.view_point()),
+            Doc::Next(d) => export_next_view(&d.viewpoint()),
+        }
+    }
+
+    /// `at` with the document's current write-frontier unless it has its own.
+    pub(crate) fn view_at(&mut self, at: View) -> Result<JsValue, Export> {
+        match self {
+            Doc::Audit(d) => export_audit_view(&d.view_at(at.audit())),
+            Doc::Next(d) => {
+                let at = at.next();
+                if at.write_frontier().is_some() {
+                    export_next_view(at)
+                } else {
+                    let heads = at.heads().to_vec();
+                    export_next_view(&am::next::Viewpoint::new(heads, d.get_write_frontier()))
+                }
+            }
+        }
+    }
+
     pub(crate) fn heads(&mut self) -> Array {
         match self {
             Doc::Audit(d) => hashes_to_js(&d.get_heads()),
@@ -197,12 +346,15 @@ impl Doc {
         }
     }
 
-    pub(crate) fn fork(&mut self, heads: Option<&Heads>) -> Result<Doc, AutomergeError> {
-        Ok(match (self, heads) {
+    pub(crate) fn fork(&mut self, at: Option<View>) -> Result<Doc, AutomergeError> {
+        Ok(match (self, at) {
             (Doc::Audit(d), None) => Doc::Audit(d.fork()),
-            (Doc::Audit(d), Some(h)) => Doc::Audit(d.fork_at(h.hashes())?),
             (Doc::Next(d), None) => Doc::Next(d.fork()),
-            (Doc::Next(d), Some(h)) => Doc::Next(d.fork_at(h.ids())?),
+            (Doc::Audit(d), Some(View::Audit(at))) => Doc::Audit(d.fork_at(at)?),
+            (Doc::Next(d), Some(View::Next(at))) => Doc::Next(d.fork_at(at)?),
+            (Doc::Audit(_), Some(View::Next(_))) | (Doc::Next(_), Some(View::Audit(_))) => {
+                unreachable!("parse_view returns the document's own kind")
+            }
         })
     }
 
@@ -226,39 +378,35 @@ impl Doc {
     pub(crate) fn keys(
         &self,
         obj: &ObjId,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<Vec<String>, AutomergeError> {
-        Ok(match (self, heads) {
+        Ok(match (self, at) {
             (Doc::Audit(d), None) => d.keys(obj).collect(),
-            (Doc::Audit(d), Some(h)) => d.keys_at(obj, h.hashes()).collect(),
+            (Doc::Audit(d), Some(v)) => d.keys_at(obj, v.audit()).collect(),
             (Doc::Next(d), None) => d.keys(obj).collect(),
-            (Doc::Next(d), Some(h)) => d.keys_at(obj, h.ids())?.collect(),
+            (Doc::Next(d), Some(v)) => d.keys_at(obj, v.next())?.collect(),
         })
     }
 
-    pub(crate) fn text(
-        &self,
-        obj: &ObjId,
-        heads: Option<&Heads>,
-    ) -> Result<String, AutomergeError> {
-        match (self, heads) {
+    pub(crate) fn text(&self, obj: &ObjId, at: Option<&View>) -> Result<String, AutomergeError> {
+        match (self, at) {
             (Doc::Audit(d), None) => d.text(obj),
-            (Doc::Audit(d), Some(h)) => d.text_at(obj, h.hashes()),
+            (Doc::Audit(d), Some(v)) => d.text_at(obj, v.audit()),
             (Doc::Next(d), None) => d.text(obj),
-            (Doc::Next(d), Some(h)) => d.text_at(obj, h.ids()),
+            (Doc::Next(d), Some(v)) => d.text_at(obj, v.next()),
         }
     }
 
     pub(crate) fn spans(
         &self,
         obj: &ObjId,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<am::iter::Spans<'_>, AutomergeError> {
-        match (self, heads) {
+        match (self, at) {
             (Doc::Audit(d), None) => d.spans(obj),
-            (Doc::Audit(d), Some(h)) => d.spans_at(obj, h.hashes()),
+            (Doc::Audit(d), Some(v)) => d.spans_at(obj, v.audit()),
             (Doc::Next(d), None) => d.spans(obj),
-            (Doc::Next(d), Some(h)) => d.spans_at(obj, h.ids()),
+            (Doc::Next(d), Some(v)) => d.spans_at(obj, v.next()),
         }
     }
 
@@ -266,13 +414,13 @@ impl Doc {
         &self,
         obj: &ObjId,
         prop: Prop,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<Option<(Value<'_>, ObjId)>, AutomergeError> {
-        match (self, heads) {
+        match (self, at) {
             (Doc::Audit(d), None) => d.get(obj, prop),
-            (Doc::Audit(d), Some(h)) => d.get_at(obj, prop, h.hashes()),
+            (Doc::Audit(d), Some(v)) => d.get_at(obj, prop, v.audit()),
             (Doc::Next(d), None) => d.get(obj, prop),
-            (Doc::Next(d), Some(h)) => d.get_at(obj, prop, h.ids()),
+            (Doc::Next(d), Some(v)) => d.get_at(obj, prop, v.next()),
         }
     }
 
@@ -280,74 +428,70 @@ impl Doc {
         &self,
         obj: &ObjId,
         prop: Prop,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<Vec<(Value<'_>, ObjId)>, AutomergeError> {
-        match (self, heads) {
+        match (self, at) {
             (Doc::Audit(d), None) => d.get_all(obj, prop),
-            (Doc::Audit(d), Some(h)) => d.get_all_at(obj, prop, h.hashes()),
+            (Doc::Audit(d), Some(v)) => d.get_all_at(obj, prop, v.audit()),
             (Doc::Next(d), None) => d.get_all(obj, prop),
-            (Doc::Next(d), Some(h)) => d.get_all_at(obj, prop, h.ids()),
+            (Doc::Next(d), Some(v)) => d.get_all_at(obj, prop, v.next()),
         }
     }
 
     pub(crate) fn parents(
         &self,
         obj: &ObjId,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<Parents<'_>, AutomergeError> {
-        match (self, heads) {
+        match (self, at) {
             (Doc::Audit(d), None) => d.parents(obj),
-            (Doc::Audit(d), Some(h)) => d.parents_at(obj, h.hashes()),
+            (Doc::Audit(d), Some(v)) => d.parents_at(obj, v.audit()),
             (Doc::Next(d), None) => d.parents(obj),
-            (Doc::Next(d), Some(h)) => d.parents_at(obj, h.ids()),
+            (Doc::Next(d), Some(v)) => d.parents_at(obj, v.next()),
         }
     }
 
-    pub(crate) fn length(
-        &self,
-        obj: &ObjId,
-        heads: Option<&Heads>,
-    ) -> Result<usize, AutomergeError> {
-        Ok(match (self, heads) {
+    pub(crate) fn length(&self, obj: &ObjId, at: Option<&View>) -> Result<usize, AutomergeError> {
+        Ok(match (self, at) {
             (Doc::Audit(d), None) => d.length(obj),
-            (Doc::Audit(d), Some(h)) => d.length_at(obj, h.hashes()),
+            (Doc::Audit(d), Some(v)) => d.length_at(obj, v.audit()),
             (Doc::Next(d), None) => d.length(obj),
-            (Doc::Next(d), Some(h)) => d.length_at(obj, h.ids())?,
+            (Doc::Next(d), Some(v)) => d.length_at(obj, v.next())?,
         })
     }
 
     pub(crate) fn iter(
         &self,
         obj: &ObjId,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<am::iter::DocIter<'_>, AutomergeError> {
         match self {
-            Doc::Audit(d) => Ok(d.iter_at(obj, heads.map(Heads::hashes))),
-            Doc::Next(d) => d.iter_at(obj, heads.map(Heads::ids)),
+            Doc::Audit(d) => Ok(d.iter_at(obj, at.map(|v| v.audit().clone()))),
+            Doc::Next(d) => d.iter_at(obj, at.map(|v| v.next().clone())),
         }
     }
 
     pub(crate) fn hydrate(
         &self,
         obj: &ObjId,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<am::hydrate::Value, AutomergeError> {
         match self {
-            Doc::Audit(d) => d.hydrate(obj, heads.map(Heads::hashes)),
-            Doc::Next(d) => d.hydrate(obj, heads.map(Heads::ids)),
+            Doc::Audit(d) => d.hydrate(obj, at.map(|v| v.audit().clone())),
+            Doc::Next(d) => d.hydrate(obj, at.map(|v| v.next().clone())),
         }
     }
 
     pub(crate) fn marks(
         &self,
         obj: &ObjId,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<Vec<Mark>, AutomergeError> {
-        match (self, heads) {
+        match (self, at) {
             (Doc::Audit(d), None) => d.marks(obj),
-            (Doc::Audit(d), Some(h)) => d.marks_at(obj, h.hashes()),
+            (Doc::Audit(d), Some(v)) => d.marks_at(obj, v.audit()),
             (Doc::Next(d), None) => d.marks(obj),
-            (Doc::Next(d), Some(h)) => d.marks_at(obj, h.ids()),
+            (Doc::Next(d), Some(v)) => d.marks_at(obj, v.next()),
         }
     }
 
@@ -355,11 +499,11 @@ impl Doc {
         &self,
         obj: &ObjId,
         index: usize,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<MarkSet, AutomergeError> {
         match self {
-            Doc::Audit(d) => d.get_marks(obj, index, heads.map(Heads::hashes)),
-            Doc::Next(d) => d.get_marks(obj, index, heads.map(Heads::ids)),
+            Doc::Audit(d) => d.get_marks(obj, index, at.map(|v| v.audit().clone())),
+            Doc::Next(d) => d.get_marks(obj, index, at.map(|v| v.next().clone())),
         }
     }
 
@@ -367,16 +511,18 @@ impl Doc {
         &self,
         obj: &ObjId,
         position: CursorPosition,
-        heads: Option<&Heads>,
+        at: Option<&View>,
         move_cursor: Option<MoveCursor>,
     ) -> Result<Cursor, AutomergeError> {
         match (self, move_cursor) {
-            (Doc::Audit(d), None) => d.get_cursor(obj, position, heads.map(Heads::hashes)),
+            (Doc::Audit(d), None) => d.get_cursor(obj, position, at.map(|v| v.audit().clone())),
             (Doc::Audit(d), Some(m)) => {
-                d.get_cursor_moving(obj, position, heads.map(Heads::hashes), m)
+                d.get_cursor_moving(obj, position, at.map(|v| v.audit().clone()), m)
             }
-            (Doc::Next(d), None) => d.get_cursor(obj, position, heads.map(Heads::ids)),
-            (Doc::Next(d), Some(m)) => d.get_cursor_moving(obj, position, heads.map(Heads::ids), m),
+            (Doc::Next(d), None) => d.get_cursor(obj, position, at.map(|v| v.next().clone())),
+            (Doc::Next(d), Some(m)) => {
+                d.get_cursor_moving(obj, position, at.map(|v| v.next().clone()), m)
+            }
         }
     }
 
@@ -384,35 +530,31 @@ impl Doc {
         &self,
         obj: &ObjId,
         cursor: &Cursor,
-        heads: Option<&Heads>,
+        at: Option<&View>,
     ) -> Result<usize, AutomergeError> {
         match self {
-            Doc::Audit(d) => d.get_cursor_position(obj, cursor, heads.map(Heads::hashes)),
-            Doc::Next(d) => d.get_cursor_position(obj, cursor, heads.map(Heads::ids)),
+            Doc::Audit(d) => d.get_cursor_position(obj, cursor, at.map(|v| v.audit().clone())),
+            Doc::Next(d) => d.get_cursor_position(obj, cursor, at.map(|v| v.next().clone())),
         }
     }
 
-    pub(crate) fn diff(
-        &mut self,
-        before: &Heads,
-        after: &Heads,
-    ) -> Result<Vec<Patch>, AutomergeError> {
+    pub(crate) fn diff(&mut self, before: View, after: View) -> Result<Vec<Patch>, AutomergeError> {
         match self {
-            Doc::Audit(d) => Ok(d.diff(before.hashes(), after.hashes())),
-            Doc::Next(d) => d.diff(before.ids(), after.ids()),
+            Doc::Audit(d) => Ok(d.diff(before.audit(), after.audit())),
+            Doc::Next(d) => d.diff(before.next(), after.next()),
         }
     }
 
     pub(crate) fn diff_obj(
         &mut self,
         obj: &ObjId,
-        before: &Heads,
-        after: &Heads,
+        before: View,
+        after: View,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
         match self {
-            Doc::Audit(d) => d.diff_obj(obj, before.hashes(), after.hashes(), recursive),
-            Doc::Next(d) => d.diff_obj(obj, before.ids(), after.ids(), recursive),
+            Doc::Audit(d) => d.diff_obj(obj, before.audit(), after.audit(), recursive),
+            Doc::Next(d) => d.diff_obj(obj, before.next(), after.next(), recursive),
         }
     }
 
@@ -784,7 +926,10 @@ impl Doc {
     }
 
     pub(crate) fn diff_cursor_is_empty(&self) -> bool {
-        with_doc!(self, d => d.diff_cursor().is_empty())
+        match self {
+            Doc::Audit(d) => d.diff_cursor().heads().is_empty(),
+            Doc::Next(d) => d.diff_cursor().is_empty(),
+        }
     }
 
     pub(crate) fn diff_incremental(&mut self) -> Vec<Patch> {

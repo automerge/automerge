@@ -3,7 +3,7 @@ use automerge::{AutoCommit, Automerge, ROOT};
 use automerge_sync::{AutoCommitSync, AutomergeSync, State, SyncDoc};
 
 #[test]
-fn unsigned_sync_handle_is_public_and_closes_the_pending_transaction() {
+fn unattested_sync_handle_is_public_and_closes_the_pending_transaction() {
     let mut doc = Automerge::new();
     let mut state = State::new();
     // The `SyncDoc` handle returned by the public `sync()` must type-check from

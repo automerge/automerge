@@ -17,7 +17,7 @@ use crate::marks::{ExpandMark, Mark, MarkSet};
 use crate::op_set2::{ChangeMetadata, Parents};
 use crate::patches::PatchAccumulator;
 use crate::read::ReadDoc;
-use crate::signature::error::SigningError;
+use crate::signature::error::AttestationError;
 use crate::tx::{CommitOptions, Transactable};
 use crate::types::{ObjId, ObjMeta};
 use crate::VerificationMode;
@@ -150,6 +150,17 @@ impl<H: HashRetention> AutoCommit<H> {
         ))
     }
 
+    /// Like [`Self::anonymize`], but deterministic: anonymizing the same
+    /// document with the same `seed` always produces the same result,
+    /// including the same rewritten change hashes.
+    pub fn anonymize_with_seed(&mut self, seed: [u8; 32]) -> Result<Self, AnonymizeError> {
+        self.ensure_transaction_closed();
+        Ok(Self::from_doc(
+            self.doc.anonymize_with_seed(seed)?.with_manual_gc(),
+            Vec::new(),
+        ))
+    }
+
     /// Resets the diff cursor to the empty document: the next
     /// [`Self::diff_incremental()`] returns the whole current state.
     pub fn reset_diff_cursor(&mut self) {
@@ -168,6 +179,10 @@ impl<H: HashRetention> AutoCommit<H> {
     }
 
     /// Returns the cursor set by [`Self::update_diff_cursor()`]
+    pub(crate) fn diff_cursor_viewpoint(&self) -> &Viewpoint {
+        &self.diff_cursor
+    }
+
     pub fn diff_cursor(&self) -> Vec<ChangeId> {
         self.diff_cursor.heads().to_vec()
     }
@@ -403,13 +418,25 @@ impl<H: HashRetention> AutoCommit<H> {
         }
     }
 
-    pub fn fork_at(&mut self, heads: &[ChangeId]) -> Result<Self, AutomergeError> {
+    pub fn fork_at(&mut self, at: impl Into<Viewpoint>) -> Result<Self, AutomergeError> {
+        let at = at.into();
+        self.fork_at_under(&at.heads, at.write_frontier)
+    }
+
+    /// [`Self::fork_at`], reading under `write_frontier` rather than the
+    /// document's own.
+    pub(crate) fn fork_at_under(
+        &mut self,
+        heads: &[ChangeId],
+        write_frontier: Option<crate::write_frontier::WriteFrontier>,
+    ) -> Result<Self, AutomergeError> {
         // refused before the pending edits commit
-        if self.doc.is_signing() {
-            return Err(crate::signature::error::SigningError::ForkAtNotSupported.into());
+        if self.doc.is_attested() {
+            return Err(crate::signature::error::AttestationError::ForkAtNotSupported.into());
         }
         self.ensure_transaction_closed();
-        let doc = self.doc.fork_at(heads)?;
+        let write_frontier = write_frontier.unwrap_or_else(|| self.doc.write_frontier().clone());
+        let doc = self.doc.fork_at_under(heads, write_frontier)?;
         Ok(Self {
             sync_heads: doc.get_heads(),
             doc,
@@ -586,7 +613,7 @@ impl<H: HashRetention> AutoCommit<H> {
         other: &mut AutoCommit<H2>,
     ) -> Result<Vec<ChangeId>, AutomergeError> {
         // decided before either open transaction closes
-        self.doc.try_guard_mode(&other.doc.signing)?;
+        self.doc.try_guard_mode(&other.doc.attestation)?;
         self.ensure_transaction_closed();
         other.ensure_transaction_closed();
         self.doc.merge(&mut other.doc)
@@ -605,16 +632,16 @@ impl<H: HashRetention> AutoCommit<H> {
     /// Verify and insert signatures for applied changes, then complete
     /// publication once. See [`crate::Automerge::insert_signatures`].
     ///
-    /// The mode check runs first: an unsigned document rejects the batch with
-    /// its pending transaction left open. In signing mode the pending
+    /// The mode check runs first: an unattested document rejects the batch with
+    /// its pending transaction left open. In an attested document the pending
     /// transaction commits before the batch.
     pub fn insert_signatures(
         &mut self,
         inputs: impl IntoIterator<Item = (ChangeHash, crate::signature::ed25519::Signature)>,
     ) -> crate::SignatureBatchOutcome {
-        if !self.doc.is_signing() {
+        if !self.doc.is_attested() {
             return crate::SignatureBatchOutcome::Rejected {
-                error: crate::signing::error::SigningMode::Required.into(),
+                error: crate::attestation::error::NotAttested.into(),
             };
         }
         self.ensure_transaction_closed();
@@ -624,14 +651,14 @@ impl<H: HashRetention> AutoCommit<H> {
     /// Discover the signatures the fixed local author should produce next.
     /// See [`crate::Automerge::signing_requests`].
     ///
-    /// The required-mode check runs first: an unsigned document fails with its
-    /// pending transaction left open. In required mode the pending
+    /// The attested check runs first: an unattested document fails with its
+    /// pending transaction left open. In an attested document the pending
     /// transaction is committed so its change can be requested.
     pub fn signing_requests(
         &mut self,
-    ) -> Result<crate::SigningRequests, crate::signing::error::SigningMode> {
-        if !self.doc.is_signing() {
-            return Err(crate::signing::error::SigningMode::Required);
+    ) -> Result<crate::SigningRequests, crate::attestation::error::NotAttested> {
+        if !self.doc.is_attested() {
+            return Err(crate::attestation::error::NotAttested);
         }
         self.ensure_transaction_closed();
         self.doc.signing_requests()
@@ -646,9 +673,9 @@ impl<H: HashRetention> AutoCommit<H> {
         self.doc.has_unpublished_changes()
     }
 
-    /// Whether the document is in required signing mode.
-    pub fn is_signing(&self) -> bool {
-        self.doc.is_signing()
+    /// Whether the document is in an attested document.
+    pub fn is_attested(&self) -> bool {
+        self.doc.is_attested()
     }
 
     /// Save the entirety of this document in a compact form.
@@ -1035,14 +1062,15 @@ impl<H: HashRetention> AutoCommit<H> {
         self.doc.hash_for_opid(opid)
     }
 
-    fn get_scope(&self, heads: Option<&[ChangeId]>) -> Result<ReadAt<'_>, AutomergeError> {
-        if let Some(h) = heads {
+    fn get_scope(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError> {
+        if let Some(view) = at {
             // pending ops are in the op set but not under the graph's heads, so
             // with a transaction in flight current heads must not read unscoped
             return if self.transaction.is_none() {
-                self.doc.read_at(Some(h))
+                self.doc.read_at(Some(view))
             } else {
-                Ok(self.doc.read_scoped(Cow::Owned(self.doc.visible(h)?)))
+                let clock = self.doc.visible_for_viewpoint(view)?;
+                Ok(self.doc.read_scoped(Cow::Owned(clock)))
             };
         }
         Ok(match (&self.isolation, &self.transaction) {
@@ -1052,7 +1080,7 @@ impl<H: HashRetention> AutoCommit<H> {
             },
             (Some(i), None) => self
                 .doc
-                .read_at(Some(i))
+                .read_at(Some(&Viewpoint::at_heads(i.clone())))
                 .expect("isolation ids are always known"),
             _ => self.doc.read_current(),
         })
@@ -1082,7 +1110,7 @@ impl AutoCommit<Retained> {
     /// Create a document from construction-time choices; see
     /// [`Automerge::from_config`].
     /// See [`Automerge::from_config`].
-    pub fn from_config(config: crate::Config) -> Result<Self, SigningError> {
+    pub fn from_config(config: crate::Config) -> Result<Self, AttestationError> {
         Ok(Self::from_doc(
             Automerge::from_config(config)?.with_manual_gc(),
             Vec::new(),
@@ -1137,9 +1165,9 @@ impl AutoCommit<Full> {
     /// the open transaction open.
     #[doc(hidden)]
     pub fn disable_audit_mode(self) -> Result<AutoCommit<Retained>, DisableAuditModeError<Self>> {
-        if self.doc.is_signing() {
+        if self.doc.is_attested() {
             return Err(DisableAuditModeError {
-                error: SigningError::AuditModeRequired.into(),
+                error: AttestationError::AuditModeRequired.into(),
                 doc: Box::new(self),
             });
         }
@@ -1158,10 +1186,10 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Parents<'_>, AutomergeError> {
         self.doc
-            .parents_for(obj.as_ref(), self.get_scope(Some(heads))?)
+            .parents_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
     }
 
     fn keys<O: AsRef<ExId>>(&self, obj: O) -> Keys<'_> {
@@ -1174,19 +1202,21 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn keys_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Keys<'_>, AutomergeError> {
         Ok(self
             .doc
-            .keys_for(obj.as_ref(), self.get_scope(Some(heads))?))
+            .keys_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
     }
 
     fn iter_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<DocIter<'_>, AutomergeError> {
-        Ok(self.doc.iter_for(obj.as_ref(), self.get_scope(heads)?))
+        Ok(self
+            .doc
+            .iter_for(obj.as_ref(), self.get_scope(at.as_ref())?))
     }
 
     fn iter(&self) -> DocIter<'_> {
@@ -1210,11 +1240,11 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &'a self,
         obj: O,
         range: R,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<MapRange<'a>, AutomergeError> {
         Ok(self
             .doc
-            .map_range_for(obj.as_ref(), range, self.get_scope(Some(heads))?))
+            .map_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into()))?))
     }
 
     fn list_range<O: AsRef<ExId>, R: RangeBounds<usize>>(&self, obj: O, range: R) -> ListRange<'_> {
@@ -1229,11 +1259,11 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         range: R,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<ListRange<'_>, AutomergeError> {
         Ok(self
             .doc
-            .list_range_for(obj.as_ref(), range, self.get_scope(Some(heads))?))
+            .list_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into()))?))
     }
 
     fn values<O: AsRef<ExId>>(&self, obj: O) -> Values<'_> {
@@ -1246,11 +1276,11 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn values_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Values<'_>, AutomergeError> {
         Ok(self
             .doc
-            .values_for(obj.as_ref(), self.get_scope(Some(heads))?))
+            .values_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
     }
 
     fn length<O: AsRef<ExId>>(&self, obj: O) -> usize {
@@ -1263,11 +1293,11 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn length_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<usize, AutomergeError> {
         Ok(self
             .doc
-            .length_for(obj.as_ref(), self.get_scope(Some(heads))?))
+            .length_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
     }
 
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {
@@ -1284,20 +1314,20 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Vec<Mark>, AutomergeError> {
         self.doc
-            .marks_for(obj.as_ref(), self.get_scope(Some(heads))?)
+            .marks_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
     }
 
     fn get_marks<O: AsRef<ExId>>(
         &self,
         obj: O,
         index: usize,
-        heads: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<MarkSet, AutomergeError> {
         self.doc
-            .get_marks_for(obj.as_ref(), index, self.get_scope(heads)?)
+            .get_marks_for(obj.as_ref(), index, self.get_scope(at.as_ref())?)
     }
 
     fn text<O: AsRef<ExId>>(&self, obj: O) -> Result<String, AutomergeError> {
@@ -1310,10 +1340,10 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn text_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<String, AutomergeError> {
         self.doc
-            .text_for(obj.as_ref(), self.get_scope(Some(heads))?)
+            .text_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
     }
 
     fn spans<O: AsRef<ExId>>(&self, obj: O) -> Result<Spans<'_>, AutomergeError> {
@@ -1326,22 +1356,22 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Spans<'_>, AutomergeError> {
         self.doc
-            .spans_for(obj.as_ref(), self.get_scope(Some(heads))?)
+            .spans_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
     }
 
     fn get_cursor<O: AsRef<ExId>, I: Into<CursorPosition>>(
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<Cursor, AutomergeError> {
         self.doc.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at)?,
+            self.get_scope(at.as_ref())?,
             MoveCursor::After,
         )
     }
@@ -1350,13 +1380,13 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         position: I,
-        at: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
         self.doc.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at)?,
+            self.get_scope(at.as_ref())?,
             move_cursor,
         )
     }
@@ -1365,19 +1395,19 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<usize, AutomergeError> {
         self.doc
-            .get_cursor_position_for(obj.as_ref(), cursor, self.get_scope(at)?)
+            .get_cursor_position_for(obj.as_ref(), cursor, self.get_scope(at.as_ref())?)
     }
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        heads: Option<&[ChangeId]>,
+        at: Option<Viewpoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
         self.doc
-            .hydrate_obj_for(obj.as_ref(), self.get_scope(heads)?)
+            .hydrate_obj_for(obj.as_ref(), self.get_scope(at.as_ref())?)
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1396,10 +1426,10 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError> {
         self.doc
-            .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(heads))?)
+            .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into()))?)
     }
 
     fn get_all<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1418,10 +1448,10 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         prop: P,
-        heads: &[ChangeId],
+        at: impl Into<Viewpoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError> {
         self.doc
-            .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(heads))?)
+            .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into()))?)
     }
 
     fn get_missing_deps(&self, heads: &[ChangeId]) -> Result<Vec<ChangeHash>, AutomergeError> {

@@ -120,23 +120,23 @@ pub trait AutomergeSync {
     ///
     /// # Errors
     ///
-    /// Signing documents return [`SigningError::SyncNotSupported`]; transfer
+    /// Attested documents return [`AttestationError::SyncNotSupported`]; transfer
     /// their published history with save/load or merge instead.
     ///
-    /// [`SigningError::SyncNotSupported`]: automerge::signature::error::SigningError::SyncNotSupported
+    /// [`AttestationError::SyncNotSupported`]: automerge::signature::error::AttestationError::SyncNotSupported
     fn sync(&mut self) -> Result<AutomergeSyncWrapper<'_>, AutomergeError>;
 }
 
 impl AutomergeSync for automerge::Automerge {
     fn sync(&mut self) -> Result<AutomergeSyncWrapper<'_>, AutomergeError> {
-        refuse_signing(self.is_signing())?;
+        refuse_attested(self.is_attested())?;
         Ok(AutomergeSyncWrapper { inner: self })
     }
 }
 
-fn refuse_signing(signing: bool) -> Result<(), AutomergeError> {
+fn refuse_attested(signing: bool) -> Result<(), AutomergeError> {
     if signing {
-        return Err(automerge::signature::error::SigningError::SyncNotSupported.into());
+        return Err(automerge::signature::error::AttestationError::SyncNotSupported.into());
     }
     Ok(())
 }
@@ -172,10 +172,10 @@ pub trait AutoCommitSync {
     ///
     /// # Errors
     ///
-    /// Signing documents return [`SigningError::SyncNotSupported`] before
+    /// Attested documents return [`AttestationError::SyncNotSupported`] before
     /// anything changes.
     ///
-    /// [`SigningError::SyncNotSupported`]: automerge::signature::error::SigningError::SyncNotSupported
+    /// [`AttestationError::SyncNotSupported`]: automerge::signature::error::AttestationError::SyncNotSupported
     fn sync(&mut self) -> Result<SyncWrapper<'_>, AutomergeError>;
 
     /// Whether the peer represented by `sync_state` has every change this document has.
@@ -184,7 +184,7 @@ pub trait AutoCommitSync {
 
 impl AutoCommitSync for AutoCommit {
     fn sync(&mut self) -> Result<SyncWrapper<'_>, AutomergeError> {
-        refuse_signing(self.is_signing())?;
+        refuse_attested(self.is_attested())?;
         // closes any open transaction
         self.__document_mut();
         Ok(SyncWrapper { inner: self })

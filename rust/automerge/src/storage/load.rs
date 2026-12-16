@@ -48,7 +48,7 @@ pub enum Error {
     DuplicateSignatures,
     #[error("a bundle contained an invalid change")]
     InvalidBundleChange(Box<dyn std::error::Error + Send + Sync + 'static>),
-    #[error("attached signatures require loading in signing mode")]
+    #[error("attached signatures require loading as an attested document")]
     SignedContent,
 }
 
@@ -67,7 +67,7 @@ pub(crate) enum LoadedGroupBody {
 ///
 /// Convert a [`Change`] into an unsigned group, or parse one encoded group with
 /// [`TryFrom<&[u8]>`] or [`TryFrom<Vec<u8>>`]. Parsing checks framing and
-/// checksums; cryptographic proofs are checked when applying in signing mode.
+/// checksums; cryptographic proofs are checked when applying to an attested document.
 #[derive(Clone, Debug)]
 pub struct LoadedGroup {
     pub(crate) body: LoadedGroupBody,
@@ -640,7 +640,7 @@ mod tests {
         assert!(matches!(
             crate::Automerge::rescue(&data),
             Err(AutomergeError::Signing(
-                crate::signature::error::SigningError::RescueNotSupported
+                crate::signature::error::AttestationError::RescueNotSupported
             ))
         ));
     }
