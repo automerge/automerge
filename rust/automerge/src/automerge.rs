@@ -697,16 +697,20 @@ impl<H: HashRetention> Automerge<H> {
         if self.write_frontier.is_empty() {
             return;
         }
-        let mut registered = false;
+        let mut rederive = false;
         for (actor, author) in authors {
-            if !self.authors.is_bound(actor) {
-                self.authors
-                    .assign_author(author, actor)
-                    .expect("an unbound actor accepts any author");
-                registered = true;
+            if self.authors.is_bound(actor) {
+                continue;
+            }
+            let masked = self.write_frontier.is_author_masked(&author);
+            self.authors
+                .assign_author(author, actor)
+                .expect("an unbound actor accepts any author");
+            if masked {
+                rederive |= !self.bound_masked_actor(actor);
             }
         }
-        if registered {
+        if rederive {
             self.rederive_visibility();
         }
     }
@@ -794,20 +798,35 @@ impl<H: HashRetention> Automerge<H> {
         self.write_frontier.is_author_masked(author)
     }
 
-    /// Record that `actor` belongs to `author` and re-derive the visibility.
+    /// Record that `actor` belongs to the masked `author` and enter it into
+    /// the mask.
     ///
     /// Must be called before `actor` records any ops. Because the actor has no
-    /// ops yet, the derived mask cannot change the visibility of anything in
-    /// the op set, so no index rebuild is needed.
+    /// ops yet, the mask cannot change the visibility of anything in the op
+    /// set, so no index rebuild is needed.
     ///
     /// Used by [`Automerge::transaction_args`] so that a new actor of a masked
     /// author is entered into the mask before the transaction opens.
     fn register_actor(&mut self, author: Author<'static>, actor: usize) {
-        debug_assert_eq!(self.change_graph.seq_for_actor(actor), 0);
         self.authors
             .assign_author(author, actor)
             .expect("a new actor must have a compatible author association");
-        self.rederive_visibility();
+        if !self.bound_masked_actor(actor) {
+            self.rederive_visibility();
+        }
+    }
+
+    /// Bound a masked author's `actor` in the mask without a derivation,
+    /// which only an actor with no changes allows. Returns `false`, changing
+    /// nothing, for an actor with changes.
+    // a derivation computes a clock, a graph walk, per distinct boundary set
+    fn bound_masked_actor(&mut self, actor: usize) -> bool {
+        let fresh = self.change_graph.seq_for_actor(actor) == 0;
+        if fresh {
+            self.visibility
+                .bound_fresh_masked_actor(actor, &self.ops.actors);
+        }
+        fresh
     }
 
     /// Re-derive `visibility` from the unchanged policy, without an

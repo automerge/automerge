@@ -142,6 +142,11 @@ impl Clock {
         self.set_counter_of(actor_index, u32::MAX);
     }
 
+    /// Cover none of `actor`'s ops.
+    pub(crate) fn zero_out_actor(&mut self, actor_index: usize) {
+        self.set_counter_of(actor_index, 0);
+    }
+
     /// Get the minimum bound intersection of two [`Clock`]s.
     ///
     /// # Panics

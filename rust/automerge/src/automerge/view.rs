@@ -186,6 +186,11 @@ impl Mask {
         self.0.max_op(actor) < u32::MAX
     }
 
+    /// Hide every op of `actor`.
+    pub(crate) fn hide_actor(&mut self, actor: usize) {
+        self.0.zero_out_actor(actor);
+    }
+
     /// Add an unrestricted slot for an actor just inserted into the actor table.
     pub(crate) fn insert_actor(&mut self, shift: &ActorShift) {
         self.0.insert_actor(shift, u32::MAX)

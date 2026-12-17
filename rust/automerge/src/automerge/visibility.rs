@@ -88,6 +88,14 @@ impl FrontierVisibility {
         !self.pending.is_empty()
     }
 
+    /// Enter a masked author's actor that has no changes: [`Self::new`] would
+    /// bound it at `0`, and nothing else in the derivation depends on it.
+    pub(super) fn bound_fresh_masked_actor(&mut self, actor: usize, actors: &ActorTable) {
+        self.mask
+            .get_or_insert_with(|| Mask::new(Clock::from_actor_fn(actors, |_| u32::MAX)))
+            .hide_actor(actor);
+    }
+
     pub(super) fn insert_actor(&mut self, shift: &ActorShift) {
         if let Some(mask) = self.mask.as_mut() {
             mask.insert_actor(shift);
@@ -291,6 +299,105 @@ mod tests {
             )))
         );
         assert!(derived.pending.is_empty());
+    }
+
+    /// Panics unless `doc`'s mask, kept up by registration, equals a full
+    /// derivation from its policy.
+    fn assert_mask_is_derived(doc: &crate::AutoCommit) -> Option<Mask> {
+        let doc = &doc.0.doc;
+        let derived = FrontierVisibility::new(
+            &doc.write_frontier,
+            &doc.change_graph,
+            &doc.authors,
+            &doc.ops.actors,
+        );
+        assert_eq!(doc.mask(), derived.mask());
+        assert_eq!(doc.visibility.pending, derived.pending);
+        derived.mask
+    }
+
+    /// One commit by author 0, then a commit by a fresh actor of the masked
+    /// author 5; `also_mask_0` decides whether a mask exists beforehand.
+    fn commit_as_masked_author(also_mask_0: bool) -> crate::AutoCommit {
+        use crate::transaction::Transactable;
+        let mut doc = crate::AutoCommit::new()
+            .fork_with_author(Some(author(0)))
+            .unwrap();
+        doc.put(ROOT, "k", 1).unwrap();
+        doc.commit();
+        let heads = doc.get_heads();
+        if also_mask_0 {
+            doc.mask_author(author(0), &heads);
+        }
+        doc.mask_author(author(5), &heads);
+        assert_eq!(doc.0.doc.mask().is_some(), also_mask_0);
+
+        let mut doc = doc.fork_with_author(Some(author(5))).unwrap();
+        doc.put(ROOT, "k", 2).unwrap();
+        doc.commit();
+        doc
+    }
+
+    #[test]
+    fn registering_a_masked_authors_fresh_actor_matches_a_full_derivation() {
+        use crate::ReadDoc;
+        for also_mask_0 in [true, false] {
+            let doc = commit_as_masked_author(also_mask_0);
+            assert!(assert_mask_is_derived(&doc).is_some());
+            let (value, _) = doc.get(ROOT, "k").unwrap().unwrap();
+            assert_eq!(value.as_i64(), Some(1), "the masked write must be hidden");
+        }
+    }
+
+    /// Author 1 is masked, author 2 is not; `also_mask_0` decides whether a
+    /// mask exists before the apply.
+    #[test]
+    fn bulk_registration_matches_a_full_derivation() {
+        use crate::transaction::Transactable;
+        for also_mask_0 in [true, false] {
+            let mut doc = crate::AutoCommit::new()
+                .fork_with_author(Some(author(0)))
+                .unwrap();
+            doc.put(ROOT, "k", 0).unwrap();
+            doc.commit();
+            let heads = doc.get_heads();
+            if also_mask_0 {
+                doc.mask_author(author(0), &heads);
+            }
+            doc.mask_author(author(1), &heads);
+
+            let mut remote = doc.fork();
+            for a in [1usize, 2] {
+                remote = remote.fork_with_author(Some(author(a))).unwrap();
+                remote.put(ROOT, "k", a as i64).unwrap();
+                remote.commit();
+            }
+            doc.apply_changes(remote.get_changes(&heads)).unwrap();
+            assert!(assert_mask_is_derived(&doc).is_some());
+        }
+    }
+
+    #[test]
+    fn registering_an_actor_preserves_pending() {
+        use crate::transaction::Transactable;
+        let unknown = unknown_hash(0xEE);
+        let mut doc = crate::AutoCommit::new()
+            .fork_with_author(Some(author(0)))
+            .unwrap();
+        doc.put(ROOT, "k", 1).unwrap();
+        doc.commit();
+        doc.mask_author(author(0), &[unknown]);
+        doc.mask_author(author(5), &[unknown]);
+        assert!(doc.0.doc.visibility.has_pending());
+
+        let mut doc = doc.fork_with_author(Some(author(5))).unwrap();
+        doc.put(ROOT, "k", 2).unwrap();
+        doc.commit();
+        assert!(
+            doc.0.doc.visibility.has_pending(),
+            "registration dropped a pending boundary"
+        );
+        assert_mask_is_derived(&doc);
     }
 
     /// One boundary head in a generated policy: either a known commit
