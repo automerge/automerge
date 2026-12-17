@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::ops::RangeBounds;
 
 use crate::author::Author;
+use crate::automerge::view::CoreView;
 use crate::automerge::view::ReadAt;
-use crate::automerge::view::Viewpoint;
 use crate::automerge::LoadOptions;
 use crate::automerge::SaveOptions;
 use crate::automerge::{Automerge, DisableAuditModeError, EnableAuditModeError};
@@ -14,6 +14,7 @@ use crate::hash_retention::{Full, HashRetention, Retained};
 use crate::iter::{DocIter, Keys, ListRange, MapRange, Span, Spans, Values};
 use crate::marks::UpdateSpansConfig;
 use crate::marks::{ExpandMark, Mark, MarkSet};
+use crate::next::ViewPoint;
 use crate::op_set2::{ChangeMetadata, Parents};
 use crate::patches::PatchAccumulator;
 use crate::read::ReadDoc;
@@ -73,7 +74,7 @@ use std::borrow::Cow;
 pub struct AutoCommit<H: crate::hash_retention::HashRetention = crate::hash_retention::Retained> {
     pub(crate) doc: Automerge<H>,
     transaction: Option<TransactionInner>,
-    diff_cursor: Viewpoint,
+    diff_cursor: CoreView,
     /// keyed on the visibility epoch too: a write-frontier change alters what
     /// the same heads show
     diff_cache: Option<(OpRange, ObjId, bool, u64, Vec<Patch>)>,
@@ -94,7 +95,7 @@ impl<H: HashRetention> AutoCommit<H> {
             sync_heads: doc.get_heads(),
             doc,
             transaction: None,
-            diff_cursor: Viewpoint::default(),
+            diff_cursor: CoreView::default(),
             diff_cache: None,
             save_cursor,
             isolation: None,
@@ -166,7 +167,7 @@ impl<H: HashRetention> AutoCommit<H> {
     pub fn reset_diff_cursor(&mut self) {
         self.ensure_transaction_closed();
         self.doc.clear_dirty();
-        self.diff_cursor = Viewpoint::default();
+        self.diff_cursor = CoreView::default();
     }
 
     /// Sets the diff cursor to the current view, so the next
@@ -179,7 +180,7 @@ impl<H: HashRetention> AutoCommit<H> {
     }
 
     /// Returns the cursor set by [`Self::update_diff_cursor()`]
-    pub(crate) fn diff_cursor_viewpoint(&self) -> &Viewpoint {
+    pub(crate) fn diff_cursor_viewpoint(&self) -> &CoreView {
         &self.diff_cursor
     }
 
@@ -205,8 +206,24 @@ impl<H: HashRetention> AutoCommit<H> {
         self.save_cursor.clone()
     }
 
-    /// The document's current [`Viewpoint`], at the isolated heads when isolated.
-    pub fn viewpoint(&mut self) -> Viewpoint {
+    /// The document's current view point, at the isolated heads when
+    /// isolated. Reads and diffs at it keep showing the same document after
+    /// the write-frontier changes.
+    pub fn view_point(&mut self) -> ViewPoint {
+        self.ensure_transaction_closed();
+        match &self.isolation {
+            Some(heads) => self.doc.view_at(heads.clone()),
+            None => self.doc.view_point(),
+        }
+    }
+
+    /// `at` with this document's write-frontier, unless it has its own.
+    pub fn view_at(&mut self, at: impl Into<ViewPoint>) -> ViewPoint {
+        self.ensure_transaction_closed();
+        self.doc.view_at(at)
+    }
+
+    pub(crate) fn viewpoint(&mut self) -> CoreView {
         self.ensure_transaction_closed();
         match &self.isolation {
             Some(heads) => self.doc.viewpoint_at(heads.clone()),
@@ -247,8 +264,8 @@ impl<H: HashRetention> AutoCommit<H> {
     /// Generates a diff from `before` to `after`
     ///
     /// Each side is heads, read under the current write-frontier, or a
-    /// [`Viewpoint`], read under its own so that masking and revealing authors
-    /// is reported even when the heads did not move.
+    /// [`ViewPoint`], read under its own if it has one, so that masking and
+    /// revealing authors is reported even when the heads did not move.
     ///
     /// To do a fast indexed diff `before` must equal [`Self::diff_cursor()`] and
     /// `after` must equal [`Self::get_heads()`]. The diff cursor is managed with
@@ -261,8 +278,8 @@ impl<H: HashRetention> AutoCommit<H> {
     ///
     /// # Arguments
     ///
-    /// * `before` - heads or a [`Viewpoint`] at the beginning point
-    /// * `after` - heads or a [`Viewpoint`] at the ending point
+    /// * `before` - heads or a [`ViewPoint`] at the beginning point
+    /// * `after` - heads or a [`ViewPoint`] at the ending point
     ///
     /// Note: `before` and `after` do not have to be chronological.  Document state can move backward.
     /// Normal use might look like:
@@ -286,21 +303,28 @@ impl<H: HashRetention> AutoCommit<H> {
     /// document does not have.
     pub fn diff(
         &mut self,
-        before: impl Into<Viewpoint>,
-        after: impl Into<Viewpoint>,
+        before: impl Into<ViewPoint>,
+        after: impl Into<ViewPoint>,
     ) -> Result<Vec<Patch>, AutomergeError> {
-        self.diff_inner(ObjMeta::root(), before.into(), after.into(), true)
+        self.diff_inner(
+            ObjMeta::root(),
+            CoreView::from(before.into()),
+            CoreView::from(after.into()),
+            true,
+        )
     }
 
     fn diff_inner(
         &mut self,
         obj: ObjMeta,
-        before: Viewpoint,
-        after: Viewpoint,
+        before: CoreView,
+        after: CoreView,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
         self.ensure_transaction_closed();
-        let heads_only = before.write_frontier.is_none() && after.write_frontier.is_none();
+        let follows = |view: &CoreView| view.is_plain() && self.doc.follows_document(view);
+        let heads_only = (before.write_frontier.is_none() || follows(&before))
+            && (after.write_frontier.is_none() || follows(&after));
         let range = OpRange::new(before.heads(), after.heads());
         let epoch = self.doc.visibility_epoch();
         if let Some((r, id, rec, e, patches)) = &self.diff_cache {
@@ -311,7 +335,7 @@ impl<H: HashRetention> AutoCommit<H> {
         }
         // the dirty bits were cleared at the cursor; it and `before` must
         // both have seen today's mask
-        let before_sees_today = before.write_frontier.is_none() || before.epoch == Some(epoch);
+        let before_sees_today = self.doc.follows_document(&before);
         let patches = if self.doc.is_current(&after)
             && obj.id.is_root()
             && recursive
@@ -340,12 +364,17 @@ impl<H: HashRetention> AutoCommit<H> {
     pub fn diff_obj(
         &mut self,
         obj: &ExId,
-        before: impl Into<Viewpoint>,
-        after: impl Into<Viewpoint>,
+        before: impl Into<ViewPoint>,
+        after: impl Into<ViewPoint>,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
         let meta = self.doc.exid_to_obj(obj)?;
-        self.diff_inner(meta, before.into(), after.into(), recursive)
+        self.diff_inner(
+            meta,
+            CoreView::from(before.into()),
+            CoreView::from(after.into()),
+            recursive,
+        )
     }
 
     /// Returns patches updating the view observed at the diff cursor to the
@@ -362,10 +391,10 @@ impl<H: HashRetention> AutoCommit<H> {
     pub fn diff_incremental(&mut self) -> Vec<Patch> {
         let after = self.viewpoint();
         let before = std::mem::take(&mut self.diff_cursor);
-        let patches = if after.heads() != self.doc.get_heads() {
+        let patches = if !self.doc.is_at_heads(after.heads()) {
             // the dirty diff only covers intervals ending at the document's heads
             self.doc
-                .diff(&before, &after)
+                .diff_obj_inner(ObjMeta::root(), &before, &after, true)
                 .expect("the diff cursor and heads are this document's own change ids")
         } else {
             let patches = self.doc.dirty_diff_patches(&before);
@@ -411,15 +440,15 @@ impl<H: HashRetention> AutoCommit<H> {
             sync_heads: doc.get_heads(),
             doc,
             transaction: None,
-            diff_cursor: Viewpoint::default(),
+            diff_cursor: CoreView::default(),
             diff_cache: None,
             save_cursor: vec![],
             isolation: None,
         }
     }
 
-    pub fn fork_at(&mut self, at: impl Into<Viewpoint>) -> Result<Self, AutomergeError> {
-        let at = at.into();
+    pub fn fork_at(&mut self, at: impl Into<ViewPoint>) -> Result<Self, AutomergeError> {
+        let at = CoreView::from(at.into());
         self.fork_at_under(&at.heads, at.write_frontier)
     }
 
@@ -441,7 +470,7 @@ impl<H: HashRetention> AutoCommit<H> {
             sync_heads: doc.get_heads(),
             doc,
             transaction: self.transaction.clone(),
-            diff_cursor: Viewpoint::default(),
+            diff_cursor: CoreView::default(),
             diff_cache: None,
             save_cursor: vec![],
             isolation: None,
@@ -1062,7 +1091,7 @@ impl<H: HashRetention> AutoCommit<H> {
         self.doc.hash_for_opid(opid)
     }
 
-    fn get_scope(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError> {
+    fn get_scope(&self, at: Option<&CoreView>) -> Result<ReadAt<'_>, AutomergeError> {
         if let Some(view) = at {
             // pending ops are in the op set but not under the graph's heads, so
             // with a transaction in flight current heads must not read unscoped
@@ -1080,7 +1109,7 @@ impl<H: HashRetention> AutoCommit<H> {
             },
             (Some(i), None) => self
                 .doc
-                .read_at(Some(&Viewpoint::at_heads(i.clone())))
+                .read_at(Some(&CoreView::at_heads(i.clone())))
                 .expect("isolation ids are always known"),
             _ => self.doc.read_current(),
         })
@@ -1186,10 +1215,12 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Parents<'_>, AutomergeError> {
-        self.doc
-            .parents_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
+        self.doc.parents_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn keys<O: AsRef<ExId>>(&self, obj: O) -> Keys<'_> {
@@ -1202,21 +1233,23 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn keys_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Keys<'_>, AutomergeError> {
-        Ok(self
-            .doc
-            .keys_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
+        Ok(self.doc.keys_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn iter_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<DocIter<'_>, AutomergeError> {
-        Ok(self
-            .doc
-            .iter_for(obj.as_ref(), self.get_scope(at.as_ref())?))
+        Ok(self.doc.iter_for(
+            obj.as_ref(),
+            self.get_scope(at.map(CoreView::from).as_ref())?,
+        ))
     }
 
     fn iter(&self) -> DocIter<'_> {
@@ -1240,11 +1273,13 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &'a self,
         obj: O,
         range: R,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<MapRange<'a>, AutomergeError> {
-        Ok(self
-            .doc
-            .map_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into()))?))
+        Ok(self.doc.map_range_for(
+            obj.as_ref(),
+            range,
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn list_range<O: AsRef<ExId>, R: RangeBounds<usize>>(&self, obj: O, range: R) -> ListRange<'_> {
@@ -1259,11 +1294,13 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         range: R,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<ListRange<'_>, AutomergeError> {
-        Ok(self
-            .doc
-            .list_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into()))?))
+        Ok(self.doc.list_range_for(
+            obj.as_ref(),
+            range,
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn values<O: AsRef<ExId>>(&self, obj: O) -> Values<'_> {
@@ -1276,11 +1313,12 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn values_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Values<'_>, AutomergeError> {
-        Ok(self
-            .doc
-            .values_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
+        Ok(self.doc.values_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn length<O: AsRef<ExId>>(&self, obj: O) -> usize {
@@ -1293,11 +1331,12 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn length_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        Ok(self
-            .doc
-            .length_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
+        Ok(self.doc.length_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {
@@ -1314,20 +1353,25 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<Mark>, AutomergeError> {
-        self.doc
-            .marks_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
+        self.doc.marks_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn get_marks<O: AsRef<ExId>>(
         &self,
         obj: O,
         index: usize,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError> {
-        self.doc
-            .get_marks_for(obj.as_ref(), index, self.get_scope(at.as_ref())?)
+        self.doc.get_marks_for(
+            obj.as_ref(),
+            index,
+            self.get_scope(at.map(CoreView::from).as_ref())?,
+        )
     }
 
     fn text<O: AsRef<ExId>>(&self, obj: O) -> Result<String, AutomergeError> {
@@ -1340,10 +1384,12 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn text_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<String, AutomergeError> {
-        self.doc
-            .text_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
+        self.doc.text_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn spans<O: AsRef<ExId>>(&self, obj: O) -> Result<Spans<'_>, AutomergeError> {
@@ -1356,22 +1402,24 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Spans<'_>, AutomergeError> {
-        self.doc
-            .spans_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
+        self.doc.spans_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn get_cursor<O: AsRef<ExId>, I: Into<CursorPosition>>(
         &self,
         obj: O,
         position: I,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError> {
         self.doc.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at.as_ref())?,
+            self.get_scope(at.map(CoreView::from).as_ref())?,
             MoveCursor::After,
         )
     }
@@ -1380,13 +1428,13 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         position: I,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
         self.doc.get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at.as_ref())?,
+            self.get_scope(at.map(CoreView::from).as_ref())?,
             move_cursor,
         )
     }
@@ -1395,19 +1443,24 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         cursor: &Cursor,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        self.doc
-            .get_cursor_position_for(obj.as_ref(), cursor, self.get_scope(at.as_ref())?)
+        self.doc.get_cursor_position_for(
+            obj.as_ref(),
+            cursor,
+            self.get_scope(at.map(CoreView::from).as_ref())?,
+        )
     }
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
-        self.doc
-            .hydrate_obj_for(obj.as_ref(), self.get_scope(at.as_ref())?)
+        self.doc.hydrate_obj_for(
+            obj.as_ref(),
+            self.get_scope(at.map(CoreView::from).as_ref())?,
+        )
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1426,10 +1479,13 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         prop: P,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError> {
-        self.doc
-            .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into()))?)
+        self.doc.get_for(
+            obj.as_ref(),
+            prop.into(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn get_all<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1448,10 +1504,13 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
         &self,
         obj: O,
         prop: P,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError> {
-        self.doc
-            .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into()))?)
+        self.doc.get_all_for(
+            obj.as_ref(),
+            prop.into(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn get_missing_deps(&self, heads: &[ChangeId]) -> Result<Vec<ChangeHash>, AutomergeError> {

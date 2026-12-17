@@ -17,24 +17,29 @@ pub use read::ReadDoc;
 pub use transactable::Transactable;
 pub(crate) use wrapper::AuditWrapper;
 
-use crate::automerge::view::Viewpoint;
 use crate::hash_retention::Full;
 use crate::write_frontier::FrontierHead;
 use crate::{ChangeHash, ChangeId, ViewPoint, WriteFrontier};
 
-/// `at` as the core reads it. Hashes the document does not have are dropped
-/// from the heads. A write-frontier equal to the document's own reads as the
-/// document's, which keeps the indexed paths; any other is resolved against
-/// the changes the document has now.
-pub(crate) fn core_viewpoint(doc: &crate::automerge::Automerge<Full>, at: &ViewPoint) -> Viewpoint {
-    let heads = known_ids(doc, at.heads());
+/// `at` with its changes named by id. Hashes the document does not have are
+/// dropped, from the heads and from the write-frontier, where a boundary the
+/// document lacks bounds nothing. A write-frontier equal to the document's
+/// own reads as the document's, which keeps the indexed paths.
+pub(crate) fn id_view_point(
+    doc: &crate::automerge::Automerge<Full>,
+    at: &ViewPoint,
+) -> crate::next::ViewPoint {
+    let view = crate::next::ViewPoint::from(known_ids(doc, at.heads()));
     match at.write_frontier() {
-        Some(frontier) if *frontier != hash_frontier(doc, doc.write_frontier()) => Viewpoint {
-            write_frontier: Some(frontier.get_write_frontier().clone().into()),
-            pending: Some(Vec::new()),
-            ..Viewpoint::at_heads(heads)
-        },
-        _ => Viewpoint::at_heads(heads),
+        Some(frontier) if *frontier != hash_frontier(doc, doc.write_frontier()) => {
+            let ids = frontier
+                .get_write_frontier()
+                .iter()
+                .map(|(author, hashes)| (author.clone(), known_ids(doc, hashes)))
+                .collect::<std::collections::HashMap<_, _>>();
+            view.with_write_frontier(ids.into())
+        }
+        _ => view,
     }
 }
 

@@ -12,12 +12,18 @@
 //! `into_audit`.
 
 pub use crate::autocommit::AutoCommit;
-pub use crate::automerge::view::Viewpoint;
 pub use crate::automerge::{
     Automerge, DisableAuditModeError, EnableAuditModeError, GcMode, LoadOptions, SaveFormat,
     SaveOptions,
 };
 pub use crate::read::ReadDoc;
+
+/// A [`ViewPoint`](crate::ViewPoint) whose heads are [`ChangeId`](crate::ChangeId)s.
+/// Make one with `ViewPoint::from(heads)` or a document's `view_point()`.
+pub type ViewPoint = crate::ViewPoint<crate::ChangeId>;
+/// A [`WriteFrontier`](crate::WriteFrontier) whose heads are
+/// [`ChangeId`](crate::ChangeId)s. Make one with `WriteFrontier::from(map)`.
+pub type WriteFrontier = crate::WriteFrontier<crate::ChangeId>;
 pub use crate::{Config, ForkOptions};
 
 #[doc(hidden)]

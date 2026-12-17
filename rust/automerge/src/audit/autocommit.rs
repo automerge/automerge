@@ -218,8 +218,8 @@ impl AutoCommit {
         before: impl Into<crate::ViewPoint>,
         after: impl Into<crate::ViewPoint>,
     ) -> Vec<Patch> {
-        let before = super::core_viewpoint(&self.0.doc, &before.into());
-        let after = super::core_viewpoint(&self.0.doc, &after.into());
+        let before = super::id_view_point(&self.0.doc, &before.into());
+        let after = super::id_view_point(&self.0.doc, &after.into());
         self.0.diff(before, after).unwrap_or_default()
     }
 
@@ -249,8 +249,8 @@ impl AutoCommit {
         after: impl Into<crate::ViewPoint>,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
-        let before = super::core_viewpoint(&self.0.doc, &before.into());
-        let after = super::core_viewpoint(&self.0.doc, &after.into());
+        let before = super::id_view_point(&self.0.doc, &before.into());
+        let after = super::id_view_point(&self.0.doc, &after.into());
         self.0.diff_obj(obj, before, after, recursive)
     }
 

@@ -1,6 +1,6 @@
 //! How a [`ViewPoint`] resolves against an audited document.
 
-use super::{core_viewpoint, Automerge};
+use super::{id_view_point, Automerge};
 use crate::automerge::view::VisibleClock;
 use crate::transaction::Transactable;
 use crate::types::OpId;
@@ -8,12 +8,12 @@ use crate::{Author, ChangeHash, Config, ViewPoint, WriteFrontier, ROOT};
 
 /// Whether `at` reads under the document's own mask, keeping the indexed paths.
 fn follows_document(doc: &Automerge, at: &ViewPoint) -> bool {
-    core_viewpoint(&doc.0, at).write_frontier.is_none()
+    id_view_point(&doc.0, at).write_frontier().is_none()
 }
 
 fn visible_at(doc: &Automerge, at: &ViewPoint) -> VisibleClock {
     doc.0
-        .visible_for_viewpoint(&core_viewpoint(&doc.0, at))
+        .visible_for_viewpoint(&id_view_point(&doc.0, at).into())
         .unwrap()
 }
 

@@ -67,7 +67,7 @@ impl Heads {
 /// [`Doc::parse_view`] makes them, so they always match the document.
 pub(crate) enum View {
     Audit(am::ViewPoint),
-    Next(am::next::Viewpoint),
+    Next(am::next::ViewPoint),
 }
 
 impl View {
@@ -78,7 +78,7 @@ impl View {
         }
     }
 
-    fn next(&self) -> &am::next::Viewpoint {
+    fn next(&self) -> &am::next::ViewPoint {
         match self {
             View::Next(v) => v,
             View::Audit(_) => unreachable!("{MODE_MISMATCH}"),
@@ -146,12 +146,12 @@ fn export_audit_view(view: &am::ViewPoint) -> Result<JsValue, Export> {
     export_view(hashes_to_js(view.heads()), frontier)
 }
 
-fn export_next_view(view: &am::next::Viewpoint) -> Result<JsValue, Export> {
+fn export_next_view(view: &am::next::ViewPoint) -> Result<JsValue, Export> {
     let frontier = view
         .write_frontier()
         .map(|frontier| {
             let result = Object::new();
-            for (author, heads) in &frontier {
+            for (author, heads) in frontier.get_write_frontier() {
                 js_set(&result, author.to_string(), ids_to_js(heads))?;
             }
             Ok::<_, Export>(result)
@@ -257,8 +257,8 @@ impl Doc {
                 let frontier = frontier
                     .into_iter()
                     .map(|(author, heads)| (author, heads.ids().to_vec()))
-                    .collect();
-                View::Next(am::next::Viewpoint::new(heads, frontier))
+                    .collect::<HashMap<_, _>>();
+                View::Next(am::next::ViewPoint::from(heads).with_write_frontier(frontier.into()))
             }
         }))
     }
@@ -289,7 +289,7 @@ impl Doc {
     pub(crate) fn view_point(&mut self) -> Result<JsValue, Export> {
         match self {
             Doc::Audit(d) => export_audit_view(&d.view_point()),
-            Doc::Next(d) => export_next_view(&d.viewpoint()),
+            Doc::Next(d) => export_next_view(&d.view_point()),
         }
     }
 
@@ -297,15 +297,7 @@ impl Doc {
     pub(crate) fn view_at(&mut self, at: View) -> Result<JsValue, Export> {
         match self {
             Doc::Audit(d) => export_audit_view(&d.view_at(at.audit())),
-            Doc::Next(d) => {
-                let at = at.next();
-                if at.write_frontier().is_some() {
-                    export_next_view(at)
-                } else {
-                    let heads = at.heads().to_vec();
-                    export_next_view(&am::next::Viewpoint::new(heads, d.get_write_frontier()))
-                }
-            }
+            Doc::Next(d) => export_next_view(&d.view_at(at.next())),
         }
     }
 

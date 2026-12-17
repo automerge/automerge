@@ -130,10 +130,11 @@
 * `ViewPoint` equality is structural, so a view point without a write-frontier
   never equals one with a write-frontier. Pass both through `view_at` to compare
   them with respect to a document.
-* `next::Viewpoint` is the `next` types' view point, naming heads and
-  write-frontier boundaries by `ChangeId`; `viewpoint()` returns the current
-  one. `diff_incremental` reports masking and revealing authors, which leave
-  the heads unchanged.
+* `ViewPoint` and `WriteFrontier` are generic over how changes are named,
+  defaulting to `ChangeHash`. The `next` types use `ViewPoint<ChangeId>` and
+  `WriteFrontier<ChangeId>` (`next::ViewPoint`, `next::WriteFrontier`), built
+  with `From`, and have the same `view_point` and `view_at` methods; their
+  `*_at`, `diff`, `diff_obj` and `fork_at` take `impl Into<ViewPoint<ChangeId>>`.
 * `WriteFrontier` is now public, and implements `PartialEq` and `Eq`.
 * `Automerge::fork_at` and `AutoCommit::fork_at` take `impl Into<ViewPoint>`.
   The fork reads under the view point's write-frontier; heads, or a view point

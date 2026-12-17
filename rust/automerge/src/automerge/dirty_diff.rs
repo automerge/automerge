@@ -8,7 +8,7 @@ use crate::op_set2::op_set::{MarkIdx, OpSet};
 use crate::patches::{Patch, PatchAccumulator};
 use crate::types::{ObjId, ObjMeta, ObjType, OpId, TextEncoding};
 
-use super::view::{ClockRange, Viewpoint};
+use super::view::{ClockRange, CoreView};
 use super::Automerge;
 
 #[derive(Debug, Clone)]
@@ -72,7 +72,7 @@ impl<H: crate::hash_retention::HashRetention> Automerge<H> {
     /// were cleared at.
     ///
     /// Panics if `before` names heads this document does not hold.
-    pub(crate) fn dirty_diff_patches(&self, before: &Viewpoint) -> Vec<Patch> {
+    pub(crate) fn dirty_diff_patches(&self, before: &CoreView) -> Vec<Patch> {
         let mut patch_accumulator = PatchAccumulator::new(None);
         if before.heads.is_empty() {
             self.log_current_state(ObjMeta::root(), &mut patch_accumulator, true);

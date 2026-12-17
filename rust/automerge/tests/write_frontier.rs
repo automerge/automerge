@@ -1457,20 +1457,20 @@ fn view_from_a_fork_is_not_trusted() {
     b.set_actor(ActorId::from(vec![0x20])).unwrap();
     b.put(ROOT, "q", 1).unwrap();
     b.commit();
-    let view = a.viewpoint();
-    let after = b.viewpoint();
+    let view = a.view_point();
+    let after = b.view_point();
     assert!(matches!(
         b.diff(&view, &after),
         Err(automerge::AutomergeError::InvalidChangeId(_))
     ));
 }
 
-/// A view built from heads and a write-frontier counts a boundary outside the
-/// history of its heads as pending, hiding the author entirely.
+/// A view point's boundary the document holds bounds its author even when it
+/// is outside the history of the view point's heads, as in audit mode.
 #[test]
-fn view_new_counts_boundaries_outside_its_heads_as_pending() {
-    use automerge::next::Viewpoint;
+fn view_point_resolves_boundaries_outside_its_heads() {
     use automerge::next::{transaction::Transactable as _, AutoCommit as Next};
+    use automerge::next::{ViewPoint, WriteFrontier};
     let alice = Author::try_from("aaaa").unwrap();
     let mut doc =
         Next::from_config(automerge::Config::default().author(Some(alice.clone()))).unwrap();
@@ -1484,9 +1484,9 @@ fn view_new_counts_boundaries_outside_its_heads_as_pending() {
     doc.put(ROOT, "other", 3).unwrap();
     doc.commit();
 
-    let frontier = std::collections::HashMap::from([(alice.clone(), late)]);
-    let before = Viewpoint::new(early, frontier.clone());
-    let after = Viewpoint::new(doc.get_heads(), frontier);
+    let frontier = WriteFrontier::from(std::collections::HashMap::from([(alice.clone(), late)]));
+    let before = ViewPoint::from(early).with_write_frontier(frontier.clone());
+    let after = ViewPoint::from(doc.get_heads()).with_write_frontier(frontier);
     let patches = doc.diff(&before, &after).unwrap();
     let keys: Vec<_> = patches
         .iter()
@@ -1495,8 +1495,7 @@ fn view_new_counts_boundaries_outside_its_heads_as_pending() {
             _ => None,
         })
         .collect();
-    // before: alice's boundary is outside `early`, so a1 was hidden too
-    assert_eq!(keys, vec!["a1", "a2", "other"]);
+    assert_eq!(keys, vec!["a2", "other"]);
 }
 
 /// A masked author's new actor arriving in an apply is hidden from its first

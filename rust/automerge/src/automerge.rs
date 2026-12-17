@@ -42,11 +42,12 @@ use crate::tx::{
 
 use crate::change_graph::{Fragment, FragmentMeta};
 use crate::hydrate;
+use crate::next::ViewPoint;
 use crate::types::{ActorId, ChangeHash, ObjId, ObjMeta, OpId, SequenceType, TextEncoding, Value};
 use crate::write_frontier::{FrontierHead, WriteFrontier};
 use crate::{AutomergeError, Change, ChangeId, Cursor, MalformedBundle, ObjType, Prop};
 use std::borrow::Cow;
-use view::{ClockRange, Mask, ReadAt, Viewpoint, VisibleClock};
+use view::{ClockRange, CoreView, Mask, ReadAt, VisibleClock};
 
 pub mod attestation;
 pub(crate) mod current_state;
@@ -363,7 +364,7 @@ pub struct Automerge<H: HashRetention = Retained> {
     /// The current actor.
     actor: Actor,
     /// Cursor for dirty-bit incremental diffs.
-    diff_cursor: Viewpoint,
+    diff_cursor: CoreView,
     /// The current author.
     author: Option<Author<'static>>,
     /// Mode and retained signing state.
@@ -397,7 +398,7 @@ impl<H: HashRetention> Automerge<H> {
             actor_generation: view::ActorGeneration::new(),
             ops,
             actor: Actor::Unused(ActorId::random()),
-            diff_cursor: Viewpoint::default(),
+            diff_cursor: CoreView::default(),
             author,
             attestation,
         }
@@ -455,7 +456,7 @@ impl<H: HashRetention> Automerge<H> {
             actor_generation: view::ActorGeneration::new(),
             ops,
             actor: Actor::Unused(ActorId::random()),
-            diff_cursor: Viewpoint::default(),
+            diff_cursor: CoreView::default(),
             author: None,
             attestation: attestation::AttestationState::Unattested,
         };
@@ -624,7 +625,7 @@ impl<H: HashRetention> Automerge<H> {
     /// Until every one of `heads` is in the document the author is hidden
     /// entirely. Hidden changes, including this document's own author's, are
     /// still recorded, saved and synced; sequence positions refer to the
-    /// visible document. Take a [`Self::viewpoint`] beforehand and call
+    /// visible document. Take a [`Self::view_point`] beforehand and call
     /// [`Self::diff`] to get the resulting patches.
     ///
     /// Rebuilds the document's indexes when the visible set changes.
@@ -1116,8 +1117,8 @@ impl<H: HashRetention> Automerge<H> {
     /// fork.
     ///
     /// Returns an error if any of the heads is not a change in this document.
-    pub fn fork_at(&self, at: impl Into<Viewpoint>) -> Result<Self, AutomergeError> {
-        let at = at.into();
+    pub fn fork_at(&self, at: impl Into<ViewPoint>) -> Result<Self, AutomergeError> {
+        let at = CoreView::from(at.into());
         let write_frontier = at
             .write_frontier
             .unwrap_or_else(|| self.write_frontier.clone());
@@ -2060,13 +2061,11 @@ impl<H: HashRetention> Automerge<H> {
     /// A current read when `at` is `None` or reads exactly what the indexes
     /// hold, else a historical one. Only sound while no transaction is open:
     /// a read around one must use [`Self::read_scoped`].
-    pub(crate) fn read_at(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError> {
+    pub(crate) fn read_at(&self, at: Option<&CoreView>) -> Result<ReadAt<'_>, AutomergeError> {
         let Some(view) = at else {
             return Ok(self.read_current());
         };
-        let follows_document =
-            view.write_frontier.is_none() || view.epoch == Some(self.visibility_epoch);
-        if follows_document {
+        if self.follows_document(view) {
             let nodes = self.nodes_for_change_ids(&view.heads)?;
             if self.change_graph.nodes_are_heads(&nodes) {
                 return Ok(self.read_current());
@@ -2495,8 +2494,8 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     /// Patches from `before` to `after`, each given as heads or a
-    /// [`Viewpoint`]. Heads are read under the current write-frontier; a
-    /// viewpoint under its own, so masking and revealing authors is reported
+    /// [`ViewPoint`]. Heads are read under the current write-frontier; a
+    /// view point under its own if it has one, so masking and revealing authors is reported
     /// even when the heads did not move. Reversing the arguments observes the
     /// same changes in the opposite order.
     ///
@@ -2504,17 +2503,22 @@ impl<H: HashRetention> Automerge<H> {
     /// change this document does not have.
     pub fn diff(
         &self,
-        before: impl Into<Viewpoint>,
-        after: impl Into<Viewpoint>,
+        before: impl Into<ViewPoint>,
+        after: impl Into<ViewPoint>,
     ) -> Result<Vec<Patch>, AutomergeError> {
-        self.diff_obj_inner(ObjMeta::root(), &before.into(), &after.into(), true)
+        self.diff_obj_inner(
+            ObjMeta::root(),
+            &CoreView::from(before.into()),
+            &CoreView::from(after.into()),
+            true,
+        )
     }
 
     pub(crate) fn diff_obj_inner(
         &self,
         obj: ObjMeta,
-        before: &Viewpoint,
-        after: &Viewpoint,
+        before: &CoreView,
+        after: &CoreView,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
         let before = self.visible_for_viewpoint(before)?;
@@ -2529,14 +2533,42 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     /// Whether `viewpoint` reads exactly what the current indexes hold.
-    pub(crate) fn is_current(&self, viewpoint: &Viewpoint) -> bool {
-        viewpoint.heads == self.get_heads()
-            && (viewpoint.write_frontier.is_none()
-                || viewpoint.epoch == Some(self.visibility_epoch))
+    pub(crate) fn is_current(&self, viewpoint: &CoreView) -> bool {
+        self.follows_document(viewpoint) && self.is_at_heads(&viewpoint.heads)
     }
 
-    /// The document's current [`Viewpoint`].
-    pub fn viewpoint(&self) -> Viewpoint {
+    pub(crate) fn is_at_heads(&self, heads: &[ChangeId]) -> bool {
+        self.nodes_for_change_ids(heads)
+            .is_ok_and(|nodes| self.change_graph.nodes_are_heads(&nodes))
+    }
+
+    /// Whether `view` reads under the write-frontier the indexes hold.
+    pub(crate) fn follows_document(&self, view: &CoreView) -> bool {
+        match &view.write_frontier {
+            None => true,
+            Some(frontier) => {
+                view.epoch == Some(self.visibility_epoch)
+                    || (view.is_plain() && *frontier == self.write_frontier)
+            }
+        }
+    }
+
+    /// The document's current view point: its heads and write-frontier.
+    /// Reads and diffs at it keep showing the same document after the
+    /// write-frontier changes.
+    pub fn view_point(&self) -> ViewPoint {
+        self.view_at(self.get_heads())
+    }
+
+    /// `at` with this document's write-frontier, unless it has its own.
+    pub fn view_at(&self, at: impl Into<ViewPoint>) -> ViewPoint {
+        at.into()
+            .or_write_frontier(|| self.get_write_frontier().into())
+    }
+
+    /// The current state, stamped so that reads at it skip resolution
+    /// while the document is unchanged.
+    pub(crate) fn viewpoint(&self) -> CoreView {
         let mut view = self.viewpoint_at(self.get_heads());
         view.cache = Some((self.actor_generation.get(), self.visible_current()));
         view.epoch = Some(self.visibility_epoch);
@@ -2544,48 +2576,37 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     /// `heads` under the current write-frontier.
-    pub(crate) fn viewpoint_at(&self, heads: Vec<ChangeId>) -> Viewpoint {
-        Viewpoint {
-            heads,
+    pub(crate) fn viewpoint_at(&self, heads: Vec<ChangeId>) -> CoreView {
+        CoreView {
             write_frontier: Some(self.write_frontier.clone()),
-            pending: Some(self.visibility.pending.clone()),
-            ..Default::default()
+            pending: self.visibility.pending.clone(),
+            ..CoreView::at_heads(heads)
         }
     }
 
     pub(crate) fn visible_for_viewpoint(
         &self,
-        view: &Viewpoint,
+        view: &CoreView,
     ) -> Result<VisibleClock, AutomergeError> {
         if let Some((generation, clock)) = &view.cache {
             if *generation == self.actor_generation.get() {
                 return Ok(clock.clone());
             }
         }
-        let Some(write_frontier) = &view.write_frontier else {
+        let Some(write_frontier) = view
+            .write_frontier
+            .as_ref()
+            .filter(|_| !(view.is_plain() && self.follows_document(view)))
+        else {
             return self.visible(&view.heads);
         };
         let nodes = self.nodes_for_change_ids(&view.heads)?;
-        let graph = &self.change_graph;
-        let history = view
-            .pending
-            .is_none()
-            .then(|| graph.calculate_clock(nodes.clone()));
         let visibility = visibility::FrontierVisibility::resolving(
             write_frontier,
-            graph,
+            &self.change_graph,
             &self.authors,
             &self.ops.actors,
-            |boundary, node| match &view.pending {
-                Some(pending) => !pending.contains(boundary),
-                None => {
-                    let (actor, seq) = graph.actor_seq(node);
-                    history
-                        .as_ref()
-                        .and_then(|h| h.get_for_actor(&actor))
-                        .is_some_and(|s| s.get() >= seq)
-                }
-            },
+            |boundary, _| !view.pending.contains(boundary),
         );
         Ok(VisibleClock::new(
             self.change_graph.clock_for_nodes(nodes),
@@ -2608,12 +2629,17 @@ impl<H: HashRetention> Automerge<H> {
     pub fn diff_obj(
         &self,
         obj: &ExId,
-        before: impl Into<Viewpoint>,
-        after: impl Into<Viewpoint>,
+        before: impl Into<ViewPoint>,
+        after: impl Into<ViewPoint>,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
         let obj = self.exid_to_obj(obj.as_ref())?;
-        self.diff_obj_inner(obj, &before.into(), &after.into(), recursive)
+        self.diff_obj_inner(
+            obj,
+            &CoreView::from(before.into()),
+            &CoreView::from(after.into()),
+            recursive,
+        )
     }
 
     /// This document's [`AuditMode`].
@@ -3959,8 +3985,8 @@ impl<H: HashRetention> Automerge<H> {
         acc.into_iter_no_unmark().collect()
     }
 
-    pub fn hydrate(&self, at: Option<Viewpoint>) -> Result<hydrate::Value, AutomergeError> {
-        let read = self.read_at(at.as_ref())?;
+    pub fn hydrate(&self, at: Option<ViewPoint>) -> Result<hydrate::Value, AutomergeError> {
+        let read = self.read_at(at.map(CoreView::from).as_ref())?;
         Ok(self.hydrate_map(&ObjId::root(), &read))
     }
 
@@ -4670,7 +4696,7 @@ impl<H: HashRetention> ScopedRead for Automerge<H> {
     }
 
     #[inline]
-    fn get_scope(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError> {
+    fn get_scope(&self, at: Option<&CoreView>) -> Result<ReadAt<'_>, AutomergeError> {
         self.read_at(at)
     }
 }

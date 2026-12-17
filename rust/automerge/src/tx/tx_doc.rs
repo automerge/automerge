@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::automerge::view::{ReadAt, Viewpoint};
+use crate::automerge::view::{CoreView, ReadAt};
 use crate::automerge::{Automerge, Parents};
 use crate::cursor::{CursorPosition, MoveCursor};
 use crate::error::UpdateObjectError;
@@ -9,6 +9,7 @@ use crate::hash_retention::HashRetention;
 use crate::hydrate;
 use crate::iter::{DocIter, Keys, ListRange, MapRange, Span, Spans, Values};
 use crate::marks::{ExpandMark, Mark, MarkSet, UpdateSpansConfig};
+use crate::next::ViewPoint;
 use crate::read::{ReadDoc, Stats};
 use crate::text_diff::{myers_block_diff, myers_diff};
 use crate::tx::Transactable;
@@ -36,7 +37,7 @@ pub trait TxDoc {
         f(tx, doc)
     }
 
-    fn get_scope(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError> {
+    fn get_scope(&self, at: Option<&CoreView>) -> Result<ReadAt<'_>, AutomergeError> {
         let doc = self.doc();
         if let Some(view) = at {
             // with a transaction in flight the current-heads shortcut is unsound
@@ -54,7 +55,7 @@ pub trait ScopedRead {
 
     fn doc(&self) -> &Automerge<Self::Retention>;
 
-    fn get_scope(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError>;
+    fn get_scope(&self, at: Option<&CoreView>) -> Result<ReadAt<'_>, AutomergeError>;
 }
 
 impl<T: TxDoc> ScopedRead for T {
@@ -64,7 +65,7 @@ impl<T: TxDoc> ScopedRead for T {
         TxDoc::doc(self)
     }
 
-    fn get_scope(&self, at: Option<&Viewpoint>) -> Result<ReadAt<'_>, AutomergeError> {
+    fn get_scope(&self, at: Option<&CoreView>) -> Result<ReadAt<'_>, AutomergeError> {
         TxDoc::get_scope(self, at)
     }
 }
@@ -80,21 +81,23 @@ impl<T: ScopedRead> ReadDoc for T {
     fn keys_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Keys<'_>, AutomergeError> {
-        Ok(self
-            .doc()
-            .keys_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
+        Ok(self.doc().keys_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn iter_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<DocIter<'_>, AutomergeError> {
-        Ok(self
-            .doc()
-            .iter_for(obj.as_ref(), self.get_scope(at.as_ref())?))
+        Ok(self.doc().iter_for(
+            obj.as_ref(),
+            self.get_scope(at.map(CoreView::from).as_ref())?,
+        ))
     }
 
     fn map_range<'b, O: AsRef<ExId>, R: std::ops::RangeBounds<String> + 'b>(
@@ -113,11 +116,13 @@ impl<T: ScopedRead> ReadDoc for T {
         &'b self,
         obj: O,
         range: R,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<MapRange<'b>, AutomergeError> {
-        Ok(self
-            .doc()
-            .map_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into()))?))
+        Ok(self.doc().map_range_for(
+            obj.as_ref(),
+            range,
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn list_range<O: AsRef<ExId>, R: std::ops::RangeBounds<usize>>(
@@ -136,11 +141,13 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         range: R,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<ListRange<'_>, AutomergeError> {
-        Ok(self
-            .doc()
-            .list_range_for(obj.as_ref(), range, self.get_scope(Some(&at.into()))?))
+        Ok(self.doc().list_range_for(
+            obj.as_ref(),
+            range,
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn values<O: AsRef<ExId>>(&self, obj: O) -> Values<'_> {
@@ -153,11 +160,12 @@ impl<T: ScopedRead> ReadDoc for T {
     fn values_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Values<'_>, AutomergeError> {
-        Ok(self
-            .doc()
-            .values_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
+        Ok(self.doc().values_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn length<O: AsRef<ExId>>(&self, obj: O) -> usize {
@@ -170,11 +178,12 @@ impl<T: ScopedRead> ReadDoc for T {
     fn length_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        Ok(self
-            .doc()
-            .length_for(obj.as_ref(), self.get_scope(Some(&at.into()))?))
+        Ok(self.doc().length_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        ))
     }
 
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {
@@ -191,10 +200,12 @@ impl<T: ScopedRead> ReadDoc for T {
     fn text_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<String, AutomergeError> {
-        self.doc()
-            .text_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
+        self.doc().text_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn spans<O: AsRef<ExId>>(&self, obj: O) -> Result<Spans<'_>, AutomergeError> {
@@ -207,22 +218,24 @@ impl<T: ScopedRead> ReadDoc for T {
     fn spans_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Spans<'_>, AutomergeError> {
-        self.doc()
-            .spans_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
+        self.doc().spans_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn get_cursor<O: AsRef<ExId>, I: Into<CursorPosition>>(
         &self,
         obj: O,
         position: I,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError> {
         self.doc().get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at.as_ref())?,
+            self.get_scope(at.map(CoreView::from).as_ref())?,
             MoveCursor::After,
         )
     }
@@ -231,13 +244,13 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         position: I,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
         self.doc().get_cursor_for(
             obj.as_ref(),
             position.into(),
-            self.get_scope(at.as_ref())?,
+            self.get_scope(at.map(CoreView::from).as_ref())?,
             move_cursor,
         )
     }
@@ -246,10 +259,13 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         address: &Cursor,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        self.doc()
-            .get_cursor_position_for(obj.as_ref(), address, self.get_scope(at.as_ref())?)
+        self.doc().get_cursor_position_for(
+            obj.as_ref(),
+            address,
+            self.get_scope(at.map(CoreView::from).as_ref())?,
+        )
     }
 
     fn marks<O: AsRef<ExId>>(&self, obj: O) -> Result<Vec<Mark>, AutomergeError> {
@@ -262,29 +278,36 @@ impl<T: ScopedRead> ReadDoc for T {
     fn marks_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<Mark>, AutomergeError> {
-        self.doc()
-            .marks_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
+        self.doc().marks_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn hydrate<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
-        self.doc()
-            .hydrate_obj_for(obj.as_ref(), self.get_scope(at.as_ref())?)
+        self.doc().hydrate_obj_for(
+            obj.as_ref(),
+            self.get_scope(at.map(CoreView::from).as_ref())?,
+        )
     }
 
     fn get_marks<O: AsRef<ExId>>(
         &self,
         obj: O,
         index: usize,
-        at: Option<Viewpoint>,
+        at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError> {
-        self.doc()
-            .get_marks_for(obj.as_ref(), index, self.get_scope(at.as_ref())?)
+        self.doc().get_marks_for(
+            obj.as_ref(),
+            index,
+            self.get_scope(at.map(CoreView::from).as_ref())?,
+        )
     }
 
     fn get<O: AsRef<ExId>, P: Into<Prop>>(
@@ -303,10 +326,13 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         prop: P,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError> {
-        self.doc()
-            .get_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into()))?)
+        self.doc().get_for(
+            obj.as_ref(),
+            prop.into(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn get_all<O: AsRef<ExId>, P: Into<Prop>>(
@@ -325,10 +351,13 @@ impl<T: ScopedRead> ReadDoc for T {
         &self,
         obj: O,
         prop: P,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError> {
-        self.doc()
-            .get_all_for(obj.as_ref(), prop.into(), self.get_scope(Some(&at.into()))?)
+        self.doc().get_all_for(
+            obj.as_ref(),
+            prop.into(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn parents<O: AsRef<ExId>>(&self, obj: O) -> Result<Parents<'_>, AutomergeError> {
@@ -341,10 +370,12 @@ impl<T: ScopedRead> ReadDoc for T {
     fn parents_at<O: AsRef<ExId>>(
         &self,
         obj: O,
-        at: impl Into<Viewpoint>,
+        at: impl Into<ViewPoint>,
     ) -> Result<Parents<'_>, AutomergeError> {
-        self.doc()
-            .parents_for(obj.as_ref(), self.get_scope(Some(&at.into()))?)
+        self.doc().parents_for(
+            obj.as_ref(),
+            self.get_scope(Some(&CoreView::from(at.into())))?,
+        )
     }
 
     fn get_missing_deps(&self, heads: &[ChangeId]) -> Result<Vec<ChangeHash>, AutomergeError> {

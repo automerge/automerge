@@ -1,4 +1,4 @@
-use super::core_viewpoint;
+use super::id_view_point;
 use crate::automerge::Automerge;
 use crate::error::UpdateObjectError;
 use crate::exid::ExId;
@@ -35,7 +35,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         obj: O,
         at: impl Into<ViewPoint>,
     ) -> Result<Parents<'_>, AutomergeError> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().parents_at(obj, at)
     }
 
@@ -44,12 +44,12 @@ impl<T: AuditWrapper> super::ReadDoc for T {
     }
 
     fn keys_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Keys<'_> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().keys_at(obj, at).unwrap_or_default()
     }
 
     fn iter_at<O: AsRef<ExId>>(&self, obj: O, at: Option<ViewPoint>) -> DocIter<'_> {
-        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        let at = at.map(|at| id_view_point(self.doc(), &at));
         let encoding = self.next().text_encoding();
         self.next()
             .iter_at(obj, at)
@@ -70,7 +70,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         range: R,
         at: impl Into<ViewPoint>,
     ) -> MapRange<'a> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().map_range_at(obj, range, at).unwrap_or_default()
     }
 
@@ -88,7 +88,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         range: R,
         at: impl Into<ViewPoint>,
     ) -> ListRange<'_> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next()
             .list_range_at(obj, range, at)
             .unwrap_or_default()
@@ -99,7 +99,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
     }
 
     fn values_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> Values<'_> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().values_at(obj, at).unwrap_or_default()
     }
 
@@ -108,7 +108,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
     }
 
     fn length_at<O: AsRef<ExId>>(&self, obj: O, at: impl Into<ViewPoint>) -> usize {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().length_at(obj, at).unwrap_or(0)
     }
 
@@ -125,7 +125,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         obj: O,
         at: impl Into<ViewPoint>,
     ) -> Result<Vec<Mark>, AutomergeError> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().marks_at(obj, at)
     }
 
@@ -135,7 +135,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         index: usize,
         at: Option<ViewPoint>,
     ) -> Result<MarkSet, AutomergeError> {
-        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        let at = at.map(|at| id_view_point(self.doc(), &at));
         self.next().get_marks(obj, index, at)
     }
 
@@ -148,7 +148,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         obj: O,
         at: impl Into<ViewPoint>,
     ) -> Result<String, AutomergeError> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().text_at(obj, at)
     }
 
@@ -161,7 +161,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         obj: O,
         at: impl Into<ViewPoint>,
     ) -> Result<Spans<'_>, AutomergeError> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().spans_at(obj, at)
     }
 
@@ -171,7 +171,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         position: I,
         at: Option<ViewPoint>,
     ) -> Result<Cursor, AutomergeError> {
-        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        let at = at.map(|at| id_view_point(self.doc(), &at));
         self.next().get_cursor(obj, position, at)
     }
 
@@ -182,7 +182,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         at: Option<ViewPoint>,
         move_cursor: MoveCursor,
     ) -> Result<Cursor, AutomergeError> {
-        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        let at = at.map(|at| id_view_point(self.doc(), &at));
         self.next()
             .get_cursor_moving(obj, position, at, move_cursor)
     }
@@ -193,7 +193,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         cursor: &Cursor,
         at: Option<ViewPoint>,
     ) -> Result<usize, AutomergeError> {
-        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        let at = at.map(|at| id_view_point(self.doc(), &at));
         self.next().get_cursor_position(obj, cursor, at)
     }
 
@@ -211,7 +211,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         prop: P,
         at: impl Into<ViewPoint>,
     ) -> Result<Option<(Value<'_>, ExId)>, AutomergeError> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().get_at(obj, prop, at)
     }
 
@@ -220,7 +220,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         obj: O,
         at: Option<ViewPoint>,
     ) -> Result<hydrate::Value, AutomergeError> {
-        let at = at.map(|at| core_viewpoint(self.doc(), &at));
+        let at = at.map(|at| id_view_point(self.doc(), &at));
         self.next().hydrate(obj, at)
     }
 
@@ -238,7 +238,7 @@ impl<T: AuditWrapper> super::ReadDoc for T {
         prop: P,
         at: impl Into<ViewPoint>,
     ) -> Result<Vec<(Value<'_>, ExId)>, AutomergeError> {
-        let at = core_viewpoint(self.doc(), &at.into());
+        let at = id_view_point(self.doc(), &at.into());
         self.next().get_all_at(obj, prop, at)
     }
 

@@ -914,8 +914,8 @@ impl Automerge {
         before: impl Into<crate::ViewPoint>,
         after: impl Into<crate::ViewPoint>,
     ) -> Vec<Patch> {
-        let before = super::core_viewpoint(&self.0, &before.into());
-        let after = super::core_viewpoint(&self.0, &after.into());
+        let before = super::id_view_point(&self.0, &before.into());
+        let after = super::id_view_point(&self.0, &after.into());
         self.0.diff(before, after).unwrap_or_default()
     }
 
@@ -928,8 +928,8 @@ impl Automerge {
         after: impl Into<crate::ViewPoint>,
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
-        let before = super::core_viewpoint(&self.0, &before.into());
-        let after = super::core_viewpoint(&self.0, &after.into());
+        let before = super::id_view_point(&self.0, &before.into());
+        let after = super::id_view_point(&self.0, &after.into());
         self.0.diff_obj(obj, before, after, recursive)
     }
 
@@ -1069,7 +1069,7 @@ impl Automerge {
     /// Materialise the whole document at the given [`ViewPoint`](crate::ViewPoint),
     /// or the current document when `at` is `None`.
     pub fn hydrate(&self, at: Option<crate::ViewPoint>) -> hydrate::Value {
-        let at = at.map(|at| super::core_viewpoint(&self.0, &at));
+        let at = at.map(|at| super::id_view_point(&self.0, &at));
         self.0.hydrate(at).expect("known heads always resolve")
     }
 

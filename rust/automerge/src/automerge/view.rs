@@ -3,113 +3,74 @@
 //!
 //! [`Automerge`]: super::Automerge
 
-use std::collections::HashMap;
-
 use crate::actor::{ActorRemoval, ActorShift};
 use crate::clock::Clock;
 use crate::types::OpId;
 use crate::write_frontier::{FrontierHead, WriteFrontier};
-use crate::{Author, ChangeId};
+use crate::ChangeId;
 
 use std::borrow::Cow;
 
-/// A point to diff from or to: some heads, read either under the document's
-/// current write-frontier or under one of their own.
-///
-/// Heads convert into a viewpoint under the current write-frontier. Take one
-/// with `viewpoint()` before a change and pass it to `diff` after to get
-/// patches that include write-frontier changes, which leave the heads alone.
-/// A boundary its document had not yet received hides its author entirely; for
-/// a viewpoint built with [`Viewpoint::new`] that is any boundary outside the
-/// history of `heads`.
+/// Heads to read at, by id, with what the document that made it knows
+/// about reading there.
 #[derive(Debug, Clone, Default)]
-pub struct Viewpoint {
+pub struct CoreView {
+    /// Sorted and deduplicated.
     pub(crate) heads: Vec<ChangeId>,
-    /// `None`: whatever write-frontier the document has when the viewpoint is
+    /// `None`: whatever write-frontier the document has when the view is
     /// read.
     pub(crate) write_frontier: Option<WriteFrontier>,
     /// The visible clock, valid while the document's actor generation matches.
     pub(crate) cache: Option<(u64, VisibleClock)>,
-    /// The visibility epoch, for a viewpoint of a document's current state.
+    /// The visibility epoch, for a view of a document's current state.
     pub(crate) epoch: Option<u64>,
-    /// The boundaries still pending when a document made this viewpoint;
-    /// `None` counts those outside the history of `heads`.
-    pub(crate) pending: Option<Vec<FrontierHead>>,
+    /// Boundaries to treat as not yet received even once the graph holds
+    /// them.
+    pub(crate) pending: Vec<FrontierHead>,
 }
 
-impl PartialEq for Viewpoint {
-    fn eq(&self, other: &Self) -> bool {
-        self.heads == other.heads && self.write_frontier == other.write_frontier
-    }
-}
-
-impl Eq for Viewpoint {}
-
-impl Viewpoint {
-    /// `heads` under `write_frontier`, as from `get_heads()` and
-    /// `get_write_frontier()`.
-    pub fn new(
-        heads: Vec<ChangeId>,
-        write_frontier: HashMap<Author<'static>, Vec<ChangeId>>,
-    ) -> Self {
-        Viewpoint {
-            write_frontier: Some(WriteFrontier::from_ids(write_frontier)),
-            ..Viewpoint::at_heads(heads)
-        }
-    }
-
+impl CoreView {
     /// `heads` under whatever write-frontier the document has when read.
-    pub(crate) fn at_heads(heads: Vec<ChangeId>) -> Self {
-        Viewpoint {
+    pub(crate) fn at_heads(mut heads: Vec<ChangeId>) -> Self {
+        heads.sort_unstable();
+        heads.dedup();
+        CoreView {
             heads,
             ..Default::default()
         }
     }
 
-    pub fn heads(&self) -> &[ChangeId] {
+    pub(crate) fn heads(&self) -> &[ChangeId] {
         &self.heads
     }
 
-    /// `None` for heads read under the document's current write-frontier.
-    /// Boundaries named by a hash the document never held are left out.
-    pub fn write_frontier(&self) -> Option<HashMap<Author<'static>, Vec<ChangeId>>> {
-        self.write_frontier.as_ref().map(WriteFrontier::ids)
+    /// Whether this is caller-supplied data rather than a view a document
+    /// stamped, so its write-frontier means the same as an equal one.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.epoch.is_none() && self.cache.is_none() && self.pending.is_empty()
     }
 }
 
-impl From<&[ChangeId]> for Viewpoint {
-    fn from(heads: &[ChangeId]) -> Self {
-        Viewpoint::at_heads(heads.to_vec())
+impl From<crate::ViewPoint<ChangeId>> for CoreView {
+    fn from(view: crate::ViewPoint<ChangeId>) -> Self {
+        let (heads, frontier) = view.into_parts();
+        CoreView {
+            heads,
+            write_frontier: frontier.map(|f| WriteFrontier::from_ids(f.into_inner())),
+            ..Default::default()
+        }
     }
 }
 
-impl From<Vec<ChangeId>> for Viewpoint {
-    fn from(heads: Vec<ChangeId>) -> Self {
-        Viewpoint::at_heads(heads)
+impl From<&crate::ViewPoint<ChangeId>> for CoreView {
+    fn from(view: &crate::ViewPoint<ChangeId>) -> Self {
+        view.clone().into()
     }
 }
 
-impl<const N: usize> From<[ChangeId; N]> for Viewpoint {
-    fn from(heads: [ChangeId; N]) -> Self {
-        Viewpoint::at_heads(heads.to_vec())
-    }
-}
-
-impl From<&Vec<ChangeId>> for Viewpoint {
-    fn from(heads: &Vec<ChangeId>) -> Self {
-        Viewpoint::at_heads(heads.clone())
-    }
-}
-
-impl<const N: usize> From<&[ChangeId; N]> for Viewpoint {
-    fn from(heads: &[ChangeId; N]) -> Self {
-        Viewpoint::at_heads(heads.to_vec())
-    }
-}
-
-impl From<&Viewpoint> for Viewpoint {
-    fn from(viewpoint: &Viewpoint) -> Self {
-        viewpoint.clone()
+impl From<&CoreView> for CoreView {
+    fn from(view: &CoreView) -> Self {
+        view.clone()
     }
 }
 
