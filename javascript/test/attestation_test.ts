@@ -712,5 +712,153 @@ describe("fragment signing API", () => {
       assert.deepEqual(Automerge.getHeads(loaded), Automerge.getHeads(doc))
       assert.equal(loaded.counter, 3)
     })
+
+    it("supports an incremental sync loop with getPublishedHeads and *Since helpers", async () => {
+      const alice = await makeSigner()
+      let doc = Automerge.init<CounterDoc>({
+        author: alice.author,
+        attested: true,
+        actor: "01",
+      })
+      let receiver = Automerge.init<CounterDoc>(RECEIVER)
+
+      assert.deepEqual(Automerge.getPublishedHeads(doc), [])
+      assert.deepEqual(Automerge.getFragmentMetadataSince(doc, []), [])
+      assert.deepEqual(Automerge.getCommitsSince(doc, []), [])
+      assert.deepEqual(Automerge.getFragmentsSince(doc, []), [])
+
+      let step = 0
+      const syncOnce = async (before: Automerge.Heads) => {
+        // Unpublished drafts do not move published heads or emit fragments.
+        assert.deepEqual(Automerge.getPublishedHeads(doc), before)
+        assert.deepEqual(Automerge.getFragmentMetadataSince(doc, before), [])
+
+        doc = await publishAll(doc, alice.sign)
+        const after = Automerge.getPublishedHeads(doc)
+        assert.deepEqual(after, Automerge.getHeads(doc))
+        assert.notDeepEqual(after, before)
+
+        const newCommits = Automerge.getCommitsSince(doc, before)
+        const newFragments = Automerge.getFragmentsSince(doc, before)
+        const allNewMeta = Automerge.getFragmentMetadataSince(doc, before)
+        assert.equal(newCommits.length + newFragments.length, allNewMeta.length)
+        assert.deepEqual(Automerge.getFragmentMetadataSince(doc, after), [])
+
+        if (newFragments.length > 0) {
+          receiver = Automerge.addFragments(receiver, newFragments)
+        }
+        if (newCommits.length > 0) {
+          receiver = Automerge.addCommits(receiver, newCommits)
+        }
+        assert.deepEqual(Automerge.getPublishedHeads(receiver), after)
+        assert.equal(receiver.counter, step)
+        return { after, newCommits, newFragments }
+      }
+
+      // Round 1: initial local commits.
+      const before1 = Automerge.getPublishedHeads(doc)
+      step += 1
+      doc = Automerge.change(doc, { time: step }, d => {
+        d.counter = step
+      })
+      const r1 = await syncOnce(before1)
+
+      // Round 2: commit until we produce a level >= 1 fragment covering earlier history.
+      const before2 = r1.after
+      for (;;) {
+        step += 1
+        doc = Automerge.change(doc, { time: step }, d => {
+          d.counter = step
+        })
+        if (Automerge.getHeads(doc)[0].startsWith("00")) {
+          break
+        }
+      }
+      const r2 = await syncOnce(before2)
+      assert.ok(r2.newFragments.length > 0)
+
+      // Round 3: a further edit on top of the cover.
+      const before3 = r2.after
+      step += 1
+      doc = Automerge.change(doc, { time: step }, d => {
+        d.counter = step
+      })
+      await syncOnce(before3)
+    })
+
+    it("withholds ready-but-unpublished fragments from getFragmentMetadataSince", async () => {
+      const alice = await makeSigner()
+      let doc = Automerge.init<CounterDoc>({
+        author: alice.author,
+        attested: true,
+        actor: "01",
+      })
+      doc = Automerge.change(doc, { time: 1 }, d => {
+        d.counter = 1
+      })
+      const [a] = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, { time: 2 }, d => {
+        d.counter = 2
+      })
+      const [b] = Automerge.getHeads(doc)
+
+      const requests = Automerge.signingRequests(doc)
+      const reqA = requests.find(r => r.hash === a)!
+      const reqB = requests.find(r => r.hash === b)!
+
+      // Sign only `b` (whose parent `a` is unsigned).
+      const before = Automerge.getPublishedHeads(doc)
+      ;({ doc } = Automerge.insertSignatures(doc, {
+        message: reqB.message,
+        signature: await alice.sign(reqB.message),
+      }))
+      assert.deepEqual(Automerge.getPublishedHeads(doc), before)
+      assert.deepEqual(Automerge.getFragmentMetadataSince(doc, before), [])
+
+      // Now sign `a`: both publish and appear since `before`.
+      ;({ doc } = Automerge.insertSignatures(doc, {
+        message: reqA.message,
+        signature: await alice.sign(reqA.message),
+      }))
+      assert.deepEqual(Automerge.getPublishedHeads(doc), [b])
+      const allNew = Automerge.getFragmentsSince(doc, before, { start: 0 })
+      assert.ok(allNew.length > 0)
+      assert.deepEqual(Automerge.getFragmentMetadataSince(doc, [b]), [])
+
+      const receiver = Automerge.addFragments(
+        Automerge.init<CounterDoc>(RECEIVER),
+        allNew,
+      )
+      assert.deepEqual(Automerge.getPublishedHeads(receiver), [b])
+      assert.equal(receiver.counter, 2)
+    })
+
+    it("surfaces unblocked pending peer commits through getPublishedHeads and *Since", async () => {
+      const { doc: initial, inputs } = await pendingDependent()
+      const before = Automerge.getPublishedHeads(initial)
+      assert.deepEqual(before, [])
+      assert.deepEqual(Automerge.getFragmentMetadataSince(initial, before), [])
+
+      const { doc: published, outcome } = Automerge.insertSignatures(
+        initial,
+        inputs,
+      )
+      completed(outcome)
+
+      const after = Automerge.getPublishedHeads(published)
+      assert.deepEqual(after, Automerge.getHeads(published))
+      const newFragments = Automerge.getFragmentsSince(published, before, {
+        start: 0,
+      })
+      assert.ok(newFragments.length > 0)
+
+      const observer = Automerge.addFragments(
+        Automerge.init<CounterDoc>(RECEIVER),
+        newFragments,
+      )
+      assert.deepEqual(Automerge.getPublishedHeads(observer), after)
+      assert.equal(observer.counter, 1)
+      assert.equal(observer.bob, "dependent")
+    })
   })
 })

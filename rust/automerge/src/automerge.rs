@@ -2509,6 +2509,31 @@ impl Automerge {
         fragments
     }
 
+    /// EXPERIMENTAL: Return the fragments covering changes published since
+    /// `heads` at the given levels, ordered oldest to newest.
+    ///
+    /// In an attested document this selects from the published cover only
+    /// (excluding unpublished drafts and ready-but-unpublished fragments); pass
+    /// heads obtained from [`Self::published_heads`]. A covering fragment is
+    /// included whole whenever any of its members lies outside the causal past
+    /// of `heads`. In an unattested document all applied changes are treated as
+    /// published.
+    ///
+    /// This is an experimental API, it may change or be removed without
+    /// warning.
+    #[doc(hidden)]
+    pub fn fragments_since<R: RangeBounds<usize>>(
+        &self,
+        heads: &[ChangeHash],
+        levels: R,
+    ) -> Vec<Fragment> {
+        let mut fragments =
+            self.attestation
+                .fragments_since(&self.change_graph, &self.authors, heads, levels);
+        fragments.reverse();
+        fragments
+    }
+
     /// EXPERIMENTAL: Return the fragment with the given head hash, if any.
     ///
     /// This is an experimental API, it may change or be removed without

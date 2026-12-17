@@ -276,6 +276,9 @@ export function getChangesSince<T>(state: Doc<T>, heads: Heads): Change[];
 export function getCommits(doc: Doc<unknown>): Commit[];
 
 // @public
+export function getCommitsSince(doc: Doc<unknown>, heads: Heads): Commit[];
+
+// @public
 export function getConflicts<T>(doc: Doc<T>, prop: Prop): Conflicts | undefined;
 
 // @public
@@ -291,7 +294,13 @@ export function getFragmentMeta(doc: Doc<unknown>, head: string): FragmentMeta |
 export function getFragmentMetadata(doc: Doc<unknown>, levels?: FragmentLevelRange): FragmentMeta[];
 
 // @public
+export function getFragmentMetadataSince(doc: Doc<unknown>, heads: Heads, levels?: FragmentLevelRange): FragmentMeta[];
+
+// @public
 export function getFragments(doc: Doc<unknown>, levels?: FragmentLevelRange): Fragment[];
+
+// @public
+export function getFragmentsSince(doc: Doc<unknown>, heads: Heads, levels?: FragmentLevelRange): Fragment[];
 
 // @public
 export function getHeads<T>(doc: Doc<T>): Heads;
@@ -307,6 +316,9 @@ export function getMissingDeps<T>(doc: Doc<T>, heads: Heads): Heads;
 
 // @public
 export function getObjectId(doc: any, prop?: Prop): ObjID | null;
+
+// @public
+export function getPublishedHeads<T>(doc: Doc<T>): Heads;
 
 // @public
 export function getViewPoint<T>(doc: Doc<T>): ViewPoint;
@@ -582,16 +594,20 @@ declare namespace next {
         marksAt,
         saveBundle,
         getFragmentMetadata,
+        getFragmentMetadataSince,
         getFragmentMeta,
         bundleFragmentMetadata,
         getCommits,
+        getCommitsSince,
         getFragments,
+        getFragmentsSince,
         addCommits,
         addFragments,
         readBundle,
         signingRequests,
         insertSignatures,
         hasUnpublishedChanges,
+        getPublishedHeads,
         isImmutableString,
         isCounter,
         AutomergeValue,

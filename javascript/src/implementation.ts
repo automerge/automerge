@@ -2519,6 +2519,32 @@ export function getFragmentMetadata(
 }
 
 /**
+ * EXPERIMENTAL: Return the fragments covering changes published since `heads`
+ * at the given levels, ordered oldest-to-newest.
+ *
+ * In an attested document this selects from the published cover only (excluding
+ * unpublished drafts and ready-but-unpublished fragments); pass heads obtained
+ * from {@link getPublishedHeads}. A covering fragment is included whole
+ * whenever any of its members lies outside the causal past of `heads`. In an
+ * unattested document all applied changes are treated as published.
+ *
+ * Passing a number returns only that fragment level. Passing `{ start, end }`
+ * returns levels in the half-open range `[start, end)`. Omitting `levels`
+ * returns all levels, including loose commits at level 0.
+ *
+ * @experimental
+ * @hidden
+ */
+export function getFragmentMetadataSince(
+  doc: Doc<unknown>,
+  heads: Heads,
+  levels?: FragmentLevelRange,
+): FragmentMeta[] {
+  const state = _state(doc, false)
+  return state.handle.getFragmentMetadataSince(heads, levels)
+}
+
+/**
  * EXPERIMENTAL: Return a fragment by its head hash, or `null` if the hash is
  * unknown or does not identify an available fragment.
  *
@@ -2568,6 +2594,24 @@ export function getCommits(doc: Doc<unknown>): Commit[] {
 }
 
 /**
+ * EXPERIMENTAL: Return level-0 commits published since `heads` in the object
+ * shape expected by Subduction's `addCommits` path.
+ *
+ * @experimental
+ * @hidden
+ */
+export function getCommitsSince(doc: Doc<unknown>, heads: Heads): Commit[] {
+  const state = _state(doc, false)
+  const commits = state.handle.getFragmentMetadataSince(heads, 0)
+  const bytes = state.handle.bundleFragmentMetadata(commits)
+  return commits.map((fragment, index) => ({
+    head: fragment.head,
+    parents: fragment.boundary,
+    bytes: bytes[index],
+  }))
+}
+
+/**
  * EXPERIMENTAL: Return bundled Automerge fragments in the object shape
  * expected by Subduction's `addFragments` path. By default this excludes
  * level-0 loose commits; use {@link getCommits} for those.
@@ -2581,6 +2625,31 @@ export function getFragments(
 ): Fragment[] {
   const state = _state(doc, false)
   const fragmentMetadata = state.handle.getFragmentMetadata(
+    levels ?? { start: 1 },
+  )
+  const bytes = state.handle.bundleFragmentMetadata(fragmentMetadata)
+  return fragmentMetadata.map((fragment, index) => ({
+    ...fragment,
+    bytes: bytes[index],
+  }))
+}
+
+/**
+ * EXPERIMENTAL: Return bundled Automerge fragments published since `heads` in
+ * the object shape expected by Subduction's `addFragments` path. By default
+ * this excludes level-0 loose commits; use {@link getCommitsSince} for those.
+ *
+ * @experimental
+ * @hidden
+ */
+export function getFragmentsSince(
+  doc: Doc<unknown>,
+  heads: Heads,
+  levels?: FragmentLevelRange,
+): Fragment[] {
+  const state = _state(doc, false)
+  const fragmentMetadata = state.handle.getFragmentMetadataSince(
+    heads,
     levels ?? { start: 1 },
   )
   const bytes = state.handle.bundleFragmentMetadata(fragmentMetadata)
@@ -2814,4 +2883,21 @@ export function insertSignatures<T>(
  */
 export function hasUnpublishedChanges<T>(doc: Doc<T>): boolean {
   return _state(doc, false).handle.hasUnpublishedChanges()
+}
+
+/**
+ * EXPERIMENTAL: Get the frontier heads of the published history of this
+ * document.
+ *
+ * In an attested document these exclude unpublished local drafts and unapplied
+ * pending groups; pass them to {@link getFragmentMetadataSince},
+ * {@link getFragmentsSince}, {@link getCommitsSince}, or {@link saveSince} to
+ * retrieve everything published since that point. In an unattested document
+ * this returns the document's current heads.
+ *
+ * @experimental
+ */
+export function getPublishedHeads<T>(doc: Doc<T>): Heads {
+  const state = _state(doc, false)
+  return state.handle.getPublishedHeads()
 }

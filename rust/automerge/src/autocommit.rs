@@ -883,6 +883,24 @@ impl AutoCommit {
         self.doc.fragments(levels)
     }
 
+    /// EXPERIMENTAL: Return the fragments covering changes published since
+    /// `heads` at the given levels, ordered oldest to newest. See
+    /// [`Automerge::fragments_since`].
+    ///
+    /// This closes the transaction first, if one is in progress.
+    ///
+    /// This is an experimental API, it may change or be removed without
+    /// warning.
+    #[doc(hidden)]
+    pub fn fragments_since<R: RangeBounds<usize>>(
+        &mut self,
+        heads: &[ChangeHash],
+        levels: R,
+    ) -> Vec<Fragment> {
+        self.ensure_transaction_closed();
+        self.doc.fragments_since(heads, levels)
+    }
+
     /// EXPERIMENTAL: Return the fragment with the given head hash, if any.
     ///
     /// This is an experimental API, it may change or be removed without
@@ -912,6 +930,18 @@ impl AutoCommit {
         } else {
             self.doc.get_heads()
         }
+    }
+
+    /// Get the frontier heads of the published history of this document.
+    ///
+    /// In an attested document these exclude unpublished local drafts and
+    /// unapplied pending groups. In an unattested document this returns the
+    /// document's applied heads.
+    ///
+    /// This closes the transaction first, if one is in progress.
+    pub fn published_heads(&mut self) -> Vec<ChangeHash> {
+        self.ensure_transaction_closed();
+        self.doc.published_heads()
     }
 
     /// The [`ViewPoint`] of the current state of the document.
