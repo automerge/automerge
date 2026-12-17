@@ -256,18 +256,18 @@ impl<'a> Op<'a> {
         counter: i64,
         clock: Option<&Clock>,
     ) -> (bool, Option<i64>) {
-        let mut inc = 0;
+        let mut inc = 0i64;
         let mut deleted = false;
         for (i, val) in self.succ_inc() {
             if vis(clock, &i) {
                 if let Some(v) = val {
-                    inc += v;
+                    inc = inc.wrapping_add(v);
                 } else {
                     deleted = true;
                 }
             }
         }
-        (deleted, Some(counter + inc))
+        (deleted, Some(counter.wrapping_add(inc)))
     }
 
     pub(crate) fn scope_to_clock(&mut self, clock: Option<&Clock>) -> bool {

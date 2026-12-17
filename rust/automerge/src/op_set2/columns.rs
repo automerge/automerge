@@ -45,6 +45,8 @@ pub(super) struct Indexes {
     pub(super) top: hexane::PrefixColumn<bool>,
     pub(super) visible: hexane::Column<bool>,
     pub(super) inc: hexane::Column<Option<i64>>,
+    /// a counter's base plus its visible increments; `None` for non-counters
+    pub(super) counter: hexane::Column<Option<i64>>,
     pub(super) mark: MarkIndexColumn,
     // rows touched since the last incremental diff; never persisted and
     // not reproducible by an index rebuild
@@ -58,6 +60,7 @@ impl Default for Indexes {
             top: hexane::PrefixColumn::new(),
             visible: hexane::Column::new(),
             inc: hexane::Column::new(),
+            counter: hexane::Column::new(),
             mark: MarkIndexColumn::new(),
             dirty: hexane::Column::new(),
         }
@@ -462,6 +465,7 @@ impl Columns {
             .inc
             .copy_ranges(frag.index.inc, subs.iter().cloned());
         self.index.visible.copy_ranges(frag.index.visible, rows());
+        self.index.counter.copy_ranges(frag.index.counter, rows());
         self.index.top.copy_ranges(frag.index.top, rows());
         self.index.text.copy_ranges(frag.index.text, rows());
         self.index.mark.merge_from(frag.index.mark, rows());
@@ -590,6 +594,7 @@ impl Columns {
         self.index.text.splice(pos, del, [] as [Option<u32>; 0]);
         self.index.top.splice(pos, del, [] as [bool; 0]);
         self.index.visible.splice(pos, del, [] as [bool; 0]);
+        self.index.counter.splice(pos, del, [] as [Option<i64>; 0]);
         self.index.dirty.splice(pos, del, [] as [bool; 0]);
 
         ops.count()
@@ -666,6 +671,9 @@ impl Columns {
         self.index
             .visible
             .splice(pos, 0, ops.clone().map(O::visible));
+        self.index
+            .counter
+            .splice(pos, 0, ops.clone().map(O::counter_total));
         self.index.dirty.splice(pos, 0, ops.clone().map(|_| true));
 
         ops.count()

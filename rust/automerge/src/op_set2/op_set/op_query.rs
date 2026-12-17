@@ -39,16 +39,16 @@ pub(crate) trait OpQuery<'a>: OpQueryTerm<'a> + Clone {
     /// Restrict this query to the ops visible under `read`, with counter
     /// values summed accordingly.
     ///
-    /// As in [`super::TopOps::new`], a current read uses the visibility index
-    /// whether or not a mask is present, a historical read scans, and counter
-    /// values are fixed up against [`ReadAt::historical_slow`] on either path.
+    /// As in [`super::TopOps::new`], a current read uses the indexes whether
+    /// or not a mask is present, and a historical read scans against its
+    /// clock.
     fn visible(
         self,
         op_set: &'a OpSet,
         read: &ReadAt<'_>,
     ) -> FixCounters<'a, SkipIter<Self, VisIter<'a>>> {
         let vis = VisIter::new(op_set, read.historical(), self.range());
-        FixCounters::new(SkipIter::new(self, vis), read.historical_slow().cloned())
+        FixCounters::new(SkipIter::new(self, vis), read.historical().cloned(), op_set)
     }
 }
 
@@ -81,23 +81,18 @@ impl<'a, I: OpQueryTerm<'a> + Clone> OpQuery<'a> for I {}
 #[derive(Clone, Debug)]
 pub(crate) struct FixCounters<'a, I> {
     iter: I,
+    /// `None` reads totals from the counter index
     clock: Option<Clock>,
-    _phantom: std::marker::PhantomData<&'a ()>,
+    op_set: &'a OpSet,
 }
 
 impl<'a, I> FixCounters<'a, I> {
-    pub(crate) fn new(iter: I, clock: Option<Clock>) -> Self {
+    pub(crate) fn new(iter: I, clock: Option<Clock>, op_set: &'a OpSet) -> Self {
         Self {
             iter,
             clock,
-            _phantom: Default::default(),
+            op_set,
         }
-    }
-}
-
-impl<I: Default> Default for FixCounters<'_, I> {
-    fn default() -> Self {
-        Self::new(I::default(), None)
     }
 }
 
@@ -109,7 +104,10 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut op = self.iter.next()?;
-        op.fix_counter(self.clock.as_ref());
+        match &self.clock {
+            None => op.set_counter_from_index(self.op_set),
+            Some(clock) => op.fix_counter(Some(clock)),
+        }
         Some(op)
     }
 }

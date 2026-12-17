@@ -35,6 +35,8 @@ use std::sync::Arc;
 
 mod bundle_copy;
 pub(crate) use bundle_copy::{RowCopier, RowRun, RowRuns, Steps, SuccRuns};
+#[cfg(test)]
+mod counter_index_tests;
 mod found_op;
 pub(crate) mod index;
 mod insert;
@@ -145,6 +147,10 @@ impl OpSet {
             "inc index diverges from rebuild"
         );
         assert!(
+            self.cols.index.counter.iter().eq(fresh.counter.iter()),
+            "counter index diverges from rebuild"
+        );
+        assert!(
             self.cols.index.mark.iter().eq(fresh.mark.iter()),
             "mark index diverges from rebuild"
         );
@@ -152,6 +158,12 @@ impl OpSet {
             self.obj_info, fresh.obj_info,
             "obj info diverges from rebuild"
         );
+    }
+
+    /// The total of the counter at `pos`, or `None` if that op is not a
+    /// counter. Authoritative only for a current read.
+    pub(crate) fn counter_total_at(&self, pos: usize) -> Option<i64> {
+        self.cols.index.counter.get(pos).flatten()
     }
 
     pub(crate) fn reset_top(&mut self, range: Range<usize>) {
@@ -315,12 +327,14 @@ impl OpSet {
         assert_eq!(indexes.text.len(), self.len());
         assert_eq!(indexes.mark.len(), self.len());
         assert_eq!(indexes.visible.len(), self.len());
+        assert_eq!(indexes.counter.len(), self.len());
         assert_eq!(indexes.inc.len(), self.cols.sub_len());
 
         self.cols.index.text = indexes.text;
         self.cols.index.top = indexes.top;
         self.cols.index.visible = indexes.visible;
         self.cols.index.inc = indexes.inc;
+        self.cols.index.counter = indexes.counter;
         self.cols.index.mark = indexes.mark;
         self.obj_info = indexes.obj_info;
         // a mid-life rebuild (lengths already match) keeps the live dirty bits
@@ -532,6 +546,14 @@ impl OpSet {
             .dirty
             .copy_ranges(hexane::Column::fill(s.counts.len(), true), changed_rows());
 
+        if !s.incs_by_row.is_empty() {
+            let mut totals = self.cols.index.counter.edit();
+            for &(pos, inc) in &s.incs_by_row {
+                totals.seek(pos).replace(|t| t.map(|t| t.wrapping_add(inc)));
+            }
+            totals.finish();
+        }
+
         if !s.clears.is_empty() {
             let n = s.clears.len();
             let clear_splices = || replace_each_row(s.clears.iter().copied());
@@ -572,25 +594,36 @@ impl OpSet {
                 .succ_ctr
                 .splice(i.sub_pos, 0, [i.id.counter() as u32]);
             self.cols.index.inc.splice(i.sub_pos, 0, [i.inc]);
-            if i.masked {
-                undo.push(SuccUndo::new(*i, None, None, None));
+            let mut u = if i.masked {
+                SuccUndo::new(*i, None, None, None)
             } else if i.inc.is_none() {
                 delete = true;
                 let visible = self.cols.index.visible.get(i.pos);
                 let text = self.cols.index.text.values().get(i.pos);
                 let top = self.cols.index.top.values().get(i.pos);
-                undo.push(SuccUndo::new(*i, visible, text, top));
                 self.cols.index.visible.splice(i.pos, 1, [false]);
                 self.cols.index.text.splice(i.pos, 1, [None::<u32>]);
                 self.cols.index.top.splice(i.pos, 1, [false]);
+                SuccUndo::new(*i, visible, text, top)
             } else if delete && !expose {
                 expose = true;
                 let top = self.cols.index.top.values().get(i.pos);
-                undo.push(SuccUndo::new(*i, None, None, top));
-                self.cols.index.top.splice(i.pos, 1, [true]);
+                let text = self.cols.index.text.values().get(i.pos);
+                self.expose(i.pos);
+                SuccUndo::new(*i, None, text, top)
             } else {
-                undo.push(SuccUndo::new(*i, None, None, None));
+                SuccUndo::new(*i, None, None, None)
+            };
+            if let (Some(inc), false) = (i.inc, i.masked) {
+                if let Some(total) = self.cols.index.counter.get(i.pos).flatten() {
+                    self.cols
+                        .index
+                        .counter
+                        .splice(i.pos, 1, [Some(total.wrapping_add(inc))]);
+                    u.total = Some(total);
+                }
             }
+            undo.push(u);
         }
         undo
     }
@@ -611,6 +644,9 @@ impl OpSet {
                 .splice(i.sub_pos, 1, std::iter::empty::<Option<i64>>());
             if let Some(vis) = undo.visible {
                 self.cols.index.visible.splice(i.pos, 1, [vis]);
+            }
+            if let Some(total) = undo.total {
+                self.cols.index.counter.splice(i.pos, 1, [Some(total)]);
             }
             if let Some(text) = undo.text {
                 self.cols.index.text.splice(i.pos, 1, [text]);
@@ -1919,6 +1955,10 @@ impl OpSet {
             index.inc.iter().eq(fresh.inc.iter()),
             "masked inc index diverges"
         );
+        assert!(
+            index.counter.iter().eq(fresh.counter.iter()),
+            "masked counter index diverges"
+        );
     }
 
     pub(crate) fn succ_iter_range(&self, range: &Range<usize>) -> SuccIterIter<'_> {
@@ -2383,6 +2423,8 @@ pub(crate) struct SuccUndo {
     pub(crate) visible: Option<bool>,
     pub(crate) text: Option<Option<u32>>,
     pub(crate) top: Option<bool>,
+    /// the counter total before an unmasked increment
+    pub(crate) total: Option<i64>,
 }
 
 impl SuccUndo {
@@ -2397,6 +2439,7 @@ impl SuccUndo {
             visible,
             text,
             top,
+            total: None,
         }
     }
 }

@@ -29,10 +29,14 @@ pub(crate) struct IndexBuilder {
     group: Vec<GroupOp>,
     group_incs: Vec<Option<i64>>,
     group_marks: Vec<Option<MarkIdx>>,
+    /// (index in `group`, total) of the register's counters, ascending:
+    /// sparse so that registers without counters pay nothing for them
+    group_totals: Vec<(usize, i64)>,
     text: RleEncoder<'static, Option<u32>>,
     top: BoolEncoder,
     visible: BoolEncoder,
     inc: RleEncoder<'static, Option<i64>>,
+    counter: RleEncoder<'static, Option<i64>>,
     marks: RleEncoder<'static, Option<MarkIdx>>,
     mark_cache: HashMap<OpId, MarkData<'static>>,
     obj_info: ObjIndex,
@@ -188,6 +192,7 @@ pub(crate) struct Indexes {
     pub(crate) top: hexane::PrefixColumn<bool>,
     pub(crate) visible: hexane::Column<bool>,
     pub(crate) inc: hexane::Column<Option<i64>>,
+    pub(crate) counter: hexane::Column<Option<i64>>,
     pub(crate) mark: MarkIndexColumn,
     pub(crate) obj_info: ObjIndex,
 }
@@ -296,10 +301,12 @@ impl IndexBuilder {
             group: Vec::new(),
             group_incs: Vec::new(),
             group_marks: Vec::new(),
+            group_totals: Vec::new(),
             text: RleEncoder::new().with_segments(),
             top: BoolEncoder::new().with_segments(),
             visible: BoolEncoder::new().with_segments(),
             inc: RleEncoder::new().with_segments(),
+            counter: RleEncoder::new().with_segments(),
             marks: RleEncoder::new().with_segments(),
             mark_cache: HashMap::new(),
             obj_info: ObjIndex::default(),
@@ -352,6 +359,13 @@ impl IndexBuilder {
         for g in &self.group {
             self.visible.append(g.succ == 0);
         }
+        let mut next = 0;
+        for &(i, total) in &self.group_totals {
+            self.counter.append_n(None, i - next);
+            self.counter.append(Some(total));
+            next = i + 1;
+        }
+        self.counter.append_n(None, self.group.len() - next);
         for &v in &self.group_incs {
             self.inc.append(v);
         }
@@ -361,6 +375,7 @@ impl IndexBuilder {
         self.group.clear();
         self.group_incs.clear();
         self.group_marks.clear();
+        self.group_totals.clear();
         // successors share their target's register, so leftovers can never match
         self.counters.clear();
         self.shared_counters.clear();
@@ -376,6 +391,7 @@ impl IndexBuilder {
         obj_info: Option<ObjInfo>,
         succ_vis: u32,
         width: u32,
+        total: Option<i64>,
     ) {
         self.mark_order.check_mark(obj, id, &mark_index);
         self.push_mark(mark_index);
@@ -388,6 +404,9 @@ impl IndexBuilder {
             }
         }
 
+        if let Some(total) = total {
+            self.group_totals.push((self.group.len(), total));
+        }
         self.group.push(GroupOp {
             succ: succ_vis,
             width,
@@ -408,6 +427,9 @@ impl IndexBuilder {
             self.obj_info.insert(op.id, obj_info);
         }
 
+        if let ScalarValue::Counter(n) = op.value {
+            self.group_totals.push((self.group.len(), n));
+        }
         self.group.push(GroupOp {
             succ: vis_num(op, clock),
             width: op.width(SequenceType::Text, self.text_encoding) as u32,
@@ -431,7 +453,11 @@ impl IndexBuilder {
             // a counter and its increments share a register
             self.group_incs[inc_idx - self.inc.len()] = Some(i);
             if visible {
-                self.group[op_idx - self.visible.len()].succ -= 1;
+                let g = op_idx - self.visible.len();
+                self.group[g].succ -= 1;
+                if let Some((_, t)) = self.group_totals.iter_mut().find(|(at, _)| *at == g) {
+                    *t = t.wrapping_add(i);
+                }
             }
         };
         if let Some(entry) = first {
@@ -617,6 +643,7 @@ impl IndexBuilder {
         debug_assert!(self.group.is_empty());
         let vis = vis_succ(run) == 0;
         self.visible.append_n(vis, run.count);
+        self.counter.append_n(None, run.count);
         self.top.append_n(vis, run.count);
         self.marks.append_n(None, run.count);
         self.inc.append_n(None, run.count * run.succ as usize);
@@ -722,10 +749,16 @@ impl IndexBuilder {
                 _ => objrep,
             };
 
-            let is_counter = matches!(value, ScalarValue::Counter(_));
+            let total = match value {
+                ScalarValue::Counter(n) => Some(n),
+                _ => None,
+            };
+            let is_counter = total.is_some();
             let succ_vis = vis_succ(run);
 
-            self.process_op_parts(obj, id, mark_index, inc_value, obj_info, succ_vis, width);
+            self.process_op_parts(
+                obj, id, mark_index, inc_value, obj_info, succ_vis, width, total,
+            );
 
             if run.succ > 0 {
                 if is_counter {
@@ -755,6 +788,7 @@ impl IndexBuilder {
         let top = hexane::PrefixColumn::from_column(self.top.into_column());
         let visible: hexane::Column<bool> = self.visible.into_column();
         let inc: hexane::Column<Option<i64>> = self.inc.into_column();
+        let counter: hexane::Column<Option<i64>> = self.counter.into_column();
         let mark = MarkIndexColumn::from_parts(
             hexane::PrefixColumn::from_column(self.marks.into_column()),
             self.mark_cache,
@@ -766,6 +800,7 @@ impl IndexBuilder {
                 top,
                 visible,
                 inc,
+                counter,
                 mark,
                 obj_info: self.obj_info,
             },
@@ -785,6 +820,11 @@ impl Indexes {
         assert_eq!(self.top.save(), other.top.save(), "index drift: top");
         assert_eq!(self.text.save(), other.text.save(), "index drift: text");
         assert_eq!(self.inc.save(), other.inc.save(), "index drift: inc");
+        assert_eq!(
+            self.counter.save(),
+            other.counter.save(),
+            "index drift: counter"
+        );
         self.mark.assert_same(&other.mark);
         assert_eq!(self.obj_info.0, other.obj_info.0, "index drift: obj_info");
     }

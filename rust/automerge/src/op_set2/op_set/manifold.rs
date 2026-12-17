@@ -3,14 +3,14 @@
 //! walking the whole document.
 
 use crate::op_set2::op::{DocSucc, SuccPlacer};
-use crate::op_set2::types::{Action, ScalarValue};
+use crate::op_set2::types::Action;
 use crate::storage::bundle::{ManifoldOp, ManifoldOps};
 use crate::types::{Clock, ElemId, ObjId, ObjType, OpId};
 use crate::{AutomergeError, MalformedBundle};
 
 use super::index::{ObjIndex, ObjInfo};
 use super::op_iter::{ObjIdIter, OpIdIter, SuccIterIter};
-use super::{OpSet, ValueIter};
+use super::OpSet;
 
 use hexane::Shiftable;
 
@@ -56,7 +56,7 @@ pub(crate) struct ApplyManifold<'a> {
     key_iter: hexane::Iter<'a, Option<String>>,
     pred_iter: OpIdIter<'a>,
     succ_iter: SuccIterIter<'a>,
-    value_iter: ValueIter<'a>,
+    counter_iter: hexane::Iter<'a, Option<i64>>,
     // Cannot share one iterator: a group-end scan consumes the row the
     // next insert's hop must land on, and vice versa.
     ins_hop: hexane::Iter<'a, bool>,
@@ -100,7 +100,7 @@ impl<'a> ApplyManifold<'a> {
         let mut key_iter = op_set.key_str_iter();
         let mut pred_iter = op_set.id_iter();
         let succ_iter = op_set.succ_iter();
-        let value_iter = op_set.value_iter();
+        let counter_iter = op_set.cols.index.counter.iter();
         let ins_hop = op_set.insert().values().iter();
         let ins_group_end = op_set.insert().values().iter();
 
@@ -122,7 +122,7 @@ impl<'a> ApplyManifold<'a> {
             key_iter,
             pred_iter,
             succ_iter,
-            value_iter,
+            counter_iter,
             ins_hop,
             ins_group_end,
             obj,
@@ -171,7 +171,7 @@ impl<'a> ApplyManifold<'a> {
         let found = self.succ_cache.flush(
             &mut self.pred_iter,
             &mut self.succ_iter,
-            &mut self.value_iter,
+            &mut self.counter_iter,
         );
         if !found {
             self.malformed
@@ -744,11 +744,11 @@ impl SuccCache {
         &mut self,
         pred_iter: &mut OpIdIter<'_>,
         succ_iter: &mut SuccIterIter<'_>,
-        value_iter: &mut ValueIter<'_>,
+        counter_iter: &mut hexane::Iter<'_, Option<i64>>,
     ) -> bool {
         // sorted preds are in row order, keeping the iterators forward-only
         self.preds.sort_unstable();
-        // value_iter cannot re-read a row, so a second increment of the
+        // counter_iter cannot re-read a row, so a second increment of the
         // same pred needs the memo
         let mut counter_memo: Option<(OpId, bool)> = None;
         // a pred's new successors are adjacent and ascending, so one walk
@@ -763,10 +763,7 @@ impl SuccCache {
                 let is_counter = match counter_memo {
                     Some((p, ic)) if p == pred => ic,
                     _ => {
-                        let ic = matches!(
-                            value_iter.shift_next(r.clone()).unwrap(),
-                            ScalarValue::Counter(_)
-                        );
+                        let ic = counter_iter.shift_next(r.clone()).unwrap().is_some();
                         counter_memo = Some((pred, ic));
                         ic
                     }

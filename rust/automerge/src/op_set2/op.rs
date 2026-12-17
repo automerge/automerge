@@ -411,6 +411,10 @@ impl OpLike for &TxOp {
         Box::new(v.into_iter())
     }
 
+    fn counter_total(op: &Self) -> Option<i64> {
+        <TxOp as OpLike>::counter_total(op)
+    }
+
     fn succ(&self) -> Self::SuccIter<'_> {
         [].into_iter()
     }
@@ -494,6 +498,13 @@ impl OpLike for TxOp {
     fn succ_inc(_op: &Self) -> Box<dyn Iterator<Item = Option<i64>>> {
         let v: Vec<Option<i64>> = vec![];
         Box::new(v.into_iter())
+    }
+
+    fn counter_total(op: &Self) -> Option<i64> {
+        match op.bld.value {
+            ScalarValue::Counter(base) => Some(base),
+            _ => None,
+        }
     }
 
     fn succ(&self) -> Self::SuccIter<'_> {
@@ -587,6 +598,18 @@ impl OpLike for ChangeOp {
 
     fn succ_inc(op: &Self) -> Box<dyn Iterator<Item = Option<i64>> + '_> {
         Box::new(op.succ.iter().map(|o| o.1))
+    }
+
+    fn counter_total(op: &Self) -> Option<i64> {
+        match op.bld.value {
+            ScalarValue::Counter(base) => Some(
+                op.succ
+                    .iter()
+                    .filter_map(|(_, inc)| *inc)
+                    .fold(base, i64::wrapping_add),
+            ),
+            _ => None,
+        }
     }
 
     fn succ(&self) -> Self::SuccIter<'_> {
@@ -736,6 +759,17 @@ impl<'a> OpLike for Op<'a> {
     /// no per-successor mask flag. Only `IndexBuilder` sees ops under a mask,
     /// and it gates increments on the clock itself, so the one caller that
     /// reaches here — `Columns::splice` — is never masked.
+    fn counter_total(op: &Self) -> Option<i64> {
+        match op.value {
+            ScalarValue::Counter(base) => Some(
+                op.succ_inc()
+                    .filter_map(|(_, inc)| inc)
+                    .fold(base, i64::wrapping_add),
+            ),
+            _ => None,
+        }
+    }
+
     fn insert(o: &Self) -> bool {
         o.insert
     }
@@ -948,6 +982,8 @@ pub(crate) struct DocSucc {
     pub(crate) counts: Vec<(usize, u32)>,
     /// rows that become invisible, ascending
     pub(crate) clears: Vec<usize>,
+    /// (row, sum of its new unmasked increments), ascending
+    pub(crate) incs_by_row: Vec<(usize, i64)>,
 }
 
 impl DocSucc {
@@ -979,6 +1015,12 @@ impl DocSucc {
         if s.inc.is_none() && !s.masked && self.clears.last() != Some(&s.pos) {
             self.clears.push(s.pos);
         }
+        if let (Some(inc), false) = (s.inc, s.masked) {
+            match self.incs_by_row.last_mut() {
+                Some((p, sum)) if *p == s.pos => *sum = sum.wrapping_add(inc),
+                _ => self.incs_by_row.push((s.pos, inc)),
+            }
+        }
     }
 }
 
@@ -1005,21 +1047,28 @@ impl<'a> Op<'a> {
             .add_succ(self.pos, id, inc, masked)
     }
 
+    /// Replace a counter's stored base with its total from the op set's
+    /// counter index. Only valid for a current read: a historical read must
+    /// sum against its clock with [`Op::fix_counter`].
+    pub(crate) fn set_counter_from_index(&mut self, op_set: &OpSet) {
+        if let ScalarValue::Counter(n) = &mut self.value {
+            if let Some(total) = op_set.counter_total_at(self.pos) {
+                *n = total;
+            }
+        }
+    }
+
     pub(crate) fn fix_counter(&mut self, clock: Option<&Clock>) {
         if let ScalarValue::Counter(n) = self.value {
-            let mut inc = 0;
+            let mut inc = 0i64;
             for (i, val) in self.succ_inc() {
                 if let Some(v) = val {
-                    if let Some(c) = clock {
-                        if c.covers(&i) {
-                            inc += v;
-                        }
-                    } else {
-                        inc += v;
+                    if clock.is_none_or(|c| c.covers(&i)) {
+                        inc = inc.wrapping_add(v);
                     }
                 }
             }
-            self.value = ScalarValue::Counter(n + inc);
+            self.value = ScalarValue::Counter(n.wrapping_add(inc));
         }
     }
 
@@ -1333,6 +1382,9 @@ pub(crate) trait OpLike: Debug {
     fn expand(op: &Self) -> bool;
     fn succ(&self) -> Self::SuccIter<'_>;
     fn succ_inc(op: &Self) -> Box<dyn Iterator<Item = Option<i64>> + '_>;
+    /// A counter's base plus its increment successors; `None` for any
+    /// other op.
+    fn counter_total(op: &Self) -> Option<i64>;
     fn mark_name(op: &Self) -> Option<&str>;
     fn mark_index(op: &Self) -> Option<MarkIndexBuilder>;
     fn width(op: &Self, seq_type: SequenceType, text_encoding: TextEncoding) -> u64;
