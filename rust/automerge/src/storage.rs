@@ -12,6 +12,9 @@ pub(crate) mod signatures;
 #[cfg(test)]
 mod signatures_tests;
 
+#[cfg(test)]
+mod malformed_columns_tests;
+
 pub use bundle::{Bundle, BundleChange, BundleChangeIter};
 pub use load::VerificationMode;
 
