@@ -5923,3 +5923,142 @@ fn splice_invalidates_a_suspended_iter() {
         "resume across a write must fail",
     );
 }
+
+// ── Checked streaming decoders ─────────────────────────────────────────────
+//
+// `decoder` trusts its bytes: on malformed ones it panics, loops forever,
+// or yields values outside the type. `try_decoder` checks the bytes first,
+// as `load` does.
+
+/// The checked decoder accepts exactly what `load` accepts, and then
+/// decodes the same values.
+fn decoder_agrees_with_load<T>(bytes: &[u8]) -> Result<(), TestCaseError>
+where
+    T: ColumnValueRef + std::fmt::Debug,
+    for<'a> T::Get<'a>: PartialEq<T::Get<'a>> + std::fmt::Debug,
+{
+    let loaded = Column::<T>::load(bytes);
+    match (crate::try_decoder::<T>(bytes), &loaded) {
+        // (a changed byte can make a valid run of billions)
+        (Ok(dec), Ok(col)) => prop_assert!(
+            dec.take(1000).eq(col.iter().take(1000)),
+            "{} on {:x?}",
+            std::any::type_name::<T>(),
+            bytes
+        ),
+        (Err(_), Err(_)) => {}
+        (c, l) => prop_assert!(
+            false,
+            "{} on {:x?}: checked {:?}, load {:?}",
+            std::any::type_name::<T>(),
+            bytes,
+            c.err(),
+            l.as_ref().err()
+        ),
+    }
+    Ok(())
+}
+
+/// One edit to a valid encoding: a byte changed, dropped or added, or the
+/// last number cut off. A changed or added byte ends a number, and the
+/// values' numbers are at most three bytes, so a number stays short
+/// enough that its counts are far from overflowing.
+#[derive(Clone, Debug)]
+enum Mutation {
+    None,
+    Change(prop::sample::Index, u8),
+    Drop(prop::sample::Index),
+    Add(prop::sample::Index, u8),
+    CutOff,
+}
+
+impl Mutation {
+    fn apply(&self, mut bytes: Vec<u8>) -> Vec<u8> {
+        match self {
+            Mutation::None => {}
+            Mutation::Change(i, b) if !bytes.is_empty() => {
+                let i = i.index(bytes.len());
+                bytes[i] = b & 0x7f;
+            }
+            Mutation::Drop(i) if !bytes.is_empty() => {
+                bytes.remove(i.index(bytes.len()));
+            }
+            Mutation::Add(i, b) => bytes.insert(i.index(bytes.len() + 1), b & 0x7f),
+            Mutation::CutOff if !bytes.is_empty() => *bytes.last_mut().unwrap() |= 0x80,
+            _ => {}
+        }
+        bytes
+    }
+}
+
+fn mutation() -> impl Strategy<Value = Mutation> {
+    prop_oneof![
+        Just(Mutation::None),
+        (any::<prop::sample::Index>(), any::<u8>()).prop_map(|(i, b)| Mutation::Change(i, b)),
+        any::<prop::sample::Index>().prop_map(Mutation::Drop),
+        (any::<prop::sample::Index>(), any::<u8>()).prop_map(|(i, b)| Mutation::Add(i, b)),
+        Just(Mutation::CutOff),
+    ]
+}
+
+proptest! {
+    /// On the encodings of plain, nullable, bool, string and delta
+    /// columns, with one edit, the checked decoders of every type accept
+    /// exactly what `Column::load` accepts, and then decode the same
+    /// values.
+    #[test]
+    fn checked_decoders_agree_with_load(
+        values in prop_oneof![
+            prop::collection::vec(0u64..4, 0..12),
+            prop::collection::vec((0u32..20).prop_flat_map(|b| 0u64..(1 << b)), 0..12),
+        ],
+        kind in 0usize..6,
+        edit in mutation(),
+    ) {
+        let bytes = match kind {
+            0 => values.iter().copied().collect::<Column<u64>>().save(),
+            1 => values.iter().map(|&v| (v % 3 != 0).then_some(v)).collect::<Column<Option<u64>>>().save(),
+            2 => values.iter().map(|&v| v % 2 == 0).collect::<Column<bool>>().save(),
+            3 => values.iter().map(|v| v.to_string()).collect::<Column<String>>().save(),
+            4 => values.iter().map(|&v| v as i64).collect::<DeltaColumn<i64>>().save(),
+            _ => values
+                .iter()
+                .map(|&v| (v % 3 != 0).then_some(v as i64))
+                .collect::<DeltaColumn<Option<i64>>>()
+                .save(),
+        };
+        let bytes = edit.apply(bytes);
+        decoder_agrees_with_load::<u64>(&bytes)?;
+        decoder_agrees_with_load::<Option<u64>>(&bytes)?;
+        decoder_agrees_with_load::<i64>(&bytes)?;
+        decoder_agrees_with_load::<bool>(&bytes)?;
+        decoder_agrees_with_load::<String>(&bytes)?;
+        decoder_agrees_with_load::<Option<String>>(&bytes)?;
+        prop_assert_eq!(crate::leb128::try_decoder::<u64>(&bytes).is_ok(), crate::try_decoder::<u64>(&bytes).is_ok());
+    }
+}
+
+/// The smallest malformed encodings: a run with no value, a count cut off
+/// by the end, a literal header with no values, or cut off.
+#[test]
+fn malformed_bytes_are_an_error() {
+    let malformed: &[&[u8]] = &[
+        &[0x05],
+        &[0x02, 0xff],
+        &[0x7f],
+        &[0x7e, 0x05],
+        &[0x7f, 0x80],
+    ];
+    for bytes in malformed {
+        assert!(crate::try_decoder::<u64>(bytes).is_err(), "{bytes:x?}");
+        assert!(
+            crate::try_decoder::<Option<String>>(bytes).is_err(),
+            "{bytes:x?}"
+        );
+    }
+    for bytes in [&[0x02, 0xff][..], &[0x02, 0x80], &[0x05, 0x01, 0x80]] {
+        assert!(crate::try_decoder::<bool>(bytes).is_err(), "{bytes:x?}");
+    }
+    #[cfg(feature = "bijou64")]
+    assert!(crate::bijou::try_decoder::<u64>(&[0x05]).is_err());
+}
