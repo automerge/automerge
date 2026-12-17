@@ -5926,9 +5926,9 @@ fn splice_invalidates_a_suspended_iter() {
 
 // ── Checked streaming decoders ─────────────────────────────────────────────
 //
-// `decoder` trusts its bytes: on malformed ones it panics, loops forever,
-// or yields values outside the type. `try_decoder` checks the bytes first,
-// as `load` does.
+// `decoder` and `DeltaDecoder::new` trust their bytes: on malformed ones
+// they panic, loop forever, or yield values outside the type. `try_decoder`
+// and `DeltaDecoder::try_new` check the bytes first, as `load` does.
 
 /// The checked decoder accepts exactly what `load` accepts, and then
 /// decodes the same values.
@@ -5950,6 +5950,34 @@ where
         (c, l) => prop_assert!(
             false,
             "{} on {:x?}: checked {:?}, load {:?}",
+            std::any::type_name::<T>(),
+            bytes,
+            c.err(),
+            l.as_ref().err()
+        ),
+    }
+    Ok(())
+}
+
+fn delta_decoder_agrees_with_load<T>(bytes: &[u8]) -> Result<(), TestCaseError>
+where
+    T: crate::DeltaValue + std::fmt::Debug + PartialEq,
+{
+    let loaded = DeltaColumn::<T>::load(bytes);
+    match (crate::DeltaDecoder::<T>::try_new(bytes), &loaded) {
+        (Ok(dec), Ok(col)) => prop_assert!(
+            dec.take(1000).eq(col.iter().take(1000)),
+            "{} on {:x?}",
+            std::any::type_name::<T>(),
+            bytes
+        ),
+        (Err(_), Err(_)) => {}
+        // `load` also rejects values spanning 2^63 or more, which a column
+        // needs for its edits and a decoder doesn't
+        (Ok(_), Err(crate::PackError::InvalidValue(msg))) if msg.contains("span 2^63") => {}
+        (c, l) => prop_assert!(
+            false,
+            "deltas of {} on {:x?}: checked {:?}, load {:?}",
             std::any::type_name::<T>(),
             bytes,
             c.err(),
@@ -6004,8 +6032,8 @@ fn mutation() -> impl Strategy<Value = Mutation> {
 proptest! {
     /// On the encodings of plain, nullable, bool, string and delta
     /// columns, with one edit, the checked decoders of every type accept
-    /// exactly what `Column::load` accepts, and then decode the same
-    /// values.
+    /// exactly what `Column::load` and `DeltaColumn::load` accept, and
+    /// then decode the same values.
     #[test]
     fn checked_decoders_agree_with_load(
         values in prop_oneof![
@@ -6034,7 +6062,57 @@ proptest! {
         decoder_agrees_with_load::<bool>(&bytes)?;
         decoder_agrees_with_load::<String>(&bytes)?;
         decoder_agrees_with_load::<Option<String>>(&bytes)?;
+        delta_decoder_agrees_with_load::<i64>(&bytes)?;
+        delta_decoder_agrees_with_load::<Option<i64>>(&bytes)?;
+        delta_decoder_agrees_with_load::<u32>(&bytes)?;
+        delta_decoder_agrees_with_load::<Option<u64>>(&bytes)?;
         prop_assert_eq!(crate::leb128::try_decoder::<u64>(&bytes).is_ok(), crate::try_decoder::<u64>(&bytes).is_ok());
+    }
+
+    /// `DeltaDecoder::try_new` accepts whatever `DeltaColumn::load` does,
+    /// with the same values, and what it accepts decodes to running sums
+    /// in the type's domain. Values spanning 2^63 or more, which only
+    /// `load` rejects, it may accept. Deltas are runs of values near the
+    /// ends of `i64`, as an RLE column of `i64` writes them.
+    #[test]
+    fn checked_delta_decoders_keep_to_the_domain(
+        runs in prop::collection::vec(
+            (
+                prop_oneof![
+                    -3i64..3,
+                    Just(i64::MAX),
+                    Just(i64::MIN),
+                    Just(i64::MAX / 2),
+                    Just(u32::MAX as i64),
+                ],
+                1usize..4,
+            ),
+            1..5,
+        ),
+    ) {
+        let deltas: Vec<i64> = runs.iter().flat_map(|&(d, n)| std::iter::repeat_n(d, n)).collect();
+        let bytes = deltas.iter().copied().collect::<Column<i64>>().save();
+        delta_decoder_agrees_with_load::<i64>(&bytes)?;
+        delta_decoder_agrees_with_load::<Option<i64>>(&bytes)?;
+        delta_decoder_agrees_with_load::<u32>(&bytes)?;
+        delta_decoder_agrees_with_load::<u64>(&bytes)?;
+        delta_decoder_agrees_with_load::<Option<u64>>(&bytes)?;
+        // the model: every running sum in `T`'s domain
+        let sums: Option<Vec<i64>> = deltas
+            .iter()
+            .scan(Some(0i64), |s, &d| {
+                *s = s.and_then(|s| s.checked_add(d));
+                Some(*s)
+            })
+            .collect();
+        let in_u32 = sums.as_ref().is_some_and(|s| s.iter().all(|&v| (0..=u32::MAX as i64).contains(&v)));
+        // what the checked decoders accept, they decode to sums in the domain
+        if crate::DeltaDecoder::<u32>::try_new(&bytes).is_ok() {
+            prop_assert!(in_u32, "u32 deltas {:?}", deltas);
+        }
+        if let Ok(dec) = crate::DeltaDecoder::<i64>::try_new(&bytes) {
+            prop_assert_eq!(Some(dec.collect::<Vec<_>>()), sums, "i64 deltas");
+        }
     }
 }
 
@@ -6053,6 +6131,10 @@ fn malformed_bytes_are_an_error() {
         assert!(crate::try_decoder::<u64>(bytes).is_err(), "{bytes:x?}");
         assert!(
             crate::try_decoder::<Option<String>>(bytes).is_err(),
+            "{bytes:x?}"
+        );
+        assert!(
+            crate::DeltaDecoder::<u32>::try_new(bytes).is_err(),
             "{bytes:x?}"
         );
     }
