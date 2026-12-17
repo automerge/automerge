@@ -240,6 +240,60 @@ describe("the fragments API", () => {
     assert.ok(sources.includes("addCommits"))
     assert.equal(loaded.counter, 1500)
   })
+
+  it("syncs unattested documents incrementally with getPublishedHeads and *Since helpers", () => {
+    let sender = Automerge.init<CounterDoc>({ actor: "0123456789abcdef" })
+    let receiver = Automerge.init<CounterDoc>()
+
+    assert.deepEqual(Automerge.getPublishedHeads(sender), [])
+    assert.deepEqual(Automerge.getFragmentMetadataSince(sender, []), [])
+
+    let step = 0
+    const syncRound = (before: Automerge.Heads) => {
+      const after = Automerge.getPublishedHeads(sender)
+      assert.deepEqual(after, Automerge.getHeads(sender))
+      const newMeta = Automerge.getFragmentMetadataSince(sender, before)
+      const newCommits = Automerge.getCommitsSince(sender, before)
+      const newFragments = Automerge.getFragmentsSince(sender, before)
+      assert.equal(newCommits.length + newFragments.length, newMeta.length)
+      assert.deepEqual(Automerge.getFragmentMetadataSince(sender, after), [])
+
+      if (newFragments.length > 0) {
+        receiver = Automerge.addFragments(receiver, newFragments)
+      }
+      if (newCommits.length > 0) {
+        receiver = Automerge.addCommits(receiver, newCommits)
+      }
+      assert.deepEqual(Automerge.getHeads(receiver), after)
+      assert.equal(receiver.counter, step)
+      return { after, newFragments }
+    }
+
+    const before1 = Automerge.getPublishedHeads(sender)
+    step += 1
+    sender = Automerge.change(sender, { time: FIXED_TIME }, d => {
+      d.counter = step
+    })
+    const { after: before2 } = syncRound(before1)
+
+    for (;;) {
+      step += 1
+      sender = Automerge.change(sender, { time: FIXED_TIME }, d => {
+        d.counter = step
+      })
+      if (Automerge.getHeads(sender)[0].startsWith("00")) {
+        break
+      }
+    }
+    const { after: before3, newFragments } = syncRound(before2)
+    assert.ok(newFragments.length > 0)
+
+    step += 1
+    sender = Automerge.change(sender, { time: FIXED_TIME }, d => {
+      d.counter = step
+    })
+    syncRound(before3)
+  })
 })
 
 function leadingZeroBytes(hash: string): number {

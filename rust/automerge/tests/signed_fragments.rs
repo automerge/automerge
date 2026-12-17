@@ -598,3 +598,214 @@ fn publication_failed_when_local_publication_enables_two_equivocating_groups() {
     assert!(is_published(&mut source, &a));
     assert_eq!(source.get_heads(), vec![a]);
 }
+
+#[test]
+fn published_heads_and_fragments_since_drive_an_incremental_sync_loop() {
+    let (key, author) = key_and_author(91);
+    let mut sender =
+        AutoCommit::from_config(automerge::Config::default().attested(author).unwrap())
+            .with_actor(ActorId::from([1]))
+            .unwrap();
+    let mut receiver = AutoCommit::from_config(
+        automerge::Config::default()
+            .attested(receiver_author())
+            .unwrap(),
+    );
+
+    assert!(sender.published_heads().is_empty());
+    assert!(sender.fragments_since(&[], ..).is_empty());
+
+    let mut step = 0_i64;
+    let commit_next = |doc: &mut AutoCommit, step: &mut i64| -> ChangeHash {
+        *step += 1;
+        doc.put(ROOT, "step", *step).unwrap();
+        doc.commit_with(CommitOptions::default().with_time(*step))
+            .unwrap()
+    };
+
+    let sync_round = |sender: &mut AutoCommit,
+                      receiver: &mut AutoCommit,
+                      before: &[ChangeHash],
+                      expected_step: i64| {
+        // Before signing, published_heads has not moved and fragments_since is empty.
+        assert_eq!(sender.published_heads(), before);
+        assert!(sender.fragments_since(before, ..).is_empty());
+
+        let batch: Vec<_> = requested(sender)
+            .into_iter()
+            .map(|hash| (hash, sign(&key, &hash)))
+            .collect();
+        assert!(!batch.is_empty());
+        assert!(matches!(
+            sender.insert_signatures(batch),
+            SignatureBatchOutcome::Completed { .. }
+        ));
+
+        let after = sender.published_heads();
+        assert_eq!(after, sender.get_heads());
+        assert_ne!(after, before);
+
+        let new_fragments = sender.fragments_since(before, ..);
+        assert!(!new_fragments.is_empty());
+        let new_commits = sender.fragments_since(before, 0..=0);
+        let new_bundles = sender.fragments_since(before, 1..);
+        assert_eq!(new_commits.len() + new_bundles.len(), new_fragments.len());
+        assert!(sender.fragments_since(&after, ..).is_empty());
+
+        let wire = sender.bundle_fragments(new_fragments.clone()).concat();
+        receiver.load_incremental(&wire).unwrap();
+        assert_eq!(receiver.published_heads(), after);
+        assert_eq!(receiver.get_heads(), sender.get_heads());
+        assert_eq!(
+            receiver.get(ROOT, "step").unwrap().unwrap().0.as_i64(),
+            Some(expected_step)
+        );
+        (new_commits, new_bundles)
+    };
+
+    // Round 1: loose level-0 commits.
+    let before1 = sender.published_heads();
+    let h1 = commit_next(&mut sender, &mut step);
+    assert_ne!(h1.0[0], 0, "first commit is level 0");
+    let (commits1, bundles1) = sync_round(&mut sender, &mut receiver, &before1, step);
+    assert_eq!(commits1.len(), 1);
+    assert!(bundles1.is_empty());
+
+    // Round 2: commit until a level >= 1 fragment covers Round 1 + Round 2.
+    let before2 = sender.published_heads();
+    loop {
+        let h = commit_next(&mut sender, &mut step);
+        if h.0[0] == 0 {
+            break;
+        }
+    }
+    let (_commits2, bundles2) = sync_round(&mut sender, &mut receiver, &before2, step);
+    assert!(
+        !bundles2.is_empty(),
+        "expected a level >= 1 covering fragment"
+    );
+
+    // Round 3: another loose commit on top of the published cover.
+    let before3 = sender.published_heads();
+    let h3 = commit_next(&mut sender, &mut step);
+    assert_ne!(h3.0[0], 0);
+    let (commits3, bundles3) = sync_round(&mut sender, &mut receiver, &before3, step);
+    assert_eq!(commits3.len(), 1);
+    assert!(bundles3.is_empty());
+}
+
+#[test]
+fn fragments_since_excludes_ready_but_unpublished_fragments_until_dependency_publishes() {
+    let (key, author) = key_and_author(92);
+    let mut doc = AutoCommit::from_config(automerge::Config::default().attested(author).unwrap())
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    doc.put(ROOT, "a", 1_i64).unwrap();
+    let a = doc.commit().unwrap();
+    doc.put(ROOT, "b", 2_i64).unwrap();
+    let b = doc.commit().unwrap();
+
+    let before = doc.published_heads();
+    assert!(before.is_empty());
+
+    // Sign only `b` (depends on unsigned `a`): `b` is exportable via `fragments`,
+    // but NOT published, so `published_heads` stays empty and `fragments_since`
+    // does not emit it prematurely.
+    insert_one(&mut doc, b, sign(&key, &b)).unwrap();
+    assert!(is_exportable(&doc, &b));
+    assert_eq!(doc.published_heads(), before);
+    assert!(doc.fragments_since(&before, ..).is_empty());
+
+    // Now sign `a`: both `a` and `b` publish together and `fragments_since` emits
+    // a complete published cover for both.
+    insert_one(&mut doc, a, sign(&key, &a)).unwrap();
+    let after = doc.published_heads();
+    assert_eq!(after, vec![b]);
+
+    let new_fragments = doc.fragments_since(&before, ..);
+    assert!(!new_fragments.is_empty());
+    assert!(doc.fragments_since(&after, ..).is_empty());
+
+    let mut receiver = AutoCommit::from_config(
+        automerge::Config::default()
+            .attested(receiver_author())
+            .unwrap(),
+    );
+    receiver
+        .load_incremental(&doc.bundle_fragments(new_fragments).concat())
+        .unwrap();
+    assert_eq!(receiver.published_heads(), vec![b]);
+    assert_eq!(
+        receiver.get(ROOT, "a").unwrap().unwrap().0.as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        receiver.get(ROOT, "b").unwrap().unwrap().0.as_i64(),
+        Some(2)
+    );
+}
+
+#[test]
+#[allow(deprecated)]
+fn fragments_since_includes_pending_peer_fragments_unblocked_by_signing() {
+    let (alice_key, alice_author) = key_and_author(93);
+    let (bob_key, bob_author) = key_and_author(94);
+
+    let mut alice = AutoCommit::from_config(
+        automerge::Config::default()
+            .attested(alice_author.clone())
+            .unwrap(),
+    )
+    .with_actor(ActorId::from([1]))
+    .unwrap();
+    alice.put(ROOT, "alice", 1_i64).unwrap();
+    let a = alice.commit().unwrap();
+
+    // Clone Alice before signing so `laggard` keeps `a` as an unpublished draft.
+    let mut laggard = alice.fork_with_author(Some(alice_author)).unwrap();
+
+    // Publish `a` on `alice`, send to Bob, and have Bob publish a dependent commit `b`.
+    insert_one(&mut alice, a, sign(&alice_key, &a)).unwrap();
+    let a_wire = alice.bundle_fragments(alice.fragments(..)).concat();
+
+    let mut bob =
+        AutoCommit::load_with_options(&a_wire, LoadOptions::new().attested(bob_author).unwrap())
+            .unwrap();
+    bob.set_actor(ActorId::from([2])).unwrap();
+    bob.put(ROOT, "bob", 2_i64).unwrap();
+    let b = bob.commit().unwrap();
+    insert_one(&mut bob, b, sign(&bob_key, &b)).unwrap();
+    let b_frags = bob.fragments_since(&[a], ..);
+    let b_wire = bob.bundle_fragments(b_frags).concat();
+
+    // Deliver Bob's fragment to `laggard` while `a` is still unpublished: `b` is staged.
+    let before = laggard.published_heads();
+    assert!(before.is_empty());
+    assert_eq!(laggard.load_incremental(&b_wire).unwrap(), 0);
+    assert_eq!(laggard.published_heads(), before);
+    assert!(laggard.fragments_since(&before, ..).is_empty());
+
+    // Signing `a` publishes `a` AND admits pending `b`; `fragments_since` yields both.
+    insert_one(&mut laggard, a, sign(&alice_key, &a)).unwrap();
+    let after = laggard.published_heads();
+    assert_eq!(after, vec![b]);
+
+    let new_fragments = laggard.fragments_since(&before, ..);
+    let mut observer = AutoCommit::from_config(
+        automerge::Config::default()
+            .attested(receiver_author())
+            .unwrap(),
+    );
+    observer
+        .load_incremental(&laggard.bundle_fragments(new_fragments).concat())
+        .unwrap();
+    assert_eq!(observer.published_heads(), vec![b]);
+    assert_eq!(
+        observer.get(ROOT, "alice").unwrap().unwrap().0.as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        observer.get(ROOT, "bob").unwrap().unwrap().0.as_i64(),
+        Some(2)
+    );
+}

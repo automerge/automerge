@@ -358,6 +358,32 @@ impl AttestationState {
         }
     }
 
+    pub(super) fn fragments_since<R: RangeBounds<usize>>(
+        &self,
+        graph: &ChangeGraph,
+        authors: &Authors,
+        heads: &[ChangeHash],
+        levels: R,
+    ) -> Vec<Fragment> {
+        let known = graph.seq_clock_for_heads(heads);
+        let is_new = |head: &ChangeHash| {
+            graph.actor_seq_for_hash(head).is_some_and(|(actor, seq)| {
+                known
+                    .get_for_actor(&actor)
+                    .is_none_or(|bound| bound.get() < seq)
+            })
+        };
+        match self {
+            Self::Unattested { .. } => graph.fragments_filtered(levels, is_new).collect(),
+            Self::Attested(attested) => {
+                let mut fragments = persistence::published_cover(graph, authors, attested);
+                fragments
+                    .retain(|fragment| levels.contains(&fragment.level) && is_new(&fragment.head));
+                fragments
+            }
+        }
+    }
+
     pub(super) fn get_fragment(
         &self,
         graph: &ChangeGraph,
@@ -949,8 +975,12 @@ impl Automerge {
             .collect()
     }
 
-    /// Heads of the published projection (the published subgraph's own heads).
-    pub(crate) fn published_heads(&self) -> Vec<ChangeHash> {
+    /// Heads of the published history of this document.
+    ///
+    /// In an attested document these are the frontier heads of the published
+    /// prefix (excluding unpublished local drafts and unapplied pending
+    /// groups). In an unattested document this returns [`Self::get_heads`].
+    pub fn published_heads(&self) -> Vec<ChangeHash> {
         let AttestationState::Attested(attested) = &self.attestation else {
             return self.get_heads();
         };

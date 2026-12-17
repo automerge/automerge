@@ -1143,6 +1143,24 @@ impl Automerge {
             .collect())
     }
 
+    /// Published fragments covering changes since `heads` at `levels`, ordered
+    /// oldest to newest. Typed in the `interface Automerge` custom section.
+    #[wasm_bindgen(js_name = getFragmentMetadataSince, skip_typescript)]
+    pub fn get_fragment_metadata_since(
+        &mut self,
+        heads: JsValue,
+        levels: JsValue,
+    ) -> Result<Array, error::Fragments> {
+        let heads: Vec<am::ChangeHash> = JS(heads).try_into()?;
+        let levels = JsFragmentLevelRange::try_from(levels)?;
+        Ok(self
+            .doc
+            .fragments_since(&heads, levels)
+            .iter()
+            .map(fragment_to_js)
+            .collect())
+    }
+
     #[wasm_bindgen(js_name = getFragmentMeta, unchecked_return_type = "FragmentMeta | null")]
     pub fn get_fragment_meta(
         &mut self,
@@ -1205,6 +1223,14 @@ impl Automerge {
     #[wasm_bindgen(js_name = hasUnpublishedChanges, skip_typescript)]
     pub fn has_unpublished_changes(&self) -> bool {
         self.doc.has_unpublished_changes()
+    }
+
+    /// Frontier heads of the published history (same as `getHeads` when
+    /// unattested). Typed in the `interface Automerge` custom section.
+    #[wasm_bindgen(js_name = getPublishedHeads, skip_typescript)]
+    pub fn get_published_heads(&mut self) -> Array {
+        let heads = self.doc.published_heads();
+        AR::from(heads).into()
     }
 
     #[wasm_bindgen(js_name = addCommits)]
@@ -2185,6 +2211,8 @@ pub mod error {
     pub enum Fragments {
         #[error(transparent)]
         BadLevelRange(#[from] BadFragmentLevelRange),
+        #[error(transparent)]
+        BadHeads(#[from] BadChangeHashes),
     }
 
     impl From<Fragments> for JsValue {
