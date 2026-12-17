@@ -1,6 +1,7 @@
 use automerge::{ActorId, Patch, PatchAction, Prop};
 use proptest::prelude::Strategy;
 
+mod caller_held;
 mod internal_held;
 
 /// A unique actor whose first byte controls its sort position. The trailing

@@ -500,4 +500,40 @@ fn autocommit_diff_across_a_mask_matches_diff_incremental() {
     let diffed = doc.diff(&revealed, &masked);
     assert!(!logged.is_empty(), "precondition: the mask hides ops");
     assert_eq!(diffed, logged);
+    assert_replays(doc.document(), &revealed, &masked, diffed);
+}
+
+/// The mirror: `diff(masked, revealed)` agrees with what `diff_incremental`
+/// reports for `reveal_author`.
+#[test]
+fn autocommit_diff_across_a_reveal_matches_diff_incremental() {
+    let Fixture {
+        doc, alice, epoch, ..
+    } = fixture();
+    let mut doc = AutoCommit::load(&doc.save()).unwrap();
+    doc.mask_author(alice.clone(), &epoch);
+    doc.update_diff_cursor();
+    let masked = doc.view_point();
+    doc.reveal_author(&alice);
+    let logged = doc.diff_incremental();
+    let revealed = doc.view_point();
+
+    let diffed = doc.diff(&masked, &revealed);
+    assert!(!logged.is_empty(), "precondition: the reveal exposes ops");
+    assert_eq!(diffed, logged);
+    assert_replays(doc.document(), &masked, &revealed, diffed);
+}
+
+/// Replaying `patches` over the view at `before` reaches the view at `after`.
+fn assert_replays(
+    doc: &Automerge,
+    before: &ViewPoint,
+    after: &ViewPoint,
+    patches: Vec<automerge::Patch>,
+) {
+    let mut replayed = doc.hydrate(Some(before.clone()));
+    replayed
+        .apply_patches(doc.text_encoding(), patches)
+        .unwrap();
+    assert_eq!(replayed, doc.hydrate(Some(after.clone())));
 }

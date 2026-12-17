@@ -13,6 +13,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt::Debug;
 
+#[cfg(test)]
+mod succ_placer_tests;
+
 pub(crate) trait AsBuilder: Debug {
     fn as_builder(&self) -> &OpBuilder<'_>;
 }
