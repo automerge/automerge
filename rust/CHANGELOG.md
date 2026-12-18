@@ -6,6 +6,10 @@
   to the previous change by the same actor. Signed fragments and snapshots
   now accept that predecessor anywhere in the dependency ancestry. Existing
   changes keep their original dependencies and hashes.
+* `fragments` is deterministic: the same history gives the same fragments,
+  whatever order its changes arrived in. A fragment's boundary now holds only
+  its causally maximal ancestors, so it is smaller in concurrent histories.
+  Fragments can differ from those 0.12.0 produced.
 
 ### Breaking Changes
 
@@ -15,12 +19,17 @@
   `Automerge::fork_with_options` and `Automerge::fork_with_author`.
 * `Automerge` no longer implements `SyncDoc`. Documents that do not require
   attestation can still use the sync protocol by first calling
-  `Automerge::sync()?`.
-* `Automerge::set_actor` and `AutoCommit::set_actor` now return `Result`. They
-  are also marked as deprecated to move callers away from managing `ActorId`s
-  themselves.
-  The operations will fail when an `ActorId` becomes associated with more than
-  one author.
+  `Automerge::sync()?`. `Automerge::sync` and `AutoCommit::sync` now return
+  `Result`, failing for an attested document.
+* `set_actor` and `with_actor` on `Automerge` and `AutoCommit` now return
+  `Result`, and are deprecated. Rather than choosing an `ActorId`, give the
+  document an `Author` with `Automerge::from_config(Config::default().author(..))`,
+  or `fork_with_author` for a fork, and let Automerge choose the actor. Both
+  methods fail when an `ActorId` would become associated with more than one
+  author.
+* The `apply_changes` methods are generic over `TryInto<LoadedGroup>`, so a
+  call that relied on the old signature to infer its item type may need an
+  annotation.
 * `ReadDoc::hydrate`, `ReadDoc::iter_at`, `ReadDoc::get_marks`,
   `ReadDoc::get_cursor`, `ReadDoc::get_cursor_moving`,
   `ReadDoc::get_cursor_position` and `Automerge::hydrate` now take
@@ -35,6 +44,18 @@
 
 ### Added
 
+* Authors can be masked to hide their changes from the document.
+  `Automerge::mask_author` hides an author's changes after the given heads, and
+  `reveal_author` restores them. Masked changes are still stored and synced.
+  Positions in list and text operations refer to the visible document.
+  `set_write_frontier` sets the heads for every author at once,
+  `get_write_frontier` returns them, and `LoadOptions::write_frontier` applies
+  them on load. `AutoCommit` has the same methods, plus `is_author_masked`.
+* A write-frontier may name heads the document has not received yet. That
+  author is hidden until a merge delivers the heads, after which their changes
+  up to those heads are shown. If only some of an author's heads are known, the
+  changes that reach them are shown. This holds for a view point's
+  write-frontier too.
 * `ViewPoint` is introduced to identify the view from which a document is read:
   the heads of the document, and optionally a `WriteFrontier`. Every `ReadDoc`
   `*_at` method, and `diff` and `diff_obj` on `Automerge` and `AutoCommit`, now
@@ -48,9 +69,6 @@
   view point any write-frontier, and `diff` between view points with different
   write-frontiers reports what the difference hides or reveals, even at the same
   heads.
-* A view point's write-frontier may name a boundary the document has not
-  received yet. That author is hidden entirely until a merge delivers the
-  boundary, after which the view shows their changes up to it.
 * `ViewPoint` equality is structural, so a view point without a write-frontier
   never equals one with a write-frontier. Pass both through `view_at` to compare
   them with respect to a document.
@@ -62,6 +80,14 @@
   the construction of new documents with the given options. Currently the
   options consist of an opaque `Author` or an ED25519 public key `Author`, and
   the `TextEncoding`.
+* `published_heads` and the experimental `fragments_since` let a caller export
+  only the fragments published since the heads it last saw. Unattested
+  documents treat every change as published.
+* `check_actor_binding` reports whether an `ActorId` can be used by the
+  document's author, without changing the document.
+* `apply_changes`, `apply_changes_batch` and `apply_changes_log_patches` also
+  accept encoded chunk groups and `LoadedGroup`s, so signed history can be
+  applied with its signatures.
 
 #### Automerge Attestation
 
@@ -99,6 +125,13 @@ Certain methods are affected by a document that is being attested:
   what to sign, use `Automerge::signing_requests`. Once signatures have been
   created, use `Automerge::insert_signatures` which produces a report of the
   outcome.
+* `Fragment::parse_with_signatures` (experimental) parses bytes with their
+  attached signatures into a `LoadedGroup` that `apply_changes` accepts.
+  Fragment bytes are checked against the fragment's metadata, with failures
+  reported as `InvalidFragmentBytes`.
+* The types for signing live in the new `automerge::attestation` and
+  `automerge::signature` modules. `signing_message` and `verify_signature` let
+  an application produce and check signatures itself.
 
 ### Fixed
 
@@ -106,6 +139,11 @@ Certain methods are affected by a document that is being attested:
   shortening a list, preserving the updated prefix.
 * `ReadDoc::get_marks` is now much faster (a benchmark on a 100,000 character
   text went from 9ms to 1.6us).
+* Counters with many increments are much faster. Applying a batch of
+  increments to one counter is no longer quadratic, and reading a counter's
+  current value no longer sums every increment.
+* Loading a document or parsing a bundle with malformed column data returns an
+  error, rather than panicking or never finishing.
 * `ReadDoc::get_marks` uses the same units as `length`, `marks`, and `get`
   rather than disagreeing under some text encodings.
 * `ReadDoc::list_range` on a text no longer yields marks as elements.
