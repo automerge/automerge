@@ -19,6 +19,7 @@
 //! [`OpSet::recompute_indexes`]: crate::op_set2::OpSet::recompute_indexes
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests;
 
 use crate::op_set2::op::{OpLike, SuccInsert};

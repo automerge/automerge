@@ -1,4 +1,5 @@
 //! Compatibility probes for malformed data after otherwise complete chunks.
+#![allow(deprecated)]
 
 use automerge::{
     transaction::Transactable, ActorId, Automerge, LoadOptions, OnPartialLoad, ReadDoc, ROOT,

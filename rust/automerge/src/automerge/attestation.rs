@@ -932,6 +932,7 @@ pub mod error {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests;
 
 impl Automerge {

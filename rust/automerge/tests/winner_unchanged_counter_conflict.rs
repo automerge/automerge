@@ -21,6 +21,7 @@
 //! One further case holds the delta on a *losing* candidate instead of the
 //! winner, to isolate "delta and conflict change on the same winner" as the
 //! condition under test.
+#![allow(deprecated)]
 
 use automerge::{
     hydrate, transaction::Transactable, ActorId, Author, AutoCommit, ChangeHash, ObjType, Patch,

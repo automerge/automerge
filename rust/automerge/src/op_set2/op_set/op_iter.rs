@@ -1085,6 +1085,7 @@ impl<'a> Iterator for SuccIterIter<'a> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::iter::tools::{SkipIter, SkipWrap};

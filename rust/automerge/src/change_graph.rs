@@ -1389,6 +1389,7 @@ impl ChangeGraphCols {
 pub struct MissingDep(pub(crate) ChangeHash);
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use std::collections::BTreeMap;
 

@@ -11,6 +11,7 @@
 //! policy (oracle 2) and with a forced slow walk (oracle 3). Text is
 //! additionally compared through the rich-text model (oracle 4), because
 //! `hydrate::Value` cannot hold marks.
+#![allow(deprecated)]
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};

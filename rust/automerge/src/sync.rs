@@ -884,6 +884,7 @@ fn advance_heads(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     //use crate::change::gen::gen_change;

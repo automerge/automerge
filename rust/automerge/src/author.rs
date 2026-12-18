@@ -292,6 +292,7 @@ impl From<usize> for AuthorIdx {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod bindings_tests;
 
 #[cfg(test)]
