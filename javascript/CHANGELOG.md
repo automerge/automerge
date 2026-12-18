@@ -1,12 +1,18 @@
 # Changelog
 
-## Unreleased
+## 3.6.0
+
+Changes since 3.5.0.
 
 ### Changed
 
 * New changes no longer add a dependency on the previous change by the same
-  actor if it is already reachable through the transaction heads. Required
-  signing mode accepts either history shape; existing hashes are unchanged.
+  actor if it is already reachable through the transaction heads. Attested
+  documents accept either history shape; existing hashes are unchanged.
+* Experimental fragment APIs (`getFragments`, `getFragmentMetadata`, etc.) are
+  now deterministic regardless of the order in which changes arrive, and a
+  fragment's boundary holds only its causally maximal ancestors. Fragments can
+  differ from those 3.5.0 produced.
 * The local author is fixed at creation or load. Use an authored `clone` to
   write with another identity; historical author metadata is preserved.
 * `view` throws a `RangeError` when given neither heads nor a view point,
@@ -36,6 +42,10 @@
   publication state.
   Malformed `insertSignatures` entries are rejected by length before their
   bytes are copied.
+* Author masking: `maskAuthor(doc, author, heads, opts?)` hides an author's
+  changes after the given heads in the local view, `revealAuthor(doc, author,
+  opts?)` restores them, and `isAuthorMasked(doc, author)` reports whether an
+  author is currently masked. Masked changes are still stored and synced.
 * `ViewPoint`, `{ heads, writeFrontier? }`, identifies the view from which a
   document is read. `view`, `diff` and `diffPath` accept `Heads | ViewPoint`.
   Bare heads, or a view point without a write-frontier, read under the
@@ -68,6 +78,8 @@
   drafts in attested documents), and `getFragmentMetadataSince`,
   `getCommitsSince`, and `getFragmentsSince` return published fragments or
   commits covering changes since a given set of heads.
+* Public TypeScript types from the WASM layer are now re-exported from the
+  package entry point and documented with TSDoc comments.
 
 ### Fixed
 
@@ -122,6 +134,15 @@
 * Loading a document or parsing a bundle now validates change and operation
   columns before decoding them, returning an error on malformed bytes rather
   than panicking.
+* Assigning the floating-point value `0.9999999999999999` is no longer
+  truncated to the integer `0`.
+* `updateSpans` now removes trailing elements when shortening a list,
+  preserving the updated prefix.
+* `clone` followed by `changeAt` with a splice no longer duplicates text.
+* `getCursorPosition` now throws an error instead of panicking when passed a
+  cursor belonging to a different object.
+* `marks` / `marksAt` and counters with many increments are significantly
+  faster.
 
 ## 3.5.0
 
