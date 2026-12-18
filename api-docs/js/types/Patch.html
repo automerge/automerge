@@ -1,5 +1,5 @@
-<!DOCTYPE html><html class="default" lang="en" data-base="../"><head><meta charset="utf-8"/><meta http-equiv="x-ua-compatible" content="IE=edge"/><title>Patch | @automerge/automerge - v3.5.0</title><meta name="description" content="Documentation for @automerge/automerge"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="../assets/style.css"/><link rel="stylesheet" href="../assets/highlight.css"/><script defer src="../assets/main.js"></script><script async src="../assets/icons.js" id="tsd-icons-script"></script><script async src="../assets/search.js" id="tsd-search-script"></script><script async src="../assets/navigation.js" id="tsd-nav-script"></script></head><body><script>document.documentElement.dataset.theme = localStorage.getItem("tsd-theme") || "os";document.body.style.display="none";setTimeout(() => window.app?app.showPage():document.body.style.removeProperty("display"),500)</script><header class="tsd-page-toolbar">
-<div class="tsd-toolbar-contents container"><a href="../index.html" class="title">@automerge/automerge - v3.5.0</a>
+<!DOCTYPE html><html class="default" lang="en" data-base="../"><head><meta charset="utf-8"/><meta http-equiv="x-ua-compatible" content="IE=edge"/><title>Patch | @automerge/automerge - v3.6.0</title><meta name="description" content="Documentation for @automerge/automerge"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="../assets/style.css"/><link rel="stylesheet" href="../assets/highlight.css"/><script defer src="../assets/main.js"></script><script async src="../assets/icons.js" id="tsd-icons-script"></script><script async src="../assets/search.js" id="tsd-search-script"></script><script async src="../assets/navigation.js" id="tsd-nav-script"></script></head><body><script>document.documentElement.dataset.theme = localStorage.getItem("tsd-theme") || "os";document.body.style.display="none";setTimeout(() => window.app?app.showPage():document.body.style.removeProperty("display"),500)</script><header class="tsd-page-toolbar">
+<div class="tsd-toolbar-contents container"><a href="../index.html" class="title">@automerge/automerge - v3.6.0</a>
 <div id="tsd-toolbar-links"></div><button id="tsd-search-trigger" class="tsd-widget" aria-label="Search"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-search"></use></svg></button><dialog id="tsd-search" aria-label="Search"><input role="combobox" id="tsd-search-input" aria-controls="tsd-search-results" aria-autocomplete="list" aria-expanded="true" autocapitalize="off" autocomplete="off" placeholder="Search the docs" maxLength="100"/>
 <ul role="listbox" id="tsd-search-results"></ul>
 <div id="tsd-search-status" aria-live="polite" aria-atomic="true">
@@ -10,9 +10,38 @@
 <ul class="tsd-breadcrumb" aria-label="Breadcrumb">
 <li><a href="" aria-current="page">Patch</a></li></ul>
 <h1>Type Alias Patch</h1></div>
-<div class="tsd-signature"><span class="tsd-kind-type-alias">Patch</span><span class="tsd-signature-symbol">:</span><br/>    <span class="tsd-signature-symbol">|</span> <a href="PutPatch.html" class="tsd-signature-type tsd-kind-type-alias">PutPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="DelPatch.html" class="tsd-signature-type tsd-kind-type-alias">DelPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="SpliceTextPatch.html" class="tsd-signature-type tsd-kind-type-alias">SpliceTextPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="IncPatch.html" class="tsd-signature-type tsd-kind-type-alias">IncPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="InsertPatch.html" class="tsd-signature-type tsd-kind-type-alias">InsertPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">MarkPatch</span><br/>    <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">UnmarkPatch</span><br/>    <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">ConflictPatch</span></div><aside class="tsd-sources">
+<div class="tsd-signature"><span class="tsd-kind-type-alias">Patch</span><span class="tsd-signature-symbol">:</span><br/>    <span class="tsd-signature-symbol">|</span> <a href="PutPatch.html" class="tsd-signature-type tsd-kind-type-alias">PutPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="DelPatch.html" class="tsd-signature-type tsd-kind-type-alias">DelPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="SpliceTextPatch.html" class="tsd-signature-type tsd-kind-type-alias">SpliceTextPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="IncPatch.html" class="tsd-signature-type tsd-kind-type-alias">IncPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="InsertPatch.html" class="tsd-signature-type tsd-kind-type-alias">InsertPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="MarkPatch.html" class="tsd-signature-type tsd-kind-type-alias">MarkPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="UnmarkPatch.html" class="tsd-signature-type tsd-kind-type-alias">UnmarkPatch</a><br/>    <span class="tsd-signature-symbol">|</span> <a href="ConflictPatch.html" class="tsd-signature-type tsd-kind-type-alias">ConflictPatch</a></div>
+<div class="tsd-comment tsd-typography"><p>A description of one change to a document, located by its <code>path</code> from the
+root. Its <code>action</code> tells which kind it is:</p>
 <ul>
-<li>Defined in src/wasm_types.d.ts:157</li></ul></aside></div>
+<li>
+<p><code>put</code>: a value was set at a map key or list index.</p>
+</li>
+<li>
+<p><code>del</code>: a map key was removed, or list items were deleted.</p>
+</li>
+<li>
+<p><code>splice</code>: text was inserted into a text object.</p>
+</li>
+<li>
+<p><code>inc</code>: a counter was incremented.</p>
+</li>
+<li>
+<p><code>insert</code>: values were inserted into a list.</p>
+</li>
+<li>
+<p><code>mark</code>: marks were added to a text object.</p>
+</li>
+<li>
+<p><code>unmark</code>: a mark was removed from a range of text.</p>
+</li>
+<li>
+<p><code>conflict</code>: a property gained a conflict.</p>
+</li>
+</ul>
+</div><aside class="tsd-sources">
+<ul>
+<li>Defined in src/wasm_types.d.ts:301</li></ul></aside></div>
 <div class="col-sidebar">
 <div class="page-menu">
 <div class="tsd-navigation settings">
@@ -26,7 +55,7 @@
 <li class="tsd-filter-item"><label class="tsd-filter-input"><input type="checkbox" id="tsd-filter-external" name="external"/><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect class="tsd-checkbox-background" width="30" height="30" x="1" y="1" rx="6" fill="none"></rect><path class="tsd-checkbox-checkmark" d="M8.35422 16.8214L13.2143 21.75L24.6458 10.25" stroke="none" stroke-width="3.5" stroke-linejoin="round" fill="none"></path></svg><span>External</span></label></li></ul></div>
 <div class="tsd-theme-toggle"><label class="settings-label" for="tsd-theme">Theme</label><select id="tsd-theme"><option value="os">OS</option><option value="light">Light</option><option value="dark">Dark</option></select></div></div></details></div></div>
 <div class="site-menu">
-<nav class="tsd-navigation"><a href="../index.html">@automerge/automerge - v3.5.0</a>
+<nav class="tsd-navigation"><a href="../index.html">@automerge/automerge - v3.6.0</a>
 <ul class="tsd-small-nested-navigation" id="tsd-nav-container">
 <li>Loading...</li></ul></nav></div></div></div><footer>
 <p class="tsd-generator">Generated using <a href="https://typedoc.org/" target="_blank">TypeDoc</a></p></footer>
