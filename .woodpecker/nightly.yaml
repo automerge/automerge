@@ -1,0 +1,25 @@
+# Nightly benchmarks on multimeter (https://github.com/inkandswitch/multimeter).
+#
+# The full battery (`all` tier) on `main`, compared with the previous night;
+# the report goes to multimeter's storage, and Discord hears about it only if
+# something got slower or the run failed. Woodpecker cron `nightly` (repo
+# settings → Crons; branch main). Manual: "Run pipeline" with PIPELINE=nightly.
+when:
+  - event: cron
+    cron: nightly
+  - event: manual
+    evaluate: 'PIPELINE == "nightly"'
+
+skip_clone: true
+
+steps:
+  - name: nightly
+    image: multimeter
+    environment:
+      MULTIMETER_MEASURE: "1" # poll instead of halting while measuring
+      BENCH_MODE: nightly
+      TIER: all
+      # The whole battery at 30 samples takes ~2 h per side on this machine.
+      SAMPLES: "10"
+    commands:
+      - multimeter-bench-automerge
