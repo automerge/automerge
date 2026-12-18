@@ -963,3 +963,242 @@ fn test_splice_with_mark() {
         ]
     );
 }
+
+#[test]
+fn update_spans_at_historical_heads_merges_with_later_text_edits() {
+    let edit = [Span::Text {
+        text: "Hello there world".into(),
+        marks: None,
+    }];
+
+    // Case 1 (issue #1802): text appended after saved heads must not cause an out-of-bounds error.
+    let mut doc = AutoCommit::new();
+    let text = doc.put_object(ROOT, "body", ObjType::Text).unwrap();
+    doc.splice_text(&text, 0, 0, "Hello world").unwrap();
+    let heads = doc.get_heads();
+    doc.splice_text(&text, 11, 0, " and more typed later")
+        .unwrap();
+    doc.commit();
+
+    doc.isolate(&heads);
+    doc.update_spans(&text, UpdateSpansConfig::default(), edit.clone())
+        .unwrap();
+    doc.commit();
+    doc.integrate();
+    assert_eq!(
+        doc.text(&text).unwrap(),
+        "Hello there world and more typed later"
+    );
+
+    // Case 2 (issue #1802): text deleted after saved heads must not be written back.
+    let mut doc = AutoCommit::new();
+    let text = doc.put_object(ROOT, "body", ObjType::Text).unwrap();
+    doc.splice_text(&text, 0, 0, "Hello world").unwrap();
+    let heads = doc.get_heads();
+    doc.splice_text(&text, 6, 5, "").unwrap();
+    doc.commit();
+
+    doc.isolate(&heads);
+    doc.update_spans(&text, UpdateSpansConfig::default(), edit)
+        .unwrap();
+    doc.commit();
+    doc.integrate();
+    assert_eq!(doc.text(&text).unwrap(), "Hello there ");
+}
+
+#[test]
+fn update_spans_at_historical_heads_respects_mark_view() {
+    let mut doc = AutoCommit::new();
+    let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+    doc.splice_text(&text, 0, 0, "ab").unwrap();
+    let heads = doc.get_heads();
+    doc.mark(
+        &text,
+        Mark::new("bold".into(), true, 0, 1),
+        ExpandMark::After,
+    )
+    .unwrap();
+    doc.commit();
+
+    // Marks added after saved heads must not be unmarked by an isolated update_spans.
+    doc.isolate(&heads);
+    doc.update_spans(
+        &text,
+        UpdateSpansConfig::default(),
+        [Span::Text {
+            text: "ab".into(),
+            marks: None,
+        }],
+    )
+    .unwrap();
+    doc.commit();
+    doc.integrate();
+    assert_eq!(
+        doc.marks(&text).unwrap(),
+        vec![Mark::new("bold".into(), true, 0, 1)]
+    );
+
+    // Marks added after saved heads must not suppress adding the same mark on a historical
+    // branch, a mark added locally in the isolated transaction must be removed, and repeating
+    // the identical update before commit must emit no extra ops.
+    let branch_spans = [
+        Span::Text {
+            text: "a".into(),
+            marks: markset(vec![("bold", true.into())]),
+        },
+        Span::Text {
+            text: "b".into(),
+            marks: None,
+        },
+        Span::Text {
+            text: "c".into(),
+            marks: markset(vec![("italic", true.into())]),
+        },
+    ];
+    doc.isolate(&heads);
+    doc.mark(
+        &text,
+        Mark::new("underline".into(), true, 0, 1),
+        ExpandMark::None,
+    )
+    .unwrap();
+    doc.update_spans(&text, UpdateSpansConfig::default(), branch_spans.clone())
+        .unwrap();
+    let ops_after_first = doc.pending_ops();
+    doc.update_spans(&text, UpdateSpansConfig::default(), branch_spans)
+        .unwrap();
+    assert_eq!(doc.pending_ops(), ops_after_first);
+    let branch_head = doc.commit().unwrap();
+    doc.integrate();
+    assert_eq!(
+        doc.marks_at(&text, [branch_head]).unwrap(),
+        vec![
+            Mark::new("bold".into(), true, 0, 1),
+            Mark::new("italic".into(), true, 2, 3),
+        ]
+    );
+}
+
+#[test]
+fn update_spans_at_historical_heads_updates_block_and_preserves_later_parents() {
+    let make_block = |kind: &str, parents: automerge::hydrate::List| {
+        Span::Block(hydrate_map! {
+            "type" => kind,
+            "parents" => parents,
+            "attrs" => hydrate_map!{},
+        })
+    };
+
+    let mut doc = AutoCommit::new();
+    let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+    doc.update_spans(
+        &text,
+        UpdateSpansConfig::default(),
+        [
+            make_block("paragraph", hydrate_list![]),
+            Span::Text {
+                text: "a".into(),
+                marks: None,
+            },
+        ],
+    )
+    .unwrap();
+    let heads = doc.get_heads();
+
+    // Later change inserts text before the block and appends a parent to its parents list.
+    doc.splice_text(&text, 0, 0, "xx").unwrap();
+    let (_, block_id) = doc.get(&text, 2).unwrap().unwrap();
+    let (_, parents_id) = doc.get(&block_id, "parents").unwrap().unwrap();
+    doc.insert(&parents_id, 0, "blockquote").unwrap();
+    doc.commit();
+
+    // Isolating at saved heads (empty parents) and inserting "x" before the block puts the
+    // block at index 1 in the live transaction view (vs. index 0 at frozen saved heads and
+    // index 2 at current heads). Updating the block type must find it at index 1 and preserve
+    // both the new type and the concurrent parent.
+    doc.isolate(&heads);
+    doc.splice_text(&text, 0, 0, "x").unwrap();
+    doc.update_spans(
+        &text,
+        UpdateSpansConfig::default(),
+        [
+            Span::Text {
+                text: "x".into(),
+                marks: None,
+            },
+            make_block("heading", hydrate_list![]),
+            Span::Text {
+                text: "a".into(),
+                marks: None,
+            },
+        ],
+    )
+    .unwrap();
+    doc.commit();
+    doc.integrate();
+    assert_eq!(
+        doc.spans(&text).unwrap().collect::<Vec<_>>(),
+        vec![
+            Span::Text {
+                text: "xxx".into(),
+                marks: None,
+            },
+            make_block("heading", hydrate_list!["blockquote"]),
+            Span::Text {
+                text: "a".into(),
+                marks: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn update_object_on_list_at_historical_heads() {
+    let mut doc = AutoCommit::new();
+    let list = doc.put_object(ROOT, "items", ObjType::List).unwrap();
+    doc.insert(&list, 0, "a").unwrap();
+    let heads = doc.get_heads();
+    doc.insert(&list, 1, "b").unwrap();
+    doc.commit();
+
+    // At saved heads the list is ["a"]. Inserting "local" in the isolated transaction makes
+    // the transaction's view ["a", "local"], so updating to ["a2"] must replace "a", remove
+    // "local", and leave the later-committed "b" untouched (not fail with InvalidIndex(1)).
+    doc.isolate(&heads);
+    doc.insert(&list, 1, "local").unwrap();
+    doc.update_object(&list, &hydrate_list!["a2"].into())
+        .unwrap();
+    doc.commit();
+    doc.integrate();
+    assert_eq!(
+        doc.hydrate(&list, None).unwrap(),
+        hydrate_list!["a2", "b"].into()
+    );
+}
+
+#[test]
+fn update_spans_rejects_text_created_after_isolated_heads() {
+    let mut doc = AutoCommit::new();
+    let text = doc.put_object(ROOT, "body", ObjType::Text).unwrap();
+    doc.splice_text(&text, 0, 0, "x").unwrap();
+    doc.commit();
+
+    doc.isolate(&[]);
+    let err = doc
+        .update_spans(&text, UpdateSpansConfig::default(), [])
+        .unwrap_err();
+    assert!(matches!(err, automerge::AutomergeError::InvalidObjId(_)));
+
+    // A text created inside the isolated transaction itself remains valid.
+    let local = doc.put_object(ROOT, "local", ObjType::Text).unwrap();
+    doc.update_spans(
+        &local,
+        UpdateSpansConfig::default(),
+        [Span::Text {
+            text: "ok".into(),
+            marks: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(doc.text(&local).unwrap(), "ok");
+}
