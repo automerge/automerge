@@ -284,7 +284,7 @@ impl Stats {
 }
 
 impl SeriesSummary {
-    fn from_points(points: &[u64]) -> Self {
+    pub(crate) fn from_points(points: &[u64]) -> Self {
         let total = points.iter().sum::<u64>();
         let mean = total / points.len() as u64;
         let mut sorted = points.to_vec();
