@@ -63,6 +63,11 @@
 * `equalsViewPoint(a, b)` compares two view points. A view point without a
   write-frontier never equals one with a write-frontier, so pass both through
   `viewAt` to compare them with respect to a document.
+* Experimental incremental fragment export helpers: `getPublishedHeads(doc)`
+  returns the frontier heads of published history (excluding unpublished local
+  drafts in attested documents), and `getFragmentMetadataSince`,
+  `getCommitsSince`, and `getFragmentsSince` return published fragments or
+  commits covering changes since a given set of heads.
 
 ### Fixed
 
@@ -110,6 +115,13 @@
   follow their path there, and throw if it names nothing. `materialize`,
   `getCursor` and `getCursorPosition` used to read the root in that case,
   and still do without a view point.
+* Applying a batch of changes that updates the last element of a list (such as
+  a counter increment or a masked author's delete) alongside a subsequent
+  insert now computes the insert's patch index correctly instead of dropping
+  the last element from the count.
+* Loading a document or parsing a bundle now validates change and operation
+  columns before decoding them, returning an error on malformed bytes rather
+  than panicking.
 
 ## 3.5.0
 
