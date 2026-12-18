@@ -496,6 +496,19 @@ export function clone<T>(
   } else {
     handle = state.handle.fork(opts.actor, at)
   }
+  // A boundary known to the source may be pending in the historical fork.
+  // In that case neither the source properties nor its patches can be reused.
+  if (at?.writeFrontier) {
+    const boundaries = Object.values(at.writeFrontier).flat()
+    if (boundaries.length && handle.getMissingDeps(boundaries).length) {
+      return handle.materialize("/", undefined, {
+        handle,
+        viewedAt: undefined,
+        freeze: state.freeze,
+        patchCallback: opts.patchCallback,
+      }) as Doc<T>
+    }
+  }
   handle.updateDiffCursor()
 
   // A clone has its own handle and is writable, even when cloned from a view.

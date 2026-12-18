@@ -650,6 +650,19 @@ describe("view point", () => {
       assert.deepEqual(Automerge.getViewPoint(copy), at)
     })
 
+    it("clone hides an author whose mask boundary is after the cloned heads", () => {
+      const { doc, first, second } = puts()
+      const at = { heads: first, writeFrontier: { [author]: second } }
+      const view = Automerge.view(doc, at)
+      assert.equal(view.x, 1)
+
+      // Only the source has the boundary. In the clone it is pending.
+      const copy = Automerge.clone(view)
+      assert.deepEqual(Automerge.getViewPoint(copy), at)
+      assert.deepEqual(Automerge.toJS(copy), {})
+      assert.equal(copy.x, undefined)
+    })
+
     it("clone of a view with another author keeps the view's write-frontier", () => {
       const { doc, first, second } = puts()
       const at = { heads: second, writeFrontier: { [author]: first } }
