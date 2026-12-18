@@ -14,6 +14,7 @@ use crate::{ActorId, AutomergeError, Change, ChangeHash, Fragment, PatchLog, Pat
 use super::{ActorMaintenance, AuthorRegistration, Automerge, History, HistoryUpdate};
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests;
 
 /// Grouping knowledge supplied separately from the ordered change contents.

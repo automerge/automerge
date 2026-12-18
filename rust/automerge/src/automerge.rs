@@ -556,6 +556,10 @@ impl Automerge {
     /// # Errors
     ///
     /// Fails if the actor's established identity differs from the local author.
+    #[deprecated(
+        since = "0.13.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
     pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
         self.select_actor(actor)?;
         Ok(self)

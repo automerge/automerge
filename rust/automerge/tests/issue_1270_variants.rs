@@ -10,6 +10,7 @@
 //! regression in `test.rs`: `Automerge::load_incremental_log_patches` on an
 //! empty document, which logs the current state into the caller's patch log,
 //! followed by `transaction_log_patches` with a smaller actor.
+#![allow(deprecated)]
 
 use automerge::{
     transaction::Transactable, ActorId, AutoCommit, Automerge, ObjType, PatchAction, PatchLog,

@@ -489,6 +489,10 @@ impl AutoCommit {
     }
 
     /// Choose an actor, consuming this document. See [`Self::set_actor`].
+    #[deprecated(
+        since = "0.13.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
     pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
         self.select_actor(actor)?;
         Ok(self)

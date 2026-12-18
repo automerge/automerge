@@ -174,6 +174,7 @@ pub(crate) enum LoadedGroups<'a> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::{
         ChunkGroupReader, Error, FailureKind, LoadedChanges, LoadedGroupBody, LoadedGroups,

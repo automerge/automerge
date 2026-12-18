@@ -1,4 +1,5 @@
 //! Public API integration tests for attested fragment signing and admission.
+#![allow(deprecated)]
 
 use automerge::signature::error::AttestationError;
 use automerge::signature::error::SigningMessage;

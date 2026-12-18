@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use automerge::{
     transaction::Transactable, ActorId, Automerge, Change, ExpandedChange, PatchLog, ReadDoc, ROOT,
 };

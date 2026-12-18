@@ -7,6 +7,7 @@
 //! observed along the way, a historical read on the final document must equal
 //! the same read on `fork_at(heads)`, which answers it from the fast path.
 //! Objects and cursors that don't exist yet at those heads must not panic.
+#![allow(deprecated)]
 
 use automerge::ViewPoint;
 use automerge::{

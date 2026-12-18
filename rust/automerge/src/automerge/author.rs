@@ -70,6 +70,7 @@ impl<'a> AuthorRegistration<'a> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use crate::transaction::Transactable;
     use crate::{ActorId, Author, Automerge, ROOT};

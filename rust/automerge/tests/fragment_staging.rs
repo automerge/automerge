@@ -1,4 +1,5 @@
 //! Compatibility checks for unclassified delivery and fragment-aware merge.
+#![allow(deprecated)]
 
 use automerge::transaction::Transactable;
 use automerge::{ActorId, Automerge, Change, PatchLog, ReadDoc, ROOT};

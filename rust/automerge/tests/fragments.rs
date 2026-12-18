@@ -3,6 +3,7 @@
 //! Histories, checkpoint locations and delivery schedules are generated, not
 //! seeded with the regression fixture. Hash nonces bias selected commits to
 //! levels 1 and 2 so small CI runs exercise fragmentation and coalescing.
+#![allow(deprecated)]
 use std::collections::{BTreeMap, BTreeSet};
 
 use automerge::transaction::{CommitOptions, Transactable};

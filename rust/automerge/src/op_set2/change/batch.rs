@@ -989,6 +989,7 @@ fn import_change_ops(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::marks::{ExpandMark, Mark};

@@ -6,6 +6,7 @@
 //! not an independent oracle: both share cover selection. Example scenarios
 //! assert exact expected hashes; the loose-chain schedule property derives its
 //! expected prefix solely from submitted evidence and the known causal chain.
+#![allow(deprecated)]
 
 use std::collections::BTreeSet;
 
