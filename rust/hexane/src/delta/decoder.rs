@@ -46,7 +46,7 @@ impl<'a, T: DeltaValue, C: Codec> DeltaDecoder<'a, T, C> {
     ///
     /// It may accept values spanning 2^63 or more, which
     /// [`DeltaColumn::load`](crate::DeltaColumn::load) rejects (see
-    /// [`DeltaValue`](crate::DeltaValue)): a column's index can't hold
+    /// [`DeltaValue`]): a column's index can't hold
     /// them, but a decoder has none and yields each value as written.
     pub fn try_new(data: &'a [u8]) -> Result<Self, crate::PackError> {
         use crate::delta::DeltaInner;
