@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 
-use crate::encoding::SlabInfo;
+use crate::encoding::{Bound, Limit, SlabInfo, Unbounded};
 use crate::rle::decoder::{RleDecoder, RleSegment};
 use crate::rle::{RleTail, Slab};
 use crate::ColumnValueRef;
@@ -90,6 +90,7 @@ pub struct RleLoadIter<'a, T: RleValue, C: Codec = Leb128> {
     prev_lit: Option<T::Get<'a>>,
     cut: CutState,
     target_segments: usize,
+    limit: Option<Limit>,
 }
 
 /// The slab-cutting state of an in-progress load, identical to the block
@@ -191,6 +192,16 @@ impl<'a, T: RleValue, C: Codec> RleLoadIter<'a, T, C> {
             prev_lit: None,
             cut: CutState::default(),
             target_segments: max_segments / 2,
+            limit: None,
+        }
+    }
+
+    /// Like [`new`](Self::new), for the column of exactly `n` items at the
+    /// front of `data`.
+    pub fn new_exactly_n(data: &'a [u8], n: usize, max_segments: usize) -> Self {
+        Self {
+            limit: Some(Limit::new(n)),
+            ..Self::new(data, max_segments)
         }
     }
 
@@ -201,20 +212,46 @@ impl<'a, T: RleValue, C: Codec> RleLoadIter<'a, T, C> {
     /// by construction, and every run is exactly one wire segment.
     #[inline]
     pub fn try_next_run(&mut self) -> Result<Option<crate::Run<T::Get<'a>>>, PackError> {
+        match self.limit {
+            None => self.next_run_within(&mut Unbounded),
+            Some(mut limit) => {
+                let run = self.next_run_within(&mut limit);
+                self.limit = Some(limit);
+                run
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn next_run_within<B: Bound>(
+        &mut self,
+        bound: &mut B,
+    ) -> Result<Option<crate::Run<T::Get<'a>>>, PackError> {
         loop {
+            if bound.done() {
+                return Ok(None);
+            }
             let Some(segment) = self.decoder.try_next_segment()? else {
+                bound.at_end()?;
                 return Ok(None);
             };
             segment
                 .validate_after(&self.prev, self.prev_lit)
                 .map_err(|e| PackError::InvalidValue(e.to_string()))?;
             match segment {
-                RleSegment::LitHead { .. } => self.prev_lit = None,
+                RleSegment::LitHead { count, .. } => {
+                    bound.fits(count)?;
+                    self.prev_lit = None
+                }
                 RleSegment::Lit { value, .. } => {
+                    bound.take(1)?;
                     self.prev_lit = Some(value);
                     self.prev = Some(segment);
                 }
-                _ => self.prev = Some(segment),
+                RleSegment::Run { count, .. } | RleSegment::Null { count, .. } => {
+                    bound.take(count)?;
+                    self.prev = Some(segment)
+                }
             }
             let out = self.cut.track::<T>(segment);
             if self.cut.slab.segments == self.target_segments {
@@ -227,8 +264,15 @@ impl<'a, T: RleValue, C: Codec> RleLoadIter<'a, T, C> {
     }
 
     /// Drain and validate whatever the consumer did not pull, flush the
-    /// final slab, and return the finished slabs.
-    pub fn finalize(self) -> Result<Vec<Slab>, PackError> {
+    /// final slab, and return the finished slabs and the bytes read.
+    pub fn finalize_counted(self) -> Result<(Vec<Slab>, usize), PackError> {
+        match self.limit {
+            None => self.drain(Unbounded),
+            Some(limit) => self.drain(limit),
+        }
+    }
+
+    fn drain<B: Bound>(self, mut bound: B) -> Result<(Vec<Slab>, usize), PackError> {
         // hoist the cutting state into a local so the drain loop keeps it
         // in registers; `track` inlines to bare bookkeeping when its run
         // is discarded
@@ -239,17 +283,28 @@ impl<'a, T: RleValue, C: Codec> RleLoadIter<'a, T, C> {
         let mut prev = self.prev;
         let mut prev_lit = self.prev_lit;
 
-        while let Some(segment) = decoder.try_next_segment()? {
+        while !bound.done() {
+            let Some(segment) = decoder.try_next_segment()? else {
+                bound.at_end()?;
+                break;
+            };
             segment
                 .validate_after(&prev, prev_lit)
                 .map_err(|e| PackError::InvalidValue(e.to_string()))?;
             match segment {
-                RleSegment::LitHead { .. } => prev_lit = None,
+                RleSegment::LitHead { count, .. } => {
+                    bound.fits(count)?;
+                    prev_lit = None
+                }
                 RleSegment::Lit { value, .. } => {
+                    bound.take(1)?;
                     prev_lit = Some(value);
                     prev = Some(segment);
                 }
-                _ => prev = Some(segment),
+                RleSegment::Run { count, .. } | RleSegment::Null { count, .. } => {
+                    bound.take(count)?;
+                    prev = Some(segment)
+                }
             }
             let _ = cut.track::<T>(segment);
             if cut.slab.segments == target_segments {
@@ -259,7 +314,11 @@ impl<'a, T: RleValue, C: Codec> RleLoadIter<'a, T, C> {
         if cut.slab.segments > 0 {
             cut.cut_slab::<C>(input, decoder.pos());
         }
-        Ok(cut.slabs)
+        Ok((cut.slabs, decoder.pos()))
+    }
+
+    pub fn finalize(self) -> Result<Vec<Slab>, PackError> {
+        Ok(self.finalize_counted()?.0)
     }
 }
 
@@ -282,8 +341,8 @@ where
         self.cut.slabs[i].len
     }
 
-    fn finalize(self) -> Result<Vec<Slab>, PackError> {
-        RleLoadIter::finalize(self)
+    fn finalize_counted(self) -> Result<(Vec<Slab>, usize), PackError> {
+        RleLoadIter::finalize_counted(self)
     }
 }
 

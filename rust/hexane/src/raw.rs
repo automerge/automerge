@@ -489,6 +489,15 @@ impl RawColumn {
         Self::load_with_max_segments(data, DEFAULT_MAX_SEGMENTS)
     }
 
+    /// Load the first `n` bytes of `data`, and return the column with the
+    /// number of bytes it took (`n`). Errors if `data` is shorter.
+    pub fn load_exactly_n(n: usize, data: &[u8]) -> Result<(Self, usize), PackError> {
+        if data.len() < n {
+            return Err(PackError::InvalidLength(data.len(), n));
+        }
+        Ok((Self::load(&data[..n])?, n))
+    }
+
     /// Deserialize with a custom `max_segments` budget.
     pub fn load_with_max_segments(data: &[u8], max_segments: usize) -> Result<Self, PackError> {
         assert!(max_segments > 0, "max_segments must be non-zero");

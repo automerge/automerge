@@ -435,6 +435,9 @@ impl<'a, T: RleValue> RleSegment<'a, T> {
     /// Check if this segment is valid after `prev` (the last value-bearing segment)
     /// and `prev_lit` (the previous literal value within the current literal run).
     /// Returns `Ok(())` or an error message.
+    // Must inline: as a call, its `&prev` keeps the loaders' state out of
+    // registers, a quarter more instructions per load.
+    #[inline(always)]
     pub(crate) fn validate_after(
         &self,
         prev: &Option<Self>,

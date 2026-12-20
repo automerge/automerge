@@ -350,6 +350,18 @@ impl<T: PrefixValue, C: Codec> PrefixColumn<T, C> {
         Ok(Self { col })
     }
 
+    /// Load the column of exactly `n` items at the front of `data`, and
+    /// return it with the number of bytes it took. See
+    /// [`Column::load_exactly_n`].
+    pub fn load_exactly_n(n: usize, data: &[u8]) -> Result<(Self, usize), PackError> {
+        Self::load_iter_exactly_n(n, data).finalize_counted()
+    }
+
+    /// The streaming form of [`load_exactly_n`](Self::load_exactly_n).
+    pub fn load_iter_exactly_n(n: usize, data: &[u8]) -> PrefixColumnLoadIter<'_, T, C> {
+        PrefixColumnLoadIter(Column::load_iter_exactly_n(n, data))
+    }
+
     /// Serialize unless all values equal `value`.
     pub fn save_to_unless(&self, out: &mut Vec<u8>, value: T::Get<'_>) -> std::ops::Range<usize> {
         self.col.save_to_unless(out, value)
@@ -1122,6 +1134,13 @@ impl<'a, T: PrefixValue, C: Codec> PrefixColumnLoadIter<'a, T, C> {
     /// from the load options, and return the finished column.
     pub fn finalize(self) -> Result<PrefixColumn<T, C>, crate::PackError> {
         Ok(PrefixColumn::from_column(self.0.finalize()?))
+    }
+
+    /// [`finalize`](Self::finalize), also returning the number of bytes
+    /// read.
+    pub fn finalize_counted(self) -> Result<(PrefixColumn<T, C>, usize), crate::PackError> {
+        let (col, read) = self.0.finalize_counted()?;
+        Ok((PrefixColumn::from_column(col), read))
     }
 }
 

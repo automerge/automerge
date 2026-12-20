@@ -234,4 +234,12 @@ where
     fn load_iter(data: &[u8], max_segments: usize) -> load::RleLoadIter<'_, T, C> {
         load::RleLoadIter::new(data, max_segments)
     }
+
+    fn load_iter_exactly_n(
+        data: &[u8],
+        n: usize,
+        max_segments: usize,
+    ) -> load::RleLoadIter<'_, T, C> {
+        load::RleLoadIter::new_exactly_n(data, n, max_segments)
+    }
 }

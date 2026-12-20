@@ -1180,6 +1180,32 @@ where
         Self::load_iter(data, opts).finalize()
     }
 
+    /// Load the column of exactly `n` items at the front of `data`, and
+    /// return it with the number of bytes it took.
+    ///
+    /// For columns written back to back with no lengths between them.
+    /// Errors if a run crosses the `n`th item, the data ends first, or
+    /// the column's bytes do not load.
+    pub fn load_exactly_n(n: usize, data: &[u8]) -> Result<(Self, usize), PackError> {
+        Self::load_iter_exactly_n(n, data).finalize_counted()
+    }
+
+    /// The streaming form of [`load_exactly_n`](Self::load_exactly_n): see
+    /// [`load_iter`](Self::load_iter).
+    pub fn load_iter_exactly_n(n: usize, data: &[u8]) -> ColumnLoadIter<'_, T, C, WF, Idx> {
+        ColumnLoadIter {
+            iter: T::Encoding::<C>::load_iter_exactly_n(data, n, DEFAULT_MAX_SEG),
+            fill: None,
+            fill_emitted: false,
+            length: Some(n),
+            max_segments: DEFAULT_MAX_SEG,
+            weights: Vec::new(),
+            cur_weight: WF::Weight::default(),
+            cur_emitted: 0,
+            _phantom: PhantomData,
+        }
+    }
+
     /// Streaming load: decode + validate the saved bytes run by run while
     /// the column's slabs build underneath (the loader's byte-copy
     /// mechanics), then [`finalize`](ColumnLoadIter::finalize) into the
@@ -1861,6 +1887,9 @@ where
 
 // ── ColumnLoadIter ──────────────────────────────────────────────────────────
 
+/// A loaded column and the number of bytes it was read from.
+pub type Counted<T> = (T, usize);
+
 /// Streaming column load — see [`Column::load_iter`].
 ///
 /// Yields the input's runs while the slabs build underneath. The input
@@ -1946,23 +1975,30 @@ where
     /// Drain and validate whatever was not pulled, apply the length check
     /// from the load options, and return the finished column.
     pub fn finalize(self) -> Result<Column<T, C, WF, Idx>, PackError> {
+        Ok(self.finalize_counted()?.0)
+    }
+
+    /// [`finalize`](Self::finalize), also returning the number of bytes
+    /// read.
+    pub fn finalize_counted(self) -> Result<Counted<Column<T, C, WF, Idx>>, PackError> {
         self.finalize_with(|_| Ok(()))
     }
 
-    /// Like [`finalize`](Self::finalize), but runs `check` over every
-    /// slab's weight (in column order) *before* any weight enters the
-    /// index — so callers can validate aggregates (e.g. delta domain
-    /// bounds) before they reach the index's merge arithmetic.
+    /// Like [`finalize_counted`](Self::finalize_counted), but runs
+    /// `check` over every slab's weight (in column order) *before* any
+    /// weight enters the index — so callers can validate aggregates (e.g.
+    /// delta domain bounds) before they reach the index's merge
+    /// arithmetic.
     pub(crate) fn finalize_with(
         mut self,
         mut check: impl FnMut(&WF::Weight) -> Result<(), PackError>,
-    ) -> Result<Column<T, C, WF, Idx>, PackError> {
+    ) -> Result<Counted<Column<T, C, WF, Idx>>, PackError> {
         use crate::encoding::LoadIterApi;
         if let Some((value, len)) = self.fill {
             if len == 0 {
-                return Ok(Column::with_max_segments(self.max_segments));
+                return Ok((Column::with_max_segments(self.max_segments), 0));
             }
-            return Ok(Column::fill(len, value));
+            return Ok((Column::fill(len, value), 0));
         }
         if WF::ACCUMULATES {
             // `iter.finalize()` below drains and validates whatever is
@@ -1972,7 +2008,7 @@ where
             // below then only flushes the last slab)
             while self.try_next_run()?.is_some() {}
         }
-        let slabs = self.iter.finalize()?;
+        let (slabs, read) = self.iter.finalize_counted()?;
         let total_len: usize = slabs.iter().map(|s| s.len).sum();
         if let Some(expected) = self.length {
             if total_len != expected {
@@ -1995,14 +2031,17 @@ where
             check(w)?;
         }
         let index = Idx::from_weights(weights);
-        Ok(Column {
-            slabs,
-            index,
-            total_len,
-            max_segments: self.max_segments,
-            counter: 0,
-            _phantom: PhantomData,
-        })
+        Ok((
+            Column {
+                slabs,
+                index,
+                total_len,
+                max_segments: self.max_segments,
+                counter: 0,
+                _phantom: PhantomData,
+            },
+            read,
+        ))
     }
 }
 

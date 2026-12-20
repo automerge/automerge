@@ -132,6 +132,11 @@ pub trait ColumnEncoding: Default {
     /// slab budget for the slabs it builds as the stream is consumed.
     fn load_iter(data: &[u8], max_segments: usize) -> Self::LoadIter<'_>;
 
+    /// A load iterator over the column of exactly `n` items at the front
+    /// of `data`. It ends after the `n`th item, and errors if a run
+    /// crosses it or the data ends first.
+    fn load_iter_exactly_n(data: &[u8], n: usize, max_segments: usize) -> Self::LoadIter<'_>;
+
     fn encode<V: AsColumnRef<Self::Value>>(values: impl Iterator<Item = V>) -> Slab<Self::Tail> {
         let mut slab = Self::empty_slab();
         Self::splice_slab(&mut slab, 0, 0, values.map(|v| (v, 1)), usize::MAX);
@@ -168,10 +173,99 @@ pub trait LoadIterApi<'a, T: ColumnValueRef> {
 
     /// Drain and validate whatever the consumer did not pull, and return
     /// the finished slabs (built with the loader's byte-copy mechanics as
-    /// the stream was consumed).
-    fn finalize(self) -> Result<Vec<Slab<Self::Tail>>, PackError>
+    /// the stream was consumed) and the number of bytes read.
+    fn finalize_counted(self) -> Result<crate::column::Counted<Vec<Slab<Self::Tail>>>, PackError>
     where
         Self: Sized;
+
+    /// [`finalize_counted`](Self::finalize_counted) without the count.
+    fn finalize(self) -> Result<Vec<Slab<Self::Tail>>, PackError>
+    where
+        Self: Sized,
+    {
+        Ok(self.finalize_counted()?.0)
+    }
+}
+
+/// How far a load iterator reads: to the end of its data, or exactly a
+/// given number of items. Generic so the unbounded loop compiles to the
+/// same code as one with no bound at all.
+pub(crate) trait Bound: Copy {
+    fn done(&self) -> bool;
+    /// Errors unless `count` more items fit.
+    fn fits(&self, count: usize) -> Result<(), PackError>;
+    /// Counts `count` items against the bound.
+    fn take(&mut self, count: usize) -> Result<(), PackError>;
+    /// Errors if the data ended before the bound.
+    fn at_end(&self) -> Result<(), PackError>;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Unbounded;
+
+impl Bound for Unbounded {
+    #[inline(always)]
+    fn done(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn fits(&self, _count: usize) -> Result<(), PackError> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn take(&mut self, _count: usize) -> Result<(), PackError> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn at_end(&self) -> Result<(), PackError> {
+        Ok(())
+    }
+}
+
+/// The items a bounded load has left to read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limit {
+    n: usize,
+    left: usize,
+}
+
+impl Limit {
+    pub(crate) fn new(n: usize) -> Self {
+        Limit { n, left: n }
+    }
+}
+
+impl Bound for Limit {
+    #[inline(always)]
+    fn done(&self) -> bool {
+        self.left == 0
+    }
+
+    #[inline(always)]
+    fn fits(&self, count: usize) -> Result<(), PackError> {
+        if count > self.left {
+            return Err(PackError::InvalidLength(self.n - self.left + count, self.n));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn take(&mut self, count: usize) -> Result<(), PackError> {
+        self.fits(count)?;
+        self.left -= count;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn at_end(&self) -> Result<(), PackError> {
+        if self.left > 0 {
+            return Err(PackError::InvalidLength(self.n - self.left, self.n));
+        }
+        Ok(())
+    }
 }
 
 /// A source of value runs — an in-memory column iterator or a streaming

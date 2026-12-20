@@ -5800,3 +5800,371 @@ fn splice_invalidates_a_suspended_iter() {
         "resume across a write must fail",
     );
 }
+
+mod exact_prefix {
+    use crate::{Column, ColumnValueRef, DeltaColumn, PackError, PrefixColumn, RawColumn};
+    use std::fmt::Debug;
+
+    /// Not a valid start for any encoding (an unterminated varint), so a
+    /// read past the column fails loudly.
+    const JUNK: &[u8] = &[0xff, 0xff, 0x80];
+
+    fn prefix_len<T: ColumnValueRef>(data: &[u8], n: usize) -> Result<usize, PackError> {
+        Column::<T>::load_exactly_n(n, data).map(|(_, len)| len)
+    }
+
+    fn delta_len(data: &[u8], n: usize) -> Result<usize, PackError> {
+        DeltaColumn::<u64>::load_exactly_n(n, data).map(|(_, len)| len)
+    }
+
+    fn round_trip<T: ColumnValueRef + Clone + PartialEq + Debug>(values: Vec<T>) {
+        let n = values.len();
+        let mut data = Column::<T>::from_values(values.clone()).save();
+        let end = data.len();
+        data.extend_from_slice(JUNK);
+        let (col, len) = Column::<T>::load_exactly_n(n, &data).unwrap();
+        let got: Vec<T> = col.iter().map(T::to_owned).collect();
+        assert_eq!(got, values);
+        assert_eq!(len, end, "{values:?}");
+    }
+
+    /// Two columns back to back: the first is found exactly, and the
+    /// second loads from the bytes after it.
+    fn back_to_back<T: ColumnValueRef + Clone + PartialEq + Debug>(a: Vec<T>, b: Vec<T>) {
+        let first = Column::<T>::from_values(a.clone()).save();
+        let second = Column::<T>::from_values(b.clone()).save();
+        let data = [first.as_slice(), second.as_slice()].concat();
+        let (col, len) = Column::<T>::load_exactly_n(a.len(), &data).unwrap();
+        assert_eq!(col.iter().map(T::to_owned).collect::<Vec<T>>(), a);
+        assert_eq!(len, first.len());
+        let (col, len) = Column::<T>::load_exactly_n(b.len(), &data[len..]).unwrap();
+        assert_eq!(col.iter().map(T::to_owned).collect::<Vec<T>>(), b);
+        assert_eq!(len, second.len());
+    }
+
+    fn assert_crosses<T: ColumnValueRef>(data: &[u8], n: usize) {
+        assert!(
+            matches!(prefix_len::<T>(data, n), Err(PackError::InvalidLength(got, want)) if got > want && want == n),
+            "{n} items in {data:?} should cross a run"
+        );
+    }
+
+    fn assert_short<T: ColumnValueRef>(data: &[u8], n: usize) {
+        assert!(
+            matches!(prefix_len::<T>(data, n), Err(PackError::InvalidLength(got, want)) if got < want && want == n),
+            "{data:?} should hold fewer than {n} items"
+        );
+    }
+
+    fn assert_zero<T: ColumnValueRef>(data: &[u8]) {
+        let (col, len) = Column::<T>::load_exactly_n(0, data).unwrap();
+        assert!(col.is_empty());
+        assert_eq!(len, 0);
+    }
+
+    // ── RLE ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn rle_exact_fit() {
+        let data = Column::<u64>::from_values(vec![1, 1, 1, 2, 3, 4, 4]).save();
+        assert_eq!(prefix_len::<u64>(&data, 7).unwrap(), data.len());
+    }
+
+    #[test]
+    fn rle_trailing_column() {
+        back_to_back::<u64>(vec![1, 1, 1, 2, 3], vec![3, 3, 9]);
+        back_to_back::<u64>(vec![5], vec![5, 5]);
+        back_to_back::<String>(vec!["a".into(), "b".into(), "b".into()], vec!["b".into()]);
+    }
+
+    #[test]
+    fn rle_run_crosses_n() {
+        // repeat run of 5
+        let data = Column::<u64>::from_values(vec![7; 5]).save();
+        assert_crosses::<u64>(&data, 3);
+        // a literal run of 4 declares all 4 in its header
+        let data = Column::<u64>::from_values(vec![1, 2, 3, 4]).save();
+        assert_crosses::<u64>(&data, 2);
+        // a literal ending at n followed by a repeat is fine; the repeat
+        // crossing is not
+        let data = Column::<u64>::from_values(vec![1, 2, 9, 9, 9]).save();
+        assert_eq!(prefix_len::<u64>(&data, 2).unwrap(), 3);
+        assert_crosses::<u64>(&data, 4);
+    }
+
+    #[test]
+    fn rle_too_short() {
+        let data = Column::<u64>::from_values(vec![1, 1, 2]).save();
+        assert_short::<u64>(&data, 4);
+        assert_short::<u64>(&[], 1);
+        // a literal header promising more values than the bytes hold
+        assert!(prefix_len::<u64>(&[0x7d, 0x01, 0x02], 3).is_err());
+    }
+
+    #[test]
+    fn rle_zero() {
+        assert_zero::<u64>(&Column::<u64>::from_values(vec![1, 2]).save());
+        assert_zero::<u64>(&[]);
+        assert_zero::<u64>(JUNK);
+    }
+
+    #[test]
+    fn rle_rejects_non_canonical_prefix() {
+        // repeat of count 1
+        assert!(prefix_len::<u64>(&[0x01, 0x05], 1).is_err());
+        // adjacent literal runs
+        assert!(prefix_len::<u64>(&[0x7f, 0x01, 0x7f, 0x02], 2).is_err());
+        // adjacent repeats of the same value
+        assert!(prefix_len::<u64>(&[0x02, 0x05, 0x02, 0x05], 4).is_err());
+        // a null in a non-nullable column
+        assert!(prefix_len::<u64>(&[0x00, 0x01], 1).is_err());
+        // a repeat continuing the literal's last value
+        assert!(prefix_len::<u64>(&[0x7f, 0x05, 0x02, 0x05], 3).is_err());
+        // non-canonical bytes after the prefix are not read
+        assert_eq!(prefix_len::<u64>(&[0x7f, 0x01, 0x7f, 0x02], 1).unwrap(), 2);
+    }
+
+    #[test]
+    fn rle_round_trip() {
+        round_trip::<u64>(vec![]);
+        round_trip::<u64>((0..500).map(|i| i / 7 + i % 3).collect());
+        round_trip::<i64>((0..300).map(|i| (i % 11) - 5).collect());
+        round_trip::<String>((0..200).map(|i| format!("s{}", i / 4)).collect());
+        round_trip::<u64>(vec![42; 1000]);
+    }
+
+    #[cfg(feature = "bijou64")]
+    #[test]
+    fn rle_other_codec() {
+        use crate::Bijou64;
+        let col = Column::<u64, Bijou64>::from_values(vec![1, 1, 2, 3, 3, 3]);
+        let mut data = col.save();
+        let end = data.len();
+        data.extend_from_slice(JUNK);
+        let (loaded, len) = Column::<u64, Bijou64>::load_exactly_n(6, &data).unwrap();
+        assert_eq!(loaded.to_vec(), col.to_vec());
+        assert_eq!(len, end);
+    }
+
+    // ── nullable RLE ────────────────────────────────────────────────────
+
+    #[test]
+    fn nullable_exact_fit() {
+        let data =
+            Column::<Option<u64>>::from_values(vec![Some(1), None, None, Some(2), Some(2)]).save();
+        assert_eq!(prefix_len::<Option<u64>>(&data, 5).unwrap(), data.len());
+    }
+
+    #[test]
+    fn nullable_trailing_column() {
+        back_to_back::<Option<u64>>(vec![None, None, Some(1)], vec![Some(1), None]);
+        back_to_back::<Option<u64>>(vec![None; 4], vec![None]);
+        back_to_back::<Option<String>>(vec![Some("x".into()), None], vec![None, Some("y".into())]);
+    }
+
+    #[test]
+    fn nullable_run_crosses_n() {
+        let data = Column::<Option<u64>>::from_values(vec![None; 4]).save();
+        assert_crosses::<Option<u64>>(&data, 2);
+        let data = Column::<Option<u64>>::from_values(vec![Some(3), None, None, None]).save();
+        assert_eq!(prefix_len::<Option<u64>>(&data, 1).unwrap(), 2);
+        assert_crosses::<Option<u64>>(&data, 3);
+    }
+
+    #[test]
+    fn nullable_too_short() {
+        let data = Column::<Option<u64>>::from_values(vec![None, Some(1)]).save();
+        assert_short::<Option<u64>>(&data, 3);
+        // adjacent null runs are rejected, not counted
+        assert!(prefix_len::<Option<u64>>(&[0x00, 0x01, 0x00, 0x01], 2).is_err());
+    }
+
+    #[test]
+    fn nullable_zero() {
+        assert_zero::<Option<u64>>(&Column::<Option<u64>>::from_values(vec![None]).save());
+    }
+
+    #[test]
+    fn nullable_round_trip() {
+        round_trip::<Option<u64>>(vec![]);
+        round_trip::<Option<u64>>(
+            (0..400)
+                .map(|i| if (i / 3) % 4 == 0 { None } else { Some(i / 5) })
+                .collect(),
+        );
+        round_trip::<Option<String>>(
+            (0..100)
+                .map(|i| (i % 3 != 0).then(|| format!("v{}", i / 2)))
+                .collect(),
+        );
+    }
+
+    // ── delta ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn delta_exact_fit() {
+        let data = DeltaColumn::<u64>::from_values(vec![10, 11, 12, 13, 20]).save();
+        assert_eq!(delta_len(&data, 5).unwrap(), data.len());
+    }
+
+    #[test]
+    fn delta_trailing_column() {
+        let a = vec![10u64, 11, 12, 13, 20];
+        let b = vec![3u64, 2, 1];
+        let first = DeltaColumn::<u64>::from_values(a.clone()).save();
+        let second = DeltaColumn::<u64>::from_values(b.clone()).save();
+        let data = [first.as_slice(), second.as_slice()].concat();
+        let (col, len) = DeltaColumn::<u64>::load_exactly_n(a.len(), &data).unwrap();
+        assert_eq!(col.to_vec(), a);
+        assert_eq!(len, first.len());
+        let (col, len) = DeltaColumn::<u64>::load_exactly_n(b.len(), &data[len..]).unwrap();
+        assert_eq!(col.to_vec(), b);
+        assert_eq!(len, second.len());
+    }
+
+    #[test]
+    fn delta_run_crosses_n() {
+        // deltas 10 | 1 1 1 | 7: a run of three 1s
+        let data = DeltaColumn::<u64>::from_values(vec![10, 11, 12, 13, 20]).save();
+        assert_eq!(delta_len(&data, 1).unwrap(), 2);
+        assert!(matches!(
+            delta_len(&data, 2),
+            Err(PackError::InvalidLength(4, 2))
+        ));
+        assert!(delta_len(&data, 3).is_err());
+        assert!(delta_len(&data, 4).is_ok());
+    }
+
+    #[test]
+    fn delta_too_short() {
+        let data = DeltaColumn::<u64>::from_values(vec![1, 2, 3]).save();
+        assert!(matches!(
+            delta_len(&data, 4),
+            Err(PackError::InvalidLength(3, 4))
+        ));
+    }
+
+    #[test]
+    fn delta_zero() {
+        let data = DeltaColumn::<u64>::from_values(vec![1, 2, 3]).save();
+        let (col, len) = DeltaColumn::<u64>::load_exactly_n(0, &data).unwrap();
+        assert!(col.is_empty());
+        assert_eq!(len, 0);
+    }
+
+    #[test]
+    fn delta_round_trip() {
+        let values: Vec<u64> = (0..500).map(|i| i * 3 + (i % 7) * 100).collect();
+        let mut data = DeltaColumn::<u64>::from_values(values.clone()).save();
+        let end = data.len();
+        data.extend_from_slice(JUNK);
+        let (col, len) = DeltaColumn::<u64>::load_exactly_n(500, &data).unwrap();
+        assert_eq!(col.to_vec(), values);
+        assert_eq!(len, end);
+
+        let values: Vec<Option<i64>> = (0..300)
+            .map(|i| if i % 5 == 0 { None } else { Some(i - 150) })
+            .collect();
+        let mut data = DeltaColumn::<Option<i64>>::from_values(values.clone()).save();
+        let end = data.len();
+        data.extend_from_slice(JUNK);
+        let (col, len) = DeltaColumn::<Option<i64>>::load_exactly_n(300, &data).unwrap();
+        assert_eq!(col.to_vec(), values);
+        assert_eq!(len, end);
+    }
+
+    #[test]
+    fn delta_out_of_domain_fails_the_load() {
+        // a lone delta of -1 is structurally fine but not a u64
+        let data = DeltaColumn::<i64>::from_values(vec![-1]).save();
+        assert!(DeltaColumn::<i64>::load_exactly_n(1, &data).is_ok());
+        assert!(delta_len(&data, 1).is_err());
+    }
+
+    // ── bool ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn bool_exact_fit() {
+        let data = Column::<bool>::from_values(vec![false, false, true, true, true, false]).save();
+        assert_eq!(prefix_len::<bool>(&data, 6).unwrap(), data.len());
+        // n falses are one count; n trues are a zero count then n
+        assert_eq!(Column::<bool>::from_values(vec![false; 5]).save(), vec![5]);
+        assert_eq!(
+            Column::<bool>::from_values(vec![true; 5]).save(),
+            vec![0, 5]
+        );
+        assert_eq!(prefix_len::<bool>(&[5], 5).unwrap(), 1);
+        assert_eq!(prefix_len::<bool>(&[0, 5], 5).unwrap(), 2);
+    }
+
+    #[test]
+    fn bool_trailing_column() {
+        back_to_back::<bool>(vec![false, true, true], vec![true, false]);
+        back_to_back::<bool>(vec![true; 3], vec![true; 2]);
+        back_to_back::<bool>(vec![false; 3], vec![false; 2]);
+    }
+
+    #[test]
+    fn bool_run_crosses_n() {
+        let data = Column::<bool>::from_values(vec![false, false, true, true, true, false]).save();
+        assert_eq!(prefix_len::<bool>(&data, 2).unwrap(), 1);
+        assert_crosses::<bool>(&data, 4);
+        assert_crosses::<bool>(&[0, 5], 3);
+    }
+
+    #[test]
+    fn bool_too_short() {
+        assert_short::<bool>(&[2, 3], 6);
+        // a leading zero count and nothing after it
+        assert!(prefix_len::<bool>(&[0], 1).is_err());
+        assert_short::<bool>(&[], 1);
+    }
+
+    #[test]
+    fn bool_rejects_non_canonical_prefix() {
+        // a zero count after the first run
+        assert!(prefix_len::<bool>(&[2, 0, 3], 5).is_err());
+        // a malformed count
+        assert!(prefix_len::<bool>(&[0x80], 1).is_err());
+    }
+
+    #[test]
+    fn bool_zero() {
+        assert_zero::<bool>(&[3]);
+        assert_zero::<bool>(&[0, 3]);
+    }
+
+    #[test]
+    fn bool_round_trip() {
+        round_trip::<bool>(vec![]);
+        round_trip::<bool>((0..500).map(|i| (i / 3) % 2 == 0 || i % 7 == 0).collect());
+        round_trip::<bool>(vec![true; 300]);
+        round_trip::<bool>(vec![false; 300]);
+    }
+
+    // ── other column types ──────────────────────────────────────────────
+
+    #[test]
+    fn prefix_column_load_exactly_n() {
+        let values = vec![1u64, 1, 2, 5, 5, 5];
+        let mut data = PrefixColumn::<u64>::from_values(values.clone()).save();
+        data.extend_from_slice(JUNK);
+        let end = data.len() - JUNK.len();
+        let (col, len) = PrefixColumn::<u64>::load_exactly_n(6, &data).unwrap();
+        assert_eq!(col.to_vec(), values);
+        assert_eq!(len, end);
+        assert!(PrefixColumn::<u64>::load_exactly_n(4, &data).is_err());
+    }
+
+    #[test]
+    fn raw_column_load_exactly_n() {
+        let data = [1u8, 2, 3, 4, 5];
+        let (col, len) = RawColumn::load_exactly_n(3, &data).unwrap();
+        assert_eq!(col.save(), vec![1, 2, 3]);
+        assert_eq!(len, 3);
+        let (col, len) = RawColumn::load_exactly_n(0, &data).unwrap();
+        assert!(col.is_empty());
+        assert_eq!(len, 0);
+        assert!(RawColumn::load_exactly_n(6, &data).is_err());
+    }
+}

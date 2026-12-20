@@ -736,9 +736,21 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
     where
         F: crate::MaybeFill<<T::Inner as crate::ColumnValueRef>::Get<'a>>,
     {
+        Ok(Self::finish_load(InnerColumn::<T, C>::load_iter(data, opts))?.0)
+    }
+
+    /// Load the column of exactly `n` values at the front of `data`, and
+    /// return it with the number of bytes it took. See
+    /// [`Column::load_exactly_n`].
+    pub fn load_exactly_n(n: usize, data: &[u8]) -> Result<(Self, usize), PackError> {
+        Self::finish_load(InnerColumn::<T, C>::load_iter_exactly_n(n, data))
+    }
+
+    fn finish_load(
+        iter: crate::column::ColumnLoadIter<'_, T::Inner, C, IndexedDeltaWeightFn>,
+    ) -> Result<(Self, usize), PackError> {
         // Non-nullable T stores `Column<i64>`, whose decoder rejects null
         // runs at the segment level — no run-level null scan needed.
-        let iter = InnerColumn::<T, C>::load_iter(data, opts);
         // Domain validation per slab: the aggregates accumulated during
         // the load (exact — `accumulate_run` errors on any within-slab
         // overflow) hold each slab's realized min/max as offsets from its
@@ -749,7 +761,7 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
         // exact when a hostile slab would wrap them.
         let (lo, hi) = (T::MIN_I64 as i128, T::MAX_I64 as i128);
         let mut running: i128 = 0;
-        let col = iter.finalize_with(|w| {
+        let (col, read) = iter.finalize_with(|w| {
             if w.len == 0 {
                 return Ok(());
             }
@@ -759,10 +771,13 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
             running += w.total as i128;
             Ok(())
         })?;
-        Ok(Self {
-            col,
-            _phantom: PhantomData,
-        })
+        Ok((
+            Self {
+                col,
+                _phantom: PhantomData,
+            },
+            read,
+        ))
     }
 
     pub fn load(data: &[u8]) -> Result<Self, PackError> {
