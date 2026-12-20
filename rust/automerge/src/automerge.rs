@@ -5233,17 +5233,23 @@ mod dirty_diff_tests {
         )
     }
 
-    fn assert_list_dirt_on_register_boundaries<H: Supports<S>, S: Signing>(
+    /// Dirt need not fall on register boundaries: the dirty diff widens to
+    /// them itself.
+    fn assert_list_dirt_inside_list<H: Supports<S>, S: Signing>(
         doc: &Automerge<H, S>,
         list: &ExId,
     ) -> Vec<Range<usize>> {
         let ranges = dirty_ranges(doc);
         let list_obj = doc.exid_to_obj(list).unwrap().id;
         let list_range = doc.ops().scope_to_obj(&list_obj);
-        assert!(ranges.iter().all(|range| doc
-            .ops()
-            .list_range_is_on_register_boundaries(range, list_range.clone())));
+        assert!(ranges_contain_all(&list_range, &ranges));
         ranges
+    }
+
+    fn ranges_contain_all(outer: &Range<usize>, ranges: &[Range<usize>]) -> bool {
+        ranges
+            .iter()
+            .all(|range| outer.start <= range.start && range.end <= outer.end)
     }
 
     #[test]
@@ -5529,10 +5535,7 @@ mod dirty_diff_tests {
                 tx.put(list, 2, "C").unwrap();
             },
         );
-        assert_eq!(
-            assert_list_dirt_on_register_boundaries(&doc, &list),
-            vec![2..6]
-        );
+        assert_eq!(assert_list_dirt_inside_list(&doc, &list), vec![2..6]);
     }
 
     #[test]
@@ -5548,10 +5551,7 @@ mod dirty_diff_tests {
             },
             Via::Apply,
         );
-        assert_eq!(
-            assert_list_dirt_on_register_boundaries(&doc1, &list),
-            vec![2..6]
-        );
+        assert_eq!(assert_list_dirt_inside_list(&doc1, &list), vec![2..6]);
     }
 
     #[test]
@@ -5567,10 +5567,7 @@ mod dirty_diff_tests {
             },
             Via::Batch,
         );
-        assert_eq!(
-            assert_list_dirt_on_register_boundaries(&doc1, &list).len(),
-            1
-        );
+        assert_eq!(assert_list_dirt_inside_list(&doc1, &list).len(), 1);
     }
 
     #[test]
@@ -5586,7 +5583,7 @@ mod dirty_diff_tests {
             },
             Via::Batch,
         );
-        assert_list_dirt_on_register_boundaries(&doc1, &list);
+        assert_list_dirt_inside_list(&doc1, &list);
     }
 
     #[test]
@@ -5603,7 +5600,7 @@ mod dirty_diff_tests {
             },
             Via::Batch,
         );
-        assert_list_dirt_on_register_boundaries(&doc1, &list);
+        assert_list_dirt_inside_list(&doc1, &list);
     }
 
     #[test]
@@ -5619,7 +5616,7 @@ mod dirty_diff_tests {
             },
             Via::Batch,
         );
-        assert_list_dirt_on_register_boundaries(&doc1, &list);
+        assert_list_dirt_inside_list(&doc1, &list);
     }
 
     #[test]
@@ -5644,7 +5641,7 @@ mod dirty_diff_tests {
         doc1.apply_changes_batch(changes).unwrap();
         let after = doc1.get_heads();
 
-        assert_list_dirt_on_register_boundaries(&doc1, &list);
+        assert_list_dirt_inside_list(&doc1, &list);
         assert_dirty_diff_matches_full(&doc1, &before, &after);
     }
 
@@ -5711,7 +5708,7 @@ mod dirty_diff_tests {
         doc1.apply_changes_batch(changes).unwrap();
         let after = doc1.get_heads();
 
-        assert!(!assert_list_dirt_on_register_boundaries(&doc1, &list).is_empty());
+        assert!(!assert_list_dirt_inside_list(&doc1, &list).is_empty());
         assert_dirty_diff_matches_full(&doc1, &before, &after);
     }
 
@@ -5886,7 +5883,8 @@ mod dirty_diff_tests {
 
             let key_range = doc1.ops().prop_range(&ObjId::root(), "key");
             let ranges = dirty_ranges(&doc1);
-            // the overwritten put plus rows whose `top` moved, not the whole register
+            // the rows whose visibility or `top` moved; the base put was
+            // already hidden by the local put, so it stays clean
             assert_eq!(ranges.len(), 1, "local {local}");
             assert!(
                 ranges_contain(std::slice::from_ref(&key_range), ranges[0].clone()),
@@ -5894,8 +5892,88 @@ mod dirty_diff_tests {
                 ranges[0],
                 key_range
             );
-            assert_eq!(ranges[0].start, key_range.start, "local {local}");
+            assert_eq!(ranges[0].start, key_range.start + 1, "local {local}");
         }
+    }
+
+    #[test]
+    fn deep_key_history_merge_and_resolve_dirty_only_visible_rows() {
+        fn overwrite<H: Supports<S>, S: Signing>(doc: &mut Automerge<H, S>, n: i64) {
+            for i in 0..n {
+                let mut tx = doc.transaction();
+                tx.put(ROOT, "key", i).unwrap();
+                tx.commit();
+            }
+        }
+        let mut doc1 = audit_doc().with_actor(ActorId::from([1])).unwrap();
+        let mut doc2 = audit_doc().with_actor(ActorId::from([2])).unwrap();
+        overwrite(&mut doc1, 200);
+        overwrite(&mut doc2, 200);
+
+        doc1.ops_mut().clear_dirty();
+        let before = doc1.get_heads();
+        doc1.merge(&mut doc2).unwrap();
+        let after = doc1.get_heads();
+        // doc2's surviving put, and doc1's, which it displaces as `top`;
+        // neither history is dirtied
+        assert_eq!(
+            dirty_ranges(&doc1).iter().map(|r| r.len()).sum::<usize>(),
+            2
+        );
+        assert_dirty_diff_matches_full(&doc1, &before, &after);
+
+        doc1.ops_mut().clear_dirty();
+        let before = after;
+        let mut tx = doc1.transaction();
+        tx.put(ROOT, "key", "resolved").unwrap();
+        tx.commit();
+        let after = doc1.get_heads();
+        // the new put and the two conflicting values it hides
+        assert_eq!(
+            dirty_ranges(&doc1).iter().map(|r| r.len()).sum::<usize>(),
+            3
+        );
+        assert_dirty_diff_matches_full(&doc1, &before, &after);
+    }
+
+    #[test]
+    fn deep_list_element_history_merge_and_resolve_dirty_only_visible_rows() {
+        fn overwrite<H: Supports<S>, S: Signing>(doc: &mut Automerge<H, S>, list: &ExId, n: i64) {
+            for i in 0..n {
+                let mut tx = doc.transaction();
+                tx.put(list, 0, i).unwrap();
+                tx.commit();
+            }
+        }
+        let mut doc1 = audit_doc().with_actor(ActorId::from([1])).unwrap();
+        let mut tx = doc1.transaction();
+        let list = put_list(&mut tx, &["a", "b"]);
+        tx.commit();
+        let mut doc2 = doc1.fork().with_actor(ActorId::from([2])).unwrap();
+        overwrite(&mut doc1, &list, 200);
+        overwrite(&mut doc2, &list, 200);
+
+        doc1.ops_mut().clear_dirty();
+        let before = doc1.get_heads();
+        doc1.merge(&mut doc2).unwrap();
+        let after = doc1.get_heads();
+        assert_eq!(
+            dirty_ranges(&doc1).iter().map(|r| r.len()).sum::<usize>(),
+            2
+        );
+        assert_dirty_diff_matches_full(&doc1, &before, &after);
+
+        doc1.ops_mut().clear_dirty();
+        let before = after;
+        let mut tx = doc1.transaction();
+        tx.put(&list, 0, "resolved").unwrap();
+        tx.commit();
+        let after = doc1.get_heads();
+        assert_eq!(
+            dirty_ranges(&doc1).iter().map(|r| r.len()).sum::<usize>(),
+            3
+        );
+        assert_dirty_diff_matches_full(&doc1, &before, &after);
     }
 
     #[test]
@@ -5957,8 +6035,8 @@ mod dirty_diff_tests {
             let list_obj = doc1.exid_to_obj(&list).unwrap().id;
             let list_range = doc1.ops().scope_to_obj(&list_obj);
             let ranges = dirty_ranges(&doc1);
-            // one run, inside the register, and always covering the
-            // element row the batch's put deleted
+            // one run, inside the register; the element row the batch's put
+            // deletes was already hidden by the local put, so it stays clean
             assert_eq!(ranges.len(), 1, "local {local}");
             assert!(
                 ranges_contain(std::slice::from_ref(&list_range), ranges[0].clone()),
@@ -5966,7 +6044,7 @@ mod dirty_diff_tests {
                 ranges[0],
                 list_range
             );
-            assert_eq!(ranges[0].start, list_range.start, "local {local}");
+            assert_eq!(ranges[0].start, list_range.start + 1, "local {local}");
         }
     }
 
@@ -5986,9 +6064,11 @@ mod dirty_diff_tests {
 
         let list_obj = doc1.exid_to_obj(&list).unwrap().id;
         let list_range = doc1.ops().scope_to_obj(&list_obj);
+        // the inserted element arrives already overwritten, so only the put
+        // that replaced it is dirty
         assert_eq!(
-            assert_list_dirt_on_register_boundaries(&doc1, &list),
-            vec![list_range]
+            assert_list_dirt_inside_list(&doc1, &list),
+            vec![list_range.start + 1..list_range.end]
         );
     }
 

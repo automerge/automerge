@@ -15,6 +15,7 @@ impl Shiftable for VisIter<'_> {
         match self {
             Self::Indexed(index) => index.get_pos(),
             Self::Scan(scan) => scan.get_pos(),
+            Self::Dirty(dirty) => dirty.get_pos(),
         }
     }
 
@@ -22,6 +23,7 @@ impl Shiftable for VisIter<'_> {
         match self {
             Self::Indexed(index) => index.get_max(),
             Self::Scan(scan) => scan.get_max(),
+            Self::Dirty(dirty) => dirty.get_max(),
         }
     }
 
@@ -29,6 +31,7 @@ impl Shiftable for VisIter<'_> {
         match self {
             Self::Indexed(index) => index.set_max(pos),
             Self::Scan(scan) => scan.set_max(pos),
+            Self::Dirty(dirty) => dirty.set_max(pos),
         }
     }
 
@@ -36,6 +39,7 @@ impl Shiftable for VisIter<'_> {
         match self {
             Self::Indexed(index) => index.shift(range),
             Self::Scan(scan) => scan.shift(range),
+            Self::Dirty(dirty) => dirty.shift(range),
         }
     }
 
@@ -43,6 +47,7 @@ impl Shiftable for VisIter<'_> {
         match self {
             Self::Indexed(index) => index.shift_next(range),
             Self::Scan(scan) => scan.shift_next(range),
+            Self::Dirty(dirty) => dirty.shift_next(range),
         }
     }
 }
@@ -103,10 +108,51 @@ impl Shiftable for IndexedVisIter<'_> {
     }
 }
 
+impl Shiftable for DirtyVisIter<'_> {
+    fn get_pos(&self) -> usize {
+        self.pos - self.pending_visible
+    }
+
+    fn get_max(&self) -> usize {
+        self.end
+    }
+
+    fn set_max(&mut self, pos: usize) {
+        self.end = pos;
+        self.dirty.set_max(pos);
+        self.visible.set_max(pos);
+        self.scan.set_max(pos);
+    }
+
+    fn shift(&mut self, range: Range<usize>) {
+        debug_assert!(
+            range.start >= self.get_pos(),
+            "DirtyVisIter shifts forward only"
+        );
+        let range = range.start.max(self.get_pos())..range.end;
+        let index = &self.op_set.cols.index;
+        self.dirty = index.dirty.iter_range(range.clone());
+        self.visible = index.visible.iter_range(range.clone());
+        self.scan.shift(range.clone());
+        self.dirty_run = None;
+        self.visible_run = None;
+        self.pending_visible = 0;
+        self.exhausted = false;
+        self.pos = range.start;
+        self.end = range.end;
+    }
+
+    fn shift_next(&mut self, range: Range<usize>) -> Option<usize> {
+        self.shift(range);
+        self.next()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum VisIter<'a> {
     Indexed(IndexedVisIter<'a>),
     Scan(Box<ScanVisIter<'a>>),
+    Dirty(Box<DirtyVisIter<'a>>),
 }
 
 impl Default for VisIter<'_> {
@@ -127,6 +173,13 @@ impl<'a> VisIter<'a> {
             Self::Indexed(indexed)
         }
     }
+
+    /// Visibility under `clock`, which must be the view the op set's dirty
+    /// bits were last cleared at. Costs time in the number of index runs and
+    /// dirty rows in `range`, not its length.
+    pub(crate) fn since_dirty(op_set: &'a OpSet, clock: &Clock, range: Range<usize>) -> Self {
+        Self::Dirty(Box::new(DirtyVisIter::new(op_set, range, clock.clone())))
+    }
 }
 
 impl Iterator for VisIter<'_> {
@@ -136,6 +189,7 @@ impl Iterator for VisIter<'_> {
         match self {
             Self::Scan(s) => s.next(),
             Self::Indexed(i) => i.next(),
+            Self::Dirty(d) => d.next(),
         }
     }
 }
@@ -210,6 +264,110 @@ impl Iterator for ScanVisIter<'_> {
                 skip += 1;
             }
         }
+        Some(skip)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DirtyVisIter<'a> {
+    op_set: &'a OpSet,
+    dirty: hexane::Iter<'a, bool>,
+    visible: hexane::Iter<'a, bool>,
+    // the column iterators hand out whole runs; these are the unconsumed
+    // tails, as (value, count)
+    dirty_run: Option<(bool, usize)>,
+    visible_run: Option<(bool, usize)>,
+    scan: ScanVisIter<'a>,
+    pending_visible: usize,
+    pos: usize,
+    end: usize,
+    exhausted: bool,
+}
+
+impl<'a> DirtyVisIter<'a> {
+    fn new(op_set: &'a OpSet, range: Range<usize>, clock: Clock) -> Self {
+        let index = &op_set.cols.index;
+        Self {
+            op_set,
+            dirty: index.dirty.iter_range(range.clone()),
+            visible: index.visible.iter_range(range.clone()),
+            dirty_run: None,
+            visible_run: None,
+            scan: ScanVisIter::new(op_set, range.clone(), clock),
+            pending_visible: 0,
+            pos: range.start,
+            end: range.end,
+            exhausted: false,
+        }
+    }
+
+    fn fill(
+        run: &mut Option<(bool, usize)>,
+        iter: &mut hexane::Iter<'a, bool>,
+    ) -> Option<(bool, usize)> {
+        while run.is_none_or(|(_, count)| count == 0) {
+            let next = iter.next_run()?;
+            *run = Some((next.value, next.count));
+        }
+        *run
+    }
+
+    fn consume(&mut self, n: usize) {
+        for (_, count) in [&mut self.dirty_run, &mut self.visible_run]
+            .into_iter()
+            .flatten()
+        {
+            *count -= n;
+        }
+        self.pos += n;
+    }
+
+    fn dirty_row_visible(&mut self) -> Option<bool> {
+        if self.scan.get_pos() < self.pos {
+            self.scan.shift(self.pos..self.end);
+        }
+        debug_assert_eq!(self.scan.get_pos(), self.pos);
+        self.scan.next_visible()
+    }
+}
+
+impl Iterator for DirtyVisIter<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.exhausted {
+            return None;
+        }
+        if self.pending_visible > 0 {
+            self.pending_visible -= 1;
+            return Some(0);
+        }
+        let mut skip = 0;
+        while self.pos < self.end {
+            let (Some((dirty, dirty_left)), Some((visible, visible_left))) = (
+                Self::fill(&mut self.dirty_run, &mut self.dirty),
+                Self::fill(&mut self.visible_run, &mut self.visible),
+            ) else {
+                break;
+            };
+            if dirty {
+                let vis = self.dirty_row_visible()?;
+                self.consume(1);
+                if vis {
+                    return Some(skip);
+                }
+                skip += 1;
+                continue;
+            }
+            let n = dirty_left.min(visible_left).min(self.end - self.pos);
+            self.consume(n);
+            if visible {
+                self.pending_visible = n - 1;
+                return Some(skip);
+            }
+            skip += n;
+        }
+        self.exhausted = true;
         Some(skip)
     }
 }

@@ -507,6 +507,21 @@ impl OpSet {
         added
     }
 
+    /// A successor can only change what a visible row shows, so rows that
+    /// are already hidden stay clean. `rows` must be ascending.
+    fn mark_visible_rows_dirty(&mut self, rows: impl Iterator<Item = usize>) {
+        let index = &mut self.cols.index;
+        let mut visible = index.visible.iter();
+        let mut marks = index.dirty.edit();
+        for pos in rows {
+            visible.advance_to(pos);
+            if visible.next() == Some(true) {
+                marks.seek(pos).replace(|_| true);
+            }
+        }
+        marks.finish();
+    }
+
     pub(crate) fn undo_op(&mut self, op: &TxOp) {
         if !op.undo.is_empty() {
             self.undo_succ(&op.undo);
@@ -542,10 +557,7 @@ impl OpSet {
         self.cols
             .succ_count
             .copy_ranges(hexane::PrefixColumn::from_column(counts), changed_rows());
-        self.cols
-            .index
-            .dirty
-            .copy_ranges(hexane::Column::fill(s.counts.len(), true), changed_rows());
+        self.mark_visible_rows_dirty(s.counts.iter().map(|(pos, _)| *pos));
 
         if !s.incs_by_row.is_empty() {
             let mut totals = self.cols.index.counter.edit();
@@ -589,7 +601,9 @@ impl OpSet {
             self.cols
                 .succ_count
                 .splice(i.pos, 1, [(i.len + succ_inc) as u32]);
-            self.cols.index.dirty.splice(i.pos, 1, [true]);
+            if self.cols.index.visible.get(i.pos) == Some(true) {
+                self.cols.index.dirty.splice(i.pos, 1, [true]);
+            }
             self.cols.succ_actor.splice(i.sub_pos, 0, [i.id.actoridx()]);
             self.cols
                 .succ_ctr

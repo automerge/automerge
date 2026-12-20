@@ -273,7 +273,17 @@ pub(crate) struct ClockRange<'a>(RangeInner<'a>);
 enum RangeInner<'a> {
     To(ReadAt<'a>),
     /// `after` may be a current read, which diffs against the indexes.
-    Between(VisibleClock, ReadAt<'a>),
+    Between(VisibleClock, ReadAt<'a>, Before),
+}
+
+/// What is known about the `before` endpoint of a [`ClockRange`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Before {
+    /// Only the clock describes it.
+    Clock,
+    /// It is the view the op set's dirty bits were last cleared at, so the
+    /// visibility index of every clean row also describes it.
+    DirtyCleared,
 }
 
 /// A borrowed view of a [`ClockRange`].
@@ -283,6 +293,7 @@ pub(crate) enum RangeView<'r, 'a> {
     Between {
         before: &'r VisibleClock,
         after: &'r ReadAt<'a>,
+        basis: Before,
     },
 }
 
@@ -296,12 +307,22 @@ impl Default for ClockRange<'_> {
 impl<'a> ClockRange<'a> {
     /// A range between two [`VisibleClock`] points.
     pub(crate) fn between(before: VisibleClock, after: VisibleClock) -> Self {
-        Self(RangeInner::Between(before, ReadAt::at(Cow::Owned(after))))
+        Self(RangeInner::Between(
+            before,
+            ReadAt::at(Cow::Owned(after)),
+            Before::Clock,
+        ))
     }
 
     /// A range from `before` to the document's current state.
     pub(super) fn between_current(before: VisibleClock, current: ReadAt<'a>) -> Self {
-        Self(RangeInner::Between(before, current))
+        Self(RangeInner::Between(before, current, Before::Clock))
+    }
+
+    /// A range from the view the dirty bits were last cleared at, `before`,
+    /// to the document's current state.
+    pub(super) fn since_dirty_cleared(before: VisibleClock, current: ReadAt<'a>) -> Self {
+        Self(RangeInner::Between(before, current, Before::DirtyCleared))
     }
 
     /// A range from the start of the document up to this point.
@@ -313,7 +334,11 @@ impl<'a> ClockRange<'a> {
     pub(crate) fn view(&self) -> RangeView<'_, 'a> {
         match &self.0 {
             RangeInner::To(read) => RangeView::To(read),
-            RangeInner::Between(before, after) => RangeView::Between { before, after },
+            RangeInner::Between(before, after, basis) => RangeView::Between {
+                before,
+                after,
+                basis: *basis,
+            },
         }
     }
 
@@ -321,13 +346,13 @@ impl<'a> ClockRange<'a> {
     pub(crate) fn read_after(&self) -> ReadAt<'_> {
         match &self.0 {
             RangeInner::To(read) => read.borrow(),
-            RangeInner::Between(_, after) => after.borrow(),
+            RangeInner::Between(_, after, _) => after.borrow(),
         }
     }
 
     pub(crate) fn visible_after(&self, id: &OpId) -> bool {
         match &self.0 {
-            RangeInner::Between(_, after) | RangeInner::To(after) => {
+            RangeInner::Between(_, after, _) | RangeInner::To(after) => {
                 after.historical_slow().is_none_or(|c| c.covers(id))
             }
         }
@@ -335,7 +360,7 @@ impl<'a> ClockRange<'a> {
 
     pub(crate) fn visible_before(&self, id: &OpId) -> bool {
         match &self.0 {
-            RangeInner::Between(before, _) => before.covers(id),
+            RangeInner::Between(before, _, _) => before.covers(id),
             RangeInner::To(_) => false,
         }
     }
@@ -344,7 +369,7 @@ impl<'a> ClockRange<'a> {
     /// becomes visible without being new is exposed.
     pub(crate) fn predates(&self, id: &OpId) -> bool {
         match &self.0 {
-            RangeInner::Between(before, _) => before.exists(id),
+            RangeInner::Between(before, _, _) => before.exists(id),
             RangeInner::To(_) => false,
         }
     }
@@ -371,12 +396,13 @@ impl<'a> ClockRange<'a> {
         match &self.0 {
             // An already-empty `before` cannot be narrowed further, so keep
             // the cheap shifting path for diffs from the empty document.
-            RangeInner::Between(before, after)
+            RangeInner::Between(before, after, _)
                 if before.covers_something() && !before.covers(parent) =>
             {
                 Some(Self(RangeInner::Between(
                     VisibleClock::new(before.empty_like(), None),
                     after.clone(),
+                    Before::Clock,
                 )))
             }
             _ => None,

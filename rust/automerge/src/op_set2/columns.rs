@@ -477,7 +477,6 @@ impl Columns {
     /// into this one at the run's pre-merge position. Fragment rows not
     /// covered by a run are dropped.
     pub(super) fn merge(&mut self, frag: Columns, runs: &[CopyRange]) {
-        let bundle_len = frag.len();
         let subs: Vec<hexane::Splice> = runs
             .iter()
             .map(|cr| hexane::Splice {
@@ -524,14 +523,14 @@ impl Columns {
         self.index
             .inc
             .copy_ranges(frag.index.inc, subs.iter().cloned());
+        self.index
+            .dirty
+            .copy_ranges(frag.index.visible.clone(), rows());
         self.index.visible.copy_ranges(frag.index.visible, rows());
         self.index.counter.copy_ranges(frag.index.counter, rows());
         self.index.top.copy_ranges(frag.index.top, rows());
         self.index.text.copy_ranges(frag.index.text, rows());
         self.index.mark.merge_from(frag.index.mark, rows());
-        self.index
-            .dirty
-            .copy_ranges(hexane::Column::fill(bundle_len, true), rows());
     }
 
     pub(super) fn actor_map(&self) -> std::sync::Arc<super::op_set::ActorMap> {
@@ -734,7 +733,7 @@ impl Columns {
         self.index
             .counter
             .splice(pos, 0, ops.clone().map(O::counter_total));
-        self.index.dirty.splice(pos, 0, ops.clone().map(|_| true));
+        self.index.dirty.splice(pos, 0, ops.clone().map(O::visible));
 
         ops.count()
     }

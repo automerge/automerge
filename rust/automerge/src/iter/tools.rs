@@ -1,4 +1,4 @@
-use crate::automerge::view::{ClockRange, RangeView};
+use crate::automerge::view::{Before, ClockRange, RangeView};
 use crate::exid::ExId;
 use crate::op_set2::op_set::{TopIter, VisIter};
 use crate::op_set2::types::{Action, ScalarValue, ValueRef};
@@ -423,8 +423,17 @@ impl<'a> DiffSkipper<VisIter<'a>> {
             RangeView::To(read) => {
                 DiffSkipper::Current(VisIter::new(op_set, read.historical(), range))
             }
-            RangeView::Between { before, after } => {
-                let before = VisIter::new(op_set, Some(before.clock()), range.clone());
+            RangeView::Between {
+                before,
+                after,
+                basis,
+            } => {
+                let before = match basis {
+                    Before::Clock => VisIter::new(op_set, Some(before.clock()), range.clone()),
+                    Before::DirtyCleared => {
+                        VisIter::since_dirty(op_set, before.clock(), range.clone())
+                    }
+                };
                 let after = VisIter::new(op_set, after.historical(), range);
                 DiffSkipper::Diff(PastSkipper::new(before, after))
             }
@@ -438,7 +447,7 @@ impl<'a> DiffSkipper<TopIter<'a>> {
             RangeView::To(read) => {
                 DiffSkipper::Current(TopIter::new(op_set, read.historical().cloned(), range))
             }
-            RangeView::Between { before, after } => {
+            RangeView::Between { before, after, .. } => {
                 let before = TopIter::new(op_set, Some(before.clock().clone()), range.clone());
                 let after = TopIter::new(op_set, after.historical().cloned(), range);
                 DiffSkipper::Diff(PastSkipper::new(before, after))

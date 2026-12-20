@@ -80,7 +80,7 @@ impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Automerg
             let before = self
                 .visible_for_viewpoint(before)
                 .expect("dirty diff starts at this document's own heads");
-            let clock = ClockRange::between_current(before, self.read_current());
+            let clock = ClockRange::since_dirty_cleared(before, self.read_current());
             self.log_dirty_diff(clock, &mut patch_accumulator);
         }
         patch_accumulator.make_patches(self)
