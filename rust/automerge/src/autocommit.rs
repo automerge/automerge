@@ -10,7 +10,7 @@ use crate::automerge::{Automerge, DisableAuditModeError, EnableAuditModeError};
 use crate::change_graph::{Fragment, FragmentMeta};
 use crate::cursor::{CursorPosition, MoveCursor};
 use crate::exid::ExId;
-use crate::hash_retention::{Full, HashRetention, Retained};
+use crate::hash_retention::{Full, Retained, Supports};
 use crate::iter::{DocIter, Keys, ListRange, MapRange, Span, Spans, Values};
 use crate::marks::UpdateSpansConfig;
 use crate::marks::{ExpandMark, Mark, MarkSet};
@@ -19,6 +19,7 @@ use crate::op_set2::{ChangeMetadata, Parents};
 use crate::patches::PatchAccumulator;
 use crate::read::ReadDoc;
 use crate::signature::error::AttestationError;
+use crate::signing::Signing;
 use crate::tx::{CommitOptions, Transactable};
 use crate::types::{ObjId, ObjMeta};
 use crate::VerificationMode;
@@ -71,8 +72,11 @@ use std::borrow::Cow;
 ///
 /// See the ["Authors and Actors"](`Automerge#authors-and-actors`) docs.
 #[derive(Debug, Clone)]
-pub struct AutoCommit<H: crate::hash_retention::HashRetention = crate::hash_retention::Retained> {
-    pub(crate) doc: Automerge<H>,
+pub struct AutoCommit<
+    H: crate::hash_retention::HashRetention = crate::hash_retention::Retained,
+    S: Signing = crate::signing::Unsigned,
+> {
+    pub(crate) doc: Automerge<H, S>,
     transaction: Option<TransactionInner>,
     diff_cursor: CoreView,
     /// keyed on the visibility epoch too: a write-frontier change alters what
@@ -89,8 +93,8 @@ impl Default for AutoCommit<Retained> {
     }
 }
 
-impl<H: HashRetention> AutoCommit<H> {
-    pub(crate) fn from_doc(doc: Automerge<H>, save_cursor: Vec<ChangeId>) -> Self {
+impl<H: Supports<S>, S: Signing> AutoCommit<H, S> {
+    pub(crate) fn from_doc(doc: Automerge<H, S>, save_cursor: Vec<ChangeId>) -> Self {
         AutoCommit {
             sync_heads: doc.get_heads(),
             doc,
@@ -104,7 +108,7 @@ impl<H: HashRetention> AutoCommit<H> {
 
     pub(crate) fn load_as(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
         let options = options.gc_or(crate::automerge::GcMode::Manual);
-        let doc = Automerge::<H>::load_as(data, options)?;
+        let doc = Automerge::<H, S>::load_as(data, options)?;
         let save_cursor = if H::AUDIT == crate::automerge::AuditMode::Enabled {
             Vec::new()
         } else {
@@ -113,10 +117,10 @@ impl<H: HashRetention> AutoCommit<H> {
         Ok(Self::from_doc(doc, save_cursor))
     }
 
-    fn map_doc<H2: HashRetention>(
+    fn map_doc<H2: Supports<S2>, S2: Signing>(
         mut self,
-        f: impl FnOnce(Automerge<H>) -> Automerge<H2>,
-    ) -> AutoCommit<H2> {
+        f: impl FnOnce(Automerge<H, S>) -> Automerge<H2, S2>,
+    ) -> AutoCommit<H2, S2> {
         self.ensure_transaction_closed();
         let AutoCommit {
             doc,
@@ -253,6 +257,11 @@ impl<H: HashRetention> AutoCommit<H> {
 
     pub fn get_write_frontier(&self) -> HashMap<Author<'static>, Vec<ChangeId>> {
         self.doc.get_write_frontier()
+    }
+
+    /// See [`Automerge::write_frontier`].
+    pub fn write_frontier(&self) -> crate::next::WriteFrontier {
+        self.doc.write_frontier()
     }
 
     /// Whether `author` is masked, e.g. so an application can disable editing
@@ -434,7 +443,7 @@ impl<H: HashRetention> AutoCommit<H> {
         self.forked(self.doc.fork())
     }
 
-    fn forked(&self, doc: Automerge<H>) -> Self {
+    fn forked(&self, doc: Automerge<H, S>) -> Self {
         debug_assert!(self.transaction.is_none());
         Self {
             sync_heads: doc.get_heads(),
@@ -464,7 +473,7 @@ impl<H: HashRetention> AutoCommit<H> {
             return Err(crate::signature::error::AttestationError::ForkAtNotSupported.into());
         }
         self.ensure_transaction_closed();
-        let write_frontier = write_frontier.unwrap_or_else(|| self.doc.write_frontier().clone());
+        let write_frontier = write_frontier.unwrap_or_else(|| self.doc.frontier_policy().clone());
         let doc = self.doc.fork_at_under(heads, write_frontier)?;
         Ok(Self {
             sync_heads: doc.get_heads(),
@@ -479,14 +488,14 @@ impl<H: HashRetention> AutoCommit<H> {
 
     /// Get the inner document.
     #[doc(hidden)]
-    pub fn document(&mut self) -> &Automerge<H> {
+    pub fn document(&mut self) -> &Automerge<H, S> {
         self.ensure_transaction_closed();
         &self.doc
     }
 
     /// Get the inner document mutably, committing any open transaction first.
     #[doc(hidden)]
-    pub fn document_mut(&mut self) -> &mut Automerge<H> {
+    pub fn document_mut(&mut self) -> &mut Automerge<H, S> {
         self.ensure_transaction_closed();
         &mut self.doc
     }
@@ -587,7 +596,7 @@ impl<H: HashRetention> AutoCommit<H> {
 
     fn with_transaction<R>(
         &mut self,
-        f: impl FnOnce(&mut TransactionInner, &mut Automerge<H>) -> R,
+        f: impl FnOnce(&mut TransactionInner, &mut Automerge<H, S>) -> R,
     ) -> R {
         self.ensure_transaction_open();
         let tx = self.transaction.as_mut().unwrap();
@@ -637,9 +646,9 @@ impl<H: HashRetention> AutoCommit<H> {
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
-    pub fn merge<H2: HashRetention>(
+    pub fn merge<H2: Supports<S2>, S2: Signing>(
         &mut self,
-        other: &mut AutoCommit<H2>,
+        other: &mut AutoCommit<H2, S2>,
     ) -> Result<Vec<ChangeId>, AutomergeError> {
         // decided before either open transaction closes
         self.doc.try_guard_mode(&other.doc.attestation)?;
@@ -883,18 +892,18 @@ impl<H: HashRetention> AutoCommit<H> {
     }
 
     /// Get changes in `other` that are not in `self`
-    pub fn get_changes_added_legacy<H2: HashRetention>(
+    pub fn get_changes_added_legacy<H2: Supports<S2>, S2: Signing>(
         &mut self,
-        other: &mut AutoCommit<H2>,
+        other: &mut AutoCommit<H2, S2>,
     ) -> Result<Vec<Change>, AutomergeError> {
         self.ensure_transaction_closed();
         other.ensure_transaction_closed();
         self.doc.get_changes_added_legacy(&other.doc)
     }
 
-    pub fn get_changes_added<H2: HashRetention>(
+    pub fn get_changes_added<H2: Supports<S2>, S2: Signing>(
         &mut self,
-        other: &mut AutoCommit<H2>,
+        other: &mut AutoCommit<H2, S2>,
     ) -> Result<Option<Bundle>, AutomergeError> {
         self.ensure_transaction_closed();
         other.ensure_transaction_closed();
@@ -1171,13 +1180,74 @@ impl AutoCommit<Retained> {
         )
     }
 
+    /// See [`Automerge::load_with_options`].
     pub fn load_with_options(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
+        if options.attested.is_some() {
+            return Err(AttestationError::SignedTypeRequired.into());
+        }
+        Self::load_as(data, options)
+    }
+}
+
+impl AutoCommit<Retained, crate::signing::Signed> {
+    /// See [`Automerge::signed`].
+    pub fn signed(config: crate::Config) -> Result<Self, AttestationError> {
+        Ok(Self::from_doc(
+            Automerge::signed(config)?.with_manual_gc(),
+            Vec::new(),
+        ))
+    }
+
+    /// See [`Automerge::load_signed`].
+    pub fn load_signed(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
+        if options.attested.is_none() {
+            return Err(AttestationError::AttestedAuthorRequired.into());
+        }
         Self::load_as(data, options)
     }
 
+    /// See [`Automerge::bundle`].
+    pub fn bundle(&mut self) -> Vec<u8> {
+        self.ensure_transaction_closed();
+        self.doc.bundle()
+    }
+
+    /// See [`Automerge::bundle_with_drafts`].
+    pub fn bundle_with_drafts(&mut self) -> Vec<u8> {
+        self.ensure_transaction_closed();
+        self.doc.bundle_with_drafts()
+    }
+
+    /// See [`Automerge::bundle_queue`].
+    pub fn bundle_queue(&self) -> Vec<u8> {
+        self.doc.bundle_queue()
+    }
+}
+
+impl AutoCommit<Retained, crate::signing::Runtime> {
+    #[doc(hidden)]
+    pub fn runtime_signed(config: crate::Config) -> Self {
+        Self::from_doc(
+            Automerge::runtime_signed(config).with_manual_gc(),
+            Vec::new(),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn load_runtime_signed(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
+        Self::load_as(data, options)
+    }
+}
+
+impl<S: Signing> AutoCommit<Retained, S>
+where
+    Retained: Supports<S>,
+{
     /// See [`Automerge::enable_audit_mode`].
     #[doc(hidden)]
-    pub fn enable_audit_mode(mut self) -> Result<AutoCommit<Full>, EnableAuditModeError<Self>> {
+    pub fn enable_audit_mode(
+        mut self,
+    ) -> Result<AutoCommit<Full, crate::signing::Runtime>, EnableAuditModeError<Self>> {
         self.ensure_transaction_closed();
         match self.doc.verified_hashes() {
             Ok(hashes) => Ok(self.map_doc(|doc| doc.into_full_with(hashes))),
@@ -1189,7 +1259,7 @@ impl AutoCommit<Retained> {
     }
 }
 
-impl AutoCommit<Full> {
+impl AutoCommit<Full, crate::signing::Runtime> {
     /// See [`Automerge::disable_audit_mode`]. A refused conversion leaves
     /// the open transaction open.
     #[doc(hidden)]
@@ -1202,9 +1272,13 @@ impl AutoCommit<Full> {
         }
         Ok(self.map_doc(Automerge::into_retained))
     }
+
+    pub(crate) fn into_runtime_signed_next(self) -> AutoCommit<Retained, crate::signing::Runtime> {
+        self.map_doc(Automerge::into_retained)
+    }
 }
 
-impl<H: HashRetention> ReadDoc for AutoCommit<H> {
+impl<H: Supports<S>, S: Signing> ReadDoc for AutoCommit<H, S> {
     fn parents<O: AsRef<ExId>>(&self, obj: O) -> Result<Parents<'_>, AutomergeError> {
         self.doc.parents_for(
             obj.as_ref(),
@@ -1530,7 +1604,7 @@ impl<H: HashRetention> ReadDoc for AutoCommit<H> {
     }
 }
 
-impl<H: HashRetention> Transactable for AutoCommit<H> {
+impl<H: Supports<S>, S: Signing> Transactable for AutoCommit<H, S> {
     fn pending_ops(&self) -> usize {
         self.transaction
             .as_ref()
@@ -1660,10 +1734,10 @@ impl<H: HashRetention> Transactable for AutoCommit<H> {
         }
     }
 
-    fn update_text<S: AsRef<str>>(
+    fn update_text<T: AsRef<str>>(
         &mut self,
         obj: &ExId,
-        new_text: S,
+        new_text: T,
     ) -> Result<(), AutomergeError> {
         self.with_transaction(|tx, doc| crate::text_diff::myers_diff(doc, tx, obj, new_text))
     }
@@ -1744,8 +1818,11 @@ mod tests {
 
     fn is_send<S: Send>() {}
 
-    fn assert_incremental_matches_diff<H: crate::hash_retention::HashRetention>(
-        doc: &mut AutoCommit<H>,
+    fn assert_incremental_matches_diff<
+        H: crate::hash_retention::Supports<S>,
+        S: crate::signing::Signing,
+    >(
+        doc: &mut AutoCommit<H, S>,
     ) {
         let before = doc.diff_cursor();
         let after = doc.get_heads();

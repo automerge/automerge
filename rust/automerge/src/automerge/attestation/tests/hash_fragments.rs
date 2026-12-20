@@ -63,7 +63,9 @@ fn hash_fragments_match_the_cached_ones() {
             );
         }
         if meta.level > 0 {
-            assert_eq!(doc.hash_fragment_meta(&fragment), meta);
+            let head = doc.change_graph.node_by_hash(&meta.head).unwrap();
+            let canonical = doc.change_graph.node_fragment(head);
+            assert_eq!(doc.node_fragment_meta(&canonical), meta);
         }
     }
 }

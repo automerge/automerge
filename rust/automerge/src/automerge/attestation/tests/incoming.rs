@@ -4,6 +4,7 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use crate::signature::error::{AttestationError, InvalidFragment, ProofError};
 use crate::signature::{ed25519, signing_message, Signature, SignatureBytes, SignatureTag};
+use crate::signing::Signing as _;
 use crate::storage::ChunkType;
 use crate::transaction::{CommitOptions, Transactable};
 use crate::{
@@ -83,13 +84,7 @@ fn all_fragment_bytes(doc: &Automerge) -> Vec<u8> {
 }
 
 fn verified_count(doc: &mut Automerge) -> usize {
-    doc.0
-        .try_attested()
-        .unwrap()
-        .state
-        .signatures
-        .verified_hashes()
-        .count()
+    doc.0.try_attested().unwrap().state.signatures.len()
 }
 
 fn is_published(doc: &mut Automerge, hash: &ChangeHash) -> bool {
@@ -186,7 +181,7 @@ fn superseding_delivery_reclaims_resident_signatures_it_covers() {
             .unwrap()
             .state
             .signatures
-            .ed25519_entries(&a2)
+            .entries_for_hash(&a2)
             .count(),
         0,
     );
@@ -409,8 +404,9 @@ fn incomplete_group_and_donor_group() -> (Automerge, Vec<u8>, Vec<u8>, ChangeHas
     let a2 = append_at_level(&mut sender, None, "c", 3, 1);
 
     let f_incomplete = attach_signatures(&bare_bundle(&sender, &[a1, b1]), [(b1, sig(&k1, b1))]);
+    // a bundle signs only its members, so the donor is a change chunk
     let g_with_extra = attach_signatures(
-        &bare_bundle(&sender, &[a2]),
+        sender.get_change_by_hash(&a2).unwrap().raw_bytes(),
         [(a1, sig(&k1, a1)), (a2, sig(&k1, a2))],
     );
     (sender, f_incomplete, g_with_extra, a1)

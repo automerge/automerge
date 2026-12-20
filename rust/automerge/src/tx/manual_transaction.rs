@@ -20,16 +20,17 @@ use super::{CommitOptions, TransactionArgs, TransactionInner};
 #[derive(Debug)]
 pub struct Transaction<
     'a,
-    H: crate::hash_retention::HashRetention = crate::hash_retention::Retained,
+    H: crate::hash_retention::Supports<S> = crate::hash_retention::Retained,
+    S: crate::signing::Signing = crate::signing::Unsigned,
 > {
     // this is an option so that we can take it during commit and rollback to prevent it being
     // rolled back during drop.
     inner: Option<TransactionInner>,
-    doc: &'a mut Automerge<H>,
+    doc: &'a mut Automerge<H, S>,
 }
 
-impl<'a, H: crate::hash_retention::HashRetention> Transaction<'a, H> {
-    pub(crate) fn new(doc: &'a mut Automerge<H>, args: TransactionArgs) -> Self {
+impl<'a, H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Transaction<'a, H, S> {
+    pub(crate) fn new(doc: &'a mut Automerge<H, S>, args: TransactionArgs) -> Self {
         Self {
             inner: Some(TransactionInner::new(args)),
             doc,
@@ -47,7 +48,7 @@ impl<'a, H: crate::hash_retention::HashRetention> Transaction<'a, H> {
     }
 
     pub(crate) fn empty(
-        doc: &'a mut Automerge<H>,
+        doc: &'a mut Automerge<H, S>,
         args: TransactionArgs,
         opts: CommitOptions,
     ) -> ChangeHash {
@@ -99,7 +100,7 @@ impl<'a, H: crate::hash_retention::HashRetention> Transaction<'a, H> {
             .commit(self.doc, options.message, options.time)
     }
 
-    pub(crate) fn doc_ref(&self) -> &Automerge<H> {
+    pub(crate) fn doc_ref(&self) -> &Automerge<H, S> {
         self.doc
     }
 
@@ -117,10 +118,13 @@ impl<'a, H: crate::hash_retention::HashRetention> Transaction<'a, H> {
     }
 }
 
-impl<H: crate::hash_retention::HashRetention> super::TxDoc for Transaction<'_, H> {
+impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> super::TxDoc
+    for Transaction<'_, H, S>
+{
     type Retention = H;
+    type Signing = S;
 
-    fn doc(&self) -> &Automerge<H> {
+    fn doc(&self) -> &Automerge<H, S> {
         self.doc
     }
 
@@ -128,12 +132,14 @@ impl<H: crate::hash_retention::HashRetention> super::TxDoc for Transaction<'_, H
         self.inner.as_ref()
     }
 
-    fn parts_mut(&mut self) -> (&mut TransactionInner, &mut Automerge<H>) {
+    fn parts_mut(&mut self) -> (&mut TransactionInner, &mut Automerge<H, S>) {
         (self.inner.as_mut().expect("an open transaction"), self.doc)
     }
 }
 
-impl<H: crate::hash_retention::HashRetention> Drop for Transaction<'_, H> {
+impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Drop
+    for Transaction<'_, H, S>
+{
     /// If a transaction is not commited or rolled back manually then it can leave the document in
     /// an intermediate state.
     /// This defaults to rolling back the transaction to be compatible with [`?`][std::ops::Try]

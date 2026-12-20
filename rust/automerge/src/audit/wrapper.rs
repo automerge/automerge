@@ -20,7 +20,7 @@ pub trait AuditWrapper {
 
     fn next_mut(&mut self) -> &mut Self::Next;
 
-    fn doc(&self) -> &Automerge<Full>;
+    fn doc(&self) -> &Automerge<Full, crate::signing::Runtime>;
 }
 
 /// Reads the audited API declares infallible return an empty result where

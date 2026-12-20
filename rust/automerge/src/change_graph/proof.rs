@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use crate::admission::HashFragment;
+use crate::admission::{Fragment, HashFragment, NodeFragment};
 use crate::clock::SeqClock;
 use crate::hash_retention::HashRetention;
 use crate::signature::FragmentRequirements;
@@ -54,7 +54,19 @@ impl<H: HashRetention> ChangeGraph<H> {
     }
 
     /// Hashes of the changes in `clock` that no other change in it depends on.
+    #[cfg(test)]
     pub(crate) fn heads_at_clock(&self, clock: &SeqClock) -> Vec<ChangeHash> {
+        let mut heads: Vec<ChangeHash> = self
+            .head_nodes_at_clock(clock)
+            .into_iter()
+            .map(|t| self.hashes.get(t).expect("signing retains every hash"))
+            .collect();
+        heads.sort_unstable();
+        heads
+    }
+
+    /// The changes in `clock` that no other change in it depends on.
+    pub(crate) fn head_nodes_at_clock(&self, clock: &SeqClock) -> Vec<NodeIdx> {
         let tips: Vec<NodeIdx> = clock
             .iter()
             .filter_map(|(actor, seq)| {
@@ -66,8 +78,7 @@ impl<H: HashRetention> ChangeGraph<H> {
             .iter()
             .map(|t| self.calculate_clock(vec![*t]))
             .collect();
-        let mut heads: Vec<ChangeHash> = tips
-            .iter()
+        tips.iter()
             .enumerate()
             .filter(|(i, t)| {
                 !clocks
@@ -75,42 +86,81 @@ impl<H: HashRetention> ChangeGraph<H> {
                     .enumerate()
                     .any(|(j, c)| j != *i && self.is_covered_by(**t, c))
             })
-            .map(|(_, t)| self.hashes.get(*t).expect("signing retains every hash"))
-            .collect();
-        heads.sort_unstable();
-        heads
+            .map(|(_, t)| *t)
+            .collect()
+    }
+
+    /// A node's fragment level; a node whose hash was freed is level 0,
+    /// since leveled hashes are always kept.
+    pub(crate) fn node_level(&self, node: NodeIdx) -> usize {
+        self.hashes.get(node).map_or(0, |h| h.fragment_level())
     }
 
     /// The canonical fragment `head` ends, whether or not it is cached: for
     /// a level-0 change just the change, bounded by its dependencies.
-    pub(crate) fn hash_fragment(&self, head: ChangeHash) -> Option<HashFragment> {
-        let node = self.node_by_hash(&head)?;
-        let hash = |n: NodeIdx| self.hashes.get(n).expect("signing retains every hash");
-        let level = head.fragment_level();
+    pub(crate) fn node_fragment(&self, head: NodeIdx) -> NodeFragment {
+        let level = self.node_level(head);
         if level == 0 {
-            return Some(HashFragment {
+            return Fragment {
                 head,
                 level,
-                boundary: self.parent_slice(node).iter().map(|p| hash(*p)).collect(),
+                boundary: self.parent_slice(head).to_vec(),
                 checkpoints: Vec::new(),
                 members: vec![head],
-            });
+            };
         }
-        let clock = self.calculate_clock(vec![node]);
-        let (deps, boundary) = self.fragment_boundary(node, &clock, level);
-        let members = self.nodes_between(&boundary, &clock);
+        let clock = self.calculate_clock(vec![head]);
+        let (boundary, below) = self.fragment_boundary(head, &clock, level);
+        let members = self.nodes_between(&below, &clock);
         let checkpoints = members
             .iter()
-            .map(|n| hash(*n))
-            .filter(|h| *h != head && h.fragment_level() > 0)
+            .copied()
+            .filter(|n| *n != head && self.node_level(*n) > 0)
             .collect();
-        Some(HashFragment {
+        Fragment {
             head,
             level,
-            boundary: deps.into_iter().map(hash).collect(),
+            boundary,
             checkpoints,
-            members: members.into_iter().map(hash).collect(),
-        })
+            members,
+        }
+    }
+
+    /// Each actor's latest member of the fragment `head` ends: the changes
+    /// whose signatures prove it, in actor order.
+    pub(crate) fn fragment_frontiers(&self, head: NodeIdx) -> Vec<NodeIdx> {
+        if self.node_level(head) == 0 {
+            return vec![head];
+        }
+        let clock = self.calculate_clock(vec![head]);
+        let (_, below) = self.fragment_boundary(head, &clock, self.node_level(head));
+        clock
+            .iter()
+            .filter_map(|(actor, top)| {
+                let top = top?.get();
+                let bottom = below.get_for_actor(&actor).map_or(0, |s| s.get());
+                (top > bottom).then(|| self.seq_index[actor][top as usize - 1])
+            })
+            .collect()
+    }
+
+    /// # Panics
+    ///
+    /// If a hash the fragment names was freed.
+    pub(crate) fn fragment_hashes(&self, fragment: &NodeFragment) -> HashFragment {
+        let hash = |n: &NodeIdx| self.hashes.get(*n).expect("signing retains every hash");
+        Fragment {
+            head: hash(&fragment.head),
+            level: fragment.level,
+            boundary: fragment.boundary.iter().map(hash).collect(),
+            checkpoints: fragment.checkpoints.iter().map(hash).collect(),
+            members: fragment.members.iter().map(hash).collect(),
+        }
+    }
+
+    pub(crate) fn hash_fragment(&self, head: ChangeHash) -> Option<HashFragment> {
+        let node = self.node_by_hash(&head)?;
+        Some(self.fragment_hashes(&self.node_fragment(node)))
     }
 
     /// Nodes `upper` covers and `lower` does not.
@@ -125,26 +175,15 @@ impl<H: HashRetention> ChangeGraph<H> {
         nodes
     }
 
-    /// Each actor's latest member of the fragment `head` ends: the changes
-    /// whose signatures prove it.
     pub(crate) fn fragment_requirements(&self, head: ChangeHash) -> Option<FragmentRequirements> {
-        let fragment = self.hash_fragment(head)?;
+        let frontiers = self.fragment_frontiers(self.node_by_hash(&head)?);
         Some(FragmentRequirements::for_members(
-            fragment.members.iter().map(|h| {
-                let (actor, seq) = self.actor_seq_for_hash(h).expect("member is in the graph");
-                (actor, u64::from(seq), *h)
+            frontiers.into_iter().map(|n| {
+                let (actor, seq) = self.actor_seq(n);
+                let hash = self.hashes.get(n).expect("signing retains every hash");
+                (actor, u64::from(seq), hash)
             }),
         ))
-    }
-
-    /// Whether `predicate` holds for every member of the fragment `head` ends.
-    pub(crate) fn fragment_members_all(
-        &self,
-        head: ChangeHash,
-        predicate: impl FnMut(&ChangeHash) -> bool,
-    ) -> bool {
-        self.hash_fragment(head)
-            .is_some_and(|f| f.members.iter().all(predicate))
     }
 
     /// Every change in the graph by hash.

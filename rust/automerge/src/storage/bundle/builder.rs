@@ -6,13 +6,15 @@ use std::ops::Range;
 
 use hexane::RunDecoder;
 
-use crate::op_set2::change::{length_prefixed_bytes, ActorMapper};
+use crate::op_set2::change::ActorMapper;
 use crate::op_set2::meta::ValueMeta;
 use crate::op_set2::op::{Op, OpBuilder};
 use crate::op_set2::types::{Action, ActorIdx, KeyRef};
 use crate::op_set2::{ReadOpError, ScalarValue};
 use crate::storage::columns::{compression, ColumnType};
-use crate::storage::{RawColumn, RawColumns};
+use crate::storage::{ColumnSpec, RawColumn, RawColumns};
+
+use super::wire;
 use crate::types::{ChangeHash, ElemId, ObjId, OpId};
 
 use super::{BundleChange, BundleStorage, Compressed, ParseError};
@@ -281,45 +283,41 @@ impl<'a> BundleBuilder<'a> {
 
         let deps = std::mem::take(&mut change_writer.external);
         let actors = mapper.iter().collect::<Vec<_>>();
+        let change_rows = change_writer.actor.len();
 
-        // Prefix: deps + actors. Identical in both the uncompressed and
-        // compressed representations.
-        let mut prefix = Vec::new();
-        leb128::write::unsigned(&mut prefix, deps.len() as u64).unwrap();
-        for hash in &deps {
-            prefix.extend(hash.as_bytes());
-        }
-        leb128::write::unsigned(&mut prefix, actors.len() as u64).unwrap();
-        for actor in &actors {
-            length_prefixed_bytes(actor, &mut prefix);
-        }
-
-        // Column data (uncompressed) and per-column metadata.
         let mut change_data_buf = Vec::new();
         let change_cols = change_writer.finish(&mapper, &mut change_data_buf);
-        let written_changes_meta = change_cols.raw_columns();
         let mut ops_data_buf = Vec::new();
         let ops_cols = write_ops(&mapper, &mut ops_data_buf);
-        let written_ops_meta = ops_cols.raw_columns();
 
-        // The writers' buffers aren't in spec order, which readers assume.
         // Compressing waits for `Bundle::bytes`: most bundles never leave
         // the process.
-        let mut data = prefix;
-        let (changes_meta, changes_data_u_range) =
-            write_in_spec_order(&written_changes_meta, &change_data_buf, &mut data);
-        let (ops_meta, ops_data_u_range) =
-            write_in_spec_order(&written_ops_meta, &ops_data_buf, &mut data);
+        let mut data = Vec::new();
+        let changes = wire::write_section(
+            &wire::CHANGE_COLS,
+            change_rows,
+            |spec| &change_data_buf[change_cols.range(spec)],
+            &mut data,
+        );
+        let changes_end = data.len();
+        let ops = wire::write_section(
+            &wire::OP_COLS,
+            wire::count_rows(&ops_data_buf[ops_cols.id_actor.clone()]),
+            |spec| &ops_data_buf[ops_cols.range(spec)],
+            &mut data,
+        );
 
+        let data_len = data.len();
         BundleStorage {
             bytes: Cow::Owned(data),
             compressed: Compressed::Lazy,
-            ops_meta,
-            ops_data: ops_data_u_range,
+            ops_meta: ops,
+            ops_data: changes_end..data_len,
             deps,
             actors,
-            changes_meta,
-            changes_data: changes_data_u_range,
+            changes_meta: changes,
+            changes_data: 0..changes_end,
+            change_columns: Default::default(),
             changes: Default::default(),
             bundle_ops: Default::default(),
             _phantom: PhantomData,
@@ -622,55 +620,57 @@ pub(crate) struct BundleChangeColumns {
 }
 
 impl BundleChangeColumns {
-    fn raw_columns(&self) -> RawColumns<compression::Uncompressed> {
-        [
-            (change::ACTOR, &self.actor),
-            (change::SEQ, &self.seq),
-            (change::NUM_OPS, &self.num_ops),
-            (change::MAX_OP, &self.max_op),
-            (change::TIMESTAMP, &self.timestamp),
-            (change::MESSAGE, &self.message),
-            (change::DEP_COUNT, &self.dep_count),
-            (change::DEPS, &self.deps),
-            (change::EXTRA_META, &self.extra_meta),
-            (change::EXTRA, &self.extra),
-        ]
-        .into_iter()
-        .filter(|(_, range)| !range.is_empty())
-        .map(|(spec, range)| RawColumn::new(spec, range.clone()))
-        .collect()
+    fn range(&self, spec: ColumnSpec) -> Range<usize> {
+        match spec {
+            change::ACTOR => self.actor.clone(),
+            change::SEQ => self.seq.clone(),
+            change::NUM_OPS => self.num_ops.clone(),
+            change::MAX_OP => self.max_op.clone(),
+            change::TIMESTAMP => self.timestamp.clone(),
+            change::MESSAGE => self.message.clone(),
+            change::DEP_COUNT => self.dep_count.clone(),
+            change::DEPS => self.deps.clone(),
+            change::EXTRA_META => self.extra_meta.clone(),
+            change::EXTRA => self.extra.clone(),
+            _ => 0..0,
+        }
     }
 }
 
 impl BundleOpsColumns {
     pub(crate) fn raw_columns(&self) -> RawColumns<compression::Uncompressed> {
-        [
-            (ops::OBJ_ACTOR, &self.obj_actor),
-            (ops::OBJ_CTR, &self.obj_ctr),
-            (ops::KEY_ACTOR, &self.key_actor),
-            (ops::KEY_CTR, &self.key_ctr),
-            (ops::KEY_STR, &self.key_str),
-            (ops::ID_ACTOR, &self.id_actor),
-            // shares ID_COL_ID: columns must stay in ascending spec order
-            (ops::ID_CTR, &self.id_ctr),
-            (ops::INSERT, &self.insert),
-            (ops::ACTION, &self.action),
-            (ops::VALUE_META, &self.value_meta),
-            (ops::VALUE, &self.value),
-            (ops::PRED_COUNT, &self.pred_count),
-            (ops::PRED_ACTOR, &self.pred_actor),
-            (ops::PRED_CTR, &self.pred_ctr),
-            (ops::SUCC_COUNT, &self.succ_count),
-            (ops::SUCC_ACTOR, &self.succ_actor),
-            (ops::SUCC_CTR, &self.succ_ctr),
-            (ops::EXPAND, &self.expand),
-            (ops::MARK_NAME, &self.mark_name),
-            (ops::HINT, &self.hint),
-        ]
-        .into_iter()
-        .filter(|(_, range)| !range.is_empty())
-        .map(|(spec, range)| RawColumn::new(spec, range.clone()))
-        .collect()
+        let mut specs: Vec<ColumnSpec> = wire::OP_COLS.iter().map(|c| c.spec).collect();
+        specs.sort_unstable();
+        specs
+            .into_iter()
+            .map(|spec| RawColumn::new(spec, self.range(spec)))
+            .collect()
+    }
+
+    fn range(&self, spec: ColumnSpec) -> Range<usize> {
+        match spec {
+            ops::OBJ_ACTOR => self.obj_actor.clone(),
+            ops::OBJ_CTR => self.obj_ctr.clone(),
+            ops::KEY_ACTOR => self.key_actor.clone(),
+            ops::KEY_CTR => self.key_ctr.clone(),
+            ops::KEY_STR => self.key_str.clone(),
+            ops::ID_ACTOR => self.id_actor.clone(),
+            ops::ID_CTR => self.id_ctr.clone(),
+            ops::INSERT => self.insert.clone(),
+            ops::ACTION => self.action.clone(),
+            ops::VALUE_META => self.value_meta.clone(),
+            ops::VALUE => self.value.clone(),
+            ops::PRED_COUNT => self.pred_count.clone(),
+            ops::PRED_ACTOR => self.pred_actor.clone(),
+            ops::PRED_CTR => self.pred_ctr.clone(),
+            ops::SUCC_COUNT => self.succ_count.clone(),
+            ops::SUCC_ACTOR => self.succ_actor.clone(),
+            ops::SUCC_CTR => self.succ_ctr.clone(),
+            ops::EXPAND => self.expand.clone(),
+            ops::MARK_NAME => self.mark_name.clone(),
+            ops::HINT => self.hint.clone(),
+            _ => 0..0,
+        }
     }
 }
 
@@ -682,100 +682,121 @@ struct ChangeBuilder {
     max_op: u64,
 }
 
-/// A bundle's change-metadata columns, for decoding one column at a time.
-/// An absent column is an empty slice, which decodes as all-default.
-#[derive(Debug, Default, Clone, Copy)]
+/// A bundle's change-metadata columns, loaded once.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChangeColumns {
+    actor: hexane::Column<ActorIdx>,
+    seq: hexane::DeltaColumn<i64>,
+    max_op: hexane::DeltaColumn<i64>,
+    pub(crate) num_ops: hexane::Column<u64>,
+    pub(crate) timestamp: hexane::DeltaColumn<i64>,
+    dep_count: hexane::PrefixColumn<u32>,
+    deps: hexane::DeltaColumn<i64>,
+    pub(crate) message: hexane::Column<Option<String>>,
+    pub(crate) extra_meta: hexane::PrefixColumn<ValueMeta>,
+}
+
+impl wire::SectionColumns for ChangeColumns {
+    fn load(
+        &mut self,
+        spec: ColumnSpec,
+        n: usize,
+        data: &[u8],
+    ) -> Result<usize, hexane::PackError> {
+        use wire::put;
+        Ok(match spec {
+            change::ACTOR => put(&mut self.actor, hexane::Column::load_exactly_n(n, data)?),
+            change::SEQ => put(&mut self.seq, hexane::DeltaColumn::load_exactly_n(n, data)?),
+            change::MAX_OP => put(
+                &mut self.max_op,
+                hexane::DeltaColumn::load_exactly_n(n, data)?,
+            ),
+            change::NUM_OPS => put(&mut self.num_ops, hexane::Column::load_exactly_n(n, data)?),
+            change::TIMESTAMP => put(
+                &mut self.timestamp,
+                hexane::DeltaColumn::load_exactly_n(n, data)?,
+            ),
+            change::DEP_COUNT => put(
+                &mut self.dep_count,
+                hexane::PrefixColumn::load_exactly_n(n, data)?,
+            ),
+            change::DEPS => put(
+                &mut self.deps,
+                hexane::DeltaColumn::load_exactly_n(n, data)?,
+            ),
+            change::MESSAGE => put(&mut self.message, hexane::Column::load_exactly_n(n, data)?),
+            change::EXTRA_META => put(
+                &mut self.extra_meta,
+                hexane::PrefixColumn::load_exactly_n(n, data)?,
+            ),
+            change::EXTRA if n <= data.len() => n,
+            change::EXTRA => return Err(hexane::PackError::InvalidLength(data.len(), n)),
+            spec => unreachable!("{spec:?} is not in the change layout"),
+        })
+    }
+
+    fn total(&self, spec: ColumnSpec) -> usize {
+        match spec {
+            change::DEP_COUNT => {
+                wire::saturating_usize(self.dep_count.get_prefix(self.dep_count.len()))
+            }
+            change::EXTRA_META => {
+                wire::saturating_usize(self.extra_meta.get_prefix(self.extra_meta.len()))
+            }
+            spec => unreachable!("{spec:?} is not summed"),
+        }
+    }
+}
+
+/// A bundle's change-metadata columns, each read from the start.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct BundleChangeCols<'a> {
-    pub(crate) actor: &'a [u8],
-    pub(crate) seq: &'a [u8],
-    pub(crate) num_ops: &'a [u8],
-    pub(crate) max_op: &'a [u8],
-    pub(crate) timestamp: &'a [u8],
-    pub(crate) message: &'a [u8],
-    pub(crate) dep_count: &'a [u8],
-    pub(crate) deps: &'a [u8],
-    pub(crate) extra_meta: &'a [u8],
+    pub(crate) columns: &'a ChangeColumns,
     pub(crate) extra: &'a [u8],
 }
 
 impl<'a> BundleChangeCols<'a> {
-    pub(crate) fn try_new(
-        columns: &RawColumns<compression::Uncompressed>,
-        data: &'a [u8],
-    ) -> Result<Self, ParseError> {
-        let mut c = Self::default();
-        for col in columns.iter() {
-            let d = &data[col.data()];
-            match col.spec() {
-                change::ACTOR => c.actor = d,
-                change::SEQ => c.seq = d,
-                change::NUM_OPS => c.num_ops = d,
-                change::MAX_OP => c.max_op = d,
-                change::TIMESTAMP => c.timestamp = d,
-                change::MESSAGE => c.message = d,
-                change::DEP_COUNT => c.dep_count = d,
-                change::DEPS => c.deps = d,
-                change::EXTRA_META => c.extra_meta = d,
-                change::EXTRA => c.extra = d,
-                spec => return Err(ParseError::InvalidChangeColumn(u32::from(spec))),
-            }
-        }
-        Ok(c)
+    pub(crate) fn actors(&self) -> hexane::Iter<'a, ActorIdx> {
+        self.columns.actor.iter()
     }
 
-    /// Rejects column bytes the decoders would panic on.
-    pub(crate) fn validate(&self) -> Result<(), ParseError> {
-        fn check<T: hexane::ColumnValueRef>(bytes: &[u8]) -> Result<(), ParseError> {
-            use hexane::ColumnEncoding;
-            T::Encoding::<hexane::Leb128>::validate_encoding(bytes)?;
-            Ok(())
-        }
-        check::<Option<ActorIdx>>(self.actor)?;
-        check::<Option<u64>>(self.num_ops)?;
-        check::<Option<String>>(self.message)?;
-        check::<Option<u64>>(self.dep_count)?;
-        check::<Option<ValueMeta>>(self.extra_meta)?;
-        for delta in [self.seq, self.max_op, self.timestamp, self.deps] {
-            check::<Option<i64>>(delta)?;
-        }
-        Ok(())
+    pub(crate) fn seqs(&self) -> hexane::DeltaIter<'a, i64> {
+        self.columns.seq.iter()
     }
 
-    pub(crate) fn actors(&self) -> hexane::Decoder<'a, Option<ActorIdx>> {
-        hexane::decoder::<Option<ActorIdx>>(self.actor)
+    pub(crate) fn num_ops(&self) -> hexane::Iter<'a, u64> {
+        self.columns.num_ops.iter()
     }
 
-    pub(crate) fn seqs(&self) -> hexane::DeltaDecoder<'a, Option<i64>> {
-        hexane::DeltaDecoder::<Option<i64>>::new(self.seq)
+    pub(crate) fn max_ops(&self) -> hexane::DeltaIter<'a, i64> {
+        self.columns.max_op.iter()
     }
 
-    pub(crate) fn num_ops(&self) -> hexane::Decoder<'a, Option<u64>> {
-        hexane::decoder::<Option<u64>>(self.num_ops)
+    pub(crate) fn timestamps(&self) -> hexane::DeltaIter<'a, i64> {
+        self.columns.timestamp.iter()
     }
 
-    pub(crate) fn max_ops(&self) -> hexane::DeltaDecoder<'a, Option<i64>> {
-        hexane::DeltaDecoder::<Option<i64>>::new(self.max_op)
+    pub(crate) fn messages(&self) -> hexane::Iter<'a, Option<String>> {
+        self.columns.message.iter()
     }
 
-    pub(crate) fn timestamps(&self) -> hexane::DeltaDecoder<'a, Option<i64>> {
-        hexane::DeltaDecoder::<Option<i64>>::new(self.timestamp)
+    pub(crate) fn dep_counts(&self) -> impl Iterator<Item = u32> + 'a {
+        self.columns.dep_count.iter().map(|c| c.value)
     }
 
-    pub(crate) fn messages(&self) -> hexane::Decoder<'a, Option<String>> {
-        hexane::decoder::<Option<String>>(self.message)
+    pub(crate) fn dep_values(&self) -> hexane::DeltaIter<'a, i64> {
+        self.columns.deps.iter()
     }
+}
 
-    pub(crate) fn dep_counts(&self) -> hexane::Decoder<'a, Option<u64>> {
-        hexane::decoder::<Option<u64>>(self.dep_count)
-    }
-
-    pub(crate) fn dep_values(&self) -> hexane::DeltaDecoder<'a, Option<i64>> {
-        hexane::DeltaDecoder::<Option<i64>>::new(self.deps)
-    }
-
-    pub(crate) fn extra_metas(&self) -> hexane::Decoder<'a, Option<ValueMeta>> {
-        hexane::decoder::<Option<ValueMeta>>(self.extra_meta)
-    }
+/// The first op of a change whose last is `max_op`, if it has room for
+/// `num_ops` ops.
+pub(crate) fn start_op(max_op: u64, num_ops: u64) -> Result<u64, ReadOpError> {
+    max_op
+        .checked_add(1)
+        .and_then(|m| m.checked_sub(num_ops))
+        .filter(|s| *s > 0)
+        .ok_or(ReadOpError::MissingValue("num_ops"))
 }
 
 #[derive(Debug)]
@@ -785,15 +806,15 @@ pub(crate) struct BundleChangeIterUnverified<'a> {
 
 #[derive(Debug)]
 struct BundleChangeIterInner<'a> {
-    actor: hexane::Decoder<'a, Option<ActorIdx>>,
-    seq: hexane::DeltaDecoder<'a, Option<i64>>,
-    max_op: hexane::DeltaDecoder<'a, Option<i64>>,
-    num_ops: hexane::Decoder<'a, Option<u64>>,
-    timestamp: hexane::DeltaDecoder<'a, Option<i64>>,
-    message: hexane::Decoder<'a, Option<String>>,
-    dep_count: hexane::Decoder<'a, Option<u64>>,
-    deps: hexane::DeltaDecoder<'a, Option<i64>>,
-    extra_meta: hexane::Decoder<'a, Option<ValueMeta>>,
+    actor: hexane::Iter<'a, ActorIdx>,
+    seq: hexane::DeltaIter<'a, i64>,
+    max_op: hexane::DeltaIter<'a, i64>,
+    num_ops: hexane::Iter<'a, u64>,
+    timestamp: hexane::DeltaIter<'a, i64>,
+    message: hexane::Iter<'a, Option<String>>,
+    dep_count: hexane::PrefixIter<'a, u32>,
+    deps: hexane::DeltaIter<'a, i64>,
+    extra_meta: hexane::PrefixIter<'a, ValueMeta>,
     extra: &'a [u8],
 }
 
@@ -810,76 +831,51 @@ impl<'a> Iterator for BundleChangeIterUnverified<'a> {
 }
 
 impl<'a> BundleChangeIterUnverified<'a> {
-    pub(crate) fn try_new(
-        columns: &RawColumns<compression::Uncompressed>,
-        data: &'a [u8],
-    ) -> Result<Self, ParseError> {
-        Ok(Self {
-            inner: Some(BundleChangeIterInner::try_new(columns, data)?),
-        })
+    pub(crate) fn new(cols: BundleChangeCols<'a>) -> Self {
+        Self {
+            inner: Some(BundleChangeIterInner {
+                actor: cols.actors(),
+                seq: cols.seqs(),
+                num_ops: cols.num_ops(),
+                max_op: cols.max_ops(),
+                timestamp: cols.timestamps(),
+                message: cols.messages(),
+                dep_count: cols.columns.dep_count.iter(),
+                deps: cols.dep_values(),
+                extra_meta: cols.columns.extra_meta.iter(),
+                extra: cols.extra,
+            }),
+        }
     }
 }
 
 impl<'a> BundleChangeIterInner<'a> {
-    fn try_new(
-        columns: &RawColumns<compression::Uncompressed>,
-        data: &'a [u8],
-    ) -> Result<Self, ParseError> {
-        let cols = BundleChangeCols::try_new(columns, data)?;
-        Ok(Self {
-            actor: cols.actors(),
-            seq: cols.seqs(),
-            num_ops: cols.num_ops(),
-            max_op: cols.max_ops(),
-            timestamp: cols.timestamps(),
-            message: cols.messages(),
-            dep_count: cols.dep_counts(),
-            deps: cols.dep_values(),
-            extra_meta: cols.extra_metas(),
-            extra: cols.extra,
-        })
-    }
-
     fn try_next(&mut self) -> Result<Option<BundleChange<'a>>, ParseError> {
-        let actor = match self.actor.next().flatten() {
-            Some(a) => a.into(),
-            None => return Ok(None),
+        let Some(actor) = self.actor.next() else {
+            return Ok(None);
         };
-        let seq = self
-            .seq
-            .next()
-            .flatten()
-            .ok_or(ReadOpError::MissingValue("seq"))? as u64;
+        let actor = actor.into();
+        let seq = self.seq.next().ok_or(ReadOpError::MissingValue("seq"))? as u64;
         let num_ops = self
             .num_ops
             .next()
-            .flatten()
             .ok_or(ReadOpError::MissingValue("num_ops"))?;
         let max_op = self
             .max_op
             .next()
-            .flatten()
             .ok_or(ReadOpError::MissingValue("max_op"))? as u64;
-        let start_op = max_op
-            .checked_add(1)
-            .and_then(|m| m.checked_sub(num_ops))
-            .filter(|s| *s > 0)
-            .ok_or(ReadOpError::MissingValue("num_ops"))?;
-        let timestamp = self.timestamp.next().flatten().unwrap_or(0);
+        let start_op = start_op(max_op, num_ops)?;
+        let timestamp = self.timestamp.next().unwrap_or(0);
         let message = self.message.next().flatten().map(Cow::Borrowed);
-        let dep_count = self.dep_count.next().flatten().unwrap_or(0) as usize;
+        let dep_count = self.dep_count.next().map_or(0, |c| c.value) as usize;
 
         let mut deps = Vec::with_capacity(dep_count);
         for _ in 0..dep_count {
-            let dep = self
-                .deps
-                .next()
-                .flatten()
-                .ok_or(ReadOpError::MissingValue("dep"))? as u64;
+            let dep = self.deps.next().ok_or(ReadOpError::MissingValue("dep"))? as u64;
             deps.push(dep);
         }
 
-        let extra_count = self.extra_meta.next().flatten().map_or(0, |m| m.length());
+        let extra_count = self.extra_meta.next().map_or(0, |m| m.value.length());
         if extra_count > self.extra.len() {
             return Err(ReadOpError::MissingValue("extra").into());
         }
@@ -985,24 +981,6 @@ impl BundleKey<'_> {
             BundleKey::Seq(e) => Some(*e),
         }
     }
-}
-
-fn write_in_spec_order(
-    columns: &RawColumns<compression::Uncompressed>,
-    data: &[u8],
-    out: &mut Vec<u8>,
-) -> (RawColumns<compression::Uncompressed>, Range<usize>) {
-    columns.write(out);
-    let start = out.len();
-    let columns = columns
-        .iter()
-        .map(|c| {
-            let at = out.len() - start;
-            out.extend_from_slice(&data[c.data()]);
-            RawColumn::new(c.spec(), at..at + c.data().len())
-        })
-        .collect();
-    (columns, start..out.len())
 }
 
 /// How many of the next `max` items satisfy `pred`; tests once per run.
@@ -1463,26 +1441,26 @@ pub(crate) mod ops {
     /// Null for ops with no such row: map keys, the list head, members.
     pub(super) const HINT_COL_ID:           ColumnId = ColumnId::new(12);
 
-    pub(super) const ID_ACTOR:   ColumnSpec = ColumnSpec::new_actor(ID_COL_ID);
-    pub(super) const ID_CTR:     ColumnSpec = ColumnSpec::new_delta(ID_COL_ID);
+    pub(crate) const ID_ACTOR:   ColumnSpec = ColumnSpec::new_actor(ID_COL_ID);
+    pub(crate) const ID_CTR:     ColumnSpec = ColumnSpec::new_delta(ID_COL_ID);
     pub(crate) const HINT:       ColumnSpec = ColumnSpec::new_delta(HINT_COL_ID);
-    pub(super) const OBJ_ACTOR:  ColumnSpec = ColumnSpec::new_actor(OBJ_COL_ID);
-    pub(super) const OBJ_CTR:    ColumnSpec = ColumnSpec::new_integer(OBJ_COL_ID);
-    pub(super) const KEY_ACTOR:  ColumnSpec = ColumnSpec::new_actor(KEY_COL_ID);
-    pub(super) const KEY_CTR:    ColumnSpec = ColumnSpec::new_delta(KEY_COL_ID);
-    pub(super) const KEY_STR:    ColumnSpec = ColumnSpec::new_string(KEY_COL_ID);
+    pub(crate) const OBJ_ACTOR:  ColumnSpec = ColumnSpec::new_actor(OBJ_COL_ID);
+    pub(crate) const OBJ_CTR:    ColumnSpec = ColumnSpec::new_integer(OBJ_COL_ID);
+    pub(crate) const KEY_ACTOR:  ColumnSpec = ColumnSpec::new_actor(KEY_COL_ID);
+    pub(crate) const KEY_CTR:    ColumnSpec = ColumnSpec::new_delta(KEY_COL_ID);
+    pub(crate) const KEY_STR:    ColumnSpec = ColumnSpec::new_string(KEY_COL_ID);
     pub(crate) const PRED_COUNT: ColumnSpec = ColumnSpec::new_group(PRED_COL_ID);
     pub(crate) const PRED_ACTOR: ColumnSpec = ColumnSpec::new_actor(PRED_COL_ID);
     pub(crate) const PRED_CTR:   ColumnSpec = ColumnSpec::new_delta(PRED_COL_ID);
-    pub(super) const SUCC_COUNT: ColumnSpec = ColumnSpec::new_group(SUCC_COL_ID);
-    pub(super) const SUCC_ACTOR: ColumnSpec = ColumnSpec::new_actor(SUCC_COL_ID);
-    pub(super) const SUCC_CTR:   ColumnSpec = ColumnSpec::new_delta(SUCC_COL_ID);
-    pub(super) const INSERT:     ColumnSpec = ColumnSpec::new_boolean(INSERT_COL_ID);
-    pub(super) const ACTION:     ColumnSpec = ColumnSpec::new_integer(ACTION_COL_ID);
-    pub(super) const VALUE_META: ColumnSpec = ColumnSpec::new_value_metadata(VAL_COL_ID);
-    pub(super) const VALUE:      ColumnSpec = ColumnSpec::new_value(VAL_COL_ID);
-    pub(super) const MARK_NAME:  ColumnSpec = ColumnSpec::new_string(MARK_NAME_COL_ID);
-    pub(super) const EXPAND:     ColumnSpec = ColumnSpec::new_boolean(EXPAND_COL_ID);
+    pub(crate) const SUCC_COUNT: ColumnSpec = ColumnSpec::new_group(SUCC_COL_ID);
+    pub(crate) const SUCC_ACTOR: ColumnSpec = ColumnSpec::new_actor(SUCC_COL_ID);
+    pub(crate) const SUCC_CTR:   ColumnSpec = ColumnSpec::new_delta(SUCC_COL_ID);
+    pub(crate) const INSERT:     ColumnSpec = ColumnSpec::new_boolean(INSERT_COL_ID);
+    pub(crate) const ACTION:     ColumnSpec = ColumnSpec::new_integer(ACTION_COL_ID);
+    pub(crate) const VALUE_META: ColumnSpec = ColumnSpec::new_value_metadata(VAL_COL_ID);
+    pub(crate) const VALUE:      ColumnSpec = ColumnSpec::new_value(VAL_COL_ID);
+    pub(crate) const MARK_NAME:  ColumnSpec = ColumnSpec::new_string(MARK_NAME_COL_ID);
+    pub(crate) const EXPAND:     ColumnSpec = ColumnSpec::new_boolean(EXPAND_COL_ID);
 }
 
 #[rustfmt::skip]
@@ -1498,14 +1476,14 @@ pub(crate) mod change {
     pub(super) const DEPS_COL_ID:            ColumnId = ColumnId::new(5);
     pub(super) const EXTRA_COL_ID:           ColumnId = ColumnId::new(6);
 
-    pub(super) const ACTOR:       ColumnSpec = ColumnSpec::new_actor(ACTOR_COL_ID);
-    pub(super) const SEQ:         ColumnSpec = ColumnSpec::new_delta(SEQ_COL_ID);
-    pub(super) const NUM_OPS:     ColumnSpec = ColumnSpec::new_integer(NUM_OPS_COL_ID);
-    pub(super) const MAX_OP:      ColumnSpec = ColumnSpec::new_delta(MAX_OP_COL_ID);
-    pub(super) const TIMESTAMP:   ColumnSpec = ColumnSpec::new_delta(TIME_COL_ID);
-    pub(super) const MESSAGE:     ColumnSpec = ColumnSpec::new_string(MESSAGE_COL_ID);
-    pub(super) const DEP_COUNT:   ColumnSpec = ColumnSpec::new_group(DEPS_COL_ID);
-    pub(super) const DEPS:        ColumnSpec = ColumnSpec::new_delta(DEPS_COL_ID);
-    pub(super) const EXTRA_META:  ColumnSpec = ColumnSpec::new_value_metadata(EXTRA_COL_ID);
-    pub(super) const EXTRA:       ColumnSpec = ColumnSpec::new_value(EXTRA_COL_ID);
+    pub(crate) const ACTOR:       ColumnSpec = ColumnSpec::new_actor(ACTOR_COL_ID);
+    pub(crate) const SEQ:         ColumnSpec = ColumnSpec::new_delta(SEQ_COL_ID);
+    pub(crate) const NUM_OPS:     ColumnSpec = ColumnSpec::new_integer(NUM_OPS_COL_ID);
+    pub(crate) const MAX_OP:      ColumnSpec = ColumnSpec::new_delta(MAX_OP_COL_ID);
+    pub(crate) const TIMESTAMP:   ColumnSpec = ColumnSpec::new_delta(TIME_COL_ID);
+    pub(crate) const MESSAGE:     ColumnSpec = ColumnSpec::new_string(MESSAGE_COL_ID);
+    pub(crate) const DEP_COUNT:   ColumnSpec = ColumnSpec::new_group(DEPS_COL_ID);
+    pub(crate) const DEPS:        ColumnSpec = ColumnSpec::new_delta(DEPS_COL_ID);
+    pub(crate) const EXTRA_META:  ColumnSpec = ColumnSpec::new_value_metadata(EXTRA_COL_ID);
+    pub(crate) const EXTRA:       ColumnSpec = ColumnSpec::new_value(EXTRA_COL_ID);
 }

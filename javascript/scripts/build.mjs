@@ -175,6 +175,12 @@ function buildWasm(outputDir, gitHead) {
         cwd: __dirname,
       },
     )
+    // Chrome refuses to compile a module over 8 MiB synchronously on the main
+    // thread, which the fullfat entry points do. wasm-opt also drops the name
+    // section, about 1.5 MB.
+    const wasmFile = path.join(outputPath, "automerge_wasm_bg.wasm")
+    const wasmOpt = process.env.WASM_OPT ?? "wasm-opt"
+    execSync(`${wasmOpt} -O3 ${wasmFile} -o ${wasmFile}`)
 
     // Patch `automerge_wasm.js` to prevent Vite from bundling multiple `automerge_wasm_bg.wasm` files
     //

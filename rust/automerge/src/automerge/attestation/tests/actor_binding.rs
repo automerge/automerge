@@ -8,8 +8,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::{AutoCommit, AutomergeError, LoadOptions};
 
-use super::super::{AttestationState, AttestedState};
+use super::super::AttestedState;
 use super::*;
+use crate::signing::Runtime;
 
 /// Author A publishes `a` under actor `[1]`.
 fn published_source() -> (Automerge, SigningKey, ChangeHash) {
@@ -179,7 +180,7 @@ fn authorless_applied_history_is_not_the_fixed_authors_to_continue() {
     let mut doc = Automerge::new().with_actor(ActorId::from([1])).unwrap();
     append_at_level(&mut doc, None, 1, 0);
     doc.set_actor(ActorId::from([2])).unwrap();
-    doc.0.attestation = AttestationState::Attested(Box::new(AttestedState::new(
+    doc.0.attestation = Runtime::Attested(Box::new(AttestedState::new(
         &doc.0.ops.actors,
         ed25519::VerifyingAuthor::new(author(&key(7))).unwrap(),
     )));

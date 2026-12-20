@@ -17,7 +17,7 @@ mod second;
 
 use common::{
     actor, assert_no_panics, fix_checksum, mutate, mutation_fuzz, normalized, pair_mut, read_uleb,
-    t0,
+    sections_offset, t0,
 };
 
 /// The writer has heads {A1, C1}, and `first` is its save holding only A1.
@@ -408,66 +408,28 @@ fn hostile_bundles_are_rejected_not_panicking() {
     assert!(panicked.is_empty(), "panicked: {panicked:?}");
 }
 
-/// Byte range of the change-metadata column with `spec` in an
-/// uncompressed bundle's bytes.
-fn change_column_range(bytes: &[u8], spec: u64) -> std::ops::Range<usize> {
-    let mut at = 4 + 4 + 1;
-    read_uleb(bytes, &mut at); // chunk length
-    let n_actors = read_uleb(bytes, &mut at);
-    for _ in 0..n_actors {
-        let n = read_uleb(bytes, &mut at) as usize;
-        at += n;
-    }
-    let n_heads = read_uleb(bytes, &mut at);
-    for _ in 0..n_heads {
-        at += 32;
-        read_uleb(bytes, &mut at);
-    }
-    for _ in 0..2 {
-        // checkpoints, retained
-        let n = read_uleb(bytes, &mut at);
-        for _ in 0..n {
-            read_uleb(bytes, &mut at);
-            at += 32;
-        }
-    }
-    let n_boundary = read_uleb(bytes, &mut at);
-    for _ in 0..n_boundary {
-        at += 32;
-        read_uleb(bytes, &mut at);
-        read_uleb(bytes, &mut at);
-    }
-    let n_deps = read_uleb(bytes, &mut at);
-    for _ in 0..n_deps {
-        read_uleb(bytes, &mut at);
-        read_uleb(bytes, &mut at);
-    }
-    // the column section: dep hashes, actors, change columns
-    let n = read_uleb(bytes, &mut at);
-    at += 32 * n as usize;
-    let n = read_uleb(bytes, &mut at);
-    for _ in 0..n {
-        let len = read_uleb(bytes, &mut at) as usize;
-        at += len;
-    }
-    let n_cols = read_uleb(bytes, &mut at);
-    let mut cols = Vec::new();
-    for _ in 0..n_cols {
-        let s = read_uleb(bytes, &mut at);
-        let len = read_uleb(bytes, &mut at) as usize;
-        cols.push((s, len));
-    }
-    let mut off = at;
-    for (s, len) in cols {
-        if s == spec {
-            return off..off + len;
-        }
-        off += len;
-    }
-    panic!("column {spec:#x} not in bundle");
+/// Byte range of the `num_ops` column in an uncompressed bundle's bytes:
+/// the fourth change column, after actor, seq and max_op.
+fn num_ops_column_range(bytes: &[u8]) -> std::ops::Range<usize> {
+    let mut at = sections_offset(bytes);
+    let rows = read_uleb(bytes, &mut at) as usize;
+    let len = read_uleb(bytes, &mut at);
+    assert_eq!(len & 1, 0, "uncompressed");
+    let rle_len = |at: usize| {
+        hexane::Column::<u64>::load_exactly_n(rows, &bytes[at..])
+            .unwrap()
+            .1
+    };
+    let delta_len = |at: usize| {
+        hexane::DeltaColumn::<i64>::load_exactly_n(rows, &bytes[at..])
+            .unwrap()
+            .1
+    };
+    at += rle_len(at);
+    at += delta_len(at);
+    at += delta_len(at);
+    at..at + rle_len(at)
 }
-
-const NUM_OPS_SPEC: u64 = (1 << 4) | 2;
 
 /// A one-change bundle whose `num_ops` column is a null run.
 fn bundle_with_undecodable_change_meta() -> Vec<u8> {
@@ -475,7 +437,7 @@ fn bundle_with_undecodable_change_meta() -> Vec<u8> {
     w.put(ROOT, "a", 1).unwrap();
     w.commit_with(t0());
     let bytes = w.document_mut().bundle_document().unwrap().bytes();
-    let range = change_column_range(&bytes, NUM_OPS_SPEC);
+    let range = num_ops_column_range(&bytes);
     assert_eq!(range.len(), 2, "one member: run of one small value");
     let mut bad = bytes.clone();
     bad[range.start] = 0; // null run ..

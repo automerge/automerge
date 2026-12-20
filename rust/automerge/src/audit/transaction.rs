@@ -35,7 +35,7 @@ pub struct Success<O> {
 /// intermediate state.
 /// This is consistent with [`?`][std::ops::Try] error handling.
 #[derive(Debug)]
-pub struct Transaction<'a>(pub(crate) tx::Transaction<'a, Full>);
+pub struct Transaction<'a>(pub(crate) tx::Transaction<'a, Full, crate::signing::Runtime>);
 
 impl Transaction<'_> {
     /// Get the hash of the change that contains the given opid.
@@ -87,7 +87,7 @@ impl Transaction<'_> {
 }
 
 impl<'a> super::AuditWrapper for Transaction<'a> {
-    type Next = tx::Transaction<'a, Full>;
+    type Next = tx::Transaction<'a, Full, crate::signing::Runtime>;
 
     fn next(&self) -> &Self::Next {
         &self.0
@@ -97,7 +97,7 @@ impl<'a> super::AuditWrapper for Transaction<'a> {
         &mut self.0
     }
 
-    fn doc(&self) -> &crate::automerge::Automerge<Full> {
+    fn doc(&self) -> &crate::automerge::Automerge<Full, crate::signing::Runtime> {
         self.0.doc_ref()
     }
 }
@@ -107,7 +107,7 @@ impl<'a> super::AuditWrapper for Transaction<'a> {
 /// Created from [`Automerge::into_transaction()`]. The document is returned when the
 /// transaction is committed or rolled back.
 #[derive(Debug)]
-pub struct OwnedTransaction(pub(crate) tx::OwnedTransaction<Full>);
+pub struct OwnedTransaction(pub(crate) tx::OwnedTransaction<Full, crate::signing::Runtime>);
 
 impl OwnedTransaction {
     /// Get the hash of the change that contains the given opid.
@@ -146,7 +146,7 @@ impl OwnedTransaction {
 }
 
 impl super::AuditWrapper for OwnedTransaction {
-    type Next = tx::OwnedTransaction<Full>;
+    type Next = tx::OwnedTransaction<Full, crate::signing::Runtime>;
 
     fn next(&self) -> &Self::Next {
         &self.0
@@ -156,7 +156,7 @@ impl super::AuditWrapper for OwnedTransaction {
         &mut self.0
     }
 
-    fn doc(&self) -> &crate::automerge::Automerge<Full> {
+    fn doc(&self) -> &crate::automerge::Automerge<Full, crate::signing::Runtime> {
         self.0.doc_ref()
     }
 }

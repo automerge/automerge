@@ -286,6 +286,7 @@ pub(crate) mod hash_retention;
 pub mod hydrate;
 mod indexed_cache;
 pub mod iter;
+pub(crate) mod signing;
 pub use iter::Span;
 mod audit;
 #[doc(hidden)]
@@ -295,9 +296,6 @@ pub mod op_set2;
 pub mod patches;
 mod read;
 mod sequence_tree;
-// The crate-internal verifier and evidence store are used once signing mode
-// is ported; drop this then.
-#[allow(dead_code)]
 pub mod signature;
 mod staged_bundles;
 mod staging;

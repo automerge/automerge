@@ -339,7 +339,7 @@ impl<'a> Document<'a> {
         mode: VerificationMode,
         text_encoding: TextEncoding,
         write_frontier: WriteFrontier,
-    ) -> Result<Automerge<Full>, ReconstructError> {
+    ) -> Result<Automerge<Full, crate::signing::Runtime>, ReconstructError> {
         let (mut op_set, index) = OpSet::load_indexed(self, text_encoding)?;
         let change_cols = ChangeGraphCols::load(self, &op_set.actors)?;
 

@@ -60,7 +60,10 @@ enum Step {
     },
 }
 
-fn obj<H: HashRetention>(doc: &AutoCommit<H>, key: &str) -> crate::ObjId {
+fn obj<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+    doc: &AutoCommit<H, S>,
+    key: &str,
+) -> crate::ObjId {
     match doc.get(ROOT, key).unwrap() {
         Some((Value::Object(_), id)) => id,
         other => panic!("{key}: {other:?}"),
@@ -69,7 +72,10 @@ fn obj<H: HashRetention>(doc: &AutoCommit<H>, key: &str) -> crate::ObjId {
 
 /// A few random ops, chosen against `doc`'s own state, so both sides make
 /// the same choices while they agree.
-fn edit<H: HashRetention>(doc: &mut AutoCommit<H>, seed: u64) {
+fn edit<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+    doc: &mut AutoCommit<H, S>,
+    seed: u64,
+) {
     let mut rng = Rng(seed | 1);
     let map = obj(doc, "map");
     let list = obj(doc, "list");
@@ -131,7 +137,12 @@ fn edit<H: HashRetention>(doc: &mut AutoCommit<H>, seed: u64) {
     doc.commit_with(CommitOptions::default().with_time(0));
 }
 
-fn sync<H: HashRetention>(docs: &mut [AutoCommit<H>], from: usize, to: usize, how: Delivery) {
+fn sync<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+    docs: &mut [AutoCommit<H, S>],
+    from: usize,
+    to: usize,
+    how: Delivery,
+) {
     let (a, b) = if from < to {
         let (l, r) = docs.split_at_mut(to);
         (&mut l[from], &mut r[0])
@@ -169,7 +180,9 @@ fn sync<H: HashRetention>(docs: &mut [AutoCommit<H>], from: usize, to: usize, ho
 }
 
 /// Every fragment's bundle, highest level first, then the loose commits.
-fn stack<H: HashRetention>(doc: &AutoCommit<H>) -> Vec<Vec<u8>> {
+fn stack<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+    doc: &AutoCommit<H, S>,
+) -> Vec<Vec<u8>> {
     let fragments = doc
         .fragments_meta(1..)
         .into_iter()
@@ -181,8 +194,10 @@ fn stack<H: HashRetention>(doc: &AutoCommit<H>) -> Vec<Vec<u8>> {
         .collect::<Vec<_>>()
 }
 
-fn cluster<H: HashRetention>(make: impl Fn() -> AutoCommit<H>) -> Vec<AutoCommit<H>> {
-    let mut docs: Vec<AutoCommit<H>> = (0..ACTORS)
+fn cluster<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+    make: impl Fn() -> AutoCommit<H, S>,
+) -> Vec<AutoCommit<H, S>> {
+    let mut docs: Vec<AutoCommit<H, S>> = (0..ACTORS)
         .map(|i| {
             make()
                 .with_actor(ActorId::from(vec![i as u8 + 1; 4]))
@@ -240,7 +255,10 @@ impl Plan {
     }
 }
 
-fn apply<H: HashRetention>(docs: &mut [AutoCommit<H>], step: Step) {
+fn apply<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+    docs: &mut [AutoCommit<H, S>],
+    step: Step,
+) {
     match step {
         Step::Edit { actor, seed } => edit(&mut docs[actor], seed),
         Step::Sync { from, to, how } => sync(docs, from, to, how),
@@ -318,7 +336,7 @@ fn assert_same_held<H1: HashRetention, H2: HashRetention>(
 /// Each actor's `save_incremental` chunks, replayed in order into a fresh
 /// document of each mode.
 struct Archives {
-    audit: Vec<Automerge<Full>>,
+    audit: Vec<Automerge<Full, crate::signing::Runtime>>,
     next: Vec<Automerge<Retained>>,
     widened: usize,
     extra_changes: usize,
@@ -338,7 +356,7 @@ fn members(chunk: &[u8]) -> std::collections::BTreeSet<(ActorId, u64)> {
 /// dep the audited chunk names; then it starts further back, carrying only
 /// changes the archive already has.
 fn check_point(
-    audit: &mut [AutoCommit<Full>],
+    audit: &mut [AutoCommit<Full, crate::signing::Runtime>],
     next: &mut [AutoCommit<Retained>],
     archives: &mut Archives,
     at: &str,
@@ -407,7 +425,11 @@ fn check_point(
     }
 }
 
-fn check_archives(audit: &mut [AutoCommit<Full>], archives: &Archives, at: &str) {
+fn check_archives(
+    audit: &mut [AutoCommit<Full, crate::signing::Runtime>],
+    archives: &Archives,
+    at: &str,
+) {
     for (i, doc) in audit.iter_mut().enumerate() {
         let save = doc.document().save();
         assert!(
@@ -422,7 +444,11 @@ fn check_archives(audit: &mut [AutoCommit<Full>], archives: &Archives, at: &str)
 }
 
 #[allow(deprecated)]
-fn deep_check(audit: &mut [AutoCommit<Full>], next: &mut [AutoCommit<Retained>], at: &str) {
+fn deep_check(
+    audit: &mut [AutoCommit<Full, crate::signing::Runtime>],
+    next: &mut [AutoCommit<Retained>],
+    at: &str,
+) {
     for i in 0..ACTORS {
         let a = &mut audit[i];
         let n = &mut next[i];

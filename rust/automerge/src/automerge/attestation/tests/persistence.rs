@@ -34,6 +34,25 @@ fn saved_hashes(bytes: &[u8]) -> Vec<ChangeHash> {
     sorted(&hashes)
 }
 
+fn chunk_types(bytes: &[u8]) -> Vec<ChunkType> {
+    use crate::storage::{parse::Input, Chunk};
+    let mut input = Input::new(bytes);
+    let mut types = Vec::new();
+    while !input.is_empty() {
+        let (rest, chunk) = Chunk::parse(input).unwrap();
+        types.push(match chunk {
+            Chunk::Document(_) => ChunkType::Document,
+            Chunk::Change(_) => ChunkType::Change,
+            Chunk::CompressedChange(..) => ChunkType::Compressed,
+            Chunk::BundleV0(_) => ChunkType::BundleV0,
+            Chunk::Bundle(..) => ChunkType::Bundle,
+            Chunk::Signatures(_) => ChunkType::Signatures,
+        });
+        input = rest.reset();
+    }
+    types
+}
+
 fn every_group_is_signed(bytes: &[u8]) -> bool {
     saved_groups(bytes).iter().all(|group| group.is_signed())
 }
@@ -133,11 +152,12 @@ fn published_snapshot_split(k: &SigningKey) -> (ChangeHash, Vec<u8>) {
 }
 
 #[test]
-fn signed_save_holds_only_published_history_each_group_with_its_proof() {
-    let (doc, [a, _]) = one_published_one_draft(&key(1));
-    let bytes = doc.save();
-    assert_eq!(saved_hashes(&bytes), [a]);
-    assert!(every_group_is_signed(&bytes));
+fn signed_save_contains_a_document_chunk_followed_by_a_signatures_chunk() {
+    let (doc, _) = one_published_one_draft(&key(1));
+    assert_eq!(
+        chunk_types(&doc.save()),
+        [ChunkType::Document, ChunkType::Signatures]
+    );
 }
 
 #[test]
@@ -202,20 +222,20 @@ fn unattested_loaders_reject_a_signed_save() {
 fn empty_signed_save_round_trips() {
     let doc = Automerge::from_config(crate::Config::default().attested(author(&key(1))).unwrap());
     let bytes = doc.save();
-    assert!(saved_hashes(&bytes).is_empty());
+    assert_eq!(
+        chunk_types(&bytes),
+        [ChunkType::Document, ChunkType::Signatures]
+    );
     let loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
     assert!(loaded.get_heads().is_empty());
     assert!(loaded.0.attestation.is_attested());
     assert!(!loaded.has_unpublished_changes());
 }
 
-/// With no published history there is no proof to strip, so an empty
-/// attested document saves as an empty document does.
 #[test]
-fn an_empty_signed_save_is_an_empty_document() {
+fn unattested_loader_rejects_an_empty_signed_save() {
     let doc = Automerge::from_config(crate::Config::default().attested(author(&key(1))).unwrap());
-    assert!(doc.save().is_empty());
-    assert!(Automerge::load(&doc.save()).unwrap().get_heads().is_empty());
+    assert!(Automerge::load(&doc.save()).is_err());
 }
 
 #[test]
@@ -271,7 +291,7 @@ fn attested_receiver_rejects_a_bare_snapshot_incrementally() {
 
 #[test]
 #[allow(deprecated)]
-fn ready_unpublished_cover_does_not_hide_published_fallback_in_save() {
+fn ready_unpublished_cover_does_not_hide_published_fallback_in_snapshot() {
     let k = key(1);
     let mut doc = Automerge::from_config(crate::Config::default().attested(author(&k)).unwrap())
         .with_actor(ActorId::from([1]))
@@ -289,7 +309,6 @@ fn ready_unpublished_cover_does_not_hide_published_fallback_in_save() {
     assert_eq!(doc.fragments(..).len(), 1, "ready G is exportable");
 
     let bytes = doc.save();
-    assert_eq!(saved_hashes(&bytes), [a]);
     let mut loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
     assert_eq!(loaded.get_heads(), [a]);
     assert!(is_published(&mut loaded, &a));
@@ -650,8 +669,10 @@ fn autocommit_incremental_cursor_tracks_published_emission_only() {
     let a_sig = sig(&k, &a);
     doc.insert_signatures([(a, a_sig)]);
     let full = doc.save();
-    assert_eq!(saved_hashes(&full), [a]);
-    assert!(every_group_is_signed(&full));
+    assert_eq!(
+        chunk_types(&full),
+        [ChunkType::Document, ChunkType::Signatures]
+    );
 
     // A local unsigned draft is not emitted and must not move the cursor.
     doc.put(ROOT, "v", 2).unwrap();
@@ -822,7 +843,6 @@ fn speculative_pending_groups_are_not_persisted() {
     assert!(doc.0.attestation.has_pending_groups());
 
     let bytes = doc.save();
-    assert_eq!(saved_hashes(&bytes), [a]);
     let loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
     assert_eq!(loaded.get_heads(), [a]);
     assert!(!loaded.0.attestation.has_pending_groups());
@@ -851,23 +871,21 @@ fn save_panics_in_all_builds_when_published_history_lacks_resident_proof() {
     sign_doc(&mut doc, b, &k);
     assert!(is_published(&mut doc, &b));
     let honest = doc.save();
-    let honest_groups = doc.0.published_groups(&[]).len();
+    let honest_groups = doc.0.published_fragments(Vec::new()).len();
 
     // Corrupt internal state: forget b's proof while b stays published.
-    let crate::automerge::attestation::AttestationState::Attested(attested) =
-        &mut doc.0.attestation
-    else {
+    let crate::signing::Runtime::Attested(attested) = &mut doc.0.attestation else {
         panic!("an attested document");
     };
-    attested.signatures.retain_hashes(|hash| *hash != b);
+    attested.signatures.retain(|_, hash| *hash != b);
     assert!(is_published(&mut doc, &b));
 
     let save = catch_unwind(AssertUnwindSafe(|| doc.save()));
-    let groups = catch_unwind(AssertUnwindSafe(|| doc.0.published_groups(&[])));
+    let groups = catch_unwind(AssertUnwindSafe(|| doc.0.published_fragments(Vec::new())));
     let incremental = catch_unwind(AssertUnwindSafe(|| doc.save_after(&[])));
     for (label, outcome) in [
         ("save", save.as_ref().map(|_| ())),
-        ("published_groups", groups.as_ref().map(|_| ())),
+        ("published_fragments", groups.as_ref().map(|_| ())),
         ("save_after", incremental.as_ref().map(|_| ())),
     ] {
         let error = outcome.expect_err(label);
@@ -1020,11 +1038,29 @@ fn assert_damaged_stream_rejected(
 }
 
 #[test]
-fn truncated_signatures_chunk_in_a_signed_group_is_rejected() {
+fn a_forged_signature_in_a_signed_group_is_rejected() {
     let (saves, group, a) = snapshot_and_group(&key(1));
-    let truncated = group[..group.len() - 1].to_vec();
+    let mut bundle = crate::Bundle::try_from(&group[..]).unwrap();
+    let forged: Vec<_> = bundle
+        .signature_entries()
+        .iter()
+        .map(|(h, _)| (*h, crate::Signature::ed25519(sig(&key(9), h))))
+        .collect();
+    bundle.signatures.clear();
+    let forged = attach(&bundle.bytes(), forged);
     for save in &saves {
-        assert_damaged_stream_rejected(&truncated, save, a, |_, _| {});
+        for policy in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
+            let stream = [save.as_slice(), &forged].concat();
+            let opts = load_opts(200).on_partial_load(policy);
+            assert!(
+                Automerge::load_with_options(&stream, opts).is_err(),
+                "{policy:?}"
+            );
+        }
+        let mut receiver = Automerge::load_with_options(save, load_opts(200)).unwrap();
+        assert!(receiver.load_incremental(&forged).is_err());
+        assert_eq!(receiver.get_heads(), [a]);
+        assert!(!receiver.0.attestation.has_pending_groups());
     }
 }
 
@@ -1084,10 +1120,12 @@ fn bad_checksum_after_a_signed_save_is_rejected() {
 }
 
 #[test]
-fn bare_group_prefix_without_its_proof_is_rejected() {
+fn a_signed_group_stripped_of_its_proof_is_rejected() {
     let (saves, group, a) = snapshot_and_group(&key(1));
-    let empty_signatures = framed(ChunkType::Signatures, &[0]);
-    let bare = group[..group.len() - empty_signatures.len()].to_vec();
+    let mut bundle = crate::Bundle::try_from(&group[..]).unwrap();
+    assert!(bundle.is_signed());
+    bundle.signatures.clear();
+    let bare = bundle.bytes();
     for save in &saves {
         assert_damaged_stream_rejected(&bare, save, a, |_, _| {});
     }
@@ -1196,12 +1234,14 @@ mod properties {
                                 continue;
                             }
                             let attested = doc.0.try_attested().unwrap();
-                            if !crate::automerge::attestation::has_signature(
-                                attested.graph,
-                                attested.authors,
-                                &attested.state.signatures,
-                                &h,
-                            ) {
+                            if !attested.graph.node_by_hash(&h).is_some_and(|node| {
+                                crate::automerge::attestation::has_signature(
+                                    attested.graph,
+                                    attested.authors,
+                                    &attested.state.signatures,
+                                    node,
+                                )
+                            }) {
                                 outstanding.push(h);
                             }
                         }
@@ -1237,4 +1277,61 @@ mod properties {
             }
         }
     }
+}
+
+/// What an attested document's state shows to every caller, independent of
+/// internal ordering.
+fn attested_observables(
+    doc: &crate::automerge::Automerge<crate::hash_retention::Full, crate::signing::Runtime>,
+) -> impl PartialEq + std::fmt::Debug {
+    let state = doc.attestation.attested().unwrap();
+    let graph = &doc.change_graph;
+    let mut signed: Vec<ChangeHash> = state
+        .signatures
+        .keys()
+        .map(|node| graph.hash_for_node(*node).unwrap())
+        .collect();
+    signed.sort_unstable();
+    let mut fragments: Vec<_> = state
+        .fragment_heads(graph, &doc.authors, ..)
+        .iter()
+        .map(|fragment| graph.fragment_hashes(fragment))
+        .collect();
+    fragments.sort_unstable_by_key(|fragment| fragment.head);
+    let mut ready: Vec<_> = state
+        .fragment_readiness
+        .required_frontiers()
+        .map(|node| graph.hash_for_node(*node).unwrap())
+        .collect();
+    ready.sort_unstable();
+    (
+        signed,
+        fragments,
+        ready,
+        format!("{:?}", state.published.clock),
+        doc.save(),
+        doc.get_heads(),
+    )
+}
+
+#[test]
+fn adopting_a_verified_snapshot_matches_admitting_its_groups() {
+    let (alice, _, _) = fully_published_multi_actor_history();
+    let bytes = alice.save();
+    let adopted = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
+
+    let (groups, failure) = crate::storage::load::parse_groups_signed(&bytes);
+    assert!(failure.is_none());
+    let mut admitted = Automerge::from_config(
+        crate::Config::default()
+            .attested(author(&key(200)))
+            .unwrap(),
+    );
+    let groups = admitted.0.expand_signed_snapshots(groups).unwrap();
+    admitted.0.admit_loaded_groups(groups).unwrap();
+
+    assert_eq!(
+        attested_observables(&adopted.0),
+        attested_observables(&admitted.0)
+    );
 }

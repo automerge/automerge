@@ -2,17 +2,21 @@ use crate::change_graph::ChangeGraph;
 use crate::op_set2::change::{length_prefixed_bytes, ActorMapper, BuildChangeMetadata};
 use crate::op_set2::types::ActorIdx;
 use crate::op_set2::OpSet;
+use crate::signature::Signature;
 use crate::storage::change::Verified;
+use crate::storage::signatures::{encode_signature, parse_signature, HashEntries};
 use crate::storage::{parse, ChunkType, Header};
 use crate::types::{ActorId, ChangeHash};
 use crate::{AutomergeError, Change, ChangeId};
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 mod builder;
 mod error;
 mod storage;
+mod wire;
 
 pub(crate) use builder::ops;
 pub(crate) use builder::{
@@ -21,6 +25,7 @@ pub(crate) use builder::{
 };
 pub(crate) use error::ParseError;
 pub(crate) use storage::{BundleStorage, Compressed};
+pub(crate) use wire::{put, saturating_usize, SectionColumns};
 
 /// EXPERIMENTAL: A set of changes in compressed columnar form, plus the
 /// fragment metadata needed to apply them to a document that does not know
@@ -29,23 +34,29 @@ pub(crate) use storage::{BundleStorage, Compressed};
 /// The wire layout after the chunk header is:
 ///
 /// ```text
-/// actors      uleb count, then length-prefixed actor ids (only the
-///             actors the prefix itself references)
-/// heads       uleb count, then per entry: 32-byte hash + uleb member index
-/// checkpoints uleb count, then per entry: uleb member index + 32-byte hash
-/// retained    uleb count, then per entry: uleb member index + 32-byte hash
-/// boundary    uleb count, then per entry: 32-byte hash + uleb actor + uleb seq
-/// deps        uleb count, then per entry: uleb actor + uleb seq
-/// columns     the carried changes' columns: external dep hashes, actors,
-///             change metadata columns, op columns
+/// actors      uleb count, then length-prefixed actor ids, ascending
+/// hashes      uleb count, a delta column of member indexes, then that many
+///             32-byte hashes: the signed ones first, each part ascending
+/// changes     uleb rows, uleb (byte length << 1 | deflated), then the change
+///             metadata columns in a fixed order, with no specs or lengths
+/// ops         the same for the op columns
+/// external    optional: uleb count; then, if not 0, uleb count and
+///             length-prefixed ids of actors missing from the table, a uleb
+///             column of actor indexes, a delta column of seqs, and the hashes
+/// signatures  optional, to the end: scheme tag byte, uleb length, bytes;
+///             signature i covers the i-th hash
 /// ```
 ///
-/// Member indexes refer to the carried changes in topological order.
-/// `heads` are the members nothing else depends on, `checkpoints` the other
-/// fragment-level members, and `retained` the level-0 member hashes the
-/// receiver keeps. `boundary` pairs external dependency hashes with their
-/// change ids, and `deps` gives the change id of each external dep in the
-/// column section, in the same order.
+/// Each column holds one item per row, or for a group's values and raw
+/// values, as many as the group counts or value lengths sum to. Trailing
+/// columns that hold only their default value are left out.
+///
+/// Member indexes refer to the carried changes in topological order. The
+/// hashes are those of the members nothing else depends on, the other
+/// fragment-level members, and the level-0 member hashes the receiver keeps.
+/// The external changes start with the members' deps, which the deps column
+/// numbers from the member count up, and continue with the outside changes
+/// the receiver's fragments pin.
 ///
 /// The format may still change — do not use it in systems where you expect
 /// data to stick around.
@@ -63,6 +74,8 @@ pub struct Bundle {
     /// Validated at parse time; aligned with the members.
     pub(crate) member_actors: Vec<ActorIdx>,
     pub(crate) member_seqs: Vec<NonZeroU64>,
+    /// `(member index, signature)`, ascending; each member's hash is named.
+    pub(crate) signatures: Vec<(usize, Signature)>,
     pub(crate) storage: BundleStorage<'static, Verified>,
 }
 
@@ -264,6 +277,60 @@ impl Bundle {
 
     pub(crate) fn actors(&self) -> &[ActorId] {
         &self.storage.actors
+    }
+
+    pub(crate) fn is_signed(&self) -> bool {
+        !self.signatures.is_empty()
+    }
+
+    /// The signatures the bundle carries, keyed by the hash each covers.
+    pub(crate) fn signature_entries(&self) -> HashEntries {
+        let named: HashMap<usize, ChangeHash> = self.named_hashes().into_iter().collect();
+        HashEntries::canonicalize(self.signatures.iter().map(|(i, s)| (named[i], s.clone())))
+            .expect("one signature per member is within wire limits")
+    }
+
+    /// Carries a signature over each `(change, hash)`, naming a hash the
+    /// bundle does not. Fails, leaving the bundle in an unspecified state,
+    /// if a change is not a member, its hash disagrees with the one named,
+    /// a fragment-level hash is not named, or a member is signed twice.
+    pub(crate) fn sign(
+        &mut self,
+        signatures: impl IntoIterator<Item = (ChangeId, ChangeHash, Signature)>,
+    ) -> Result<(), InvalidBundle> {
+        let bad = |s: &str| InvalidBundle(s.to_string());
+        let member: HashMap<(usize, u64), usize> = self
+            .member_actors
+            .iter()
+            .zip(&self.member_seqs)
+            .enumerate()
+            .map(|(i, (a, s))| ((usize::from(*a), s.get()), i))
+            .collect();
+        let mut named: HashMap<usize, ChangeHash> = self.named_hashes().into_iter().collect();
+        for (id, hash, signature) in signatures {
+            let i = self
+                .actors()
+                .binary_search(id.actor())
+                .ok()
+                .and_then(|a| member.get(&(a, id.seq())).copied())
+                .ok_or_else(|| bad("a signed change is not a member"))?;
+            match named.get(&i) {
+                Some(h) if *h != hash => return Err(bad("a signed hash disagrees with its name")),
+                Some(_) => {}
+                None if hash.fragment_level() == 0 => {
+                    self.retained.push((i, hash));
+                    named.insert(i, hash);
+                }
+                None => return Err(bad("a signed fragment-level hash is not named")),
+            }
+            self.signatures.push((i, signature));
+        }
+        self.retained.sort_unstable();
+        self.signatures.sort_unstable_by_key(|(i, _)| *i);
+        if self.signatures.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(bad("a member is signed twice"));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "slow_path_assertions")]
@@ -574,62 +641,58 @@ impl Bundle {
     }
 
     fn bytes_with(&self, deflate: bool) -> Vec<u8> {
-        fn intern_actor<'x>(actors: &mut Vec<&'x ActorId>, a: &'x ActorId) -> u64 {
-            match actors.iter().position(|x| *x == a) {
-                Some(i) => i as u64,
-                None => {
-                    actors.push(a);
-                    (actors.len() - 1) as u64
-                }
-            }
-        }
-        let mut actors: Vec<&ActorId> = Vec::new();
-        let boundary: Vec<(ChangeHash, u64, u64)> = self
-            .boundary
-            .iter()
-            .map(|(h, id)| (*h, intern_actor(&mut actors, id.actor()), id.seq()))
-            .collect();
-        let deps: Vec<(u64, u64)> = self
-            .dep_ids
-            .iter()
-            .map(|id| (intern_actor(&mut actors, id.actor()), id.seq()))
-            .collect();
-
+        let actors = self.actors();
         let mut data = Vec::new();
         leb128::write::unsigned(&mut data, actors.len() as u64).unwrap();
-        for a in &actors {
+        for a in actors {
             length_prefixed_bytes(a.to_bytes(), &mut data);
         }
-        leb128::write::unsigned(&mut data, self.heads.len() as u64).unwrap();
-        for (h, i) in &self.heads {
-            data.extend_from_slice(h.as_bytes());
-            leb128::write::unsigned(&mut data, *i as u64).unwrap();
-        }
-        leb128::write::unsigned(&mut data, self.checkpoints.len() as u64).unwrap();
-        for (i, h) in &self.checkpoints {
-            leb128::write::unsigned(&mut data, *i as u64).unwrap();
+
+        let named = self.named_hashes();
+        leb128::write::unsigned(&mut data, named.len() as u64).unwrap();
+        wire::put_deltas(named.iter().map(|(i, _)| *i as i64), &mut data);
+        for (_, h) in &named {
             data.extend_from_slice(h.as_bytes());
         }
-        leb128::write::unsigned(&mut data, self.retained.len() as u64).unwrap();
-        for (i, h) in &self.retained {
-            leb128::write::unsigned(&mut data, *i as u64).unwrap();
-            data.extend_from_slice(h.as_bytes());
+
+        self.storage.write_sections(deflate, &mut data);
+
+        let external: Vec<(&ChangeHash, &ChangeId)> = self
+            .deps()
+            .iter()
+            .zip(&self.dep_ids)
+            .chain(self.boundary.iter().map(|(h, id)| (h, id)))
+            .collect();
+        if !external.is_empty() || !self.signatures.is_empty() {
+            leb128::write::unsigned(&mut data, external.len() as u64).unwrap();
         }
-        leb128::write::unsigned(&mut data, boundary.len() as u64).unwrap();
-        for (h, a, s) in &boundary {
-            data.extend_from_slice(h.as_bytes());
-            leb128::write::unsigned(&mut data, *a).unwrap();
-            leb128::write::unsigned(&mut data, *s).unwrap();
+        if !external.is_empty() {
+            let mut missing: Vec<&ActorId> = external
+                .iter()
+                .map(|(_, id)| id.actor())
+                .filter(|a| actors.binary_search(a).is_err())
+                .collect();
+            missing.sort_unstable();
+            missing.dedup();
+            leb128::write::unsigned(&mut data, missing.len() as u64).unwrap();
+            for a in &missing {
+                length_prefixed_bytes(a.to_bytes(), &mut data);
+            }
+            let actor_index = |a: &ActorId| match actors.binary_search(a) {
+                Ok(i) => i as u64,
+                Err(_) => (actors.len() + missing.binary_search(&a).unwrap()) as u64,
+            };
+            wire::put_uints(
+                external.iter().map(|(_, id)| actor_index(id.actor())),
+                &mut data,
+            );
+            wire::put_deltas(external.iter().map(|(_, id)| id.seq() as i64), &mut data);
+            for (h, _) in &external {
+                data.extend_from_slice(h.as_bytes());
+            }
         }
-        leb128::write::unsigned(&mut data, deps.len() as u64).unwrap();
-        for (a, s) in &deps {
-            leb128::write::unsigned(&mut data, *a).unwrap();
-            leb128::write::unsigned(&mut data, *s).unwrap();
-        }
-        if deflate {
-            data.extend_from_slice(&self.storage.wire_columns());
-        } else {
-            data.extend_from_slice(&self.storage.bytes);
+        for (_, s) in &self.signatures {
+            encode_signature(s, &mut data);
         }
 
         let header = Header::new(ChunkType::Bundle, &data);
@@ -637,6 +700,24 @@ impl Bundle {
         header.write(&mut out);
         out.extend(data);
         out
+    }
+
+    /// `(member index, hash)` in wire order: signed members first.
+    fn named_hashes(&self) -> Vec<(usize, ChangeHash)> {
+        let mut named: Vec<(usize, ChangeHash)> = self
+            .heads
+            .iter()
+            .map(|(h, i)| (*i, *h))
+            .chain(self.checkpoints.iter().copied())
+            .chain(self.retained.iter().copied())
+            .collect();
+        let signed = |i: usize| {
+            self.signatures
+                .binary_search_by_key(&i, |(j, _)| *j)
+                .is_ok()
+        };
+        named.sort_unstable_by_key(|(i, _)| (!signed(*i), *i));
+        named
     }
 }
 
@@ -653,38 +734,6 @@ struct HintJob<'a> {
 }
 
 const HASH: usize = 32;
-const MIN_ULEB: usize = 1;
-
-type PrefixResult<'a, T> = parse::ParseResult<'a, T, parse::leb128::Error>;
-
-/// A uleb count, then that many entries.
-fn parse_entries<'a, T>(
-    i: parse::Input<'a>,
-    min_entry_bytes: usize,
-    entry: impl Fn(parse::Input<'a>) -> PrefixResult<'a, T>,
-) -> PrefixResult<'a, Vec<T>> {
-    let (mut i, count) = parse::leb128_u64(i)?;
-    let mut out = Vec::with_capacity(entry_capacity(&i, count, min_entry_bytes));
-    for _ in 0..count {
-        let (j, e) = entry(i)?;
-        out.push(e);
-        i = j;
-    }
-    Ok((i, out))
-}
-
-fn indexed_hash(i: parse::Input<'_>) -> PrefixResult<'_, (usize, ChangeHash)> {
-    let (i, idx) = parse::leb128_u64(i)?;
-    let (i, h) = parse::change_hash(i)?;
-    Ok((i, (idx as usize, h)))
-}
-
-/// A wire-supplied `count` clamped to what the remaining input could hold,
-/// so a hostile count cannot force a huge allocation.
-fn entry_capacity(i: &parse::Input<'_>, count: u64, min_entry_bytes: usize) -> usize {
-    let ceiling = i.unconsumed_bytes().len() / min_entry_bytes;
-    usize::try_from(count).unwrap_or(usize::MAX).min(ceiling)
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid bundle: {0}")]
@@ -762,16 +811,6 @@ impl AuditedMember for ChangeHash {
     }
 }
 
-fn parse_bundle_columns(bytes: &[u8]) -> Result<BundleStorage<'static, Verified>, InvalidBundle> {
-    let input = parse::Input::new(bytes);
-    let (_i, stored) = BundleStorage::parse_columns(input)
-        .map_err(|e| InvalidBundle(format!("invalid carried changes: {}", e)))?;
-    let verified = stored
-        .verify()
-        .map_err(|e| InvalidBundle(format!("unable to verify ops: {}", e)))?;
-    Ok(verified.into_owned())
-}
-
 /// Metadata for one change carried by a bundle.
 #[derive(Clone, Debug)]
 pub struct BundleChange<'a> {
@@ -831,108 +870,120 @@ impl TryFrom<&[u8]> for Bundle {
         if !header.checksum_valid() {
             return Err(InvalidBundle("bad checksum".to_string()));
         }
-        Self::parse_after_header(i)
+        Self::parse_body(&i.unconsumed_bytes()[..header.data_bytes().len()])
     }
 }
 
 impl Bundle {
-    /// The heads a bundle chunk declares, read from its prefix without
-    /// parsing its columns. Nothing else about the chunk is checked.
-    pub(crate) fn parse_declared_heads(i: parse::Input<'_>) -> Option<Vec<ChangeHash>> {
-        let actors: PrefixResult<'_, Vec<ActorId>> = parse::length_prefixed(parse::actor_id)(i);
-        let (i, _actors) = actors.ok()?;
-        let heads: PrefixResult<'_, Vec<ChangeHash>> = parse_entries(i, HASH + MIN_ULEB, |i| {
-            let (i, h) = parse::change_hash(i)?;
-            let (i, _idx) = parse::leb128_u64(i)?;
-            Ok((i, h))
-        });
-        Some(heads.ok()?.1)
+    /// The hashes an unsigned bundle chunk names, read without parsing its
+    /// columns; `None` for a signed one. They include its heads, so a
+    /// document that has them all has every member. Nothing else about the
+    /// chunk is checked.
+    pub(crate) fn parse_named_hashes(data: &[u8]) -> Option<Vec<ChangeHash>> {
+        let mut c = Cursor(data);
+        let actors = c.actors().ok()?;
+        let named = c.named().ok()?;
+        Some(named.into_iter().map(|(_, h)| h).collect()).filter(|_| {
+            let rest = c.skip_section().and_then(|_| c.skip_section());
+            rest.is_ok() && (c.0.is_empty() || c.external(&actors).is_ok_and(|_| c.0.is_empty()))
+        })
     }
 
     pub(crate) fn parse_after_header(i: parse::Input<'_>) -> Result<Self, InvalidBundle> {
+        Self::parse_body(i.unconsumed_bytes())
+    }
+
+    fn parse_body(data: &[u8]) -> Result<Self, InvalidBundle> {
         let bad = |s: &str| InvalidBundle(s.to_string());
-        let invalid = |e: parse::ParseError<_>| InvalidBundle(format!("invalid prefix: {}", e));
-        let (i, actors) = parse::length_prefixed(parse::actor_id)(i).map_err(invalid)?;
-        let (i, heads) = parse_entries(i, HASH + MIN_ULEB, |i| {
-            let (i, h) = parse::change_hash(i)?;
-            let (i, idx) = parse::leb128_u64(i)?;
-            Ok((i, (h, idx as usize)))
-        })
-        .map_err(invalid)?;
-        let (i, checkpoints) = parse_entries(i, MIN_ULEB + HASH, indexed_hash).map_err(invalid)?;
-        let (i, retained) = parse_entries(i, MIN_ULEB + HASH, indexed_hash).map_err(invalid)?;
-        let (i, boundary) = parse_entries(i, HASH + 2 * MIN_ULEB, |i| {
-            let (i, h) = parse::change_hash(i)?;
-            let (i, a) = parse::leb128_u64(i)?;
-            let (i, s) = parse::leb128_u64(i)?;
-            Ok((i, (h, a, s)))
-        })
-        .map_err(invalid)?;
-        let (i, deps) = parse_entries(i, 2 * MIN_ULEB, |i| {
-            let (i, a) = parse::leb128_u64(i)?;
-            let (i, s) = parse::leb128_u64(i)?;
-            Ok((i, (a, s)))
-        })
-        .map_err(invalid)?;
-
-        let resolve = |a: u64| -> Result<ActorId, InvalidBundle> {
-            actors
-                .get(a as usize)
-                .cloned()
-                .ok_or_else(|| bad("bad actor index"))
-        };
-        let seq = |s: u64| NonZeroU64::new(s).ok_or_else(|| bad("change sequence number is zero"));
-        let change_id = |a: u64, s: u64| Ok(ChangeId::new(seq(s)?, resolve(a)?, 0));
-        let boundary = boundary
-            .iter()
-            .map(|(h, a, s)| Ok((*h, change_id(*a, *s)?)))
-            .collect::<Result<Vec<_>, InvalidBundle>>()?;
-        let dep_ids = deps
-            .iter()
-            .map(|(a, s)| change_id(*a, *s))
-            .collect::<Result<Vec<_>, InvalidBundle>>()?;
-
-        let storage = parse_bundle_columns(i.unconsumed_bytes())?;
-
-        if dep_ids.len() != storage.deps().len() {
-            return Err(bad("dep ids do not match the carried changes' deps"));
+        let mut c = Cursor(data);
+        let actors = c.actors()?;
+        if actors.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(bad("actors are not ascending"));
         }
+        let named = c.named()?;
+
+        let sections = c.0;
+        let (change_rows, change_wire, change_deflated) = c.section()?;
+        let (op_rows, op_wire, op_deflated) = c.section()?;
+        let stored = (change_deflated || op_deflated)
+            .then(|| sections[..sections.len() - c.0.len()].to_vec());
+        let storage = BundleStorage::from_sections(
+            actors.clone(),
+            (change_rows, &change_wire),
+            (op_rows, &op_wire),
+            stored,
+        )
+        .map_err(|e| InvalidBundle(format!("invalid carried changes: {}", e)))?;
+
+        let external = if c.0.is_empty() {
+            Vec::new()
+        } else {
+            let external = c.external(&actors)?;
+            if external.is_empty() && c.0.is_empty() {
+                return Err(bad("an empty external section ends the bundle"));
+            }
+            external
+        };
+        let mut signatures = Vec::new();
+        while !c.0.is_empty() {
+            let (i, s) = parse_signature(parse::Input::new(c.0))
+                .map_err(|e| InvalidBundle(format!("invalid signature: {}", e)))?;
+            c.0 = i.unconsumed_bytes();
+            signatures.push(s);
+        }
+        if signatures.len() > named.len() {
+            return Err(bad("more signatures than named hashes"));
+        }
+
+        let mut storage = storage
+            .verify()
+            .map_err(|e| InvalidBundle(format!("unable to verify ops: {}", e)))?
+            .into_owned();
         let members = storage
             .member_ids()
             .map_err(|e| InvalidBundle(e.to_string()))?;
-        let (member_actors, member_seqs) = (members.actors, members.seqs);
-        let num_members = member_seqs.len();
-        let mut declared_heads: Vec<usize> = heads.iter().map(|(_, i)| *i).collect();
-        declared_heads.sort_unstable();
-        if declared_heads != members.heads {
-            return Err(bad("heads are not the members nothing depends on"));
+        if members.num_deps > external.len() {
+            return Err(bad("dep index out of range"));
         }
-        if checkpoints.iter().any(|(i, _)| *i >= num_members) {
-            return Err(bad("checkpoint index out of range"));
+        let mut boundary = external;
+        let deps: Vec<(ChangeHash, ChangeId)> = boundary.drain(..members.num_deps).collect();
+        storage.deps = deps.iter().map(|(h, _)| *h).collect();
+        let dep_ids = deps.into_iter().map(|(_, id)| id).collect();
+        let num_members = members.seqs.len();
+        let mut is_head = vec![false; num_members];
+        for h in &members.heads {
+            is_head[*h] = true;
         }
-        // completeness is not checked: it would need every member's hash
-        if checkpoints.iter().any(|(_, h)| h.fragment_level() == 0) {
-            return Err(bad("checkpoint is not a fragment head"));
+        let (signed, unsigned) = named.split_at(signatures.len());
+        let ascending = |part: &[(usize, ChangeHash)]| part.windows(2).all(|w| w[0].0 < w[1].0);
+        if !ascending(signed) || !ascending(unsigned) {
+            return Err(bad("named hashes are not ascending"));
         }
-        if checkpoints
-            .iter()
-            .any(|(_, c)| heads.iter().any(|(h, _)| h == c))
-        {
-            return Err(bad("checkpoint duplicates a delivered head"));
+        let mut seen = vec![false; num_members];
+        let mut heads = Vec::with_capacity(members.heads.len());
+        let mut checkpoints = Vec::new();
+        let mut retained = Vec::new();
+        for (i, h) in &named {
+            match seen.get_mut(*i) {
+                None => return Err(bad("named hash index out of range")),
+                Some(true) => return Err(bad("a member is named twice")),
+                Some(s) => *s = true,
+            }
+            if is_head[*i] {
+                heads.push((*h, *i));
+            } else if h.fragment_level() > 0 {
+                checkpoints.push((*i, *h));
+            } else {
+                retained.push((*i, *h));
+            }
         }
-        if retained.iter().any(|(i, _)| *i >= num_members) {
-            return Err(bad("retained hash index out of range"));
+        if heads.len() != members.heads.len() {
+            return Err(bad("the heads are not all named"));
         }
-        // a level > 0 retained hash would bypass the checkpoint checks
-        if retained.iter().any(|(_, h)| h.fragment_level() > 0) {
-            return Err(bad("retained hash is a fragment head"));
-        }
-        if retained
-            .iter()
-            .any(|(_, r)| heads.iter().any(|(h, _)| h == r))
-        {
-            return Err(bad("retained hash duplicates a delivered head"));
-        }
+        heads.sort_unstable_by_key(|(_, i)| *i);
+        checkpoints.sort_unstable_by_key(|(_, h)| *h);
+        retained.sort_unstable();
+        let signatures = signed.iter().map(|(i, _)| *i).zip(signatures).collect();
 
         Ok(Bundle {
             heads,
@@ -940,10 +991,146 @@ impl Bundle {
             retained,
             boundary,
             dep_ids,
-            member_actors,
-            member_seqs,
+            member_actors: members.actors,
+            member_seqs: members.seqs,
+            signatures,
             storage,
         })
+    }
+}
+
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn fail(e: impl std::fmt::Display) -> InvalidBundle {
+        InvalidBundle(format!("truncated or malformed: {}", e))
+    }
+
+    fn uleb(&mut self) -> Result<u64, InvalidBundle> {
+        let (i, v) = parse::leb128_u64::<parse::leb128::Error>(parse::Input::new(self.0))
+            .map_err(Self::fail)?;
+        self.0 = i.unconsumed_bytes();
+        Ok(v)
+    }
+
+    fn take(&mut self, n: u64) -> Result<&'a [u8], InvalidBundle> {
+        let n = usize::try_from(n).ok().filter(|n| *n <= self.0.len());
+        let (head, rest) = self.0.split_at(n.ok_or_else(|| Self::fail("short input"))?);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    /// A count of at most what the remaining input could hold.
+    fn count(&mut self, min_entry_bytes: usize) -> Result<usize, InvalidBundle> {
+        let n = self.uleb()?;
+        usize::try_from(n)
+            .ok()
+            .filter(|n| n.saturating_mul(min_entry_bytes) <= self.0.len())
+            .ok_or_else(|| Self::fail("count exceeds the input"))
+    }
+
+    fn actors(&mut self) -> Result<Vec<ActorId>, InvalidBundle> {
+        let n = self.count(1)?;
+        (0..n)
+            .map(|_| {
+                let len = self.uleb()?;
+                Ok(ActorId::from(self.take(len)?))
+            })
+            .collect()
+    }
+
+    fn hashes(&mut self, n: usize) -> Result<Vec<ChangeHash>, InvalidBundle> {
+        let bytes = self.take((n * HASH) as u64)?;
+        Ok(bytes
+            .chunks_exact(HASH)
+            .map(|h| ChangeHash(h.try_into().unwrap()))
+            .collect())
+    }
+
+    /// `(member index, hash)` in wire order.
+    fn named(&mut self) -> Result<Vec<(usize, ChangeHash)>, InvalidBundle> {
+        let n = self.count(HASH)?;
+        let (indexes, rest) = wire::take_deltas(self.0, n).map_err(Self::fail)?;
+        self.0 = rest;
+        let hashes = self.hashes(n)?;
+        indexes
+            .into_iter()
+            .zip(hashes)
+            .map(|(i, h)| Ok((usize::try_from(i).map_err(Self::fail)?, h)))
+            .collect()
+    }
+
+    fn skip_section(&mut self) -> Result<(), InvalidBundle> {
+        self.uleb()?;
+        let len = self.uleb()?;
+        self.take(len >> 1)?;
+        Ok(())
+    }
+
+    /// A section's rows, its columns, and whether they were compressed.
+    fn section(&mut self) -> Result<(usize, Cow<'a, [u8]>, bool), InvalidBundle> {
+        let rows = self.uleb()? as usize;
+        let len = self.uleb()?;
+        let bytes = self.take(len >> 1)?;
+        if len & 1 == 0 {
+            return Ok((rows, Cow::Borrowed(bytes), false));
+        }
+        let mut inflated = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::bufread::DeflateDecoder::new(bytes),
+            &mut inflated,
+        )
+        .map_err(Self::fail)?;
+        Ok((rows, Cow::Owned(inflated), true))
+    }
+
+    fn external(
+        &mut self,
+        actors: &[ActorId],
+    ) -> Result<Vec<(ChangeHash, ChangeId)>, InvalidBundle> {
+        let bad = |s: &str| InvalidBundle(s.to_string());
+        let n = self.count(HASH)?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let missing = self.actors()?;
+        if missing.windows(2).any(|w| w[0] >= w[1])
+            || missing.iter().any(|a| actors.binary_search(a).is_ok())
+        {
+            return Err(bad("external actors are not ascending and new"));
+        }
+        let (actor_idx, rest) = wire::take_uints(self.0, n).map_err(Self::fail)?;
+        let (seqs, rest) = wire::take_deltas(rest, n).map_err(Self::fail)?;
+        self.0 = rest;
+        let hashes = self.hashes(n)?;
+        let mut used = vec![false; missing.len()];
+        let mut out = Vec::with_capacity(n);
+        for ((a, s), h) in actor_idx.into_iter().zip(seqs).zip(hashes) {
+            let a = a as usize;
+            let actor = match actors.get(a) {
+                Some(actor) => actor,
+                None => {
+                    let m = a.checked_sub(actors.len()).filter(|m| *m < missing.len());
+                    let m = m.ok_or_else(|| bad("bad actor index"))?;
+                    used[m] = true;
+                    &missing[m]
+                }
+            };
+            let seq = u64::try_from(s)
+                .ok()
+                .and_then(NonZeroU64::new)
+                .ok_or_else(|| bad("change sequence number is zero"))?;
+            out.push((h, ChangeId::new(seq, actor.clone(), 0)));
+        }
+        if used.contains(&false) {
+            return Err(bad("an external actor is unused"));
+        }
+        let mut sorted: Vec<&ChangeHash> = out.iter().map(|(h, _)| h).collect();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Err(bad("an external change is named twice"));
+        }
+        Ok(out)
     }
 }
 
@@ -951,7 +1138,6 @@ impl Bundle {
 mod tests {
 
     use super::*;
-    use crate::storage::MAGIC_BYTES;
 
     #[test]
     fn bundles_carry_their_fragment_level_members_as_checkpoints() {
@@ -1111,15 +1297,6 @@ mod tests {
         assert!(err.0.contains("heads"), "got {err}");
     }
 
-    #[test]
-    fn entry_capacity_is_clamped_to_the_input() {
-        let bytes = [0u8; 100];
-        let i = parse::Input::new(&bytes);
-        assert_eq!(entry_capacity(&i, 3, 33), 3, "an honest count is kept");
-        assert_eq!(entry_capacity(&i, u64::MAX, 33), 3, "a lie is clamped");
-        assert_eq!(entry_capacity(&i, u64::MAX, 2), 50);
-    }
-
     /// A zero seq must be a parse error, not a panic in `ChangeId`.
     #[test]
     fn zero_sequence_numbers_are_rejected() {
@@ -1143,59 +1320,38 @@ mod tests {
         let mut bytes = src.bundle_for_fragment(&frags[1]).unwrap().bytes();
         assert!(Bundle::try_from(&bytes[..]).is_ok(), "baseline parses");
 
-        // walk the prefix to the first boundary entry's seq and zero it
-        let mut at = MAGIC_BYTES.len() + 4 + 1;
-        let read = |b: &[u8], at: &mut usize| -> u64 {
-            let mut r = 0u64;
-            let mut shift = 0;
-            loop {
-                let x = b[*at];
-                *at += 1;
-                r |= u64::from(x & 0x7f) << shift;
-                if x & 0x80 == 0 {
-                    return r;
-                }
-                shift += 7;
-            }
-        };
-        read(&bytes, &mut at); // chunk length
-        let n_actors = read(&bytes, &mut at);
-        for _ in 0..n_actors {
-            let n = read(&bytes, &mut at) as usize;
-            at += n;
-        }
-        let n_heads = read(&bytes, &mut at);
-        assert!(n_heads > 0, "fixture needs a head");
-        for _ in 0..n_heads {
-            at += 32; // head hash
-            read(&bytes, &mut at); // head member index
-        }
-        let n_checkpoints = read(&bytes, &mut at);
-        for _ in 0..n_checkpoints {
-            read(&bytes, &mut at);
-            at += 32;
-        }
-        let n_retained = read(&bytes, &mut at);
-        for _ in 0..n_retained {
-            read(&bytes, &mut at);
-            at += 32;
-        }
-        let n_boundary = read(&bytes, &mut at);
-        assert!(n_boundary > 0, "fixture needs a boundary entry");
-        at += 32; // boundary hash
-        read(&bytes, &mut at); // boundary actor
-        let seq_at = at;
-        let seq = read(&bytes, &mut at);
-        assert_eq!(at, seq_at + 1, "fixture seq is a single byte");
-        assert_ne!(seq, 0);
+        // zero the first external change's seq
+        let (_, header) =
+            Header::parse::<crate::storage::chunk::error::Header>(parse::Input::new(&bytes))
+                .unwrap();
+        let body = &bytes[header.data_bytes()];
+        let mut c = Cursor(body);
+        c.actors().unwrap();
+        c.named().unwrap();
+        c.section().unwrap();
+        c.section().unwrap();
+        let n = c.uleb().unwrap() as usize;
+        assert!(n > 0, "fixture needs an external change");
+        c.actors().unwrap();
+        let (_, seq_col) = wire::take_uints(c.0, n).unwrap();
+        let (mut seqs, after) = wire::take_deltas(seq_col, n).unwrap();
+        assert_ne!(seqs[0], 0);
+        seqs[0] = 0;
+        let mut zeroed = body[..body.len() - seq_col.len()].to_vec();
+        wire::put_deltas(seqs.into_iter(), &mut zeroed);
+        zeroed.extend_from_slice(after);
+        let header = Header::new(ChunkType::Bundle, &zeroed);
+        bytes.clear();
+        header.write(&mut bytes);
+        bytes.extend(zeroed);
 
-        bytes[seq_at] = 0;
-        let err = Bundle::try_from(&with_recomputed_checksum(&bytes)[..])
-            .expect_err("zero seq must be rejected");
+        let err = Bundle::try_from(&bytes[..]).expect_err("zero seq must be rejected");
         assert!(err.0.contains("sequence number"), "got {err}");
     }
 
-    fn audited(actor: &[u8]) -> crate::automerge::Automerge<crate::hash_retention::Full> {
+    fn audited(
+        actor: &[u8],
+    ) -> crate::automerge::Automerge<crate::hash_retention::Full, crate::signing::Runtime> {
         crate::automerge::Automerge::new()
             .with_actor(crate::ActorId::from(actor))
             .unwrap()
@@ -1203,7 +1359,10 @@ mod tests {
             .unwrap()
     }
 
-    fn put(doc: &mut crate::automerge::Automerge<crate::hash_retention::Full>, i: i64) {
+    fn put(
+        doc: &mut crate::automerge::Automerge<crate::hash_retention::Full, crate::signing::Runtime>,
+        i: i64,
+    ) {
         use crate::tx::{CommitOptions, Transactable};
         let mut tx = doc.transaction();
         tx.put(crate::ROOT, "k", i).unwrap();
@@ -1287,7 +1446,8 @@ mod tests {
         assert_eq!(doc.get_heads(), src.get_heads());
     }
 
-    fn audit_fixture() -> crate::automerge::Automerge<crate::hash_retention::Full> {
+    fn audit_fixture(
+    ) -> crate::automerge::Automerge<crate::hash_retention::Full, crate::signing::Runtime> {
         use crate::automerge::Automerge;
         use crate::tx::{CommitOptions, Transactable};
         use crate::ROOT;
@@ -1298,7 +1458,7 @@ mod tests {
             .unwrap()
             .enable_audit_mode()
             .unwrap();
-        let commit = |doc: &mut Automerge<_>, k: &str, i: i64| {
+        let commit = |doc: &mut Automerge<_, _>, k: &str, i: i64| {
             let mut tx = doc.transaction();
             tx.put(ROOT, k, i).unwrap();
             tx.commit_with(CommitOptions::default().with_time(0));
@@ -1364,7 +1524,6 @@ mod tests {
         let doc = audit_fixture();
         let good = doc.single_bundle_after(&[first_change()]).unwrap().unwrap();
         assert_audits(&good);
-        assert!(!good.boundary.is_empty(), "fixture needs a boundary");
         assert!(!good.checkpoints.is_empty(), "fixture needs a checkpoint");
         let changes = good.to_changes().unwrap();
         macro_rules! rejects {
@@ -1426,8 +1585,7 @@ mod tests {
         );
 
         let mut cs = good.clone();
-        cs.boundary
-            .push((changes[0].hash(), cs.boundary[0].1.clone()));
+        cs.boundary.push((changes[0].hash(), cs.dep_ids[0].clone()));
         rejects!(
             cs,
             "a boundary entry that names a member",
@@ -1436,10 +1594,13 @@ mod tests {
 
         let mut cs = good.clone();
         let member = changes[0].clone();
-        cs.boundary[0].1 = crate::ChangeId::from_parts(
-            member.actor_id().clone(),
-            NonZeroU64::new(member.seq()).unwrap(),
-        );
+        cs.boundary.push((
+            ChangeHash([7; 32]),
+            crate::ChangeId::from_parts(
+                member.actor_id().clone(),
+                NonZeroU64::new(member.seq()).unwrap(),
+            ),
+        ));
         rejects!(
             cs,
             "a boundary id that names a member",
@@ -1448,27 +1609,19 @@ mod tests {
 
         let mut cs = good.clone();
         let other = cs.dep_ids[0].clone();
-        cs.dep_ids[0] = crate::ChangeId::from_parts(
-            other.actor().clone(),
-            NonZeroU64::new(other.seq() + 1000).unwrap(),
-        );
+        let dep = cs.deps()[0];
+        cs.boundary.push((
+            dep,
+            crate::ChangeId::from_parts(
+                other.actor().clone(),
+                NonZeroU64::new(other.seq() + 1000).unwrap(),
+            ),
+        ));
         rejects!(
             cs,
             "a dep id that disagrees with the boundary",
             MalformedBundle::BoundaryDisagreesWithDep(_)
         );
-    }
-
-    fn with_recomputed_checksum(bytes: &[u8]) -> Vec<u8> {
-        let (_, header) =
-            Header::parse::<crate::storage::chunk::error::Header>(parse::Input::new(bytes))
-                .unwrap();
-        let data = &bytes[header.data_bytes()];
-        let header = Header::new(ChunkType::Bundle, data);
-        let mut out = Vec::new();
-        header.write(&mut out);
-        out.extend(data);
-        out
     }
 
     #[test]

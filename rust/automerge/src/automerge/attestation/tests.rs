@@ -6,6 +6,7 @@
 use ed25519_dalek::{Signer, SigningKey};
 
 use crate::signature::{ed25519, signing_message, Insert};
+use crate::signing::Signing as _;
 use crate::transaction::{CommitOptions, Transactable};
 use crate::{ActorId, Author, Automerge, Change, ChangeHash, ReadDoc, ROOT};
 
@@ -22,8 +23,10 @@ mod incoming;
 mod ingress;
 mod merge;
 mod mode;
+mod parity;
 mod persistence;
 mod requests;
+mod retained;
 mod sync;
 
 /// A deterministic signing key derived from `seed`.
@@ -75,6 +78,7 @@ pub(super) fn drafts(doc: &mut Automerge) -> Vec<ChangeHash> {
         .state
         .local_drafts
         .iter()
+        .map(|(_, hash)| hash)
         .collect()
 }
 
@@ -92,7 +96,7 @@ pub(super) fn signature_count(doc: &mut Automerge, hash: &ChangeHash) -> usize {
         .unwrap()
         .state
         .signatures
-        .ed25519_entries(hash)
+        .entries_for_hash(hash)
         .count()
 }
 
@@ -114,12 +118,31 @@ pub(super) fn signed_wire(doc: &Automerge) -> Vec<u8> {
         .collect()
 }
 
-/// `content` followed by one signatures chunk carrying `entries`, i.e. a
-/// proof-bearing group as it travels on the wire.
+/// `content` carrying `entries`, i.e. a proof-bearing group as it travels
+/// on the wire: a bundle signed in place, anything else followed by one
+/// signatures chunk.
 pub(super) fn attach(
     content: &[u8],
     entries: impl IntoIterator<Item = (ChangeHash, crate::Signature)>,
 ) -> Vec<u8> {
+    let entries: Vec<_> = entries.into_iter().collect();
+    if let Ok(mut bundle) = crate::Bundle::try_from(content) {
+        let ids: std::collections::HashMap<ChangeHash, crate::ChangeId> = bundle
+            .to_changes()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c.hash(),
+                    crate::ChangeId::from_doc_seq(c.seq(), c.actor_id().clone(), 0),
+                )
+            })
+            .collect();
+        bundle
+            .sign(entries.into_iter().map(|(h, s)| (ids[&h].clone(), h, s)))
+            .unwrap();
+        return bundle.bytes();
+    }
     let chunk = crate::storage::signatures::SignaturesChunk::encode(
         crate::storage::signatures::HashEntries::canonicalize(entries).unwrap(),
     );
@@ -402,16 +425,7 @@ fn local_fallback_is_published_while_its_container_waits_on_an_unpublished_bound
     sign_doc(&mut doc, b, &k1);
     assert!(is_published(&mut doc, &b));
     assert!(is_published(&mut doc, &c));
-    assert_eq!(
-        doc.0
-            .try_attested()
-            .unwrap()
-            .state
-            .signatures
-            .verified_hashes()
-            .count(),
-        2
-    );
+    assert_eq!(doc.0.try_attested().unwrap().state.signatures.len(), 2);
 }
 
 /// A change by `alice` under actor `[9]`, made on a separate document.

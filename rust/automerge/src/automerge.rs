@@ -19,12 +19,13 @@ use crate::change_graph::{ApplyLookup, BundleDep, BundleMember, ChangeGraph};
 use crate::clock::{Clock, SeqClock};
 use crate::cursor::{CursorPosition, MoveCursor, OpCursor};
 use crate::exid::ExId;
-use crate::hash_retention::{Full, HashRetention, Retained};
+use crate::hash_retention::{Full, HashRetention, Retained, Supports};
 use crate::iter::{DiffIter, DocIter, Keys, ListRange, MapRange, Spans, Values};
 use crate::marks::{Mark, MarkAccumulator, MarkSet};
 use crate::op_set2::change::bundle::BundleApply;
 use crate::patches::{Patch, PatchAccumulator};
 use crate::signature::error::AttestationError;
+use crate::signing::{Runtime, Signed, Signing, Unsigned};
 use crate::staged_bundles::StagedBundles;
 use crate::staging::StagedChanges;
 use crate::storage::change::{self, Verified};
@@ -214,11 +215,32 @@ impl LoadOptions {
         self
     }
 
+    /// Load as an unattested document with this local author. Replaces a
+    /// previous [`Self::attested`] choice.
     pub fn author(self, author: Author<'static>) -> Self {
         Self {
             author: Some(author),
+            attested: None,
             ..self
         }
+    }
+
+    /// Load as an attested document with `author` as the local author,
+    /// admitting only canonical groups with complete proof, for
+    /// [`Automerge::load_signed`]. Replaces a
+    /// previous [`Self::author`] choice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::AttestationAuthorError`] if `author` is not a usable
+    /// Ed25519 key.
+    pub fn attested(self, author: Author<'static>) -> Result<Self, crate::AttestationAuthorError> {
+        let verifier = crate::config::verifying_author(author.clone())?;
+        Ok(Self {
+            author: Some(author),
+            attested: Some(verifier),
+            ..self
+        })
     }
 
     /// The write-frontier to apply to the loaded document.
@@ -343,7 +365,7 @@ pub(crate) struct PreparedFork {
 /// authorship. New code should migrate to using author IDs. If you do need to map from an actor ID
 /// to an author ID you can use [`Automerge::get_author_for_actor`].
 #[derive(Debug, Clone)]
-pub struct Automerge<H: HashRetention = Retained> {
+pub struct Automerge<H: HashRetention = Retained, S: Signing = Unsigned> {
     /// Unapplied change contents held for possible application.
     pub(crate) staged: StagedChanges,
     /// Bundles held until the changes they lack have applied.
@@ -368,25 +390,21 @@ pub struct Automerge<H: HashRetention = Retained> {
     /// The current author.
     author: Option<Author<'static>>,
     /// Mode and retained signing state.
-    pub(crate) attestation: attestation::AttestationState,
+    pub(crate) attestation: S,
 }
 
-impl<H: HashRetention> Automerge<H> {
+impl<H: Supports<S>, S: Signing> Automerge<H, S> {
     pub(crate) fn empty(encoding: TextEncoding) -> Self {
         Self::with_config(crate::Config::default().text_encoding(encoding))
     }
 
     /// # Panics
     ///
-    /// If `config` selects attested mode for a document that does not retain
-    /// every change hash.
+    /// If `config` selects attested mode for a document type that cannot
+    /// attest.
     pub(crate) fn with_config(config: crate::Config) -> Self {
-        assert!(
-            !config.author.is_attested() || H::AUDIT == AuditMode::Enabled,
-            "attested mode needs a document that retains every change hash"
-        );
         let ops = OpSet::new(config.text_encoding);
-        let (attestation, author) = attestation::AttestationState::new(config.author, &ops.actors);
+        let (attestation, author) = S::new(config.author, &ops.actors);
         Automerge {
             staged: StagedChanges::new(),
             staged_bundles: StagedBundles::default(),
@@ -458,7 +476,7 @@ impl<H: HashRetention> Automerge<H> {
             actor: Actor::Unused(ActorId::random()),
             diff_cursor: CoreView::default(),
             author: None,
-            attestation: attestation::AttestationState::Unattested,
+            attestation: S::default(),
         };
         doc.remove_unused_actors(false);
         doc.pin_boundaries_if_hashes_may_be_freed();
@@ -788,7 +806,14 @@ impl<H: HashRetention> Automerge<H> {
         self.write_frontier.ids()
     }
 
-    pub(crate) fn write_frontier(&self) -> &WriteFrontier {
+    /// The write-frontier, per [`Author`], as
+    /// [`WriteFrontier`](crate::next::WriteFrontier). A boundary named by a
+    /// hash this document has never held is left out.
+    pub fn write_frontier(&self) -> crate::next::WriteFrontier {
+        self.write_frontier.ids().into()
+    }
+
+    pub(crate) fn frontier_policy(&self) -> &WriteFrontier {
         &self.write_frontier
     }
 
@@ -918,7 +943,7 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     /// Start a transaction.
-    pub fn transaction(&mut self) -> Transaction<'_, H> {
+    pub fn transaction(&mut self) -> Transaction<'_, H, S> {
         let args = self.transaction_args(None);
         Transaction::new(self, args)
     }
@@ -927,7 +952,7 @@ impl<H: HashRetention> Automerge<H> {
     pub fn transaction_at(
         &mut self,
         heads: &[ChangeId],
-    ) -> Result<Transaction<'_, H>, AutomergeError> {
+    ) -> Result<Transaction<'_, H, S>, AutomergeError> {
         self.change_ids_to_hashes(heads)?;
         let args = self.transaction_args(Some(heads));
         Ok(Transaction::new(self, args))
@@ -937,7 +962,7 @@ impl<H: HashRetention> Automerge<H> {
     pub fn into_transaction(
         self,
         heads: Option<&[ChangeId]>,
-    ) -> Result<OwnedTransaction<H>, AutomergeError> {
+    ) -> Result<OwnedTransaction<H, S>, AutomergeError> {
         OwnedTransaction::new(self, heads)
     }
 
@@ -1004,7 +1029,7 @@ impl<H: HashRetention> Automerge<H> {
     /// afterwards.
     pub fn transact<F, O, E>(&mut self, f: F) -> tx::Result<O, E>
     where
-        F: FnOnce(&mut Transaction<'_, H>) -> Result<O, E>,
+        F: FnOnce(&mut Transaction<'_, H, S>) -> Result<O, E>,
     {
         self.transact_with_impl(None::<&dyn Fn(&O) -> CommitOptions>, f)
     }
@@ -1012,7 +1037,7 @@ impl<H: HashRetention> Automerge<H> {
     /// Like [`Self::transact()`] but with a function for generating the commit options.
     pub fn transact_with<F, O, E, C>(&mut self, c: C, f: F) -> tx::Result<O, E>
     where
-        F: FnOnce(&mut Transaction<'_, H>) -> Result<O, E>,
+        F: FnOnce(&mut Transaction<'_, H, S>) -> Result<O, E>,
         C: FnOnce(&O) -> CommitOptions,
     {
         // FIXME
@@ -1021,7 +1046,7 @@ impl<H: HashRetention> Automerge<H> {
 
     fn transact_with_impl<F, O, E, C>(&mut self, c: Option<C>, f: F) -> tx::Result<O, E>
     where
-        F: FnOnce(&mut Transaction<'_, H>) -> Result<O, E>,
+        F: FnOnce(&mut Transaction<'_, H, S>) -> Result<O, E>,
         C: FnOnce(&O) -> CommitOptions,
     {
         let mut tx = self.transaction();
@@ -1162,7 +1187,7 @@ impl<H: HashRetention> Automerge<H> {
         let mut f = Self::empty(self.text_encoding());
         f.set_gc_mode(self.gc_mode());
         let clock = self.change_graph.calculate_clock(nodes);
-        if let Some(bundle) = self.bundle_nodes(self.change_graph.nodes_covered_by(&clock), &[])? {
+        if let Some(bundle) = self.bundle_nodes(self.change_graph.nodes_covered_by(&clock))? {
             f.apply_bundle(bundle)?;
         }
         f.set_write_frontier_boundaries(write_frontier);
@@ -1268,8 +1293,8 @@ impl<H: HashRetention> Automerge<H> {
     pub(crate) fn load_as(data: &[u8], mut options: LoadOptions) -> Result<Self, AutomergeError> {
         if let Some(verifier) = options.attested.take() {
             assert!(
-                H::AUDIT == AuditMode::Enabled,
-                "attested mode needs a document that retains every change hash"
+                S::ATTESTABLE,
+                "attested mode needs a document type that can attest"
             );
             return Self::load_attested(data, verifier, options);
         }
@@ -1382,7 +1407,21 @@ impl<H: HashRetention> Automerge<H> {
     /// change in future.
     pub fn load_incremental(&mut self, data: &[u8]) -> Result<usize, AutomergeError> {
         if self.is_attested() {
-            let groups = crate::storage::load::parse_groups(data, false)?;
+            let (mut groups, data) = match crate::storage::load::parse_signed_document_bundle(data)
+            {
+                Some((bundle, signatures, consumed)) => (
+                    crate::automerge::attestation::persistence::verify_bundle_history(
+                        bundle,
+                        &signatures,
+                        self.text_encoding(),
+                    )?
+                    .into_snapshot()
+                    .groups,
+                    &data[consumed..],
+                ),
+                None => (Vec::new(), data),
+            };
+            groups.extend(crate::storage::load::parse_groups(data, false)?);
             let groups = self.expand_signed_snapshots(groups)?;
             let start = self.ops.len();
             self.admit_loaded_groups(groups)?;
@@ -1617,16 +1656,18 @@ impl<H: HashRetention> Automerge<H> {
     /// history is transferred, as complete groups with their proofs.
     ///
     /// [`AttestationError::MergeModeMismatch`]: crate::signature::error::AttestationError::MergeModeMismatch
-    pub fn merge<H2: HashRetention>(
+    pub fn merge<H2: Supports<S2>, S2: Signing>(
         &mut self,
-        other: &mut Automerge<H2>,
+        other: &mut Automerge<H2, S2>,
     ) -> Result<Vec<ChangeId>, AutomergeError> {
         self.try_guard_mode(&other.attestation)?;
         if self.is_attested() {
-            let mut groups = other.published_groups(&self.published_heads());
-            // oldest first, so admission resolves causal context in one pass
-            groups.reverse();
-            let groups = groups.into_iter().map(LoadedGroup::from).collect();
+            let known = self
+                .published_head_ids()
+                .iter()
+                .filter_map(|id| other.node_for_change_id(id))
+                .collect();
+            let groups = other.published_loaded_groups(known)?;
             self.admit_loaded_groups(groups)?;
             return Ok(self.get_heads());
         }
@@ -1646,7 +1687,10 @@ impl<H: HashRetention> Automerge<H> {
 
     pub(crate) fn save_with(&self, options: SaveOptions, names: NameHashes) -> Vec<u8> {
         if self.is_attested() {
-            return self.save_published(&[]);
+            if H::AUDIT == AuditMode::Enabled {
+                return self.save_published_snapshot(options.compress());
+            }
+            return self.save_published_bundle(&options);
         }
         let mut bytes = if options.format == SaveFormat::Legacy {
             // the actor table is written verbatim, so unused actors would be saved
@@ -1684,7 +1728,7 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     #[cfg(test)]
-    pub fn debug_cmp<H2: HashRetention>(&self, other: &Automerge<H2>) {
+    pub fn debug_cmp<H2: Supports<S2>, S2: Signing>(&self, other: &Automerge<H2, S2>) {
         self.ops.debug_cmp(&other.ops);
     }
 
@@ -1698,7 +1742,7 @@ impl<H: HashRetention> Automerge<H> {
     /// Load `bytes` as this document's mode reads them.
     pub(crate) fn verify_saved(&self, bytes: &[u8]) -> Result<(), AutomergeError> {
         let mut options = LoadOptions::new().text_encoding(self.text_encoding());
-        if let attestation::AttestationState::Attested(state) = &self.attestation {
+        if let Some(state) = self.attestation.attested() {
             options.attested = Some(state.verifier().clone());
         }
         Self::load_as(bytes, options)?;
@@ -1725,15 +1769,7 @@ impl<H: HashRetention> Automerge<H> {
         let members = self.change_graph.bundle_members(&nodes);
         let storage = Bundle::storage_for_document(&self.ops, &self.change_graph, &members)?;
         let heads = self.get_head_hashes();
-        let external_deps: [ChangeHash; 0] = [];
-        self.assemble_bundle(
-            &self.change_graph,
-            &heads,
-            &external_deps,
-            &members,
-            storage,
-            names,
-        )
+        self.assemble_bundle(&self.change_graph, &heads, &members, storage, names)
     }
 
     /// The fragments, loose commits included, holding a change `heads` does
@@ -1769,20 +1805,11 @@ impl<H: HashRetention> Automerge<H> {
         partial: bool,
     ) -> Result<Vec<FragmentMeta>, AutomergeError> {
         if self.is_attested() {
-            let known: Vec<ChangeHash> = heads
+            let known = heads
                 .iter()
-                .filter_map(|id| {
-                    self.change_graph
-                        .get_hash_for_change_id(id, &self.ops.actors)
-                        .ok()
-                })
+                .filter_map(|id| self.node_for_change_id(id))
                 .collect();
-            let mut groups = self.published_groups(&known);
-            groups.reverse();
-            return Ok(groups
-                .iter()
-                .map(|g| self.hash_fragment_meta(&g.fragment))
-                .collect());
+            return Ok(self.published_metas(known));
         }
         if partial {
             let (_, parts) = self.pieces_after(heads);
@@ -1921,14 +1948,12 @@ impl<H: HashRetention> Automerge<H> {
     ) -> Result<Option<Bundle>, AutomergeError> {
         let clock = self.seq_clock_for_ids_lossy(heads);
         let fresh = self.change_graph.nodes_above(clock);
-        let boundary = self.change_ids_to_hashes_lossy(heads);
-        self.bundle_nodes(fresh, &boundary)
+        self.bundle_nodes(fresh)
     }
 
     fn bundle_nodes(
         &self,
         nodes: Vec<crate::change_graph::NodeIdx>,
-        boundary: &[ChangeHash],
     ) -> Result<Option<Bundle>, AutomergeError> {
         if nodes.is_empty() {
             return Ok(None);
@@ -1945,19 +1970,9 @@ impl<H: HashRetention> Automerge<H> {
                     .ok_or(AutomergeError::AuditModeRequired)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let boundary: Vec<ChangeHash> = boundary
-            .iter()
-            .copied()
-            .filter(|h| {
-                self.change_graph
-                    .node_by_hash(h)
-                    .is_some_and(|n| nodes.binary_search(&n).is_err())
-            })
-            .collect();
         Ok(Some(self.assemble_bundle(
             &self.change_graph,
             &heads,
-            &boundary,
             &members,
             storage,
             NameHashes::All,
@@ -1983,14 +1998,7 @@ impl<H: HashRetention> Automerge<H> {
         options: SaveOptions,
     ) -> Result<Vec<u8>, AutomergeError> {
         if self.is_attested() {
-            let known = heads
-                .iter()
-                .map(|id| {
-                    self.change_graph
-                        .get_hash_for_change_id(id, &self.ops.actors)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            return Ok(self.save_published(&known));
+            return self.save_published(heads);
         }
         if options.format == SaveFormat::Legacy {
             let mut bytes = vec![];
@@ -2051,11 +2059,7 @@ impl<H: HashRetention> Automerge<H> {
         };
         // widened past parents whose hashes were freed, as `save_after` is
         let nodes = self.change_graph.nodes_back_to_retained([node]);
-        let deps: Vec<ChangeHash> = nodes
-            .iter()
-            .flat_map(|n| self.change_graph.parent_hashes(*n))
-            .collect();
-        self.bundle_nodes(nodes, &deps)
+        self.bundle_nodes(nodes)
     }
 
     fn last_local_change_id(&self) -> Option<ChangeId> {
@@ -2218,10 +2222,7 @@ impl<H: HashRetention> Automerge<H> {
 
     /// Reject a merge between documents of different attestation modes, before
     /// either changes.
-    pub(crate) fn try_guard_mode(
-        &self,
-        other: &attestation::AttestationState,
-    ) -> Result<(), AutomergeError> {
+    pub(crate) fn try_guard_mode<S2: Signing>(&self, other: &S2) -> Result<(), AutomergeError> {
         if !self.attestation.is_same_mode(other) {
             return Err(AttestationError::MergeModeMismatch.into());
         }
@@ -2255,16 +2256,27 @@ impl<H: HashRetention> Automerge<H> {
     /// The published history outside `known_heads`' past, as whole proved
     /// fragments, oldest first, each followed by its signatures. Drafts and
     /// pending groups are never saved.
-    fn save_published(&self, known_heads: &[ChangeHash]) -> Vec<u8> {
-        let mut groups = self.published_groups(known_heads);
-        groups.reverse();
-        let metas = groups
+    fn save_published(&self, known_heads: &[ChangeId]) -> Result<Vec<u8>, AutomergeError> {
+        let known = known_heads
             .iter()
-            .map(|g| self.hash_fragment_meta(&g.fragment))
-            .collect();
-        self.own_fragments(metas)
+            .map(|id| {
+                self.node_for_change_id(id)
+                    .ok_or(AutomergeError::InvalidSeq(id.seq()))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(self
+            .own_fragments(self.published_metas(known))
             .into_iter()
             .flat_map(|f| f.bytes)
+            .collect())
+    }
+
+    /// Oldest first.
+    fn published_metas(&self, known: Vec<crate::change_graph::NodeIdx>) -> Vec<FragmentMeta> {
+        self.published_fragments(known)
+            .iter()
+            .rev()
+            .map(|f| self.node_fragment_meta(f))
             .collect()
     }
 
@@ -2276,13 +2288,13 @@ impl<H: HashRetention> Automerge<H> {
         options: LoadOptions,
     ) -> Result<Self, AutomergeError> {
         use crate::storage::load::FailureKind;
-        let mut doc = Self::with_config(crate::Config {
-            text_encoding: options.text_encoding,
-            author: crate::config::DocumentAuthor::Verifier(verifier),
-        })
-        .with_write_frontier_boundaries(options.write_frontier);
         let strict = options.on_partial_load == OnPartialLoad::Error;
         let migration = options.string_migration;
+        let (leading_bundle, data) = match crate::storage::load::parse_signed_document_bundle(data)
+        {
+            Some((bundle, signatures, consumed)) => (Some((bundle, signatures)), &data[consumed..]),
+            None => (None, data),
+        };
         let (mut groups, failure) = crate::storage::load::parse_groups_signed(data);
         if let Some((error, kind)) = failure {
             // Damaged proof and unrecognised chunk types are never skippable
@@ -2306,10 +2318,60 @@ impl<H: HashRetention> Automerge<H> {
                 groups.pop();
             }
         }
+        let mut drafts = Vec::new();
+        // a next document restores its author's unpublished drafts; audit
+        // mode refuses unsigned changes, as main does
+        if H::AUDIT == AuditMode::Disabled {
+            groups.retain_mut(|group| match (&group.signatures, &mut group.body) {
+                (None, LoadedGroupBody::Changes(changes)) => {
+                    drafts.append(changes);
+                    false
+                }
+                _ => true,
+            });
+        }
+        use crate::automerge::attestation::persistence;
+        let leading = match leading_bundle {
+            Some((bundle, signatures)) => Some(persistence::verify_bundle_history(
+                bundle,
+                &signatures,
+                options.text_encoding,
+            )?),
+            None => match groups.first() {
+                Some(LoadedGroup {
+                    body: LoadedGroupBody::Document(document),
+                    signatures: Some(signatures),
+                    ..
+                }) => {
+                    let history = persistence::verify_snapshot_history(
+                        document,
+                        signatures,
+                        options.text_encoding,
+                    )?;
+                    groups.remove(0);
+                    Some(history)
+                }
+                _ => None,
+            },
+        };
+        let mut doc = match leading {
+            Some(history) => {
+                let (scratch, proofs) = history.into_parts();
+                Self::adopt_verified_snapshot(scratch, &proofs, verifier)
+            }
+            None => Self::with_config(crate::Config {
+                text_encoding: options.text_encoding,
+                author: crate::config::DocumentAuthor::Verifier(verifier),
+            }),
+        }
+        .with_write_frontier_boundaries(options.write_frontier);
         let groups = doc.expand_signed_snapshots(groups)?;
         doc.admit_loaded_groups(groups)?;
         if doc.attestation.has_pending_groups() && strict {
             return Err(AutomergeError::MissingDeps);
+        }
+        if !drafts.is_empty() {
+            doc.restore_drafts(drafts)?;
         }
         // new local work: an unpublished draft until signed
         if let StringMigration::ConvertToText = migration {
@@ -2324,10 +2386,7 @@ impl<H: HashRetention> Automerge<H> {
         if !self.is_attested() {
             return self.get_heads();
         }
-        self.published_heads()
-            .iter()
-            .filter_map(|h| self.hash_to_change_id(h).ok().flatten())
-            .collect()
+        self.published_head_ids()
     }
 
     /// Record a local commit as an unpublished attestation draft.
@@ -2335,7 +2394,9 @@ impl<H: HashRetention> Automerge<H> {
         if !self.is_attested() {
             return;
         }
-        self.attestation.record_local_change(hash);
+        let node = crate::change_graph::NodeIdx(self.change_graph.len() as u32 - 1);
+        debug_assert_eq!(self.change_graph.hash_for_node(node), Some(hash));
+        self.attestation.record_local_change(node, hash);
         self.attestation
             .changes_added(&self.change_graph, &self.authors, [hash]);
     }
@@ -2346,10 +2407,12 @@ impl<H: HashRetention> Automerge<H> {
             .lookup_actor(change.actor_id())
             .expect("Change's actor not already in the document");
 
+        self.change_graph.hold_fragments(self.is_attested());
         let owes_gc = self
             .change_graph
             .add_change(change, actor_index, &mut self.authors)
             .expect("Change's deps should already be in the document");
+        self.change_graph.hold_fragments(false);
         if owes_gc | self.rebuild_unhashed_fragment_pins() {
             self.change_graph.gc_after_batch();
         }
@@ -2687,7 +2750,7 @@ impl<H: HashRetention> Automerge<H> {
                 .unwrap_or_default()
                 .iter()
                 .rev()
-                .map(|f| self.hash_fragment_meta(f))
+                .map(|f| self.node_fragment_meta(f))
                 .collect();
         }
         self.change_graph
@@ -2709,58 +2772,60 @@ impl<H: HashRetention> Automerge<H> {
             .attestation
             .is_fragment_proved(&self.change_graph, &self.authors, head)
         {
-            Some(true) => Some(self.hash_fragment_meta(&self.change_graph.hash_fragment(head)?)),
+            Some(true) => {
+                let node = self.change_graph.node_by_hash(&head)?;
+                Some(self.node_fragment_meta(&self.change_graph.node_fragment(node)))
+            }
             Some(false) => None,
             None => self.change_graph.get_fragment_meta(head, &self.ops.actors),
         }
     }
 
     fn own_fragments(&self, metas: Vec<FragmentMeta>) -> Vec<Fragment> {
-        let fragments = self
-            .encode_fragment_metas(metas)
-            .expect("encoding the fragments this document lists");
-        self.with_proofs(fragments)
+        self.encode_proved_fragments(metas)
+            .expect("encoding the fragments this document lists")
             .expect("a attestation document lists only proved fragments")
     }
 
-    fn hash_fragment_meta(&self, f: &crate::admission::HashFragment) -> FragmentMeta {
-        let nodes: Vec<_> = f
-            .members
-            .iter()
-            .map(|h| {
-                self.change_graph
-                    .node_by_hash(h)
-                    .expect("fragment member is in the graph")
-            })
-            .collect();
+    /// # Panics
+    ///
+    /// If the fragment's head or a boundary change has no hash; neither is
+    /// ever freed.
+    fn node_fragment_meta(&self, f: &crate::admission::NodeFragment) -> FragmentMeta {
+        let hash = |n: &crate::change_graph::NodeIdx| {
+            self.change_graph
+                .hash_for_node(*n)
+                .expect("fragment heads and boundaries keep their hashes")
+        };
         self.change_graph.export_fragment(
-            f.head,
+            hash(&f.head),
             f.level,
-            f.boundary.clone(),
-            &nodes,
+            f.boundary.iter().map(hash).collect(),
+            &f.members,
             &self.ops.actors,
         )
     }
 
-    /// In a attestation document, each fragment's bytes followed by its proof;
-    /// `None` if a fragment is not a proved canonical one.
-    fn with_proofs(&self, mut fragments: Vec<Fragment>) -> Option<Vec<Fragment>> {
-        if !self.is_attested() {
-            return Some(fragments);
+    /// The signatures proving `meta`'s fragment, each with the change and
+    /// hash it covers; `None` if it is not a proved canonical fragment.
+    fn fragment_signatures(
+        &self,
+        meta: &FragmentMeta,
+    ) -> Option<Vec<(ChangeId, ChangeHash, crate::signature::Signature)>> {
+        let head = self.change_graph.node_by_hash(&meta.head)?;
+        let canonical = self.change_graph.node_fragment(head);
+        if self.node_fragment_meta(&canonical).normalized() != meta.normalized() {
+            return None;
         }
-        for fragment in &mut fragments {
-            let canonical = self.change_graph.hash_fragment(fragment.meta.head)?;
-            if self.hash_fragment_meta(&canonical).normalized() != fragment.meta.normalized() {
-                return None;
-            }
-            let proof = self.attestation.fragment_proof(
-                &self.change_graph,
-                &self.authors,
-                fragment.meta.head,
-            )?;
-            fragment.bytes.extend_from_slice(proof.bytes());
-        }
-        Some(fragments)
+        let proof =
+            self.attestation
+                .fragment_proof(&self.change_graph, &self.authors, meta.head)?;
+        Some(
+            proof
+                .into_iter()
+                .map(|(n, h, s)| (self.change_graph.change_id(n, &self.ops.actors), h, s))
+                .collect(),
+        )
     }
 
     fn fragment_nodes(
@@ -2810,17 +2875,12 @@ impl<H: HashRetention> Automerge<H> {
             .iter()
             .map(hash_of)
             .collect::<Result<Vec<_>, _>>()?;
-        let boundary_hashes = boundary_nodes
-            .iter()
-            .map(hash_of)
-            .collect::<Result<Vec<_>, _>>()?;
 
         let members = self.change_graph.bundle_members(&members);
         let storage = Bundle::storage_for_nodes(&self.ops, &self.change_graph, &members)?;
         self.assemble_bundle(
             &self.change_graph,
             &head_hashes,
-            &boundary_hashes,
             &members,
             storage,
             NameHashes::All,
@@ -2858,16 +2918,9 @@ impl<H: HashRetention> Automerge<H> {
                 sorted(f.checkpoints.clone()),
                 "derived checkpoints disagree with the fragment's",
             );
-            debug_assert_eq!(
-                sorted(bundle.boundary.iter().map(|(h, _)| *h).collect()),
-                sorted(
-                    f.boundary
-                        .iter()
-                        .copied()
-                        .filter(|h| bundle.deps().contains(h))
-                        .collect()
-                ),
-                "derived boundary disagrees with the fragment's",
+            debug_assert!(
+                bundle.boundary.is_empty(),
+                "a fragment's bundle pins only its deps",
             );
             let mut derived: Vec<ChangeId> = bundle
                 .member_actors
@@ -2897,7 +2950,6 @@ impl<H: HashRetention> Automerge<H> {
         self.assemble_bundle(
             &self.change_graph,
             &[f.head],
-            &f.boundary,
             &members,
             storage,
             NameHashes::All,
@@ -2908,7 +2960,6 @@ impl<H: HashRetention> Automerge<H> {
         &self,
         graph: &crate::change_graph::ChangeGraph<H>,
         heads: &[ChangeHash],
-        boundary: &[ChangeHash],
         members: &crate::change_graph::Members<'_>,
         storage: BundleStorage<'static, Verified>,
         names: NameHashes,
@@ -2944,10 +2995,9 @@ impl<H: HashRetention> Automerge<H> {
         // the receiver needs the outside hashes its fragments pin that
         // aren't deps already
         let deps: HashSet<&ChangeHash> = storage.deps().iter().collect();
-        let mut boundary: Vec<ChangeHash> = boundary
+        let mut boundary: Vec<ChangeHash> = outside
             .iter()
-            .filter(|h| deps.contains(h))
-            .chain(outside.iter().filter(|h| !deps.contains(h)))
+            .filter(|h| !deps.contains(h))
             .copied()
             .collect();
         boundary.sort_unstable();
@@ -2980,6 +3030,7 @@ impl<H: HashRetention> Automerge<H> {
             dep_ids,
             member_actors,
             member_seqs,
+            signatures: Vec::new(),
             storage,
         })
     }
@@ -2992,15 +3043,16 @@ impl<H: HashRetention> Automerge<H> {
         &self,
         metas: I,
     ) -> Result<Vec<Fragment>, AutomergeError> {
-        let fragments = self.encode_fragment_metas(metas)?;
-        self.with_proofs(fragments)
+        self.encode_proved_fragments(metas)?
             .ok_or_else(|| AttestationError::BundleNotSupported.into())
     }
 
-    fn encode_fragment_metas<I: IntoIterator<Item = FragmentMeta>>(
+    /// Each fragment as a bundle, signed in an attested document; `None`
+    /// there if one is not a proved canonical fragment.
+    fn encode_proved_fragments<I: IntoIterator<Item = FragmentMeta>>(
         &self,
         metas: I,
-    ) -> Result<Vec<Fragment>, AutomergeError> {
+    ) -> Result<Option<Vec<Fragment>>, AutomergeError> {
         let parts = metas
             .into_iter()
             .map(|f| {
@@ -3008,7 +3060,27 @@ impl<H: HashRetention> Automerge<H> {
                 Ok((f, nodes))
             })
             .collect::<Result<Vec<_>, AutomergeError>>()?;
-        self.encode_fragments(&self.change_graph, parts)
+        if !self.is_attested() {
+            return self.encode_fragments(&self.change_graph, parts).map(Some);
+        }
+        let mut fragments = Vec::with_capacity(parts.len());
+        let mut proved = true;
+        self.fragment_bundles(&self.change_graph, parts, |meta, mut bundle| {
+            match self.fragment_signatures(&meta) {
+                Some(signatures) => {
+                    bundle
+                        .sign(signatures)
+                        .expect("a fragment's proof covers its members");
+                    fragments.push(Fragment {
+                        meta,
+                        bytes: bundle.bytes(),
+                    });
+                }
+                None => proved = false,
+            }
+            Ok(())
+        })?;
+        Ok(proved.then_some(fragments))
     }
 
     /// `nodes` ascending.
@@ -3017,9 +3089,26 @@ impl<H: HashRetention> Automerge<H> {
         graph: &crate::change_graph::ChangeGraph<H>,
         parts: Vec<(FragmentMeta, Vec<crate::change_graph::NodeIdx>)>,
     ) -> Result<Vec<Fragment>, AutomergeError> {
+        let mut fragments = Vec::with_capacity(parts.len());
+        self.fragment_bundles(graph, parts, |meta, bundle| {
+            fragments.push(Fragment {
+                meta,
+                bytes: bundle.bytes(),
+            });
+            Ok(())
+        })?;
+        Ok(fragments)
+    }
+
+    /// `nodes` ascending.
+    fn fragment_bundles(
+        &self,
+        graph: &crate::change_graph::ChangeGraph<H>,
+        parts: Vec<(FragmentMeta, Vec<crate::change_graph::NodeIdx>)>,
+        mut each: impl FnMut(FragmentMeta, Bundle) -> Result<(), AutomergeError>,
+    ) -> Result<(), AutomergeError> {
         // each bundle holds several KB until its batch is encoded
         const BATCH: usize = 4096;
-        let mut fragments = Vec::with_capacity(parts.len());
         let mut parts = parts.into_iter().peekable();
         while parts.peek().is_some() {
             let (metas, nodes): (Vec<_>, Vec<_>) = parts.by_ref().take(BATCH).unzip();
@@ -3027,21 +3116,43 @@ impl<H: HashRetention> Automerge<H> {
             // one shared pass rather than a document walk per bundle
             let storages = Bundle::storage_for_node_sets(&self.ops, graph, &members)?;
             for ((meta, m), storage) in metas.into_iter().zip(&members).zip(storages) {
-                let bundle = self.assemble_bundle(
-                    graph,
-                    &[meta.head],
-                    &meta.boundary,
-                    m,
-                    storage,
-                    NameHashes::All,
-                )?;
-                fragments.push(Fragment {
-                    meta,
-                    bytes: bundle.bytes(),
-                });
+                let bundle =
+                    self.assemble_bundle(graph, &[meta.head], m, storage, NameHashes::All)?;
+                each(meta, bundle)?;
             }
         }
-        Ok(fragments)
+        Ok(())
+    }
+
+    /// The published history outside the past of `known`, oldest first, as
+    /// the groups a peer receives: each fragment's changes with its proof.
+    fn published_loaded_groups(
+        &self,
+        known: Vec<crate::change_graph::NodeIdx>,
+    ) -> Result<Vec<LoadedGroup>, AutomergeError> {
+        let parts = self
+            .published_metas(known)
+            .into_iter()
+            .map(|f| {
+                let nodes = self.fragment_nodes(&f)?;
+                Ok((f, nodes))
+            })
+            .collect::<Result<Vec<_>, AutomergeError>>()?;
+        let mut groups = Vec::with_capacity(parts.len());
+        self.fragment_bundles(&self.change_graph, parts, |meta, mut bundle| {
+            let proof = self
+                .fragment_signatures(&meta)
+                .expect("published cover fragments carry complete resident proof");
+            bundle
+                .sign(proof)
+                .expect("a fragment's proof covers its members");
+            groups.push(
+                LoadedGroup::from_bundle(&bundle, Some(bundle.signature_entries()))
+                    .map_err(AutomergeError::Load)?,
+            );
+            Ok(())
+        })?;
+        Ok(groups)
     }
 
     /// Apply a bundle's changes. To apply one bundle to several documents,
@@ -3558,7 +3669,7 @@ pub(crate) struct BundlePlan<'b> {
     retained_nodes: Vec<(crate::change_graph::NodeIdx, ChangeHash)>,
 }
 
-impl<H: HashRetention> Automerge<H> {
+impl<H: Supports<S>, S: Signing> Automerge<H, S> {
     /// Test support: panics if the op columns are out of order, their
     /// indexes are stale, or they do not reproduce the document's history.
     #[doc(hidden)]
@@ -3600,10 +3711,13 @@ impl<H: HashRetention> Automerge<H> {
         Ok(collected.hashes)
     }
 
-    fn map_graph<H2: HashRetention>(
+    /// # Panics
+    ///
+    /// If the document is attested and `S2` cannot attest.
+    fn map_graph<H2: Supports<S2>, S2: Signing>(
         self,
         f: impl FnOnce(ChangeGraph<H>) -> ChangeGraph<H2>,
-    ) -> Automerge<H2> {
+    ) -> Automerge<H2, S2> {
         let Automerge {
             staged,
             staged_bundles,
@@ -3632,7 +3746,7 @@ impl<H: HashRetention> Automerge<H> {
             actor,
             diff_cursor,
             author,
-            attestation,
+            attestation: S2::from_runtime(attestation.into_runtime()),
         }
     }
 
@@ -3857,9 +3971,9 @@ impl<H: HashRetention> Automerge<H> {
     /// [`Self::get_changes_added`] as change chunks.
     ///
     /// May return [`AutomergeError::AuditModeRequired`] outside audit mode.
-    pub fn get_changes_added_legacy<H2: HashRetention>(
+    pub fn get_changes_added_legacy<H2: Supports<S2>, S2: Signing>(
         &self,
-        other: &Automerge<H2>,
+        other: &Automerge<H2, S2>,
     ) -> Result<Vec<Change>, AutomergeError> {
         match self.get_changes_added(other)? {
             Some(bundle) => bundle.to_changes(),
@@ -3868,9 +3982,9 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     /// Get changes in `other` that are not in `self`
-    pub fn get_changes_added<H2: HashRetention>(
+    pub fn get_changes_added<H2: Supports<S2>, S2: Signing>(
         &self,
-        other: &Automerge<H2>,
+        other: &Automerge<H2, S2>,
     ) -> Result<Option<Bundle>, AutomergeError> {
         // per-actor sequences are linear, so a change in `other` is new
         // exactly when our seq clock does not cover it
@@ -3912,8 +4026,7 @@ impl<H: HashRetention> Automerge<H> {
             }
         }
         let nodes = other.change_graph.nodes_above(exclude);
-        let boundary = self.get_head_hashes();
-        other.bundle_nodes(nodes, &boundary)
+        other.bundle_nodes(nodes)
     }
 
     /// Get the hash of the change that contains the given `opid`.
@@ -4528,10 +4641,11 @@ impl Automerge<Retained> {
     ///
     /// # Errors
     ///
-    /// [`AttestationError::AuditModeRequired`] if `config` selects attestation.
+    /// [`AttestationError::SignedTypeRequired`] if `config` selects
+    /// attestation; use [`Self::signed`] instead.
     pub fn from_config(config: crate::Config) -> Result<Self, AttestationError> {
         if config.author.is_attested() {
-            return Err(AttestationError::AuditModeRequired);
+            return Err(AttestationError::SignedTypeRequired);
         }
         Ok(Self::with_config(config))
     }
@@ -4560,8 +4674,16 @@ impl Automerge<Retained> {
     /// # Arguments
     /// * `data` - The data to load
     /// * `options` - The options to use when loading
+    ///
+    /// # Errors
+    ///
+    /// [`AttestationError::SignedTypeRequired`] if `options` select
+    /// attestation; use [`Self::load_signed`] instead.
     #[tracing::instrument(skip(data), err)]
     pub fn load_with_options(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
+        if options.attested.is_some() {
+            return Err(AttestationError::SignedTypeRequired.into());
+        }
         Self::load_as(data, options)
     }
 
@@ -4581,14 +4703,64 @@ impl Automerge<Retained> {
             Err(error) => Err(error),
         }
     }
+}
 
+impl Automerge<Retained, Signed> {
+    /// Create a signed document from construction-time choices.
+    ///
+    /// # Errors
+    ///
+    /// [`AttestationError::AttestedAuthorRequired`] unless `config` selects
+    /// attestation with [`crate::Config::attested`].
+    pub fn signed(config: crate::Config) -> Result<Self, AttestationError> {
+        if !config.author.is_attested() {
+            return Err(AttestationError::AttestedAuthorRequired);
+        }
+        Ok(Self::with_config(config))
+    }
+
+    /// Load a signed document, verifying the signatures of its published
+    /// history.
+    ///
+    /// # Errors
+    ///
+    /// [`AttestationError::AttestedAuthorRequired`] unless `options` select
+    /// attestation with [`LoadOptions::attested`].
+    #[tracing::instrument(skip(data), err)]
+    pub fn load_signed(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
+        if options.attested.is_none() {
+            return Err(AttestationError::AttestedAuthorRequired.into());
+        }
+        Self::load_as(data, options)
+    }
+}
+
+impl Automerge<Retained, Runtime> {
+    /// Create a document from construction-time choices, attested or not.
+    #[doc(hidden)]
+    pub fn runtime_signed(config: crate::Config) -> Self {
+        Self::with_config(config)
+    }
+
+    /// Load a document, attested if `options` select it.
+    #[doc(hidden)]
+    #[tracing::instrument(skip(data), err)]
+    pub fn load_runtime_signed(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
+        Self::load_as(data, options)
+    }
+}
+
+impl<S: Signing> Automerge<Retained, S>
+where
+    Retained: Supports<S>,
+{
     /// Convert to a document that keeps every change hash.
     ///
     /// Costs about as much as a full load. Fails with [`AutomergeError::InvalidHash`] if a hash the
     /// document already held does not match its change; the document then
     /// comes back unchanged, inside the error.
     #[doc(hidden)]
-    pub fn enable_audit_mode(self) -> Result<Automerge<Full>, EnableAuditModeError<Self>> {
+    pub fn enable_audit_mode(self) -> Result<Automerge<Full, Runtime>, EnableAuditModeError<Self>> {
         match self.verified_hashes() {
             Ok(hashes) => Ok(self.into_full_with(hashes)),
             Err(error) => Err(EnableAuditModeError {
@@ -4598,7 +4770,7 @@ impl Automerge<Retained> {
         }
     }
 
-    pub(crate) fn into_full_with(self, hashes: Vec<ChangeHash>) -> Automerge<Full> {
+    pub(crate) fn into_full_with(self, hashes: Vec<ChangeHash>) -> Automerge<Full, Runtime> {
         self.map_graph(|graph| graph.into_full(hashes))
     }
 
@@ -4611,7 +4783,7 @@ impl Automerge<Retained> {
     }
 }
 
-impl Automerge<Full> {
+impl Automerge<Full, Runtime> {
     /// Convert to a document that keeps only the hashes it needs.
     ///
     /// Fails with [`AttestationError::AuditModeRequired`] for an attested
@@ -4629,9 +4801,15 @@ impl Automerge<Full> {
 
     /// # Panics
     ///
-    /// For an attested document.
-    pub(crate) fn into_retained(mut self) -> Automerge<Retained> {
-        assert!(!self.is_attested(), "attested documents keep every hash");
+    /// For an attested document, unless `S2` can attest.
+    pub(crate) fn into_retained<S2: Signing>(mut self) -> Automerge<Retained, S2>
+    where
+        Retained: Supports<S2>,
+    {
+        assert!(
+            S2::ATTESTABLE || !self.is_attested(),
+            "attested documents need a document type that can attest"
+        );
         // before interior hashes are freed
         self.pin_resolved_boundaries();
         self.staged = StagedChanges::new();
@@ -4663,7 +4841,7 @@ impl Automerge<Full> {
     }
 }
 
-impl<H: HashRetention> Automerge<H> {
+impl<H: Supports<S>, S: Signing> Automerge<H, S> {
     pub(crate) fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {
         let obj = obj.as_ref();
         let opid = self.exid_to_opid(obj)?;
@@ -4707,10 +4885,11 @@ impl<H: HashRetention> Automerge<H> {
     }
 }
 
-impl<H: HashRetention> ScopedRead for Automerge<H> {
+impl<H: Supports<S>, S: Signing> ScopedRead for Automerge<H, S> {
     type Retention = H;
+    type Signing = S;
 
-    fn doc(&self) -> &Automerge<H> {
+    fn doc(&self) -> &Automerge<H, S> {
         self
     }
 
@@ -4846,9 +5025,10 @@ mod dirty_diff_tests {
 
     use crate::{
         exid::ExId,
-        hash_retention::{Full, HashRetention},
+        hash_retention::{Full, Supports},
         marks::{ExpandMark, Mark},
         op_set2::types::Action,
+        signing::{Runtime, Signing},
         tx::{Transactable, Transaction},
         types::ObjId,
         ActorId, ChangeId, ObjType, ScalarValue, ROOT,
@@ -4866,11 +5046,11 @@ mod dirty_diff_tests {
         Load,
     }
 
-    fn audit_doc() -> Automerge<Full> {
+    fn audit_doc() -> Automerge<Full, Runtime> {
         Automerge::new().enable_audit_mode().unwrap()
     }
 
-    fn dirty_ranges<H: HashRetention>(doc: &Automerge<H>) -> Vec<Range<usize>> {
+    fn dirty_ranges<H: Supports<S>, S: Signing>(doc: &Automerge<H, S>) -> Vec<Range<usize>> {
         doc.ops().dirty_runs().collect()
     }
 
@@ -4880,8 +5060,8 @@ mod dirty_diff_tests {
             .any(|range| range.start <= needle.start && needle.end <= range.end)
     }
 
-    fn assert_dirty_diff_matches_full<H: HashRetention>(
-        doc: &Automerge<H>,
+    fn assert_dirty_diff_matches_full<H: Supports<S>, S: Signing>(
+        doc: &Automerge<H, S>,
         before: &[ChangeId],
         after: &[ChangeId],
     ) {
@@ -4891,8 +5071,8 @@ mod dirty_diff_tests {
         assert_eq!(dirty, full, "dirty diff differs from full diff");
     }
 
-    fn assert_incremental_matches_full<H: HashRetention>(
-        doc: &mut Automerge<H>,
+    fn assert_incremental_matches_full<H: Supports<S>, S: Signing>(
+        doc: &mut Automerge<H, S>,
         before: &[ChangeId],
         after: &[ChangeId],
     ) {
@@ -4901,8 +5081,8 @@ mod dirty_diff_tests {
         assert_eq!(incremental, full, "incremental diff differs from full diff");
     }
 
-    fn assert_autocommit_incremental_matches_full<H: HashRetention>(
-        doc: &mut AutoCommit<H>,
+    fn assert_autocommit_incremental_matches_full<H: Supports<S>, S: Signing>(
+        doc: &mut AutoCommit<H, S>,
         before: &[ChangeId],
         after: &[ChangeId],
     ) {
@@ -4912,9 +5092,9 @@ mod dirty_diff_tests {
     }
 
     fn assert_local_edit_matches_full<T>(
-        setup: impl FnOnce(&mut Transaction<'_, Full>) -> T,
-        edit: impl FnOnce(&mut Transaction<'_, Full>, &T),
-    ) -> (Automerge<Full>, T) {
+        setup: impl FnOnce(&mut Transaction<'_, Full, Runtime>) -> T,
+        edit: impl FnOnce(&mut Transaction<'_, Full, Runtime>, &T),
+    ) -> (Automerge<Full, Runtime>, T) {
         let mut doc = audit_doc();
         let mut tx = doc.transaction();
         let obj = setup(&mut tx);
@@ -4932,14 +5112,14 @@ mod dirty_diff_tests {
     }
 
     #[allow(deprecated)]
-    fn assert_remote_edit_matches_full<H: HashRetention, T>(
-        mut doc1: Automerge<H>,
+    fn assert_remote_edit_matches_full<H: Supports<S>, S: Signing, T>(
+        mut doc1: Automerge<H, S>,
         remote_actor: Option<ActorId>,
-        setup: impl FnOnce(&mut Transaction<'_, H>) -> T,
-        local: impl FnOnce(&mut Transaction<'_, H>, &T),
-        remote: impl FnOnce(&mut Transaction<'_, H>, &T),
+        setup: impl FnOnce(&mut Transaction<'_, H, S>) -> T,
+        local: impl FnOnce(&mut Transaction<'_, H, S>, &T),
+        remote: impl FnOnce(&mut Transaction<'_, H, S>, &T),
         via: Via,
-    ) -> (Automerge<H>, T) {
+    ) -> (Automerge<H, S>, T) {
         let mut tx = doc1.transaction();
         let obj = setup(&mut tx);
         tx.commit();
@@ -4976,7 +5156,10 @@ mod dirty_diff_tests {
         (doc1, obj)
     }
 
-    fn put_list<H: HashRetention>(tx: &mut Transaction<'_, H>, items: &[&str]) -> ExId {
+    fn put_list<H: Supports<S>, S: Signing>(
+        tx: &mut Transaction<'_, H, S>,
+        items: &[&str],
+    ) -> ExId {
         let list = tx.put_object(ROOT, "list", ObjType::List).unwrap();
         for (index, item) in items.iter().enumerate() {
             tx.insert(&list, index, *item).unwrap();
@@ -4984,8 +5167,8 @@ mod dirty_diff_tests {
         list
     }
 
-    fn put_text<H: HashRetention>(
-        tx: &mut Transaction<'_, H>,
+    fn put_text<H: Supports<S>, S: Signing>(
+        tx: &mut Transaction<'_, H, S>,
         content: &str,
         marks: Vec<Mark>,
     ) -> ExId {
@@ -5001,11 +5184,13 @@ mod dirty_diff_tests {
         Mark::new("bold".to_string(), true, start, end)
     }
 
-    fn put_text_with_one_mark<H: HashRetention>(tx: &mut Transaction<'_, H>) -> ExId {
+    fn put_text_with_one_mark<H: Supports<S>, S: Signing>(tx: &mut Transaction<'_, H, S>) -> ExId {
         put_text(tx, "abcdef", vec![bold(2, 4)])
     }
 
-    fn put_text_with_nested_marks<H: HashRetention>(tx: &mut Transaction<'_, H>) -> ExId {
+    fn put_text_with_nested_marks<H: Supports<S>, S: Signing>(
+        tx: &mut Transaction<'_, H, S>,
+    ) -> ExId {
         put_text(
             tx,
             "abcdefghij",
@@ -5017,8 +5202,8 @@ mod dirty_diff_tests {
         )
     }
 
-    fn assert_list_dirt_on_register_boundaries<H: HashRetention>(
-        doc: &Automerge<H>,
+    fn assert_list_dirt_on_register_boundaries<H: Supports<S>, S: Signing>(
+        doc: &Automerge<H, S>,
         list: &ExId,
     ) -> Vec<Range<usize>> {
         let ranges = dirty_ranges(doc);
@@ -5957,11 +6142,11 @@ mod dirty_diff_tests {
     ];
 
     fn assert_splice_matches_full(
-        setup: fn(&mut Transaction<'_, Full>) -> ExId,
+        setup: fn(&mut Transaction<'_, Full, Runtime>) -> ExId,
         via: Via,
         (index, del, value): (usize, isize, &str),
     ) {
-        let edit = |tx: &mut Transaction<'_, Full>, text: &ExId| {
+        let edit = |tx: &mut Transaction<'_, Full, Runtime>, text: &ExId| {
             tx.splice_text(text, index, del, value).unwrap()
         };
         if via == Via::Local {
@@ -6086,7 +6271,7 @@ mod actor_hygiene_tests {
         ActorId::from(&[n, n, n, n][..])
     }
 
-    fn assert_clean<H: crate::hash_retention::HashRetention>(doc: &Automerge<H>, what: &str) {
+    fn assert_clean<H: Supports<S>, S: Signing>(doc: &Automerge<H, S>, what: &str) {
         let unused: Vec<_> = doc.change_graph.unused_actors().collect();
         assert!(
             unused.is_empty(),
@@ -6103,7 +6288,7 @@ mod actor_hygiene_tests {
         ops: usize,
     }
 
-    fn snapshot<H: crate::hash_retention::HashRetention>(doc: &mut AutoCommit<H>) -> Snapshot {
+    fn snapshot<H: Supports<S>, S: Signing>(doc: &mut AutoCommit<H, S>) -> Snapshot {
         Snapshot {
             heads: doc.get_heads(),
             actors: doc.doc.ops.actors.clone(),
@@ -6112,8 +6297,8 @@ mod actor_hygiene_tests {
     }
 
     /// The saved bytes differ: whatever was staged is saved as an orphan.
-    fn assert_unchanged<H: crate::hash_retention::HashRetention>(
-        doc: &mut AutoCommit<H>,
+    fn assert_unchanged<H: Supports<S>, S: Signing>(
+        doc: &mut AutoCommit<H, S>,
         before: &Snapshot,
         what: &str,
     ) {

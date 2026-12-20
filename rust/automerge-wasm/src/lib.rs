@@ -93,18 +93,13 @@ impl Automerge {
     ) -> Result<Automerge, error::Create> {
         let config = am::Config::default().text_encoding(TextEncoding::Utf16CodeUnit);
         let config = match author {
-            DocumentAuthor::Attested(_) if !audit_mode => {
-                return Err(error::AttestedAuthor::NeedsAuditMode.into())
-            }
             DocumentAuthor::Attested(author) => config.attested(author)?,
             DocumentAuthor::Unattested(author) => config.author(author),
         };
         let mut doc = if audit_mode {
             Doc::Audit(AutoCommit::from_config(config))
         } else {
-            Doc::Next(
-                am::next::AutoCommit::from_config(config).expect("attestation was refused above"),
-            )
+            Doc::Next(am::next::RuntimeSignedAutoCommit::runtime_signed(config))
         };
         if let Some(a) = parse_actor(actor)? {
             doc.set_actor(a)?;
@@ -1783,11 +1778,15 @@ pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load
             .migrate_strings(string_migration)
             .text_encoding(TextEncoding::Utf16CodeUnit);
         match author {
-            DocumentAuthor::Attested(_) => return Err(error::AttestedAuthor::NeedsAuditMode.into()),
+            DocumentAuthor::Attested(author) => {
+                load_options = load_options
+                    .attested(author)
+                    .map_err(error::AttestedAuthor::from)?
+            }
             DocumentAuthor::Unattested(Some(author)) => load_options = load_options.author(author),
             DocumentAuthor::Unattested(None) => {}
         }
-        Doc::Next(am::next::AutoCommit::load_with_options(
+        Doc::Next(am::next::RuntimeSignedAutoCommit::load_runtime_signed(
             &data,
             load_options,
         )?)
@@ -2236,8 +2235,6 @@ pub mod error {
         BadAuthor(#[from] BadAuthor),
         #[error("attested documents require an author option")]
         Missing,
-        #[error("attested documents require audit mode")]
-        NeedsAuditMode,
         #[error(transparent)]
         Invalid(#[from] automerge::AttestationAuthorError),
     }

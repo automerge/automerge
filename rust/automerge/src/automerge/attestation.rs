@@ -77,22 +77,25 @@ use std::collections::HashSet;
 use std::ops::RangeBounds;
 
 use crate::actor::{ActorRemoval, ActorShift, ActorTable};
-use crate::admission::{select_fragments, HashFragment, PublishedHistory};
+use crate::admission::{select_fragments, NodeFragment, PublishedHistory};
 use crate::author::Authors;
-use crate::change_graph::ChangeGraph;
+use crate::change_graph::{ChangeGraph, NodeIdx};
 use crate::clock::SeqClock;
 use crate::config::DocumentAuthor;
 use crate::error::AttestationAuthorErrorInner;
 use crate::hash_retention::HashRetention;
+use crate::hash_retention::Retained;
 use crate::op_set2::OpSet;
 use crate::signature::error::AttestationError;
 use crate::signature::Insert;
 use crate::signature::{ed25519, Signature, SignatureStore};
+use crate::signing::{Signing, Unsigned};
 use crate::storage::signatures::{HashEntries, SignaturesChunk};
-use crate::{AttestationAuthorError, Author, Change, ChangeHash};
+use crate::storage::{CompressConfig, Document};
+use crate::{ActorId, AttestationAuthorError, Author, Change, ChangeHash, ChangeId};
 use error::InsertSignature;
 
-use super::Automerge;
+use super::{Automerge, GcMode};
 
 mod batch;
 mod incoming;
@@ -107,7 +110,6 @@ pub use batch::{
     SignatureRejection,
 };
 use incoming::{Incoming, PendingGroups, PreparedAdmission};
-use persistence::PublishedGroup;
 use readiness::{FragmentReadiness, OutgoingSelection};
 use requests::LocalDrafts;
 pub use requests::{SigningRequest, SigningRequests};
@@ -147,236 +149,34 @@ impl PublishedClock {
         graph: &ChangeGraph<H>,
         hashes: impl IntoIterator<Item = ChangeHash>,
     ) {
-        for hash in hashes {
-            let (actor, seq) = graph
-                .actor_seq_for_hash(&hash)
-                .expect("published change belongs to the applied graph");
+        self.include_nodes(
+            graph,
+            hashes.into_iter().map(|hash| {
+                graph
+                    .node_by_hash(&hash)
+                    .expect("published change belongs to the applied graph")
+            }),
+        );
+    }
+
+    pub(super) fn include_nodes<H: HashRetention>(
+        &mut self,
+        graph: &ChangeGraph<H>,
+        nodes: impl IntoIterator<Item = NodeIdx>,
+    ) {
+        for node in nodes {
+            let (actor, seq) = graph.actor_seq(node);
             self.clock.include(actor, Some(seq));
         }
     }
-}
 
-/// Whether the documentis attested, together with any attested state it owns.
-#[derive(Clone, Debug, Default)]
-pub(crate) enum AttestationState {
-    #[default]
-    Unattested,
-    Attested(Box<AttestedState>),
-}
-
-impl AttestationState {
-    /// The state for `author`, and the document's author bytes.
-    pub(super) fn new(
-        author: DocumentAuthor<'static>,
-        actors: &ActorTable,
-    ) -> (Self, Option<Author<'static>>) {
-        match author {
-            DocumentAuthor::Unset => (Self::Unattested, None),
-            DocumentAuthor::Set(author) => (Self::Unattested, Some(author)),
-            DocumentAuthor::Verifier(verifier) => {
-                let author = verifier.author().clone();
-                (
-                    Self::Attested(Box::new(AttestedState::new(actors, verifier))),
-                    Some(author),
-                )
-            }
-        }
-    }
-
-    /// The identity a fork of this document takes: `author` if given,
-    /// otherwise the current one, in this document's mode.
-    pub(super) fn prepare_fork_author(
-        &self,
-        current: Option<&Author<'static>>,
-        author: Option<Option<Author<'static>>>,
-        has_pending_edits: bool,
-    ) -> Result<DocumentAuthor<'static>, AutomergeError> {
-        let author = author.unwrap_or_else(|| current.cloned());
-        match self {
-            Self::Unattested => Ok(author.into()),
-            Self::Attested(attested) => {
-                let author = author.ok_or(AttestationAuthorError(
-                    AttestationAuthorErrorInner::MissingAuthor,
-                ))?;
-                let changed = &author != attested.author.author();
-                let prepared = if changed {
-                    ed25519::VerifyingAuthor::new(author).map_err(|error| {
-                        AttestationAuthorError(AttestationAuthorErrorInner::InvalidKey(error))
-                    })?
-                } else {
-                    attested.author.clone()
-                };
-                if changed && (has_pending_edits || !attested.local_drafts.is_empty()) {
-                    return Err(AttestationError::UnpublishedLocalChanges.into());
-                }
-                Ok(DocumentAuthor::Verifier(prepared))
-            }
-        }
-    }
-
-    /// Install a prepared identity on a freshly cloned state.
-    pub(super) fn replace_fork_author(&mut self, author: &DocumentAuthor<'static>) {
-        match (self, author) {
-            (Self::Unattested, DocumentAuthor::Unset | DocumentAuthor::Set(_)) => {}
-            (Self::Attested(state), DocumentAuthor::Verifier(value)) => {
-                state.author = value.clone()
-            }
-            _ => unreachable!("prepared fork must preserve attestation"),
-        }
-    }
-
-    pub(crate) fn is_same_mode(&self, other: &Self) -> bool {
-        self.is_attested() == other.is_attested()
-    }
-
-    pub(crate) fn is_attested(&self) -> bool {
-        matches!(self, Self::Attested(_))
-    }
-
-    /// Run `f` only when the document is attested, propagating its result.
-    pub(crate) fn when_attested<E>(&self, f: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
-        match self {
-            Self::Unattested => Ok(()),
-            Self::Attested(_) => f(),
-        }
-    }
-
-    pub(super) fn has_pending_groups(&self) -> bool {
-        self.pending_group_count() > 0
-    }
-
-    /// Number of retained incoming groups still waiting for causal context.
-    pub(super) fn pending_group_count(&self) -> usize {
-        match self {
-            Self::Unattested => 0,
-            Self::Attested(attested) => attested.pending.len(),
-        }
-    }
-
-    pub(crate) fn queued_changes(&self) -> impl Iterator<Item = &Change> {
-        match self {
-            Self::Unattested => None,
-            Self::Attested(attested) => Some(attested.pending.queued_changes()),
-        }
-        .into_iter()
-        .flatten()
-    }
-
-    pub(crate) fn insert_actor(&mut self, actor: &ActorShift) {
-        if let Self::Attested(attested) = self {
-            attested.published.insert_actor(actor);
-        }
-    }
-
-    pub(crate) fn remove_actor(&mut self, actor: &ActorRemoval) {
-        if let Self::Attested(attested) = self {
-            attested.published.remove_actor(actor);
-        }
-    }
-
-    /// Whether any locally committed change is still unpublished.
-    ///
-    /// Signed-but-unpublished drafts count; retained incoming groups do not.
-    pub(super) fn has_local_drafts(&self) -> bool {
-        match self {
-            Self::Unattested => false,
-            Self::Attested(attested) => !attested.local_drafts.is_empty(),
-        }
-    }
-
-    /// Record a successful local commit as an unpublished draft.
-    ///
-    /// Only the local commit path may call this; imports and loads never
-    /// create drafts.
-    pub(crate) fn record_local_change(&mut self, hash: ChangeHash) {
-        if let Self::Attested(attested) = self {
-            attested.local_drafts.insert(hash);
-        }
-    }
-
-    /// Register newly applied changes as fragment candidates.
-    pub(crate) fn changes_added<H: HashRetention>(
-        &mut self,
-        graph: &ChangeGraph<H>,
-        authors: &Authors,
-        hashes: impl IntoIterator<Item = ChangeHash>,
-    ) {
-        let Self::Attested(attested) = self else {
-            return;
-        };
-        let mut ready = false;
-        for hash in hashes {
-            if hash.fragment_level() == 0 {
-                continue;
-            }
-            attested.fragment_readiness.register(graph, hash, |hash| {
-                has_signature(graph, authors, &attested.signatures, hash)
-            });
-            ready |= attested.fragment_readiness.is_ready(&hash);
-        }
-        if ready {
-            attested.reclaim_covered(graph);
-        }
-    }
-
-    /// Proof-ready fragments within `levels`, newest first, or `None` for an
-    /// unattested document.
-    pub(super) fn fragment_heads<H: HashRetention, R: RangeBounds<usize>>(
+    pub(super) fn contains_node<H: HashRetention>(
         &self,
         graph: &ChangeGraph<H>,
-        authors: &Authors,
-        levels: R,
-    ) -> Option<Vec<HashFragment>> {
-        let Self::Attested(attested) = self else {
-            return None;
-        };
-        let mut fragments = OutgoingSelection::new(graph, &attested.fragment_readiness)
-            .collect(|hash| has_signature(graph, authors, &attested.signatures, hash));
-        fragments.retain(|fragment| levels.contains(&fragment.level));
-        Some(fragments)
-    }
-
-    /// Whether the fragment `head` ends has its complete proof, or `None`
-    /// for an unattested document.
-    pub(super) fn is_fragment_proved<H: HashRetention>(
-        &self,
-        graph: &ChangeGraph<H>,
-        authors: &Authors,
-        head: ChangeHash,
-    ) -> Option<bool> {
-        let Self::Attested(attested) = self else {
-            return None;
-        };
-        Some(
-            graph
-                .fragment_requirements(head)
-                .is_some_and(|requirements| {
-                    requirements.is_satisfied_by(|hash| {
-                        has_signature(graph, authors, &attested.signatures, hash)
-                    })
-                }),
-        )
-    }
-
-    /// The signatures chunk proving `head`'s fragment, when the document is
-    /// attested and holds the proof.
-    pub(super) fn fragment_proof<H: HashRetention>(
-        &self,
-        graph: &ChangeGraph<H>,
-        authors: &Authors,
-        head: ChangeHash,
-    ) -> Option<SignaturesChunk<'static>> {
-        let Self::Attested(attested) = self else {
-            return None;
-        };
-        attested.fragment_proof(graph, authors, head)
-    }
-
-    fn attested_mut(&mut self) -> Result<&mut AttestedState, error::NotAttested> {
-        match self {
-            AttestationState::Unattested => Err(error::NotAttested),
-            AttestationState::Attested(attested) => Ok(attested),
-        }
+        node: NodeIdx,
+    ) -> bool {
+        let (actor, seq) = graph.actor_seq(node);
+        self.is_published_actor_seq(actor, seq)
     }
 }
 
@@ -385,14 +185,14 @@ impl AttestationState {
 pub(crate) struct AttestedState {
     author: ed25519::VerifyingAuthor<'static>,
     published: PublishedClock,
-    signatures: SignatureStore,
+    signatures: SignatureStore<NodeIdx>,
     fragment_readiness: FragmentReadiness,
     pending: PendingGroups,
     local_drafts: LocalDrafts,
 }
 
 impl AttestedState {
-    fn new(actors: &ActorTable, author: ed25519::VerifyingAuthor<'static>) -> Self {
+    pub(crate) fn new(actors: &ActorTable, author: ed25519::VerifyingAuthor<'static>) -> Self {
         Self {
             author,
             published: PublishedClock::new(actors),
@@ -407,25 +207,128 @@ impl AttestedState {
         &self.author
     }
 
-    /// Encode the trailing signature chunk for `head`'s canonical fragment,
-    /// or `None` if a required signature is missing.
-    pub(super) fn fragment_proof<H: HashRetention>(
+    /// The identity a fork takes, given `author` (none is an error).
+    pub(crate) fn prepare_fork_author(
+        &self,
+        author: Option<Author<'static>>,
+        has_pending_edits: bool,
+    ) -> Result<DocumentAuthor<'static>, AutomergeError> {
+        let author = author.ok_or(AttestationAuthorError(
+            AttestationAuthorErrorInner::MissingAuthor,
+        ))?;
+        let changed = &author != self.author.author();
+        let prepared = if changed {
+            ed25519::VerifyingAuthor::new(author).map_err(|error| {
+                AttestationAuthorError(AttestationAuthorErrorInner::InvalidKey(error))
+            })?
+        } else {
+            self.author.clone()
+        };
+        if changed && (has_pending_edits || !self.local_drafts.is_empty()) {
+            return Err(AttestationError::UnpublishedLocalChanges.into());
+        }
+        Ok(DocumentAuthor::Verifier(prepared))
+    }
+
+    pub(crate) fn replace_author(&mut self, author: ed25519::VerifyingAuthor<'static>) {
+        self.author = author;
+    }
+
+    pub(crate) fn pending_group_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn queued_changes(&self) -> impl Iterator<Item = &Change> {
+        self.pending.queued_changes()
+    }
+
+    pub(crate) fn insert_actor(&mut self, actor: &ActorShift) {
+        self.published.insert_actor(actor);
+    }
+
+    pub(crate) fn remove_actor(&mut self, actor: &ActorRemoval) {
+        self.published.remove_actor(actor);
+    }
+
+    pub(crate) fn has_local_drafts(&self) -> bool {
+        !self.local_drafts.is_empty()
+    }
+
+    pub(crate) fn record_local_change(&mut self, node: NodeIdx, hash: ChangeHash) {
+        self.local_drafts.insert(node, hash);
+    }
+
+    pub(crate) fn changes_added<H: HashRetention>(
+        &mut self,
+        graph: &ChangeGraph<H>,
+        authors: &Authors,
+        hashes: impl IntoIterator<Item = ChangeHash>,
+    ) {
+        let mut ready = false;
+        for hash in hashes {
+            if hash.fragment_level() == 0 {
+                continue;
+            }
+            let head = graph
+                .node_by_hash(&hash)
+                .expect("leveled hashes are always kept");
+            self.fragment_readiness.register(graph, head, |node| {
+                has_signature(graph, authors, &self.signatures, node)
+            });
+            ready |= self.fragment_readiness.is_ready(&head);
+        }
+        if ready {
+            self.reclaim_covered(graph);
+        }
+    }
+
+    pub(crate) fn fragment_heads<H: HashRetention, R: RangeBounds<usize>>(
+        &self,
+        graph: &ChangeGraph<H>,
+        authors: &Authors,
+        levels: R,
+    ) -> Vec<NodeFragment> {
+        let heads = graph
+            .heads()
+            .map(|h| graph.node_by_hash(&h).expect("heads are always kept"));
+        OutgoingSelection::new(graph, &self.fragment_readiness)
+            .collect_from(
+                heads,
+                |_| true,
+                |node| has_signature(graph, authors, &self.signatures, node),
+            )
+            .into_iter()
+            .filter(|fragment| levels.contains(&fragment.level))
+            .collect()
+    }
+
+    pub(crate) fn is_fragment_proved<H: HashRetention>(
         &self,
         graph: &ChangeGraph<H>,
         authors: &Authors,
         head: ChangeHash,
-    ) -> Option<SignaturesChunk<'static>> {
-        let requirements = graph.fragment_requirements(head)?;
-        let entries: Option<Vec<_>> = requirements
-            .hashes()
-            .map(|hash| {
-                signature_for(graph, authors, &self.signatures, hash)
-                    .map(|signature| (*hash, Signature::ed25519(*signature)))
-            })
-            .collect();
-        let entries = HashEntries::canonicalize(entries?)
-            .expect("one signature per distinct required hash is within wire limits");
-        Some(SignaturesChunk::encode(entries))
+    ) -> bool {
+        graph.node_by_hash(&head).is_some_and(|head| {
+            graph
+                .fragment_frontiers(head)
+                .into_iter()
+                .all(|node| has_signature(graph, authors, &self.signatures, node))
+        })
+    }
+
+    /// The signatures proving `head`'s canonical fragment, each with the
+    /// node and hash it covers, or `None` if one is missing.
+    pub(crate) fn fragment_proof<H: HashRetention>(
+        &self,
+        graph: &ChangeGraph<H>,
+        authors: &Authors,
+        head: ChangeHash,
+    ) -> Option<Vec<(NodeIdx, ChangeHash, Signature)>> {
+        graph
+            .fragment_frontiers(graph.node_by_hash(&head)?)
+            .into_iter()
+            .map(|node| signed_frontier(graph, authors, &self.signatures, node))
+            .collect()
     }
 
     /// Reclaim fragment candidates and signature records made redundant by a
@@ -437,35 +340,23 @@ impl AttestedState {
     /// blocked on an unpublished boundary) never retires anything.
     pub(super) fn reclaim_covered<H: HashRetention>(&mut self, graph: &ChangeGraph<H>) {
         let published = &self.published;
-        let represented = self.fragment_readiness.prune_covered(graph, |hash| {
-            graph
-                .actor_seq_for_hash(hash)
-                .is_some_and(|(actor, seq)| published.is_published_actor_seq(actor, seq))
-        });
-        let live_frontiers: HashSet<ChangeHash> = self
+        let represented = self
+            .fragment_readiness
+            .prune_covered(graph, |node| published.contains_node(graph, node));
+        let live_frontiers: HashSet<NodeIdx> = self
             .fragment_readiness
             .required_frontiers()
             .copied()
             .collect();
 
-        self.signatures.retain_hashes(|hash| {
-            if live_frontiers.contains(hash) {
-                return true;
-            }
-            let Some((actor, seq)) = graph.actor_seq_for_hash(hash) else {
-                debug_assert!(
-                    false,
-                    "retained signature hash {hash} missing from ChangeGraph"
-                );
-                return false;
-            };
-            if !published.is_published_actor_seq(actor, seq) {
+        self.signatures.retain(|node, hash| {
+            if live_frontiers.contains(&node) || !published.contains_node(graph, node) {
                 return true;
             }
             // Published hard heads are no longer candidates, so a published
             // cover already represents them; published loose fallbacks survive
             // until a published cover represents them.
-            hash.fragment_level() == 0 && !represented.contains(hash)
+            hash.fragment_level() == 0 && !represented.contains(&node)
         });
     }
 
@@ -473,34 +364,43 @@ impl AttestedState {
     /// completion or by incoming admission.
     pub(super) fn remove_published_drafts<H: HashRetention>(&mut self, graph: &ChangeGraph<H>) {
         let published = &self.published;
-        self.local_drafts.remove(|hash| {
-            graph
-                .actor_seq_for_hash(hash)
-                .is_some_and(|(actor, seq)| published.is_published_actor_seq(actor, seq))
-        });
+        self.local_drafts
+            .remove(|node| published.contains_node(graph, node));
     }
 }
 
+/// The applied change's hash and its signature under the change's author.
 pub(super) fn signature_for<'a, H: HashRetention>(
     graph: &ChangeGraph<H>,
     authors: &Authors,
-    signatures: &'a SignatureStore,
-    hash: &ChangeHash,
-) -> Option<&'a ed25519::Signature> {
-    let (actor, _) = graph.actor_seq_for_hash(hash)?;
+    signatures: &'a SignatureStore<NodeIdx>,
+    node: NodeIdx,
+) -> Option<(ChangeHash, &'a ed25519::Signature)> {
+    let (hash, mut entries) = signatures.entries(&node)?;
+    let (actor, _) = graph.actor_seq(node);
     let author = authors.get_author_for_actor(actor)?;
-    signatures
-        .ed25519_entries(hash)
-        .find_map(|(signed_author, signature)| (*signed_author == author).then_some(signature))
+    entries.find_map(|(signed_author, signature)| {
+        (*signed_author == author).then_some((hash, signature))
+    })
+}
+
+fn signed_frontier<H: HashRetention>(
+    graph: &ChangeGraph<H>,
+    authors: &Authors,
+    signatures: &SignatureStore<NodeIdx>,
+    node: NodeIdx,
+) -> Option<(NodeIdx, ChangeHash, Signature)> {
+    signature_for(graph, authors, signatures, node)
+        .map(|(hash, signature)| (node, hash, Signature::ed25519(*signature)))
 }
 
 pub(super) fn has_signature<H: HashRetention>(
     graph: &ChangeGraph<H>,
     authors: &Authors,
-    signatures: &SignatureStore,
-    hash: &ChangeHash,
+    signatures: &SignatureStore<NodeIdx>,
+    node: NodeIdx,
 ) -> bool {
-    signature_for(graph, authors, signatures, hash).is_some()
+    signature_for(graph, authors, signatures, node).is_some()
 }
 
 /// Access to an attested document in an attested document, obtained via
@@ -528,33 +428,38 @@ impl<H: HashRetention> AttestedDocument<'_, H> {
     }
 
     fn signing_requests(&self) -> SigningRequests {
-        SigningRequests::for_hashes(self.state.local_drafts.iter().filter(|hash| {
-            !has_signature(self.graph, self.authors, &self.state.signatures, hash)
-                && self
-                    .graph
-                    .actor_seq_for_hash(hash)
-                    .and_then(|(actor, _)| self.authors.get_author_for_actor(actor))
-                    .is_some_and(|author| {
-                        author.as_bytes() == self.state.author.author().as_bytes()
-                    })
-        }))
+        SigningRequests::for_hashes(
+            self.state
+                .local_drafts
+                .iter()
+                .filter(|(node, _)| {
+                    !has_signature(self.graph, self.authors, &self.state.signatures, *node)
+                        && self
+                            .authors
+                            .get_author_for_actor(self.graph.actor_seq(*node).0)
+                            .is_some_and(|author| {
+                                author.as_bytes() == self.state.author.author().as_bytes()
+                            })
+                })
+                .map(|(_, hash)| hash),
+        )
     }
 
-    /// Whether this exact applied change belongs to published history.
+    #[cfg(test)]
     pub(crate) fn is_published(&self, hash: &ChangeHash) -> bool {
         self.graph
-            .actor_seq_for_hash(hash)
-            .is_some_and(|(actor, seq)| self.state.published.is_published_actor_seq(actor, seq))
+            .node_by_hash(hash)
+            .is_some_and(|node| self.state.published.contains_node(self.graph, node))
     }
 
     fn publish_proved_local(&mut self) {
         let fragments = self.local_candidate_fragments();
-        let selection = select_fragments(&*self, &fragments);
-        let members: Vec<ChangeHash> = selection
+        let selection = select_fragments(&PublishedNodes(self), &fragments);
+        let members: Vec<NodeIdx> = selection
             .selected()
             .flat_map(|fragment| fragment.members.iter().copied())
             .collect();
-        self.state.published.include_hashes(self.graph, members);
+        self.state.published.include_nodes(self.graph, members);
     }
 
     /// Independently proved, not-wholly-published local descriptors.
@@ -567,29 +472,21 @@ impl<H: HashRetention> AttestedDocument<'_, H> {
     /// membership of a frontier is not proof: a published change's evidence
     /// may have been reclaimed by a published cover, and that cover supports
     /// the previously published contents, not a new candidate including them.
-    fn local_candidate_fragments(&self) -> Vec<HashFragment> {
+    fn local_candidate_fragments(&self) -> Vec<NodeFragment> {
+        let has_signature =
+            |node| has_signature(self.graph, self.authors, &self.state.signatures, node);
         let mut candidates = Vec::new();
-        for &head in self.state.signatures.verified_hashes() {
-            if self.is_published(&head)
-                || !has_signature(self.graph, self.authors, &self.state.signatures, &head)
-            {
+        for &head in self.state.signatures.keys() {
+            if self.state.published.contains_node(self.graph, head) || !has_signature(head) {
                 continue;
             }
-            let Some(requirements) = self.graph.fragment_requirements(head) else {
-                debug_assert!(
-                    false,
-                    "verified signature hash {head} missing from ChangeGraph"
-                );
-                continue;
-            };
-            if requirements.is_satisfied_by(|hash| {
-                has_signature(self.graph, self.authors, &self.state.signatures, hash)
-            }) {
-                let fragment = self
-                    .graph
-                    .hash_fragment(head)
-                    .expect("local head belongs to the graph");
-                candidates.push(fragment);
+            if self
+                .graph
+                .fragment_frontiers(head)
+                .into_iter()
+                .all(has_signature)
+            {
+                candidates.push(self.graph.node_fragment(head));
             }
         }
         candidates
@@ -603,10 +500,13 @@ impl<H: HashRetention> AttestedDocument<'_, H> {
         hash: &ChangeHash,
         signature: &ed25519::Signature,
     ) -> Result<Insert, InsertSignature> {
-        let (actor, _) = self
-            .graph
-            .actor_seq_for_hash(hash)
+        let node = self
+            .state
+            .local_drafts
+            .node(hash)
+            .or_else(|| self.graph.node_by_hash(hash))
             .ok_or(InsertSignature::UnknownChange { change: *hash })?;
+        let (actor, _) = self.graph.actor_seq(node);
         let actor_id = &self.ops.actors[actor];
         let author = self.authors.get_author_for_actor(actor).ok_or_else(|| {
             InsertSignature::MissingAuthor {
@@ -634,17 +534,17 @@ impl<H: HashRetention> AttestedDocument<'_, H> {
                     change: *hash,
                     source: e,
                 })?;
-        let had_evidence = has_signature(self.graph, self.authors, &self.state.signatures, hash);
-        let inserted =
-            self.state
-                .signatures
-                .insert_ed25519(witness)
-                .map_err(|e| InsertSignature::Store {
-                    change: *hash,
-                    source: e,
-                })?;
-        if !had_evidence && has_signature(self.graph, self.authors, &self.state.signatures, hash) {
-            self.state.fragment_readiness.signature_added(hash);
+        let had_evidence = has_signature(self.graph, self.authors, &self.state.signatures, node);
+        let inserted = self
+            .state
+            .signatures
+            .insert_ed25519_at(node, witness)
+            .map_err(|e| InsertSignature::Store {
+                change: *hash,
+                source: e,
+            })?;
+        if !had_evidence && has_signature(self.graph, self.authors, &self.state.signatures, node) {
+            self.state.fragment_readiness.signature_added(node);
         }
         Ok(inserted)
     }
@@ -658,13 +558,15 @@ impl<H: HashRetention> AttestedDocument<'_, H> {
     }
 }
 
-impl<H: HashRetention> PublishedHistory for AttestedDocument<'_, H> {
-    fn contains(&self, hash: &ChangeHash) -> bool {
-        self.is_published(hash)
+struct PublishedNodes<'a, 'b, H: HashRetention>(&'a AttestedDocument<'b, H>);
+
+impl<H: HashRetention> PublishedHistory<NodeIdx> for PublishedNodes<'_, '_, H> {
+    fn contains(&self, node: &NodeIdx) -> bool {
+        self.0.state.published.contains_node(self.0.graph, *node)
     }
 }
 
-impl<H: HashRetention> Automerge<H> {
+impl<H: crate::hash_retention::Supports<S>, S: Signing> Automerge<H, S> {
     /// Validate proof-bearing input before applying any newly selected contents.
     pub(crate) fn admit_loaded_groups(
         &mut self,
@@ -684,6 +586,74 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     fn admit_attested_groups(&mut self, groups: Vec<LoadedGroup>) -> Result<(), AutomergeError> {
+        // admission names applied changes by hash until it completes
+        let gc_mode = self.gc_mode();
+        self.change_graph.set_gc_mode(GcMode::Manual);
+        self.rebuild_overlapped_hashes(&groups);
+        let result = self.admit_attested_groups_inner(groups);
+        self.form_published_fragments();
+        self.set_gc_mode(gc_mode);
+        result
+    }
+
+    /// Forms the held fragments of the drafts publication has reached.
+    fn form_published_fragments(&mut self) {
+        let Some(state) = self.attestation.attested() else {
+            return;
+        };
+        if self
+            .change_graph
+            .form_held_fragments(&state.published.clock)
+        {
+            self.change_graph.gc_after_batch();
+        }
+    }
+
+    /// Rebuilds, from this document's own ops, the freed hashes of the held
+    /// changes `groups` and the pending groups overlap, of their
+    /// dependencies, and of the changes their bundles depend on. Admission
+    /// then compares them with the hashes the groups carry, as it does for
+    /// hashes never freed.
+    fn rebuild_overlapped_hashes(&mut self, groups: &[LoadedGroup]) {
+        if self.change_graph.has_every_hash() {
+            return;
+        }
+        let mut nodes = Vec::new();
+        let incoming = groups
+            .iter()
+            .flat_map(LoadedGroup::changes)
+            .chain(self.attestation.queued_changes());
+        for change in incoming {
+            if self.change_graph.contains_hash(&change.hash()) {
+                continue;
+            }
+            if let Some(node) = self.node_for_change_id(&change.id()) {
+                nodes.push(node);
+                nodes.extend_from_slice(self.change_graph.parent_slice(node));
+            }
+        }
+        let external = groups.iter().flat_map(|group| group.external.iter()).chain(
+            self.attestation
+                .attested()
+                .into_iter()
+                .flat_map(|attested| attested.pending.queued_external()),
+        );
+        for (hash, id) in external {
+            if !self.change_graph.contains_hash(hash) {
+                nodes.extend(self.node_for_change_id(id));
+            }
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        if self.rebuild_hashes(nodes) {
+            self.change_graph.gc_after_batch();
+        }
+    }
+
+    fn admit_attested_groups_inner(
+        &mut self,
+        groups: Vec<LoadedGroup>,
+    ) -> Result<(), AutomergeError> {
         let prepared = self
             .try_with_attestation(|signing| signing.admit_with_pending(groups))
             .expect("signed admission requires an attested document")?;
@@ -758,6 +728,7 @@ impl<H: HashRetention> Automerge<H> {
         }
         loop {
             self.with_attestation(|mut signing| signing.publish_local());
+            self.form_published_fragments();
             let before = self.attestation.pending_group_count();
             if before == 0 {
                 return Ok(());
@@ -798,7 +769,7 @@ impl<H: HashRetention> Automerge<H> {
     pub fn is_attested(&self) -> bool {
         // a constant for documents that cannot sign, so their builds drop
         // the signing paths
-        H::AUDIT == crate::automerge::AuditMode::Enabled && self.attestation.is_attested()
+        self.attestation.is_attested()
     }
 
     /// Run an attested operation, or return the default result without
@@ -824,7 +795,7 @@ impl<H: HashRetention> Automerge<H> {
     ///
     /// Fails if the document is not attested.
     pub(crate) fn try_attested(&mut self) -> Result<AttestedDocument<'_, H>, error::NotAttested> {
-        let state = self.attestation.attested_mut()?;
+        let state = self.attestation.attested_mut().ok_or(error::NotAttested)?;
         Ok(AttestedDocument {
             graph: &self.change_graph,
             ops: &self.ops,
@@ -839,48 +810,291 @@ impl<H: HashRetention> Automerge<H> {
     /// a receiver are included: groups are never truncated. Groups whose
     /// history is entirely within the causal past of `known_heads` are
     /// omitted; a group with any member outside that past is emitted whole.
-    pub(crate) fn published_groups(&self, known_heads: &[ChangeHash]) -> Vec<PublishedGroup> {
-        let (true, AttestationState::Attested(signing)) = (self.is_attested(), &self.attestation)
-        else {
+    /// The published cover's fragments with a member outside the past of
+    /// `known`, newest first.
+    pub(crate) fn published_fragments(&self, known: Vec<NodeIdx>) -> Vec<NodeFragment> {
+        let Some(signing) = self.attestation.attested() else {
             return Vec::new();
         };
-        let known = self
-            .change_graph
-            .seq_clock_for_heads(known_heads)
-            .unwrap_or_else(|_| self.change_graph.empty_clock());
-        persistence::published_cover(&self.change_graph, &self.authors, signing)
+        let graph = &self.change_graph;
+        let known = graph.calculate_clock(known);
+        persistence::published_cover(graph, &self.authors, signing)
             .into_iter()
             .filter(|fragment| {
-                fragment.members.iter().any(|hash| {
-                    let (actor, seq) = self
-                        .change_graph
-                        .actor_seq_for_hash(hash)
-                        .expect("cover member is applied");
+                fragment.members.iter().any(|node| {
+                    let (actor, seq) = graph.actor_seq(*node);
                     known
                         .get_for_actor(&actor)
                         .is_none_or(|bound| bound.get() < seq)
                 })
             })
-            .map(|fragment| {
-                let proof = signing
-                    .fragment_proof(&self.change_graph, &self.authors, fragment.head)
-                    .expect("published cover fragments carry complete resident proof");
-                let changes = self
-                    .get_changes_by_hashes(fragment.members.iter().copied())
-                    .expect("published members are applied");
-                PublishedGroup {
-                    fragment,
-                    changes,
-                    signatures: proof.into_entries(),
-                }
+            .collect()
+    }
+
+    /// Published history as main saves it: a snapshot of the published
+    /// projection, then one signatures chunk proving a published cover.
+    pub(crate) fn save_published_snapshot(&self, compress: CompressConfig) -> Vec<u8> {
+        let signing = self
+            .attestation
+            .attested()
+            .expect("published save requires an attested document");
+        let graph = &self.change_graph;
+        let entries = HashEntries::canonicalize(
+            self.published_proof(signing)
+                .into_iter()
+                .map(|(_, hash, signature)| (hash, signature)),
+        )
+        .expect("one signature per distinct frontier is within wire limits");
+        let published = &signing.published.clock;
+        let published_len: usize = published
+            .iter()
+            .map(|(_, seq)| seq.map_or(0, |s| s.get() as usize))
+            .sum();
+        let mut bytes = if published_len == graph.len() {
+            Document::new(&self.ops, graph, compress).into_bytes()
+        } else {
+            // unpublished drafts sit above the published clock
+            let mut projection = Automerge::<Retained, Unsigned>::empty(self.text_encoding());
+            let bundle = self
+                .bundle_nodes(graph.nodes_covered_by(published))
+                .expect("published history is applied");
+            if let Some(bundle) = bundle {
+                projection
+                    .apply_bundle(bundle)
+                    .expect("published history is dependency closed");
+            }
+            Document::new(&projection.ops, &projection.change_graph, compress).into_bytes()
+        };
+        bytes.extend_from_slice(SignaturesChunk::encode(entries).bytes());
+        bytes
+    }
+
+    /// Published history as one whole-document bundle carrying its
+    /// signatures: what a non-audit attested document saves. Empty when
+    /// nothing is published.
+    pub(crate) fn save_published_bundle(&self, options: &crate::automerge::SaveOptions) -> Vec<u8> {
+        let signing = self
+            .attestation
+            .attested()
+            .expect("published save requires an attested document");
+        let graph = &self.change_graph;
+        let nodes = graph.nodes_covered_by(&signing.published.clock);
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        let members = graph.bundle_members(&nodes);
+        let storage = crate::storage::Bundle::storage_for_nodes(&self.ops, graph, &members)
+            .expect("published history is applied");
+        let heads: Vec<ChangeHash> = graph
+            .heads_of(&nodes)
+            .into_iter()
+            .map(|node| {
+                graph
+                    .hash_for_node(node)
+                    .or_else(|| signing.signatures.entries(&node).map(|(hash, _)| hash))
+                    .expect("a published head is retained or signed")
+            })
+            .collect();
+        let mut bundle = self
+            .assemble_bundle(
+                graph,
+                &heads,
+                &members,
+                storage,
+                crate::automerge::NameHashes::All,
+            )
+            .expect("published history is dependency closed");
+        bundle
+            .sign(
+                self.published_proof(signing)
+                    .into_iter()
+                    .map(|(node, hash, sig)| (graph.change_id(node, &self.ops.actors), hash, sig)),
+            )
+            .expect("a published bundle carries its cover's frontiers");
+        options.encode(&bundle)
+    }
+
+    fn published_proof(&self, signing: &AttestedState) -> Vec<(NodeIdx, ChangeHash, Signature)> {
+        let graph = &self.change_graph;
+        // cover fragments can share a frontier
+        let mut nodes: Vec<NodeIdx> = persistence::published_cover(graph, &self.authors, signing)
+            .iter()
+            .flat_map(|fragment| graph.fragment_frontiers(fragment.head))
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
+            .into_iter()
+            .map(|node| {
+                signed_frontier(graph, &self.authors, &signing.signatures, node)
+                    .expect("cover fragment has complete resident proof")
             })
             .collect()
     }
 
-    /// Heads of the published projection (the published subgraph's own heads).
+    /// The attested document a verified snapshot reconstructs, every change
+    /// published under its proof: the state admitting the snapshot's groups
+    /// into an empty document builds, without applying them again.
+    pub(crate) fn adopt_verified_snapshot(
+        mut scratch: Automerge<crate::hash_retention::Full, crate::signing::Runtime>,
+        proofs: &[SignatureStore],
+        verifier: ed25519::VerifyingAuthor<'static>,
+    ) -> Self {
+        scratch.author = Some(verifier.author().clone().into_owned());
+        scratch.attestation = crate::signing::Runtime::Attested(Box::new(AttestedState::new(
+            &scratch.ops.actors,
+            verifier,
+        )));
+        scratch.publish_whole_history(proofs);
+        H::from_full(scratch)
+    }
+
+    /// A whole-document bundle applied without hashing its members, every
+    /// attached Ed25519 entry taken as valid for the author bound to its
+    /// change: a load that trusts local bytes.
+    #[cfg(test)]
+    pub(crate) fn load_trusted_bundle(
+        bundle: crate::storage::Bundle,
+        signatures: &HashEntries,
+        verifier: ed25519::VerifyingAuthor<'static>,
+    ) -> Result<Self, AutomergeError> {
+        let mut doc = Self::with_config(crate::Config {
+            text_encoding: crate::TextEncoding::platform_default(),
+            author: crate::config::DocumentAuthor::Verifier(verifier),
+        });
+        let gc_mode = doc.gc_mode();
+        doc.change_graph.set_gc_mode(GcMode::Manual);
+        doc.apply_bundle_columns(bundle, None)?;
+        let mut store = SignatureStore::default();
+        for hash in signatures.hashes() {
+            let Some(node) = doc.change_graph.node_by_hash(hash) else {
+                continue;
+            };
+            let (actor, _) = doc.change_graph.actor_seq(node);
+            let (Some(author), Some(signature)) = (
+                doc.authors.get_author_for_actor(actor),
+                signatures.for_hash(hash).find_map(|s| s.as_ed25519()),
+            ) else {
+                continue;
+            };
+            store
+                .insert_ed25519(ed25519::VerifiedSignature::assume_verified(
+                    author.into_owned(),
+                    *hash,
+                    signature,
+                ))
+                .expect("one author per actor");
+        }
+        doc.publish_whole_history(&[store]);
+        doc.set_gc_mode(gc_mode);
+        Ok(doc)
+    }
+
+    /// Every applied change becomes published under `proofs`, whose frontier
+    /// hashes the graph must still hold.
+    fn publish_whole_history(&mut self, proofs: &[SignatureStore]) {
+        let graph = &self.change_graph;
+        let state = self
+            .attestation
+            .attested_mut()
+            .expect("publication requires an attested document");
+        for proof in proofs {
+            state
+                .signatures
+                .merge_verified_with(proof, |hash| {
+                    graph
+                        .node_by_hash(hash)
+                        .expect("a proved frontier is in the history")
+                })
+                .expect("verification bound each actor to one author");
+        }
+        state.published.clock = graph.current_seq_clock();
+        let leveled: Vec<ChangeHash> = graph
+            .applied_hash_set()
+            .into_iter()
+            .filter(|hash| hash.fragment_level() > 0)
+            .collect();
+        state.changes_added(graph, &self.authors, leveled);
+        state.reclaim_covered(graph);
+    }
+
+    /// Apply `drafts` as this document's own unpublished commits.
+    ///
+    /// # Errors
+    ///
+    /// [`AttestationError::UnauthenticatedChanges`] unless every change is by
+    /// this document's author; [`AutomergeError::MissingDeps`] if one depends
+    /// on history the document lacks.
+    pub(crate) fn restore_drafts(&mut self, drafts: Vec<Change>) -> Result<(), AutomergeError> {
+        let signing = self
+            .attestation
+            .attested()
+            .expect("drafts belong to an attested document");
+        let local = signing.author.author().as_bytes();
+        let is_local = |author: Option<Author<'_>>| author.is_some_and(|a| a.as_bytes() == local);
+        let mut local_actors: HashSet<&ActorId> = HashSet::new();
+        for change in &drafts {
+            let actor = change.actor_id();
+            let ours = if change.seq() == 1 {
+                is_local(crate::change::decode_author_footer(change.extra_bytes()))
+            } else {
+                local_actors.contains(actor)
+                    || is_local(
+                        self.ops
+                            .lookup_actor(actor)
+                            .and_then(|idx| self.authors.get_author_for_actor(idx)),
+                    )
+            };
+            if !ours {
+                return Err(AttestationError::UnauthenticatedChanges.into());
+            }
+            local_actors.insert(actor);
+        }
+        let draft_hashes: HashSet<ChangeHash> = drafts.iter().map(Change::hash).collect();
+        let missing = drafts
+            .iter()
+            .flat_map(|c| c.deps())
+            .any(|dep| !draft_hashes.contains(dep) && !self.change_graph.contains_hash(dep));
+        if missing {
+            return Err(AutomergeError::MissingDeps);
+        }
+        let hashes: Vec<ChangeHash> = drafts.iter().map(Change::hash).collect();
+        let gc_mode = self.gc_mode();
+        self.change_graph.set_gc_mode(GcMode::Manual);
+        self.change_graph.hold_fragments(true);
+        let applied = self.apply_changes_batch_with(drafts, false);
+        self.change_graph.hold_fragments(false);
+        if applied.is_ok() {
+            for hash in &hashes {
+                let node = self
+                    .change_graph
+                    .node_by_hash(hash)
+                    .expect("drafts were just applied");
+                self.attestation.record_local_change(node, *hash);
+            }
+            self.attestation
+                .changes_added(&self.change_graph, &self.authors, hashes);
+        }
+        self.set_gc_mode(gc_mode);
+        applied
+    }
+
+    /// The published projection's own heads.
+    pub(crate) fn published_head_ids(&self) -> Vec<ChangeId> {
+        let graph = &self.change_graph;
+        let nodes = match self.attestation.attested() {
+            Some(signing) => graph.head_nodes_at_clock(&signing.published.clock),
+            None => return self.get_heads(),
+        };
+        nodes
+            .into_iter()
+            .map(|n| graph.change_id(n, &self.ops.actors))
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn published_heads(&self) -> Vec<ChangeHash> {
-        let (true, AttestationState::Attested(signing)) = (self.is_attested(), &self.attestation)
-        else {
+        let Some(signing) = self.attestation.attested() else {
             return self.change_graph.heads().collect();
         };
         self.change_graph.heads_at_clock(&signing.published.clock)
@@ -927,4 +1141,43 @@ pub mod error {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     #[error("operation requires an attested document")]
     pub struct NotAttested;
+}
+
+impl Automerge<Retained, crate::signing::Signed> {
+    /// Published history as one whole-document bundle carrying its
+    /// signatures; empty when nothing is published. Unpublished drafts and
+    /// queued incoming groups are left out.
+    ///
+    /// Encodes the whole published history.
+    pub fn bundle(&self) -> Vec<u8> {
+        self.save()
+    }
+
+    /// [`Self::bundle`] followed by this document's unpublished drafts, as
+    /// unsigned changes in commit order. A trusted load by the same author
+    /// restores them as drafts, which [`Self::signing_requests`] then asks
+    /// to have signed again; any other loader refuses them.
+    pub fn bundle_with_drafts(&self) -> Vec<u8> {
+        let mut bytes = self.bundle();
+        if let Some(signing) = self.attestation.attested() {
+            let drafts = signing.local_drafts.iter().map(|(_, hash)| hash);
+            for change in self
+                .get_changes_by_hashes(drafts)
+                .expect("drafts are applied")
+            {
+                bytes.extend_from_slice(change.raw_bytes());
+            }
+        }
+        bytes
+    }
+
+    /// The incoming groups still waiting for causal context, each as it
+    /// arrived with its signatures. Loading them with
+    /// [`Self::load_incremental`] queues them again.
+    pub fn bundle_queue(&self) -> Vec<u8> {
+        self.attestation
+            .attested()
+            .map(|signing| signing.pending.encode())
+            .unwrap_or_default()
+    }
 }

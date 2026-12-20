@@ -25,11 +25,16 @@ impl<'a> From<Option<Author<'a>>> for DocumentAuthor<'a> {
     }
 }
 
+pub(crate) fn verifying_author(
+    author: Author<'_>,
+) -> Result<VerifyingAuthor<'_>, AttestationAuthorError> {
+    VerifyingAuthor::new(author)
+        .map_err(|error| AttestationAuthorError(AttestationAuthorErrorInner::InvalidKey(error)))
+}
+
 impl<'a> DocumentAuthor<'a> {
     pub(crate) fn attested(author: Author<'a>) -> Result<Self, AttestationAuthorError> {
-        VerifyingAuthor::new(author)
-            .map(Self::Verifier)
-            .map_err(|error| AttestationAuthorError(AttestationAuthorErrorInner::InvalidKey(error)))
+        verifying_author(author).map(Self::Verifier)
     }
 
     pub(crate) fn author(&self) -> Option<&Author<'a>> {
@@ -89,8 +94,9 @@ impl Config {
 
     /// Select an attested document and retain the author's prepared verifier.
     ///
-    /// Only the default document types support signing; the
-    /// [`next`](crate::next) types reject an attested configuration.
+    /// The default document types and [`crate::next::SignedAutomerge`]
+    /// support signing; the other [`next`](crate::next) types reject an
+    /// attested configuration.
     ///
     /// # Errors
     ///

@@ -176,11 +176,8 @@ fn a_lone_fragment_head_bundle_names_only_its_deps() {
     let doc = doc.document();
     let bundle = crate::Bundle::try_from(&doc.save_after(&parents).unwrap()[..]).unwrap();
     assert_eq!(bundle.heads().count(), 1);
-    let mut boundary: Vec<_> = bundle.boundary.iter().map(|(h, _)| *h).collect();
-    let mut deps = bundle.deps().to_vec();
-    boundary.sort_unstable();
-    deps.sort_unstable();
-    assert_eq!(boundary, deps);
+    assert!(!bundle.deps().is_empty());
+    assert!(bundle.boundary.is_empty());
 }
 
 /// Loading a save and then fragments it already holds skips those

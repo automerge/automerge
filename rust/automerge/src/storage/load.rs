@@ -7,7 +7,8 @@ use crate::{
     change_graph::ChangeGraph,
     storage::signatures::HashEntries,
     storage::{self, document::ReconstructError, parse, Bundle, Document},
-    types::TextEncoding,
+    types::{ChangeHash, TextEncoding},
+    ChangeId,
 };
 
 pub(crate) mod change_collector;
@@ -50,6 +51,8 @@ pub enum Error {
     InvalidBundleChange(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("attached signatures require loading as an attested document")]
     SignedContent,
+    #[error("a bundle carries its signatures; a signatures chunk cannot follow it")]
+    SignaturesAfterBundle,
 }
 
 /// Content of a decoded chunk group prior to authentication or staging.
@@ -72,6 +75,11 @@ pub(crate) enum LoadedGroupBody {
 pub struct LoadedGroup {
     pub(crate) body: LoadedGroupBody,
     pub(crate) signatures: Option<HashEntries>,
+    /// The changes outside the group that a bundle names its dependencies
+    /// by, with their hashes.
+    pub(crate) external: Vec<(ChangeHash, ChangeId)>,
+    /// The content chunk as it arrived, for a group read from bytes.
+    pub(crate) wire: Option<Vec<u8>>,
 }
 
 impl LoadedGroup {
@@ -87,6 +95,33 @@ impl LoadedGroup {
     pub fn is_signed(&self) -> bool {
         self.signatures.is_some()
     }
+
+    pub(crate) fn from_bundle(
+        bundle: &Bundle,
+        signatures: Option<HashEntries>,
+    ) -> Result<Self, Error> {
+        let changes = bundle
+            .to_changes()
+            .map_err(|e| Error::InvalidBundleChange(Box::new(e)))?;
+        let external = bundle
+            .boundary
+            .iter()
+            .cloned()
+            .chain(
+                bundle
+                    .deps()
+                    .iter()
+                    .copied()
+                    .zip(bundle.dep_ids.iter().cloned()),
+            )
+            .collect();
+        Ok(Self {
+            body: LoadedGroupBody::Changes(changes),
+            signatures,
+            external,
+            wire: None,
+        })
+    }
 }
 
 impl From<Change> for LoadedGroup {
@@ -94,6 +129,8 @@ impl From<Change> for LoadedGroup {
         Self {
             body: LoadedGroupBody::Changes(vec![change]),
             signatures: None,
+            external: Vec::new(),
+            wire: None,
         }
     }
 }
@@ -127,6 +164,7 @@ pub(crate) fn parse_group(
     data: parse::Input<'_>,
 ) -> Result<(parse::Input<'_>, LoadedGroup), Error> {
     let (remaining, chunk) = parse_checked(data)?;
+    let wire = Some(data.bytes()[..data.bytes().len() - remaining.bytes().len()].to_vec());
     let body = match chunk {
         storage::Chunk::Signatures(_) => return Err(Error::OrphanSignatures),
         storage::Chunk::Document(_) => {
@@ -149,11 +187,17 @@ pub(crate) fn parse_group(
                 .to_changes()
                 .map_err(|e| Error::InvalidBundleV0(Box::new(e)))?,
         ),
-        storage::Chunk::Bundle(bundle, _) => LoadedGroupBody::Changes(
-            bundle
-                .to_changes()
-                .map_err(|e| Error::InvalidBundleChange(Box::new(e)))?,
-        ),
+        storage::Chunk::Bundle(bundle, _) => {
+            let remaining = remaining.reset();
+            if storage::Chunk::peek_type(remaining)
+                .is_ok_and(|t| t == storage::ChunkType::Signatures)
+            {
+                return Err(Error::SignaturesAfterBundle);
+            }
+            let signatures = bundle.is_signed().then(|| bundle.signature_entries());
+            let group = LoadedGroup::from_bundle(&bundle, signatures)?;
+            return Ok((remaining, LoadedGroup { wire, ..group }));
+        }
     };
     let remaining = remaining.reset();
     let (remaining, signatures) = match storage::Chunk::peek_type(remaining) {
@@ -171,7 +215,15 @@ pub(crate) fn parse_group(
         }
         _ => (remaining, None),
     };
-    Ok((remaining, LoadedGroup { body, signatures }))
+    Ok((
+        remaining,
+        LoadedGroup {
+            body,
+            signatures,
+            external: Vec::new(),
+            wire,
+        },
+    ))
 }
 
 /// Why a signed stream stopped parsing.
@@ -203,7 +255,13 @@ pub(crate) fn parse_groups_signed(data: &[u8]) -> (Vec<LoadedGroup>, Option<(Err
                         FailureKind::UnknownChunkType
                     }
                     Ok(storage::ChunkType::Signatures) => FailureKind::Signatures,
-                    _ if matches!(e, Error::DuplicateSignatures | Error::OrphanSignatures) => {
+                    _ if matches!(
+                        e,
+                        Error::DuplicateSignatures
+                            | Error::OrphanSignatures
+                            | Error::SignaturesAfterBundle
+                    ) =>
+                    {
                         FailureKind::Signatures
                     }
                     // the content parsed, so its trailing signatures failed
@@ -347,11 +405,31 @@ fn parse_chunk<'a>(
 /// as [`reject_signatures`] does when signatures follow it.
 fn parse_unsigned(data: parse::Input<'_>) -> Result<(parse::Input<'_>, storage::Chunk<'_>), Error> {
     let (remaining, chunk) = parse_checked(data)?;
-    if matches!(chunk, storage::Chunk::Signatures(_)) {
-        return Err(Error::OrphanSignatures);
+    match &chunk {
+        storage::Chunk::Signatures(_) => return Err(Error::OrphanSignatures),
+        storage::Chunk::Bundle(bundle, _) if bundle.is_signed() => {
+            return Err(Error::SignedContent)
+        }
+        _ => {}
     }
     reject_signatures(remaining)?;
     Ok((remaining, chunk))
+}
+
+/// A signed whole-document bundle `data` opens with, its signatures, and
+/// its length; `None` when `data` opens any other way.
+pub(crate) fn parse_signed_document_bundle(
+    data: &[u8],
+) -> Option<(storage::Bundle, HashEntries, usize)> {
+    let input = parse::Input::new(data);
+    let Ok((rest, storage::Chunk::Bundle(bundle, _))) = parse_checked(input) else {
+        return None;
+    };
+    if !bundle.deps().is_empty() || !bundle.boundary.is_empty() || !bundle.is_signed() {
+        return None;
+    }
+    let signatures = bundle.signature_entries();
+    Some((*bundle, signatures, data.len() - rest.bytes().len()))
 }
 
 fn parse_checked(data: parse::Input<'_>) -> Result<(parse::Input<'_>, storage::Chunk<'_>), Error> {

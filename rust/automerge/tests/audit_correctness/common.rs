@@ -209,17 +209,73 @@ pub(crate) fn assert_no_panics(panics: &[String]) {
     );
 }
 
-/// A bundle chunk's prefix, decoded so a test can forge it and still have
-/// it parse.
+/// A bundle chunk's tables, decoded so a test can forge them and still
+/// have the chunk parse. The column sections and signatures stay as bytes.
 #[derive(Debug, Clone)]
 pub(crate) struct Prefix {
     pub(crate) actors: Vec<Vec<u8>>,
-    pub(crate) heads: Vec<([u8; 32], u64)>,
-    pub(crate) checkpoints: Vec<(u64, [u8; 32])>,
-    pub(crate) retained: Vec<(u64, [u8; 32])>,
-    pub(crate) boundary: Vec<([u8; 32], u64, u64)>,
-    pub(crate) deps: Vec<(u64, u64)>,
-    pub(crate) columns: Vec<u8>,
+    /// `(member index, hash)`, in wire order.
+    pub(crate) named: Vec<(u64, [u8; 32])>,
+    pub(crate) sections: Vec<u8>,
+    /// Actors only the external changes use, indexed after `actors`.
+    pub(crate) external_actors: Vec<Vec<u8>>,
+    /// `(hash, actor index, seq)`: the members' deps, then the boundary.
+    pub(crate) external: Vec<([u8; 32], u64, u64)>,
+    pub(crate) signatures: Vec<u8>,
+}
+
+fn read_actors(data: &[u8], at: &mut usize) -> Vec<Vec<u8>> {
+    let mut actors = Vec::new();
+    for _ in 0..read_uleb(data, at) {
+        let l = read_uleb(data, at) as usize;
+        actors.push(data[*at..*at + l].to_vec());
+        *at += l;
+    }
+    actors
+}
+
+fn write_actors(out: &mut Vec<u8>, actors: &[Vec<u8>]) {
+    write_uleb(out, actors.len() as u64);
+    for a in actors {
+        write_uleb(out, a.len() as u64);
+        out.extend(a);
+    }
+}
+
+fn read_deltas(data: &[u8], at: &mut usize, n: usize) -> Vec<i64> {
+    let len = hexane::DeltaColumn::<i64>::load_exactly_n(n, &data[*at..])
+        .unwrap()
+        .1;
+    let values = hexane::DeltaDecoder::<i64>::new(&data[*at..*at + len]).collect();
+    *at += len;
+    values
+}
+
+fn write_deltas(out: &mut Vec<u8>, values: impl Iterator<Item = i64>) {
+    let mut e = hexane::DeltaEncoder::<i64>::default();
+    for v in values {
+        e.append(v);
+    }
+    e.save_to(out);
+}
+
+/// The byte length of the column section at `at`, its row count and
+/// length prefix included.
+pub(crate) fn section_len(data: &[u8], at: usize) -> usize {
+    let mut end = at;
+    read_uleb(data, &mut end);
+    end += (read_uleb(data, &mut end) >> 1) as usize;
+    end - at
+}
+
+/// Where a bundle chunk's change section starts.
+pub(crate) fn sections_offset(chunk: &[u8]) -> usize {
+    let mut at = 9;
+    read_uleb(chunk, &mut at);
+    read_actors(chunk, &mut at);
+    let n = read_uleb(chunk, &mut at) as usize;
+    read_deltas(chunk, &mut at, n);
+    at + 32 * n
 }
 
 impl Prefix {
@@ -230,81 +286,69 @@ impl Prefix {
         let len = read_uleb(chunk, &mut at) as usize;
         let data = &chunk[at..at + len];
         let mut at = 0;
-        let n = read_uleb(data, &mut at);
-        let mut actors = Vec::new();
-        for _ in 0..n {
-            let l = read_uleb(data, &mut at) as usize;
-            actors.push(data[at..at + l].to_vec());
-            at += l;
-        }
-        let mut heads = Vec::new();
-        for _ in 0..read_uleb(data, &mut at) {
-            let h = read_hash(data, &mut at);
-            heads.push((h, read_uleb(data, &mut at)));
-        }
-        let indexed = |at: &mut usize| {
-            let mut v = Vec::new();
-            for _ in 0..read_uleb(data, at) {
-                let i = read_uleb(data, at);
-                v.push((i, read_hash(data, at)));
+        let actors = read_actors(data, &mut at);
+        let n = read_uleb(data, &mut at) as usize;
+        let indexes = read_deltas(data, &mut at, n);
+        let named = indexes
+            .into_iter()
+            .map(|i| (i as u64, read_hash(data, &mut at)))
+            .collect();
+        let sections_at = at;
+        at += section_len(data, at);
+        at += section_len(data, at);
+        let sections = data[sections_at..at].to_vec();
+        let mut external_actors = Vec::new();
+        let mut external = Vec::new();
+        if at < data.len() {
+            let n = read_uleb(data, &mut at) as usize;
+            if n > 0 {
+                external_actors = read_actors(data, &mut at);
+                let len = hexane::Column::<u64>::load_exactly_n(n, &data[at..])
+                    .unwrap()
+                    .1;
+                let actor_idx: Vec<u64> = hexane::decoder::<u64>(&data[at..at + len]).collect();
+                at += len;
+                let seqs = read_deltas(data, &mut at, n);
+                for (a, s) in actor_idx.into_iter().zip(seqs) {
+                    external.push((read_hash(data, &mut at), a, s as u64));
+                }
             }
-            v
-        };
-        let checkpoints = indexed(&mut at);
-        let retained = indexed(&mut at);
-        let mut boundary = Vec::new();
-        for _ in 0..read_uleb(data, &mut at) {
-            let h = read_hash(data, &mut at);
-            let a = read_uleb(data, &mut at);
-            boundary.push((h, a, read_uleb(data, &mut at)));
-        }
-        let mut deps = Vec::new();
-        for _ in 0..read_uleb(data, &mut at) {
-            let a = read_uleb(data, &mut at);
-            deps.push((a, read_uleb(data, &mut at)));
         }
         Prefix {
             actors,
-            heads,
-            checkpoints,
-            retained,
-            boundary,
-            deps,
-            columns: data[at..].to_vec(),
+            named,
+            sections,
+            external_actors,
+            external,
+            signatures: data[at..].to_vec(),
         }
     }
 
     pub(crate) fn bytes(&self) -> Vec<u8> {
         let mut d = Vec::new();
-        write_uleb(&mut d, self.actors.len() as u64);
-        for a in &self.actors {
-            write_uleb(&mut d, a.len() as u64);
-            d.extend(a);
-        }
-        write_uleb(&mut d, self.heads.len() as u64);
-        for (h, i) in &self.heads {
+        write_actors(&mut d, &self.actors);
+        write_uleb(&mut d, self.named.len() as u64);
+        write_deltas(&mut d, self.named.iter().map(|(i, _)| *i as i64));
+        for (_, h) in &self.named {
             d.extend(h);
-            write_uleb(&mut d, *i);
         }
-        for list in [&self.checkpoints, &self.retained] {
-            write_uleb(&mut d, list.len() as u64);
-            for (i, h) in list {
-                write_uleb(&mut d, *i);
+        d.extend(&self.sections);
+        if !self.external.is_empty() || !self.signatures.is_empty() {
+            write_uleb(&mut d, self.external.len() as u64);
+        }
+        if !self.external.is_empty() {
+            write_actors(&mut d, &self.external_actors);
+            let mut e = hexane::Encoder::<u64>::default();
+            for (_, a, _) in &self.external {
+                e.append(*a);
+            }
+            e.save_to(&mut d);
+            write_deltas(&mut d, self.external.iter().map(|(_, _, s)| *s as i64));
+            for (h, ..) in &self.external {
                 d.extend(h);
             }
         }
-        write_uleb(&mut d, self.boundary.len() as u64);
-        for (h, a, s) in &self.boundary {
-            d.extend(h);
-            write_uleb(&mut d, *a);
-            write_uleb(&mut d, *s);
-        }
-        write_uleb(&mut d, self.deps.len() as u64);
-        for (a, s) in &self.deps {
-            write_uleb(&mut d, *a);
-            write_uleb(&mut d, *s);
-        }
-        d.extend(&self.columns);
+        d.extend(&self.signatures);
         let mut len = Vec::new();
         write_uleb(&mut len, d.len() as u64);
         let mut hasher = Sha256::new();

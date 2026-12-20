@@ -21,15 +21,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::admission::{select_fragments, HashFragment, PublishedHistory};
-use crate::change_graph::ChangeGraph;
+use crate::change_graph::{ChangeGraph, NodeIdx};
 use crate::hash_retention::HashRetention;
 use crate::signature::error::{AttestationError, InvalidFragment, ProofError};
 use crate::signature::{
     ed25519, verify_frontier_entry, FragmentRequirements, Signature, SignatureStore,
 };
 use crate::storage::load::{LoadedGroup, LoadedGroupBody};
-use crate::storage::signatures::HashEntries;
-use crate::{ActorId, Author, AutomergeError, Change, ChangeHash};
+use crate::storage::signatures::{HashEntries, SignaturesChunk};
+use crate::storage::{parse, Chunk, ChunkType};
+use crate::{ActorId, Author, AutomergeError, Change, ChangeHash, ChangeId};
 
 use super::{has_signature, AttestedDocument};
 
@@ -41,6 +42,8 @@ pub(super) struct PendingGroup {
     signatures: HashEntries,
     /// Frontiers already cryptographically verified against established authors.
     preverified: SignatureStore,
+    external: Vec<(ChangeHash, ChangeId)>,
+    wire: Option<Vec<u8>>,
 }
 
 impl PendingGroup {
@@ -104,6 +107,35 @@ impl PendingGroups {
 
     pub(super) fn queued_changes(&self) -> impl Iterator<Item = &Change> {
         self.groups.iter().flat_map(|group| group.changes.iter())
+    }
+
+    /// Each group as it arrived: its content chunk, then its signatures.
+    ///
+    /// # Panics
+    ///
+    /// If a queued group of several changes was not read from bytes. Groups
+    /// built in process (merge, verified snapshots) carry their own causal
+    /// context and are never queued.
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for group in &self.groups {
+            match (&group.wire, group.changes.as_slice()) {
+                (Some(wire), _) => bytes.extend_from_slice(wire),
+                (None, [change]) => bytes.extend_from_slice(change.raw_bytes()),
+                (None, _) => panic!("a queued group of several changes keeps its bytes"),
+            }
+            let carries_signatures = group.wire.as_deref().is_some_and(|w| {
+                Chunk::peek_type(parse::Input::new(w)).is_ok_and(|t| t == ChunkType::Bundle)
+            });
+            if !carries_signatures {
+                bytes.extend_from_slice(SignaturesChunk::encode(group.signatures.clone()).bytes());
+            }
+        }
+        bytes
+    }
+
+    pub(super) fn queued_external(&self) -> impl Iterator<Item = &(ChangeHash, ChangeId)> {
+        self.groups.iter().flat_map(|group| group.external.iter())
     }
 
     fn push_dedup(&mut self, incoming: PendingGroup) {
@@ -267,6 +299,8 @@ impl<H: HashRetention> Incoming<'_, H> {
         incoming_actor_authors: &HashMap<ActorId, Option<Author<'static>>>,
         prepared_keys: &mut HashMap<Author<'static>, ed25519::VerifyingAuthor<'static>>,
     ) -> Result<PendingGroup, AutomergeError> {
+        let external = group.external;
+        let wire = group.wire;
         let changes = match group.body {
             // Signed snapshots are expanded into verified canonical groups
             // before admission; a snapshot reaching this point is bare.
@@ -305,6 +339,8 @@ impl<H: HashRetention> Incoming<'_, H> {
             changes,
             signatures,
             preverified,
+            external,
+            wire,
         })
     }
 
@@ -858,16 +894,21 @@ impl<H: HashRetention> Incoming<'_, H> {
         }
 
         let mut candidate_clock: HashMap<ActorId, u64> = HashMap::new();
-        let mut graph_boundary_seeds: BTreeSet<ChangeHash> = BTreeSet::new();
         // Seed coverage with the parents of every first hit: their combined
         // past is the union of the hits' strict pasts, which contains exactly
         // the hits dominated by another hit. The inclusive cut used for
         // membership is this strict past plus the retained frontier.
-        let seeds = boundary
-            .iter()
-            .flat_map(parents_of)
-            .collect::<BTreeSet<_>>();
-        for seed in seeds {
+        // A hit the graph holds seeds by node: its parents' hashes may be
+        // freed.
+        let mut graph_seeds: BTreeSet<NodeIdx> = BTreeSet::new();
+        let mut incoming_seeds: BTreeSet<ChangeHash> = BTreeSet::new();
+        for hit in &boundary {
+            match self.graph.node_by_hash(hit) {
+                Some(node) => graph_seeds.extend(self.graph.parent_slice(node)),
+                None => incoming_seeds.extend(changes_by_hash[hit].deps()),
+            }
+        }
+        for seed in incoming_seeds {
             let (b_clock, b_seeds) = self.boundary_past_for(seed, changes_by_hash, memo);
             for (actor, seq) in b_clock {
                 candidate_clock
@@ -875,13 +916,15 @@ impl<H: HashRetention> Incoming<'_, H> {
                     .and_modify(|curr| *curr = (*curr).max(seq))
                     .or_insert(seq);
             }
-            graph_boundary_seeds.extend(b_seeds);
+            graph_seeds.extend(b_seeds.iter().map(|hash| {
+                self.graph
+                    .node_by_hash(hash)
+                    .expect("a graph seed is found by its hash")
+            }));
         }
-        let seeds_vec: Vec<ChangeHash> = graph_boundary_seeds.into_iter().collect();
         let graph_boundary_clock = self
             .graph
-            .seq_clock_for_heads(&seeds_vec)
-            .expect("signing retains every hash");
+            .calculate_clock(graph_seeds.into_iter().collect());
 
         let covered = |hash: &ChangeHash| -> bool {
             if let Some((actor_idx, seq)) = self.graph.actor_seq_for_hash(hash) {
@@ -1111,27 +1154,28 @@ impl PreparedAdmission {
     }
 
     pub(super) fn complete<H: HashRetention>(self, attested: &mut AttestedDocument<'_, H>) {
+        let graph = attested.graph;
+        let node_of = |hash: &ChangeHash| {
+            graph
+                .node_by_hash(hash)
+                .expect("admitted changes are applied")
+        };
         for index in self.plan.selected_verified_indices {
             let proof = &self.verified[index].proof;
-            let newly_verified: Vec<_> = proof
+            let newly_verified: Vec<NodeIdx> = proof
                 .verified_hashes()
-                .filter(|hash| {
-                    !has_signature(
-                        attested.graph,
-                        attested.authors,
-                        &attested.state.signatures,
-                        hash,
-                    )
+                .map(node_of)
+                .filter(|node| {
+                    !has_signature(graph, attested.authors, &attested.state.signatures, *node)
                 })
-                .copied()
                 .collect();
             attested
                 .state
                 .signatures
-                .merge_verified(proof)
+                .merge_verified_with(proof, node_of)
                 .expect("admitted proof must match historical authors");
-            for hash in newly_verified {
-                attested.state.fragment_readiness.signature_added(&hash);
+            for node in newly_verified {
+                attested.state.fragment_readiness.signature_added(node);
             }
         }
         attested

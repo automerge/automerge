@@ -259,9 +259,9 @@ impl<'a> BatchApply<'a> {
     }
 
     /// Returns the actors that were new to the document.
-    fn insert_new_actors<H: crate::hash_retention::HashRetention>(
+    fn insert_new_actors<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
     ) -> Vec<crate::ActorId> {
         let actors: Vec<crate::ActorId> = self
             .changes
@@ -273,9 +273,9 @@ impl<'a> BatchApply<'a> {
     }
 
     /// Apply the batch, or nothing at all.
-    pub(crate) fn apply<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn apply<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
     ) -> Result<(), AutomergeError> {
         let added = self.insert_new_actors(doc);
         let result = self.apply_as_bundle(doc);
@@ -310,9 +310,9 @@ impl<'a> BatchApply<'a> {
         debug_assert!(succ_map.is_empty(), "succ target missing from batch");
     }
 
-    fn apply_as_bundle<H: crate::hash_retention::HashRetention>(
+    fn apply_as_bundle<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
     ) -> Result<(), AutomergeError> {
         for c in &self.changes {
             doc.import_ops_to(c, &mut self.ops)?;
@@ -363,9 +363,9 @@ impl<'a> BatchApply<'a> {
 
     /// The batch's ops in document order, and the hints
     /// [`untangle_order_idx`] found for them.
-    fn doc_ordered_indexes<H: crate::hash_retention::HashRetention>(
+    fn doc_ordered_indexes<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &self,
-        doc: &Automerge<H>,
+        doc: &Automerge<H, S>,
     ) -> Result<(Vec<u32>, HashMap<OpId, u64>), AutomergeError> {
         // sort indexes rather than the much larger ChangeOps
         let mut idxs: Vec<u32> = (0..self.ops.len() as u32)
@@ -470,7 +470,7 @@ where
     (cols.raw_columns(), data)
 }
 
-impl<H: crate::hash_retention::HashRetention> Automerge<H> {
+impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Automerge<H, S> {
     pub fn apply_changes_batch<I: IntoIterator<Item = Change>>(
         &mut self,
         changes: I,
@@ -671,7 +671,7 @@ mod tests {
         replayed.doc.debug_cmp(&doc.doc);
     }
 
-    impl<H: crate::hash_retention::HashRetention> AutoCommit<H> {
+    impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> AutoCommit<H, S> {
         fn apply_changes_iter(
             &mut self,
             changes: impl IntoIterator<Item = Change> + Clone,
@@ -830,8 +830,8 @@ mod tests {
         }
     }
 
-    fn changes_since<H: crate::hash_retention::HashRetention>(
-        src: &mut AutoCommit<H>,
+    fn changes_since<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+        src: &mut AutoCommit<H, S>,
         heads: &[crate::ChangeId],
     ) -> Vec<Change> {
         src.get_changes(heads).unwrap()
@@ -1558,9 +1558,9 @@ mod tests {
         merge_and_diff(&mut doc1, &mut doc1_copy, &changes);
     }
 
-    fn merge_and_diff<H: crate::hash_retention::HashRetention>(
-        a: &mut AutoCommit<H>,
-        a_copy: &mut AutoCommit<H>,
+    fn merge_and_diff<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+        a: &mut AutoCommit<H, S>,
+        a_copy: &mut AutoCommit<H, S>,
         changes: &[Change],
     ) {
         let heads = a.get_heads();

@@ -26,12 +26,12 @@ use crate::{ChangeHash, ChangeId, ViewPoint, WriteFrontier};
 /// document lacks bounds nothing. A write-frontier equal to the document's
 /// own reads as the document's, which keeps the indexed paths.
 pub(crate) fn id_view_point(
-    doc: &crate::automerge::Automerge<Full>,
+    doc: &crate::automerge::Automerge<Full, crate::signing::Runtime>,
     at: &ViewPoint,
 ) -> crate::next::ViewPoint {
     let view = crate::next::ViewPoint::from(known_ids(doc, at.heads()));
     match at.write_frontier() {
-        Some(frontier) if *frontier != hash_frontier(doc, doc.write_frontier()) => {
+        Some(frontier) if *frontier != hash_frontier(doc, doc.frontier_policy()) => {
             let ids = frontier
                 .get_write_frontier()
                 .iter()
@@ -46,7 +46,7 @@ pub(crate) fn id_view_point(
 /// `frontier` with its boundaries named by hash, including ones `doc` has
 /// not received yet.
 pub(crate) fn hash_frontier(
-    doc: &crate::automerge::Automerge<Full>,
+    doc: &crate::automerge::Automerge<Full, crate::signing::Runtime>,
     frontier: &crate::write_frontier::WriteFrontier,
 ) -> WriteFrontier {
     frontier
@@ -67,7 +67,7 @@ pub(crate) fn hash_frontier(
 
 /// Drops unknown hashes: audited reads use the subset of `heads` the document knows.
 pub(crate) fn known_ids(
-    doc: &crate::automerge::Automerge<Full>,
+    doc: &crate::automerge::Automerge<Full, crate::signing::Runtime>,
     heads: &[ChangeHash],
 ) -> Vec<ChangeId> {
     heads
@@ -77,7 +77,7 @@ pub(crate) fn known_ids(
 }
 
 pub(crate) fn strict_ids(
-    doc: &crate::automerge::Automerge<Full>,
+    doc: &crate::automerge::Automerge<Full, crate::signing::Runtime>,
     heads: &[ChangeHash],
 ) -> ::std::result::Result<Vec<ChangeId>, crate::AutomergeError> {
     heads
@@ -92,7 +92,7 @@ pub(crate) fn strict_ids(
 }
 
 pub(crate) fn hashes_of(
-    doc: &crate::automerge::Automerge<Full>,
+    doc: &crate::automerge::Automerge<Full, crate::signing::Runtime>,
     ids: &[ChangeId],
 ) -> Vec<ChangeHash> {
     ids.iter()

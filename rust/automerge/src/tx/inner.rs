@@ -12,10 +12,12 @@ use crate::author::Author;
 use crate::automerge::view::{ReadAt, VisibleClock};
 use crate::automerge::Automerge;
 use crate::exid::ExId;
+use crate::hash_retention::Supports;
 use crate::marks::{ExpandMark, Mark, MarkSet};
 use crate::op_set2::change::build_change;
 use crate::op_set2::{Op, OpSet, SuccInsert, TxOp};
 use crate::read::ReadDoc;
+use crate::signing::Signing;
 use crate::types::{ElemId, ObjMeta, OpId, ScalarValue, SequenceType, TextEncoding, HEAD};
 use crate::{hydrate, AutomergeError, ObjType, OpType};
 use crate::{Change, ChangeHash, Prop};
@@ -67,9 +69,9 @@ impl TransactionInner {
         self.actor
     }
 
-    fn exid_to_obj_in_scope<H: crate::hash_retention::HashRetention>(
+    fn exid_to_obj_in_scope<H: Supports<S>, S: Signing>(
         &self,
-        doc: &Automerge<H>,
+        doc: &Automerge<H, S>,
         id: &ExId,
     ) -> Result<ObjMeta, AutomergeError> {
         let obj = doc.exid_to_obj(id)?;
@@ -114,8 +116,8 @@ impl TransactionInner {
     }
 
     /// Create an empty change
-    pub(crate) fn empty<H: crate::hash_retention::HashRetention>(
-        doc: &mut Automerge<H>,
+    pub(crate) fn empty<H: Supports<S>, S: Signing>(
+        doc: &mut Automerge<H, S>,
         args: TransactionArgs,
         message: Option<String>,
         time: Option<i64>,
@@ -132,9 +134,9 @@ impl TransactionInner {
     ///
     /// Returns `None` if there were no operations to commit
     #[tracing::instrument(skip(self, doc))]
-    pub(crate) fn commit<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn commit<H: Supports<S>, S: Signing>(
         self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         message: Option<String>,
         time: Option<i64>,
     ) -> Option<ChangeHash> {
@@ -149,9 +151,9 @@ impl TransactionInner {
         Some(self.commit_impl(doc, message, time))
     }
 
-    pub(crate) fn commit_impl<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn commit_impl<H: Supports<S>, S: Signing>(
         mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         message: Option<String>,
         time: Option<i64>,
     ) -> ChangeHash {
@@ -223,10 +225,7 @@ impl TransactionInner {
 
     /// Undo the operations added in this transaction, returning the number of cancelled
     /// operations.
-    pub(crate) fn rollback<H: crate::hash_retention::HashRetention>(
-        self,
-        doc: &mut Automerge<H>,
-    ) -> usize {
+    pub(crate) fn rollback<H: Supports<S>, S: Signing>(self, doc: &mut Automerge<H, S>) -> usize {
         let num = self.pending.len();
 
         for o in self.pending.iter().rev() {
@@ -254,13 +253,9 @@ impl TransactionInner {
     /// - The object does not exist
     /// - The key is the wrong type for the object
     /// - The key does not exist in the object
-    pub(crate) fn put<
-        P: Into<Prop>,
-        V: Into<ScalarValue>,
-        H: crate::hash_retention::HashRetention,
-    >(
+    pub(crate) fn put<P: Into<Prop>, V: Into<ScalarValue>, H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         prop: P,
         value: V,
@@ -291,9 +286,9 @@ impl TransactionInner {
     /// - The object does not exist
     /// - The key is the wrong type for the object
     /// - The key does not exist in the object
-    pub(crate) fn put_object<P: Into<Prop>, H: crate::hash_retention::HashRetention>(
+    pub(crate) fn put_object<P: Into<Prop>, H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         prop: P,
         value: ObjType,
@@ -324,9 +319,9 @@ impl TransactionInner {
         .masked(self.masked)
     }
 
-    fn insert_local_op<H: crate::hash_retention::HashRetention>(
+    fn insert_local_op<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         mut op: TxOp,
         succ: &[SuccInsert],
         range: Range<usize>,
@@ -343,9 +338,9 @@ impl TransactionInner {
         self.pending.push(op);
     }
 
-    pub(crate) fn insert<V: Into<ScalarValue>, H: crate::hash_retention::HashRetention>(
+    pub(crate) fn insert<V: Into<ScalarValue>, H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         index: usize,
         value: V,
@@ -360,9 +355,9 @@ impl TransactionInner {
         Ok(())
     }
 
-    pub(crate) fn insert_object<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn insert_object<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         index: usize,
         value: ObjType,
@@ -375,9 +370,9 @@ impl TransactionInner {
         Ok(doc.ops().id_to_exid(id))
     }
 
-    fn do_insert<H: crate::hash_retention::HashRetention>(
+    fn do_insert<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         obj: &ObjMeta,
         seq_type: SequenceType,
         index: usize,
@@ -386,9 +381,9 @@ impl TransactionInner {
         Ok(self.do_insert_op(doc, obj, seq_type, index, action)?.id)
     }
 
-    fn do_insert_op<H: crate::hash_retention::HashRetention>(
+    fn do_insert_op<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         obj: &ObjMeta,
         seq_type: SequenceType,
         index: usize,
@@ -415,9 +410,9 @@ impl TransactionInner {
         Ok(inserted)
     }
 
-    fn insert_mark_end<H: crate::hash_retention::HashRetention>(
+    fn insert_mark_end<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         obj: &ObjMeta,
         begin: &InsertedOp,
         index: usize,
@@ -435,9 +430,9 @@ impl TransactionInner {
         }
     }
 
-    fn insert_mark_end_after<H: crate::hash_retention::HashRetention>(
+    fn insert_mark_end_after<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         obj: &ObjMeta,
         begin: &InsertedOp,
         expand: bool,
@@ -462,9 +457,9 @@ impl TransactionInner {
         inserted
     }
 
-    pub(crate) fn local_op<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn local_op<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         obj: &ObjMeta,
         prop: Prop,
         action: OpType,
@@ -475,9 +470,9 @@ impl TransactionInner {
         }
     }
 
-    fn local_map_op<H: crate::hash_retention::HashRetention>(
+    fn local_map_op<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         obj: &ObjMeta,
         prop: String,
         action: OpType,
@@ -519,9 +514,9 @@ impl TransactionInner {
         Ok(Some(id))
     }
 
-    fn local_list_op<H: crate::hash_retention::HashRetention>(
+    fn local_list_op<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         obj: &ObjMeta,
         index: usize,
         action: OpType,
@@ -575,9 +570,9 @@ impl TransactionInner {
         Ok(Some(id))
     }
 
-    pub(crate) fn increment<P: Into<Prop>, H: crate::hash_retention::HashRetention>(
+    pub(crate) fn increment<P: Into<Prop>, H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         obj: &ExId,
         prop: P,
         value: i64,
@@ -587,9 +582,9 @@ impl TransactionInner {
         Ok(())
     }
 
-    pub(crate) fn delete<P: Into<Prop>, H: crate::hash_retention::HashRetention>(
+    pub(crate) fn delete<P: Into<Prop>, H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         prop: P,
     ) -> Result<(), AutomergeError> {
@@ -618,9 +613,9 @@ impl TransactionInner {
     /// Values can be scalars or nested objects (maps, lists, text). Scalar
     /// values are inserted directly, while nested objects are created using
     /// batch insertion for efficiency.
-    pub(crate) fn splice<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn splice<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         index: usize,
         del: isize,
@@ -657,9 +652,9 @@ impl TransactionInner {
     }
 
     /// Splice string into a text object
-    pub(crate) fn splice_text<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn splice_text<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         index: usize,
         del: isize,
@@ -680,9 +675,9 @@ impl TransactionInner {
         )
     }
 
-    fn inner_splice<H: crate::hash_retention::HashRetention>(
+    fn inner_splice<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         SpliceArgs {
             obj,
             mut index,
@@ -818,9 +813,9 @@ impl TransactionInner {
         Ok(())
     }
 
-    pub(crate) fn mark<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn mark<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         mark: Mark,
         expand: ExpandMark,
@@ -860,9 +855,9 @@ impl TransactionInner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn unmark<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn unmark<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         name: &str,
         start: usize,
@@ -873,9 +868,9 @@ impl TransactionInner {
         self.mark(doc, ex_obj, mark, expand)
     }
 
-    pub(crate) fn split_block<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn split_block<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_obj: &ExId,
         index: usize,
     ) -> Result<ExId, AutomergeError> {
@@ -902,9 +897,9 @@ impl TransactionInner {
         Ok(doc.ops().id_to_exid(id))
     }
 
-    pub(crate) fn join_block<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn join_block<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         text: &ExId,
         index: usize,
     ) -> Result<(), AutomergeError> {
@@ -957,9 +952,9 @@ impl TransactionInner {
         Ok(())
     }
 
-    pub(crate) fn replace_block<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn replace_block<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         text: &ExId,
         index: usize,
     ) -> Result<ExId, AutomergeError> {
@@ -967,9 +962,9 @@ impl TransactionInner {
         self.split_block(doc, text, index)
     }
 
-    pub(crate) fn update_object<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn update_object<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         obj: &ExId,
         new_value: &crate::hydrate::Value,
     ) -> Result<(), crate::error::UpdateObjectError> {
@@ -986,9 +981,9 @@ impl TransactionInner {
         }
     }
 
-    pub(crate) fn update_map<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn update_map<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         map: &crate::ObjId,
         new_value: &crate::hydrate::Map,
     ) -> Result<(), AutomergeError> {
@@ -1023,9 +1018,9 @@ impl TransactionInner {
         Ok(())
     }
 
-    pub(crate) fn update_list<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn update_list<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         list: &crate::ObjId,
         new_value: &crate::hydrate::List,
     ) -> Result<(), AutomergeError> {
@@ -1070,9 +1065,9 @@ impl TransactionInner {
         Ok(())
     }
 
-    fn update_value<H: crate::hash_retention::HashRetention>(
+    fn update_value<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         parent: &crate::ObjId,
         key: Prop,
         new_value: &crate::hydrate::Value,
@@ -1131,9 +1126,9 @@ impl TransactionInner {
     /// at the given index (shifting subsequent elements). When `insert` is
     /// false, the value replaces the existing element at that index. For
     /// `Prop::Map` the `insert` flag is ignored (maps always use put semantics).
-    pub(crate) fn batch_create_object<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn batch_create_object<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         ex_parent: &ExId,
         prop: Prop,
         value: &hydrate::Value,
@@ -1192,9 +1187,9 @@ impl TransactionInner {
     }
 
     /// Initialize the root object of an empty document from a `hydrate::Map`.
-    pub(crate) fn batch_init_root_map<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn batch_init_root_map<H: Supports<S>, S: Signing>(
         &mut self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         value: &hydrate::Map,
     ) -> Result<(), AutomergeError> {
         let root_meta = ObjMeta {
@@ -1245,9 +1240,9 @@ impl TransactionInner {
 
     /// The read position of this transaction: its isolation scope if any,
     /// otherwise the current document (which carries the write-frontier mask).
-    pub(crate) fn read_at<'a, H: crate::hash_retention::HashRetention>(
+    pub(crate) fn read_at<'a, H: Supports<S>, S: Signing>(
         &'a self,
-        doc: &'a Automerge<H>,
+        doc: &'a Automerge<H, S>,
     ) -> ReadAt<'a> {
         match &self.scope {
             Some(scope) => doc.read_scoped(std::borrow::Cow::Borrowed(scope)),
@@ -1304,16 +1299,23 @@ struct SpliceArgs<'a> {
     splice_type: SpliceType<'a>,
 }
 
-struct BatchInsertion<'a, H: crate::hash_retention::HashRetention = crate::hash_retention::Retained>
-{
+struct BatchInsertion<
+    'a,
+    H: crate::hash_retention::HashRetention = crate::hash_retention::Retained,
+    S: Signing = crate::signing::Unsigned,
+> {
     inner: &'a mut TransactionInner,
-    doc: &'a mut Automerge<H>,
+    doc: &'a mut Automerge<H, S>,
     pending_start: usize,
     insert_pos: usize,
 }
 
-impl<'a, H: crate::hash_retention::HashRetention> BatchInsertion<'a, H> {
-    fn new(inner: &'a mut TransactionInner, doc: &'a mut Automerge<H>, start_pos: usize) -> Self {
+impl<'a, H: Supports<S>, S: Signing> BatchInsertion<'a, H, S> {
+    fn new(
+        inner: &'a mut TransactionInner,
+        doc: &'a mut Automerge<H, S>,
+        start_pos: usize,
+    ) -> Self {
         let pending_start = inner.pending.len();
         Self {
             inner,
@@ -1398,8 +1400,8 @@ fn value_to_op_type(value: &hydrate::Value) -> (Option<ObjType>, OpType) {
 ///
 /// This is the shared logic used by `batch_create_object`, `batch_init_map`,
 /// and `inner_splice` to populate the children of container objects.
-fn batch_bfs<H: crate::hash_retention::HashRetention>(
-    batch: &mut BatchInsertion<'_, H>,
+fn batch_bfs<H: Supports<S>, S: Signing>(
+    batch: &mut BatchInsertion<'_, H, S>,
     queue: &mut VecDeque<(ObjMeta, &'_ hydrate::Value)>,
 ) -> Result<(), AutomergeError> {
     while let Some((container_meta, container_value)) = queue.pop_front() {

@@ -1164,7 +1164,9 @@ mod tests {
     use crate::tx::Transactable;
     use crate::{ObjType, ROOT};
 
-    fn assert_builders_match<H: crate::hash_retention::HashRetention>(doc: &Automerge<H>) {
+    fn assert_builders_match<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+        doc: &Automerge<H, S>,
+    ) {
         let bytes = doc.save();
         let reloaded = Automerge::load(&bytes).unwrap();
         let op_set = reloaded.ops();

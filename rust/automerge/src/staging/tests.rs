@@ -8,7 +8,7 @@ mod completion;
 mod properties;
 
 /// Only audit mode stages changes.
-type Automerge = crate::automerge::Automerge<crate::hash_retention::Full>;
+type Automerge = crate::automerge::Automerge<crate::hash_retention::Full, crate::signing::Runtime>;
 
 fn new_doc() -> Automerge {
     crate::automerge::Automerge::new()

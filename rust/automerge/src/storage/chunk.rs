@@ -64,7 +64,7 @@ pub(crate) mod error {
 
 impl<'a> Chunk<'a> {
     /// If `input` opens with a bundle chunk whose checksum holds and whose
-    /// declared heads all satisfy `known`, the input after that chunk. The
+    /// named hashes all satisfy `known`, the input after that chunk. The
     /// bundle's columns are not parsed: a document that has a bundle's
     /// heads has every change in it, so there is nothing to apply.
     pub(crate) fn skip_known_bundle(
@@ -76,7 +76,7 @@ impl<'a> Chunk<'a> {
             return None;
         }
         let (remaining, data) = parse::take_n::<error::Chunk>(raw.data_len, i).ok()?;
-        let heads = crate::storage::Bundle::parse_declared_heads(parse::Input::new(data))?;
+        let heads = crate::storage::Bundle::parse_named_hashes(data)?;
         // hashed last: a chunk that is not skipped is hashed when it is parsed
         (!heads.is_empty() && heads.iter().all(known) && raw.hashed(data).checksum_valid())
             .then_some(remaining)

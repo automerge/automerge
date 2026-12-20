@@ -86,7 +86,8 @@ fn is_unsupported(result: Result<Vec<Fragment>, AutomergeError>) -> bool {
     )
 }
 
-/// The graph's own current fragments, independent of signing state.
+/// The graph's own current fragments: in an attested document, those of its
+/// published history.
 fn canonical_fragments(doc: &Automerge) -> Vec<HashFragment> {
     doc.0
         .change_graph
@@ -107,24 +108,22 @@ fn assert_readiness_matches_graph(doc: &mut Automerge) {
         )
     });
     let published = &signing.state.published;
-    expected.prune_covered(signing.graph, |hash| {
-        signing
-            .graph
-            .actor_seq_for_hash(hash)
-            .is_some_and(|(actor, seq)| published.is_published_actor_seq(actor, seq))
+    expected.prune_covered(signing.graph, |node| {
+        published.contains_node(signing.graph, node)
     });
     assert_eq!(signing.state.fragment_readiness, expected);
 }
 
 #[cfg(not(feature = "small_fragments"))]
 fn is_candidate(doc: &mut Automerge, head: &ChangeHash) -> bool {
+    let head = doc.0.change_graph.node_by_hash(head);
     doc.0
         .try_attested()
         .unwrap()
         .state
         .fragment_readiness
         .required_frontiers()
-        .any(|frontier| frontier == head)
+        .any(|frontier| head == Some(*frontier))
 }
 
 /// Build the probe history: published loose `a` (level 0), an independent
@@ -288,7 +287,9 @@ struct GraphExpectation {
 
 impl GraphExpectation {
     fn new(doc: &Automerge) -> Self {
-        let canonical = canonical_fragments(doc);
+        let mut unattested = Automerge::new();
+        unattested.apply_changes(doc.get_changes(&[])).unwrap();
+        let canonical = canonical_fragments(&unattested);
         let changes = doc.get_changes(&[]);
         let positions = changes
             .iter()
@@ -397,8 +398,8 @@ fn assert_exports_match_graph(
                 .or_insert_with(|| fragment.clone());
             assert_eq!(*entry, fragment);
         }
-        assert_eq!(canonical_fragments(doc), expectation.canonical);
     }
+    assert_eq!(canonical_fragments(doc), expectation.canonical);
 }
 
 #[test]
@@ -439,12 +440,13 @@ fn supersession_reclaims_the_covered_candidate_and_its_signature_bytes() {
     // Precomputed level-2 commit timestamp for this deterministic fixture.
     let new = commit_with_time(&mut doc, None, "value", 4, 45_260);
     assert_eq!(new.fragment_level(), 2);
-    assert!(!is_current_fragment(&doc, old));
+    assert!(is_current_fragment(&doc, old));
     assert_eq!(doc.fragments(..), before);
     assert_eq!(doc.fragments(1..), [before[0].clone()]);
     assert_eq!(doc.fragments(0..=0), [before[1].clone()]);
 
     sign_doc(&mut doc, new, &k);
+    assert!(!is_current_fragment(&doc, old));
     let replacement = doc.get_fragment(new).unwrap();
     assert_eq!(doc.fragments(..), [replacement]);
     assert!(doc.fragments(0..=1).is_empty());
@@ -453,16 +455,7 @@ fn supersession_reclaims_the_covered_candidate_and_its_signature_bytes() {
     assert!(is_unsupported(
         doc.fragments_from_meta([before[0].meta.clone()])
     ));
-    assert_eq!(
-        doc.0
-            .try_attested()
-            .unwrap()
-            .state
-            .signatures
-            .verified_hashes()
-            .count(),
-        1
-    );
+    assert_eq!(doc.0.try_attested().unwrap().state.signatures.len(), 1);
     assert_readiness_matches_graph(&mut doc);
 }
 
@@ -574,4 +567,60 @@ fn fragments_of_an_unsigned_document_are_bare_content_chunks() {
         assert!(content.checksum_valid());
         assert!(remaining.is_empty());
     }
+}
+
+// counts fragments at byte-granular levels
+#[cfg(not(feature = "small_fragments"))]
+#[test]
+fn sync_serves_the_level_1_an_unsigned_level_2_supersedes() {
+    let (mut doc, k) = document();
+    let first = append_at_level(&mut doc, None, 1, 0);
+    let old = append_at_level(&mut doc, None, 2, 1);
+    let loose = append_at_level(&mut doc, None, 3, 0);
+    sign_doc(&mut doc, old, &k);
+    sign_doc(&mut doc, loose, &k);
+    let before = doc.fragments(..);
+    let new = commit_with_time(&mut doc, None, "value", 4, 45_260);
+    assert_eq!(new.fragment_level(), 2);
+    assert!(is_current_fragment(&doc, old));
+
+    let mut peer = signing_doc(&key(8), 8);
+    let served = doc.sync_fragments(&[], &peer.get_heads()).unwrap();
+    assert_eq!(served, before);
+    for f in &served {
+        peer.load_incremental(&f.bytes).unwrap();
+    }
+    assert_eq!(peer.get_heads(), vec![loose]);
+    let partial = Fragment {
+        meta: FragmentMeta {
+            head: old,
+            level: 1,
+            boundary: vec![first],
+            checkpoints: vec![],
+            members: vec![],
+        },
+        bytes: vec![],
+    };
+    assert!(!partial.meta.is_whole());
+    assert_eq!(
+        doc.sync_fragments(std::slice::from_ref(&partial), &peer.get_heads())
+            .unwrap(),
+        [before[0].clone()]
+    );
+    assert_eq!(before[0].meta.head, old);
+
+    sign_doc(&mut doc, new, &k);
+    let served = doc.sync_fragments(&[], &peer.get_heads()).unwrap();
+    assert_eq!(served, [doc.get_fragment(new).unwrap()]);
+    for f in &served {
+        peer.load_incremental(&f.bytes).unwrap();
+    }
+    assert_eq!(peer.get_heads(), vec![new]);
+    let mut late = signing_doc(&key(9), 9);
+    let served = doc.sync_fragments(&[partial], &late.get_heads()).unwrap();
+    assert_eq!(served, [doc.get_fragment(new).unwrap()]);
+    for f in &served {
+        late.load_incremental(&f.bytes).unwrap();
+    }
+    assert_eq!(late.get_heads(), vec![new]);
 }

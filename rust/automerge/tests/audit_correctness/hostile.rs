@@ -98,31 +98,23 @@ fn cases() -> Vec<(String, Automerge, Vec<u8>)> {
 
 #[derive(Debug, Clone)]
 enum Mutation {
-    HeadIndex(usize, u64),
-    HeadHash(usize, [u8; 32]),
-    AddHead([u8; 32], u64),
-    AddCheckpoint(u64, [u8; 32]),
-    DropCheckpoint(usize),
-    CheckpointIndex(usize, u64),
-    AddRetained(u64, [u8; 32]),
-    RetainedIndex(usize, u64),
-    RetainedHash(usize, [u8; 32]),
-    DupRetained(usize),
-    DropBoundary(usize),
-    AddBoundary([u8; 32], u64, u64),
-    BoundarySeq(usize, u64),
-    BoundaryHash(usize, [u8; 32]),
-    DepSeq(usize, u64),
-    DepActor(usize, u64),
+    NamedIndex(usize, u64),
+    NamedHash(usize, [u8; 32]),
+    AddNamed(u64, [u8; 32]),
+    DropNamed(usize),
+    DupNamed(usize),
+    DropExternal(usize),
+    AddExternal([u8; 32], u64, u64),
+    ExternalSeq(usize, u64),
+    ExternalHash(usize, [u8; 32]),
+    ExternalActor(usize, u64),
     SwapActors(usize, usize),
     ActorBytes(usize, Vec<u8>),
 }
 
 fn pool(p: &Prefix) -> Vec<[u8; 32]> {
-    let mut v: Vec<[u8; 32]> = p.heads.iter().map(|(h, _)| *h).collect();
-    v.extend(p.checkpoints.iter().map(|(_, h)| *h));
-    v.extend(p.retained.iter().map(|(_, h)| *h));
-    v.extend(p.boundary.iter().map(|(h, ..)| *h));
+    let mut v: Vec<[u8; 32]> = p.named.iter().map(|(_, h)| *h).collect();
+    v.extend(p.external.iter().map(|(h, ..)| *h));
     v
 }
 
@@ -141,80 +133,67 @@ fn random_mutation(rng: &mut SmallRng, p: &Prefix, members: u64) -> Option<Mutat
         }
         h
     };
+    let level = |rng: &mut SmallRng| rng.random_bool(0.3);
     let idx = |rng: &mut SmallRng| rng.random_range(0..members.max(1) + 1);
     let pick = |rng: &mut SmallRng, n: usize| (n > 0).then(|| rng.random_range(0..n));
-    let na = p.actors.len();
-    Some(match rng.random_range(0..18) {
-        0 => Mutation::HeadIndex(pick(rng, p.heads.len())?, idx(rng)),
-        1 => Mutation::HeadHash(pick(rng, p.heads.len())?, {
-            let l = rng.random_bool(0.3);
+    let na = (p.actors.len() + p.external_actors.len()) as u64;
+    Some(match rng.random_range(0..12) {
+        0 => Mutation::NamedIndex(pick(rng, p.named.len())?, idx(rng)),
+        1 => Mutation::NamedHash(pick(rng, p.named.len())?, {
+            let l = level(rng);
             hash(rng, l)
         }),
         2 => {
-            let lvl = rng.random_bool(0.3);
-            Mutation::AddHead(hash(rng, lvl), idx(rng))
+            let x = idx(rng);
+            let l = level(rng);
+            Mutation::AddNamed(x, hash(rng, l))
         }
-        3 => Mutation::AddCheckpoint(idx(rng), hash(rng, true)),
-        4 => Mutation::DropCheckpoint(pick(rng, p.checkpoints.len())?),
-        5 => Mutation::CheckpointIndex(pick(rng, p.checkpoints.len())?, idx(rng)),
-        6 => Mutation::AddRetained(idx(rng), hash(rng, false)),
-        7 => Mutation::RetainedIndex(pick(rng, p.retained.len())?, idx(rng)),
-        8 => Mutation::RetainedHash(pick(rng, p.retained.len())?, hash(rng, false)),
-        9 => Mutation::DupRetained(pick(rng, p.retained.len())?),
-        10 => Mutation::DropBoundary(pick(rng, p.boundary.len())?),
-        11 => Mutation::AddBoundary(
-            {
-                let l = rng.random_bool(0.3);
-                hash(rng, l)
-            },
-            rng.random_range(0..na.max(1) as u64),
-            rng.random_range(1..40),
-        ),
-        12 => Mutation::BoundarySeq(pick(rng, p.boundary.len())?, rng.random_range(1..40)),
-        13 => Mutation::BoundaryHash(pick(rng, p.boundary.len())?, {
-            let l = rng.random_bool(0.3);
+        3 => Mutation::DropNamed(pick(rng, p.named.len())?),
+        4 => Mutation::DupNamed(pick(rng, p.named.len())?),
+        5 => Mutation::DropExternal(pick(rng, p.external.len())?),
+        6 => {
+            let l = level(rng);
+            Mutation::AddExternal(
+                hash(rng, l),
+                rng.random_range(0..na.max(1)),
+                rng.random_range(1..40),
+            )
+        }
+        7 => Mutation::ExternalSeq(pick(rng, p.external.len())?, rng.random_range(1..40)),
+        8 => Mutation::ExternalHash(pick(rng, p.external.len())?, {
+            let l = level(rng);
             hash(rng, l)
         }),
-        14 => Mutation::DepSeq(pick(rng, p.deps.len())?, rng.random_range(1..40)),
-        15 => Mutation::DepActor(
-            pick(rng, p.deps.len())?,
-            rng.random_range(0..na.max(1) as u64),
-        ),
-        16 if na >= 2 => {
-            let a = rng.random_range(0..na);
-            let b = rng.random_range(0..na);
+        9 => Mutation::ExternalActor(pick(rng, p.external.len())?, rng.random_range(0..na.max(1))),
+        10 if p.actors.len() >= 2 => {
+            let a = rng.random_range(0..p.actors.len());
+            let b = rng.random_range(0..p.actors.len());
             (a != b).then_some(Mutation::SwapActors(a, b))?
         }
-        17 => Mutation::ActorBytes(pick(rng, na)?, vec![1, 1, 1, 1]),
+        11 => Mutation::ActorBytes(pick(rng, p.actors.len())?, vec![1, 1, 1, 1]),
         _ => return None,
     })
 }
 
 fn apply_mutation(p: &mut Prefix, m: &Mutation) {
     match m.clone() {
-        Mutation::HeadIndex(i, x) => p.heads[i].1 = x,
-        Mutation::HeadHash(i, h) => p.heads[i].0 = h,
-        Mutation::AddHead(h, x) => p.heads.push((h, x)),
-        Mutation::AddCheckpoint(x, h) => p.checkpoints.push((x, h)),
-        Mutation::DropCheckpoint(i) => {
-            p.checkpoints.remove(i);
+        Mutation::NamedIndex(i, x) => p.named[i].0 = x,
+        Mutation::NamedHash(i, h) => p.named[i].1 = h,
+        Mutation::AddNamed(x, h) => p.named.push((x, h)),
+        Mutation::DropNamed(i) => {
+            p.named.remove(i);
         }
-        Mutation::CheckpointIndex(i, x) => p.checkpoints[i].0 = x,
-        Mutation::AddRetained(x, h) => p.retained.push((x, h)),
-        Mutation::RetainedIndex(i, x) => p.retained[i].0 = x,
-        Mutation::RetainedHash(i, h) => p.retained[i].1 = h,
-        Mutation::DupRetained(i) => {
-            let e = p.retained[i];
-            p.retained.push(e)
+        Mutation::DupNamed(i) => {
+            let e = p.named[i];
+            p.named.push(e)
         }
-        Mutation::DropBoundary(i) => {
-            p.boundary.remove(i);
+        Mutation::DropExternal(i) => {
+            p.external.remove(i);
         }
-        Mutation::AddBoundary(h, a, s) => p.boundary.push((h, a, s)),
-        Mutation::BoundarySeq(i, s) => p.boundary[i].2 = s,
-        Mutation::BoundaryHash(i, h) => p.boundary[i].0 = h,
-        Mutation::DepSeq(i, s) => p.deps[i].1 = s,
-        Mutation::DepActor(i, a) => p.deps[i].0 = a,
+        Mutation::AddExternal(h, a, s) => p.external.push((h, a, s)),
+        Mutation::ExternalSeq(i, s) => p.external[i].2 = s,
+        Mutation::ExternalHash(i, h) => p.external[i].0 = h,
+        Mutation::ExternalActor(i, a) => p.external[i].1 = a,
         Mutation::SwapActors(a, b) => p.actors.swap(a, b),
         Mutation::ActorBytes(a, v) => p.actors[a] = v,
     }
@@ -222,8 +201,10 @@ fn apply_mutation(p: &mut Prefix, m: &Mutation) {
 
 /// What's wrong with `doc` after it accepted a hostile bundle, compared
 /// to `honest` (the receiver after the honest bundle). Next mode trusts
-/// hash claims it cannot check, so a forged hash it kept may be caught
-/// later by audit mode or by a load that rehashes the save.
+/// hash claims it cannot check, such as the hash of a dep whose own hash
+/// the receiver freed. A document holding a forged hash (one audit mode
+/// rejects) follows the forged graph, so it is not compared to `honest`,
+/// and a load that rehashes its save may catch the forgery.
 fn postconditions(doc: &mut Automerge, honest: &Automerge) -> Vec<String> {
     let mut bad = Vec::new();
     let r = catch_unwind(AssertUnwindSafe(|| {
@@ -235,14 +216,14 @@ fn postconditions(doc: &mut Automerge, honest: &Automerge) -> Vec<String> {
             }
             Err(_) => true,
         };
-        if doc.get_heads() != honest.get_heads() {
+        if !forged && doc.get_heads() != honest.get_heads() {
             bad.push(format!(
                 "heads {:?} != honest {:?}",
                 doc.get_heads(),
                 honest.get_heads()
             ));
         }
-        if doc.hydrate(None).ok() != honest.hydrate(None).ok() {
+        if !forged && doc.hydrate(None).ok() != honest.hydrate(None).ok() {
             bad.push("values differ".into());
         }
         let saved = doc.save();
@@ -252,11 +233,14 @@ fn postconditions(doc: &mut Automerge, honest: &Automerge) -> Vec<String> {
                     bad.push("reload changes heads".into());
                 }
             }
-            Err(AutomergeError::MalformedBundle(
-                MalformedBundle::WrongHeadHash { .. }
-                | MalformedBundle::WrongCheckpointHash { .. }
-                | MalformedBundle::WrongRetainedHash { .. },
-            )) if forged => {}
+            Err(
+                AutomergeError::MissingDeps
+                | AutomergeError::MalformedBundle(
+                    MalformedBundle::WrongHeadHash { .. }
+                    | MalformedBundle::WrongCheckpointHash { .. }
+                    | MalformedBundle::WrongRetainedHash { .. },
+                ),
+            ) if forged => {}
             Err(e) => bad.push(format!("own save does not reload: {e}")),
         }
         let mut c = doc.clone().with_actor(actor(9)).unwrap();
@@ -393,7 +377,7 @@ fn long_history() -> (Automerge, Automerge) {
     (w, r)
 }
 
-/// A boundary entry can name any change the receiver already has. When
+/// An external entry can name any change the receiver already has. When
 /// the receiver freed that change's hash, nothing checks the claim, and a
 /// level > 0 claim makes an old change a new fragment head behind the
 /// fragments that already cover it.
@@ -404,7 +388,7 @@ fn a_bundle_claiming_a_fragment_level_hash_for_an_old_change_is_rejected_without
     let mut p = Prefix::parse(&honest);
     let mut forged = [7u8; 32];
     forged[0] = 0; // level 1
-    p.boundary.push((forged, 0, 2));
+    p.external.push((forged, 0, 2));
     let hostile = Bundle::try_from(&p.bytes()[..]).expect("parses");
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut r = r.clone();

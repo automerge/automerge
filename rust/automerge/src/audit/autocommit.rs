@@ -55,7 +55,7 @@ use super::automerge::{Automerge, Fragment, FragmentMeta, LoadOptions, SaveOptio
 /// See the ["Authors and Actors"](`Automerge#authors-and-actors`) docs.
 #[derive(Debug, Clone)]
 pub struct AutoCommit(
-    pub(crate) crate::autocommit::AutoCommit<Full>,
+    pub(crate) crate::autocommit::AutoCommit<Full, crate::signing::Runtime>,
     /// reported by `get_heads` until a commit moves the isolation on
     Option<IsolatedAt>,
 );
@@ -67,7 +67,7 @@ struct IsolatedAt {
 }
 
 impl AutoCommit {
-    fn wrap(doc: crate::autocommit::AutoCommit<Full>) -> Self {
+    fn wrap(doc: crate::autocommit::AutoCommit<Full, crate::signing::Runtime>) -> Self {
         AutoCommit(doc, None)
     }
 }
@@ -94,10 +94,13 @@ impl AutoCommit {
     /// Create a document from construction-time choices.
     /// See [`Automerge::from_config`].
     pub fn from_config(config: crate::Config) -> AutoCommit {
-        Self::wrap(crate::autocommit::AutoCommit::<Full>::from_doc(
-            crate::automerge::Automerge::<Full>::with_config(config).with_manual_gc(),
-            Vec::new(),
-        ))
+        Self::wrap(
+            crate::autocommit::AutoCommit::<Full, crate::signing::Runtime>::from_doc(
+                crate::automerge::Automerge::<Full, crate::signing::Runtime>::with_config(config)
+                    .with_manual_gc(),
+                Vec::new(),
+            ),
+        )
     }
 
     /// Return a copy of this document with its data anonymized.
@@ -144,10 +147,10 @@ impl AutoCommit {
     }
 
     pub fn load_with_options(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
-        Ok(Self::wrap(crate::autocommit::AutoCommit::<Full>::load_as(
-            data,
-            options.into_next(),
-        )?))
+        Ok(Self::wrap(crate::autocommit::AutoCommit::<
+            Full,
+            crate::signing::Runtime,
+        >::load_as(data, options.into_next())?))
     }
 
     /// Erases the diff cursor created by [`Self::update_diff_cursor()`] and no
@@ -865,6 +868,12 @@ impl AutoCommit {
             })
     }
 
+    /// [`Self::into_next`], attested or not.
+    #[doc(hidden)]
+    pub fn into_runtime_signed_next(self) -> crate::next::RuntimeSignedAutoCommit {
+        self.0.into_runtime_signed_next()
+    }
+
     /// The document as it stands, without committing an open transaction,
     /// for the `automerge-sync` crate.
     #[doc(hidden)]
@@ -881,7 +890,7 @@ impl AutoCommit {
 }
 
 impl super::AuditWrapper for AutoCommit {
-    type Next = crate::autocommit::AutoCommit<Full>;
+    type Next = crate::autocommit::AutoCommit<Full, crate::signing::Runtime>;
 
     fn next(&self) -> &Self::Next {
         &self.0
@@ -891,19 +900,22 @@ impl super::AuditWrapper for AutoCommit {
         &mut self.0
     }
 
-    fn doc(&self) -> &crate::automerge::Automerge<Full> {
+    fn doc(&self) -> &crate::automerge::Automerge<Full, crate::signing::Runtime> {
         &self.0.doc
     }
 }
 
-impl crate::autocommit::AutoCommit<Full> {
+impl crate::autocommit::AutoCommit<Full, crate::signing::Runtime> {
     /// Convert to the audited API.
     pub fn into_audit(self) -> AutoCommit {
         AutoCommit::wrap(self)
     }
 }
 
-impl crate::autocommit::AutoCommit<Retained> {
+impl<S: crate::signing::Signing> crate::autocommit::AutoCommit<Retained, S>
+where
+    Retained: crate::hash_retention::Supports<S>,
+{
     /// Convert to the audited API, recomputing and keeping the hash of every
     /// change in the document's history.
     ///

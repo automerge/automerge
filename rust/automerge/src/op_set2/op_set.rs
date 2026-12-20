@@ -20,7 +20,7 @@ use crate::AutomergeError;
 
 use super::op::{DocSucc, Op, OpLike, SuccCursors, SuccInsert, TxOp};
 
-use super::columns::Columns;
+use super::columns::{BundleOpColumns, Columns};
 
 use super::types::{Action, ActorIdx, KeyRef, MarkData, OpType, ScalarValue};
 
@@ -57,7 +57,7 @@ pub(crate) use crate::iter::{Keys, ListRange, MapRange, SpansInternal};
 
 pub(crate) use found_op::OpsFoundIter;
 pub(crate) use insert::InsertQuery;
-pub(crate) use mapped_column::{ActorMap, MappedColumn, MappedIter};
+pub(crate) use mapped_column::{ActorMap, MapActor, MappedColumn, MappedIter};
 pub(crate) use mark_index::{MarkIdx, MarkIndexBuilder, MarkIndexColumn, MarkPrefix};
 pub(crate) use marks::{MarkIter, NoMarkIter};
 pub(crate) use op_iter::{
@@ -1680,31 +1680,32 @@ impl OpSet {
         Ok(op_set)
     }
 
-    /// The one check [`Self::load_bundle_cols`] leaves to bundles from
-    /// outside: the hint column's encoding. Nothing else at load decodes
-    /// it, and the merge (`ManifoldOps`) unwraps it, so a malformed one
-    /// would panic there. It is a scan of one small column and costs
-    /// nothing measurable.
-    ///
-    /// Per-row checks (key kinds and order, value decoding) are not done
-    /// here: they cost most of a load. Untrusted data belongs in audit
-    /// mode.
-    pub(crate) fn validate_foreign_bundle(
-        &self,
-        raw: &RawColumns<Uncompressed>,
-        data: &[u8],
-    ) -> Result<(), ReadOpError> {
-        if let Some(hint) = raw
-            .iter()
-            .find(|c| c.spec() == crate::storage::bundle::ops::HINT)
-            .map(|c| &data[c.data()])
-        {
-            use hexane::ColumnEncoding;
-            <Option<i64> as hexane::ColumnValueRef>::Encoding::<hexane::Leb128>::validate_encoding(
-                hint,
-            )?;
+    /// [`Self::load_bundle_cols`] for columns already loaded. Rows are not
+    /// checked one by one (key kinds and order, value decoding): that costs
+    /// most of a load, and untrusted data belongs in audit mode.
+    pub(crate) fn from_bundle_columns(
+        loaded: BundleOpColumns,
+        num_actors: usize,
+    ) -> Result<Self, ReadOpError> {
+        let op_set = OpSet {
+            actors: ActorTable::new(),
+            cols: loaded.cols,
+            obj_info: ObjIndex::default(),
+            text_encoding: TextEncoding::platform_default(),
+        };
+        op_set.column_validation_with(num_actors)?;
+        let mut it = loaded.pred_actor.iter();
+        while let Some(run) = it.next_run() {
+            if run.value.0 as usize >= num_actors {
+                return Err(ColumnValidationError::ActorOutOfRange(
+                    "pred_actor",
+                    run.value.0,
+                    num_actors,
+                )
+                .into());
+            }
         }
-        Ok(())
+        Ok(op_set)
     }
 
     /// Rebase the fragment's actor indexes into `doc`'s actor space and

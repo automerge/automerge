@@ -53,6 +53,7 @@ impl FragmentRequirements {
         self.hashes.iter()
     }
 
+    #[cfg(test)]
     /// Query retained evidence without changing these complete requirements.
     pub(crate) fn is_satisfied_by(&self, has_signature: impl FnMut(&ChangeHash) -> bool) -> bool {
         self.hashes().all(has_signature)

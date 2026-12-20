@@ -1,4 +1,4 @@
-//! Attested documents stay in audit mode, which keeps every change hash.
+//! An attested document never becomes an unsigned next document.
 
 use crate::signature::error::AttestationError;
 use crate::{next, AutoCommit, AutomergeError, Config};
@@ -10,14 +10,14 @@ fn signing() -> Config {
 }
 
 #[test]
-fn next_documents_refuse_signing() {
+fn unsigned_next_documents_refuse_signing() {
     assert!(matches!(
         next::Automerge::from_config(signing()),
-        Err(AttestationError::AuditModeRequired)
+        Err(AttestationError::SignedTypeRequired)
     ));
     assert!(matches!(
         next::AutoCommit::from_config(signing()),
-        Err(AttestationError::AuditModeRequired)
+        Err(AttestationError::SignedTypeRequired)
     ));
 }
 

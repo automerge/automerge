@@ -222,7 +222,7 @@ impl From<ScalarValue> for Value {
     }
 }
 
-impl<H: crate::hash_retention::HashRetention> Automerge<H> {
+impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Automerge<H, S> {
     pub(crate) fn hydrate_map(&self, obj: &ObjId, read: &ReadAt<'_>) -> Value {
         self.ops().hydrate_map(obj, read, self.text_encoding())
     }

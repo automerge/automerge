@@ -16,9 +16,10 @@ use super::{CommitOptions, TransactionInner};
 #[derive(Debug)]
 pub struct OwnedTransaction<
     H: crate::hash_retention::HashRetention = crate::hash_retention::Retained,
+    S: crate::signing::Signing = crate::signing::Unsigned,
 > {
     inner: TransactionInner,
-    doc: Automerge<H>,
+    doc: Automerge<H, S>,
 }
 
 // Compile-time assertion that OwnedTransaction is Send.
@@ -29,10 +30,10 @@ const _: () = {
     }
 };
 
-impl<H: crate::hash_retention::HashRetention> OwnedTransaction<H> {
+impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> OwnedTransaction<H, S> {
     /// Create a new transaction, consuming the document.
     pub(crate) fn new(
-        mut doc: Automerge<H>,
+        mut doc: Automerge<H, S>,
         heads: Option<&[crate::ChangeId]>,
     ) -> Result<Self, AutomergeError> {
         if let Some(h) = heads {
@@ -63,12 +64,12 @@ impl<H: crate::hash_retention::HashRetention> OwnedTransaction<H> {
 
     /// Commit the transaction, returning the document and the id of the
     /// change it created (if any).
-    pub fn commit(self) -> (Automerge<H>, Option<crate::ChangeId>) {
+    pub fn commit(self) -> (Automerge<H, S>, Option<crate::ChangeId>) {
         self.commit_with(CommitOptions::default())
     }
 
     /// Commit with options.
-    pub fn commit_with(self, options: CommitOptions) -> (Automerge<H>, Option<crate::ChangeId>) {
+    pub fn commit_with(self, options: CommitOptions) -> (Automerge<H, S>, Option<crate::ChangeId>) {
         let (doc, hash) = self.commit_hash(options);
         let id = hash.map(|h| {
             doc.hash_to_change_id(&h)
@@ -78,28 +79,34 @@ impl<H: crate::hash_retention::HashRetention> OwnedTransaction<H> {
         (doc, id)
     }
 
-    pub(crate) fn commit_hash(self, options: CommitOptions) -> (Automerge<H>, Option<ChangeHash>) {
+    pub(crate) fn commit_hash(
+        self,
+        options: CommitOptions,
+    ) -> (Automerge<H, S>, Option<ChangeHash>) {
         let Self { inner, mut doc } = self;
         let hash = inner.commit(&mut doc, options.message, options.time);
         (doc, hash)
     }
 
-    pub(crate) fn doc_ref(&self) -> &Automerge<H> {
+    pub(crate) fn doc_ref(&self) -> &Automerge<H, S> {
         &self.doc
     }
 
     /// Rollback the transaction, returning the document and number of cancelled ops.
-    pub fn rollback(self) -> (Automerge<H>, usize) {
+    pub fn rollback(self) -> (Automerge<H, S>, usize) {
         let Self { inner, mut doc } = self;
         let cancelled = inner.rollback(&mut doc);
         (doc, cancelled)
     }
 }
 
-impl<H: crate::hash_retention::HashRetention> super::TxDoc for OwnedTransaction<H> {
+impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> super::TxDoc
+    for OwnedTransaction<H, S>
+{
     type Retention = H;
+    type Signing = S;
 
-    fn doc(&self) -> &Automerge<H> {
+    fn doc(&self) -> &Automerge<H, S> {
         &self.doc
     }
 
@@ -107,7 +114,7 @@ impl<H: crate::hash_retention::HashRetention> super::TxDoc for OwnedTransaction<
         Some(&self.inner)
     }
 
-    fn parts_mut(&mut self) -> (&mut TransactionInner, &mut Automerge<H>) {
+    fn parts_mut(&mut self) -> (&mut TransactionInner, &mut Automerge<H, S>) {
         (&mut self.inner, &mut self.doc)
     }
 }

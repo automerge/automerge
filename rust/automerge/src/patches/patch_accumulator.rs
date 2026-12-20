@@ -1,7 +1,6 @@
 use crate::automerge::view::ReadAt;
 use crate::automerge::Automerge;
 use crate::exid::ExId;
-use crate::hash_retention::HashRetention;
 use crate::hydrate::Value;
 use crate::iter::SpanInternal;
 use crate::marks::{MarkAccumulator, MarkSet};
@@ -233,7 +232,13 @@ impl PatchAccumulator {
         std::mem::take(&mut self.path_map)
     }
 
-    pub(crate) fn make_patches<H: HashRetention>(&mut self, doc: &Automerge<H>) -> Vec<Patch> {
+    pub(crate) fn make_patches<
+        H: crate::hash_retention::Supports<S>,
+        S: crate::signing::Signing,
+    >(
+        &mut self,
+        doc: &Automerge<H, S>,
+    ) -> Vec<Patch> {
         self.events.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut expose_queue =
             ExposeQueue(self.expose.iter().map(|id| doc.id_to_exid(*id)).collect());
@@ -280,11 +285,11 @@ impl ExposeQueue {
         }
     }
 
-    fn pump_queue<H: HashRetention>(
+    fn pump_queue<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &mut self,
         obj: &ExId,
         patch_builder: &mut PatchBuilder<'_>,
-        doc: &Automerge<H>,
+        doc: &Automerge<H, S>,
         read: &ReadAt<'_>,
     ) {
         while let Some(exposed) = self.0.first() {
@@ -295,10 +300,10 @@ impl ExposeQueue {
         }
     }
 
-    fn flush_queue<H: HashRetention>(
+    fn flush_queue<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &mut self,
         patch_builder: &mut PatchBuilder<'_>,
-        doc: &Automerge<H>,
+        doc: &Automerge<H, S>,
         read: &ReadAt<'_>,
     ) {
         while let Some(exposed) = self.0.first() {
@@ -314,11 +319,11 @@ impl ExposeQueue {
         self.0.remove(obj)
     }
 
-    fn flush_obj<H: HashRetention>(
+    fn flush_obj<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &mut self,
         exid: ExId,
         patch_builder: &mut PatchBuilder<'_>,
-        doc: &Automerge<H>,
+        doc: &Automerge<H, S>,
         read: &ReadAt<'_>,
     ) -> Option<()> {
         let id = exid.to_internal_obj();

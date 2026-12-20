@@ -792,8 +792,8 @@ mod tests {
     use crate::{make_rng, Change, ObjType, ScalarValue, ROOT};
     use rand::prelude::*;
 
-    fn assert_batch_validates<H: crate::hash_retention::HashRetention>(
-        doc: &mut AutoCommit<H>,
+    fn assert_batch_validates<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+        doc: &mut AutoCommit<H, S>,
         changes: Vec<Change>,
     ) {
         let mut d = doc.fork();
@@ -883,8 +883,8 @@ mod tests {
         assert_batch_validates(&mut doc, changes);
     }
 
-    fn changes_since<H: crate::hash_retention::HashRetention>(
-        src: &mut AutoCommit<H>,
+    fn changes_since<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+        src: &mut AutoCommit<H, S>,
         heads: &[crate::ChangeId],
     ) -> Vec<Change> {
         src.get_changes(heads).unwrap()

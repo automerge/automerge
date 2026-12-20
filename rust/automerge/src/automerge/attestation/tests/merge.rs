@@ -15,13 +15,7 @@ fn requests(doc: &mut Automerge) -> Vec<ChangeHash> {
 }
 
 fn verified_signature_count(doc: &mut Automerge) -> usize {
-    doc.0
-        .try_attested()
-        .unwrap()
-        .state
-        .signatures
-        .verified_hashes()
-        .count()
+    doc.0.try_attested().unwrap().state.signatures.len()
 }
 
 /// `a` loose, `b` an independent hard head, `c` a hard head on `[a, b]`

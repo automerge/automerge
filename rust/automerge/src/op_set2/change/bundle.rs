@@ -23,7 +23,7 @@ impl BundleSrc<'_> {
     ) {
         match self {
             BundleSrc::Bundle(b) => (
-                &b.storage.ops_meta,
+                &b.storage.ops_meta.columns,
                 &b.storage.bytes[b.storage.ops_data.clone()],
             ),
             BundleSrc::Owned { raw, data } => (raw, data),
@@ -70,7 +70,7 @@ impl<'a> BundleApply<'a> {
         let (src, has_deps) = if overlap {
             // covered rows are dropped, so the manifold must read re-encoded columns
             let preds = bundle_ops.drop_covered(
-                &bundle.storage.ops_meta,
+                &bundle.storage.ops_meta.columns,
                 &bundle.storage.bytes[bundle.storage.ops_data.clone()],
                 clock,
                 &actor_map,
@@ -114,9 +114,9 @@ fn invalid(_: crate::op_set2::ReadOpError) -> AutomergeError {
 impl<'a> BundleApply<'a> {
     /// Everything that can reject the bundle happens here, without
     /// writing, so [`Self::commit`] cannot fail.
-    pub(crate) fn resolve<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn resolve<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &self,
-        doc: &Automerge<H>,
+        doc: &Automerge<H, S>,
     ) -> Result<ManifoldResult, AutomergeError> {
         let (raw, data) = self.src.parts();
         let len = self.frag.len();
@@ -136,9 +136,9 @@ impl<'a> BundleApply<'a> {
     }
 
     /// Write what [`Self::resolve`] decided.
-    pub(crate) fn commit<H: crate::hash_retention::HashRetention>(
+    pub(crate) fn commit<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         self,
-        doc: &mut Automerge<H>,
+        doc: &mut Automerge<H, S>,
         mut r: ManifoldResult,
     ) {
         // must precede the merge (pre-merge positions) and write_tops (reads visibility)
@@ -207,7 +207,7 @@ mod tests {
 
     /// Applying as a bundle and as a batch must produce the same document.
     fn apply_and_compare(
-        src: &mut AutoCommit<crate::hash_retention::Full>,
+        src: &mut AutoCommit<crate::hash_retention::Full, crate::signing::Runtime>,
         dst: &mut AutoCommit,
         heads: &[crate::ChangeId],
     ) {
@@ -544,7 +544,9 @@ mod tests {
         assert_eq!(dst.save(), src.doc.save());
     }
 
-    fn bundles_of_three(src: &AutoCommit<crate::hash_retention::Full>) -> Vec<Bundle> {
+    fn bundles_of_three(
+        src: &AutoCommit<crate::hash_retention::Full, crate::signing::Runtime>,
+    ) -> Vec<Bundle> {
         let changes = src.doc.get_changes(&[]).unwrap();
         changes
             .chunks(3)
@@ -552,7 +554,10 @@ mod tests {
             .collect()
     }
 
-    fn audited_src(rng: &mut impl Rng, n: usize) -> AutoCommit<crate::hash_retention::Full> {
+    fn audited_src(
+        rng: &mut impl Rng,
+        n: usize,
+    ) -> AutoCommit<crate::hash_retention::Full, crate::signing::Runtime> {
         let mut src = AutoCommit::new()
             .with_actor(rng.random())
             .unwrap()
@@ -680,8 +685,11 @@ mod tests {
             // read as an older release would: in audit mode, which stages
             // the changes until the missing ones arrive
             let mut loaded =
-                Automerge::<crate::hash_retention::Full>::load_as(&saved, Default::default())
-                    .unwrap();
+                Automerge::<crate::hash_retention::Full, crate::signing::Runtime>::load_as(
+                    &saved,
+                    Default::default(),
+                )
+                .unwrap();
             loaded.apply_bundle(bundles[1].clone()).unwrap();
             assert_eq!(loaded.get_heads(), src.doc.get_heads());
         }

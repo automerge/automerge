@@ -6,16 +6,16 @@ use std::sync::OnceLock;
 
 use crate::actor::ActorTable;
 use crate::op_set2::change::ChangeCollector;
+use crate::op_set2::columns::BundleOpColumns;
 use crate::op_set2::types::ActorIdx;
 use crate::op_set2::OpSet;
-use crate::storage::change::{OpReadState, Unverified, Verified, DEFLATE_MIN_SIZE};
-use crate::storage::columns::compression;
+use crate::storage::change::{OpReadState, Unverified, Verified};
 
-use crate::storage::{parse, RawColumns};
 use crate::types::{ActorId, ChangeHash};
 use crate::Change;
 
-use super::builder::ExternalPreds;
+use super::builder::{change, start_op, ChangeColumns, ExternalPreds};
+use super::wire::{self, Section};
 use super::{BundleChange, BundleChangeCols, BundleChangeIterUnverified, ParseError};
 
 #[derive(Clone, Debug)]
@@ -25,10 +25,12 @@ pub(crate) struct BundleStorage<'a, OpReadState> {
     pub(crate) compressed: Compressed<'a>,
     pub(crate) deps: Vec<ChangeHash>,
     pub(crate) actors: Vec<ActorId>,
-    pub(crate) ops_meta: RawColumns<compression::Uncompressed>,
+    pub(crate) ops_meta: Section,
     pub(crate) ops_data: Range<usize>,
-    pub(crate) changes_meta: RawColumns<compression::Uncompressed>,
+    pub(crate) changes_meta: Section,
     pub(crate) changes_data: Range<usize>,
+    /// Loaded at parse time; on demand if built locally.
+    pub(crate) change_columns: OnceLock<ChangeColumns>,
     /// Decoded on demand; allocates per member, so the apply path reads
     /// [`Self::change_cols`] instead.
     pub(crate) changes: OnceLock<Vec<BundleChange<'static>>>,
@@ -38,10 +40,10 @@ pub(crate) struct BundleStorage<'a, OpReadState> {
     pub(crate) _phantom: PhantomData<OpReadState>,
 }
 
-/// The column bytes a bundle is written with.
+/// The column sections a bundle is written with.
 #[derive(Clone, Debug)]
 pub(crate) enum Compressed<'a> {
-    /// As received, with some columns DEFLATE-compressed.
+    /// As received, with a section DEFLATE-compressed.
     Stored(Cow<'a, [u8]>),
     /// Received uncompressed: written as received.
     AsIs,
@@ -50,31 +52,22 @@ pub(crate) enum Compressed<'a> {
 }
 
 impl<O: OpReadState> BundleStorage<'_, O> {
-    /// The columns as written: large ones DEFLATE-compressed, unless they
-    /// arrived uncompressed.
-    pub(crate) fn wire_columns(&self) -> Cow<'_, [u8]> {
+    /// Appends the change and op sections; with `deflate`, large ones
+    /// compressed, unless they arrived uncompressed.
+    pub(crate) fn write_sections(&self, deflate: bool, out: &mut Vec<u8>) {
         match &self.compressed {
-            Compressed::Stored(c) => Cow::Borrowed(c),
-            Compressed::AsIs => Cow::Borrowed(&self.bytes),
-            Compressed::Lazy => Cow::Owned(self.compress_columns()),
+            Compressed::Stored(c) if deflate => out.extend_from_slice(c),
+            compressed => {
+                let deflate = deflate && matches!(compressed, Compressed::Lazy);
+                for (section, range) in [
+                    (&self.changes_meta, &self.changes_data),
+                    (&self.ops_meta, &self.ops_data),
+                ] {
+                    let wire = &self.bytes[range.start..range.start + section.wire_len];
+                    wire::encode_section(section.rows, wire, deflate, out);
+                }
+            }
         }
-    }
-
-    fn compress_columns(&self) -> Vec<u8> {
-        let meta_len = self.changes_meta.write(&mut Vec::new());
-        let prefix_end = self.changes_data.start - meta_len;
-        let mut out = self.bytes[..prefix_end].to_vec();
-        let mut cols = Vec::new();
-        for (meta, range) in [
-            (&self.changes_meta, &self.changes_data),
-            (&self.ops_meta, &self.ops_data),
-        ] {
-            cols.clear();
-            meta.compress(&self.bytes[range.clone()], &mut cols, DEFLATE_MIN_SIZE)
-                .write(&mut out);
-            out.extend_from_slice(&cols);
-        }
-        out
     }
 
     pub(crate) fn into_owned(self) -> BundleStorage<'static, O> {
@@ -91,6 +84,7 @@ impl<O: OpReadState> BundleStorage<'_, O> {
             ops_data: self.ops_data,
             changes_meta: self.changes_meta,
             changes_data: self.changes_data,
+            change_columns: self.change_columns,
             changes: self.changes,
             bundle_ops: self.bundle_ops,
             _phantom: self._phantom,
@@ -98,39 +92,66 @@ impl<O: OpReadState> BundleStorage<'_, O> {
     }
 
     pub(crate) fn change_cols(&self) -> Result<BundleChangeCols<'_>, ParseError> {
-        BundleChangeCols::try_new(&self.changes_meta, &self.bytes[self.changes_data.clone()])
+        let data = &self.bytes[self.changes_data.clone()];
+        let extra = self
+            .changes_meta
+            .columns
+            .iter()
+            .find(|c| c.spec() == change::EXTRA)
+            .map_or(&[][..], |c| &data[c.data()]);
+        Ok(BundleChangeCols {
+            columns: self.change_columns()?,
+            extra,
+        })
+    }
+
+    fn change_columns(&self) -> Result<&ChangeColumns, ParseError> {
+        if let Some(columns) = self.change_columns.get() {
+            return Ok(columns);
+        }
+        let mut columns = ChangeColumns::default();
+        let wire = self.changes_data.start..self.changes_data.start + self.changes_meta.wire_len;
+        wire::load_section(
+            &wire::CHANGE_COLS,
+            self.changes_meta.rows,
+            &self.bytes[wire],
+            &mut columns,
+        )?;
+        // a racing caller may have won; either is equivalent
+        let _ = self.change_columns.set(columns);
+        Ok(self
+            .change_columns
+            .get()
+            .expect("the change columns were just loaded"))
     }
 
     /// Each member's actor and seq, checking that actors are in range and
-    /// seqs non-zero, and the members no other member depends on, ascending.
+    /// seqs non-zero; the members no other member depends on, ascending; and
+    /// how many external deps the members name.
     pub(crate) fn member_ids(&self) -> Result<MemberIds, ParseError> {
         let bad = ParseError::InvalidChangeMetadata;
         let cols = self.change_cols()?;
         let num_actors = self.actors.len();
-        let actors: Vec<ActorIdx> = cols.actors().map(|a| a.unwrap_or_default()).collect();
+        let actors: Vec<ActorIdx> = cols.actors().collect();
         let len = actors.len();
         if actors.iter().any(|a| usize::from(*a) >= num_actors) {
             return Err(bad("bad member actor index"));
         }
         let mut seqs = Vec::with_capacity(len);
-        for s in cols.seqs().take(len) {
-            let s = s
-                .filter(|s| *s > 0)
-                .and_then(|s| NonZeroU64::new(s as u64))
+        for s in cols.seqs() {
+            let s = u64::try_from(s)
+                .ok()
+                .and_then(NonZeroU64::new)
                 .ok_or(bad("change sequence number is zero"))?;
             seqs.push(s);
         }
-        if seqs.len() != len {
-            return Err(bad("short member seq column"));
-        }
         let mut depended_on = vec![false; len];
-        let mut deps = cols.dep_values();
-        for count in cols.dep_counts().take(len) {
-            for _ in 0..count.unwrap_or(0) {
-                let d = deps.next().flatten().ok_or(bad("short deps column"))?;
-                if let Some(d) = usize::try_from(d).ok().and_then(|d| depended_on.get_mut(d)) {
-                    *d = true;
-                }
+        let mut num_deps = 0;
+        for d in cols.dep_values() {
+            let Ok(d) = usize::try_from(d) else { continue };
+            match depended_on.get_mut(d) {
+                Some(d) => *d = true,
+                None => num_deps = num_deps.max(d - len + 1),
             }
         }
         let heads = (0..len).filter(|i| !depended_on[*i]).collect();
@@ -138,15 +159,13 @@ impl<O: OpReadState> BundleStorage<'_, O> {
             actors,
             seqs,
             heads,
+            num_deps,
         })
     }
 
     /// Each member's metadata, decoded afresh rather than cached.
     pub(crate) fn iter_change_meta(&self) -> Result<BundleChangeIterUnverified<'_>, ParseError> {
-        BundleChangeIterUnverified::try_new(
-            &self.changes_meta,
-            &self.bytes[self.changes_data.clone()],
-        )
+        Ok(BundleChangeIterUnverified::new(self.change_cols()?))
     }
 
     fn collector<'c>(&'c self, actors: &'c ActorTable) -> Result<ChangeCollector<'c>, ParseError> {
@@ -159,8 +178,10 @@ impl<O: OpReadState> BundleStorage<'_, O> {
 
     pub(crate) fn changes(&self) -> Result<&[BundleChange<'static>], ParseError> {
         if self.changes.get().is_none() {
-            let decoded =
-                decode_change_meta(&self.changes_meta, &self.bytes[self.changes_data.clone()])?;
+            let decoded = self
+                .iter_change_meta()?
+                .map(|c| c.map(BundleChange::into_owned))
+                .collect::<Result<_, _>>()?;
             // a racing caller may have won; either vector is equivalent
             let _ = self.changes.set(decoded);
         }
@@ -180,7 +201,7 @@ impl<O: OpReadState> BundleStorage<'_, O> {
 
     fn load_bundle_ops(&self) -> Result<OpSet, ParseError> {
         OpSet::load_bundle_cols(
-            &self.ops_meta,
+            &self.ops_meta.columns,
             &self.bytes[self.ops_data.clone()],
             self.actors.len(),
         )
@@ -188,132 +209,60 @@ impl<O: OpReadState> BundleStorage<'_, O> {
     }
 }
 
-fn decode_change_meta(
-    changes_meta: &RawColumns<compression::Uncompressed>,
-    data: &[u8],
-) -> Result<Vec<BundleChange<'static>>, ParseError> {
-    BundleChangeIterUnverified::try_new(changes_meta, data)?
-        .map(|c| c.map(BundleChange::into_owned))
-        .collect()
-}
-
 impl<'a> BundleStorage<'a, Unverified> {
-    pub(crate) fn parse_columns(
-        input: parse::Input<'a>,
-    ) -> parse::ParseResult<'a, BundleStorage<'a, Unverified>, ParseError> {
-        let full_bytes = input.bytes();
-
-        // Parse the leading deps + actors, capturing the byte range so we
-        // know where the change-column metadata begins.
-        let (i, prefix_r) = parse::range_of(
-            |i| -> parse::ParseResult<'_, _, ParseError> {
-                let (i, deps) = parse::length_prefixed(parse::change_hash)(i)?;
-                let (i, actors) = parse::length_prefixed(parse::actor_id)(i)?;
-                Ok((i, (deps, actors)))
-            },
-            input,
+    /// The change and op sections: each one's rows and inflated columns.
+    /// `stored` is the encoded sections, kept when one was compressed.
+    pub(crate) fn from_sections(
+        actors: Vec<ActorId>,
+        (change_rows, change_wire): (usize, &[u8]),
+        (op_rows, op_wire): (usize, &[u8]),
+        stored: Option<Vec<u8>>,
+    ) -> Result<BundleStorage<'static, Unverified>, ParseError> {
+        let mut bytes = Vec::with_capacity(change_wire.len() + op_wire.len());
+        let mut change_columns = ChangeColumns::default();
+        let changes_meta = wire::read_section(
+            &wire::CHANGE_COLS,
+            change_rows,
+            change_wire,
+            &mut bytes,
+            &mut change_columns,
         )?;
-        let (deps, actors) = prefix_r.value;
-        let prefix_end = prefix_r.range.end;
+        let changes_end = bytes.len();
+        let mut op_columns = BundleOpColumns::default();
+        let ops_meta = wire::read_section(
+            &wire::OP_COLS,
+            op_rows,
+            op_wire,
+            &mut bytes,
+            &mut op_columns,
+        )?;
+        let ops_data = changes_end..bytes.len();
+        let bundle_ops = OpSet::from_bundle_columns(op_columns, actors.len())
+            .map_err(|e| ParseError::InvalidColumns(Box::new(e)))?;
 
-        // Change column metadata + data.
-        let (i, changes_meta_raw) = RawColumns::parse(i)?;
-        let (i, changes) =
-            parse::range_of(|i| parse::take_n(changes_meta_raw.total_column_len(), i), i)?;
-        let changes_data_range = changes.range.clone();
-
-        // Op column metadata + data.
-        let (i, ops_meta_raw) = RawColumns::parse(i)?;
-        let (_, ops) = parse::range_of(|i| parse::take_n(ops_meta_raw.total_column_len(), i), i)?;
-        let ops_data_range = ops.range.clone();
-
-        // Fast path: nothing is compressed — keep input bytes as-is.
-        let (bytes, compressed, changes_meta, changes_data, ops_meta, ops_data) =
-            if let (Some(changes_meta), Some(ops_meta)) =
-                (changes_meta_raw.uncompressed(), ops_meta_raw.uncompressed())
-            {
-                (
-                    Cow::Borrowed(full_bytes),
-                    Compressed::AsIs,
-                    changes_meta,
-                    changes_data_range,
-                    ops_meta,
-                    ops_data_range,
-                )
-            } else {
-                // Slow path: at least one column is DEFLATE-encoded. Reconstruct a
-                // fully-uncompressed buffer with the same section layout:
-                //   deps | actors | change_meta' | change_data' | ops_meta' | ops_data'
-                // where the primed sections use uncompressed column specs and
-                // inflated data. We keep the compressed input around for
-                // re-emission.
-                let mut out = Vec::with_capacity(full_bytes.len());
-                out.extend_from_slice(&full_bytes[..prefix_end]);
-
-                let mut changes_data_buf = Vec::new();
-                let changes_meta = changes_meta_raw
-                    .uncompress(
-                        &full_bytes[changes_data_range.clone()],
-                        &mut changes_data_buf,
-                    )
-                    .map_err(|_| parse::ParseError::Error(ParseError::CompressedChangeCols))?;
-                changes_meta.write(&mut out);
-                let new_changes_start = out.len();
-                out.extend_from_slice(&changes_data_buf);
-                let new_changes_end = out.len();
-
-                let mut ops_data_buf = Vec::new();
-                let ops_meta = ops_meta_raw
-                    .uncompress(&full_bytes[ops_data_range.clone()], &mut ops_data_buf)
-                    .map_err(|_| parse::ParseError::Error(ParseError::CompressedOpCols))?;
-                ops_meta.write(&mut out);
-                let new_ops_start = out.len();
-                out.extend_from_slice(&ops_data_buf);
-                let new_ops_end = out.len();
-
-                (
-                    Cow::Owned(out),
-                    Compressed::Stored(full_bytes.into()),
-                    changes_meta,
-                    new_changes_start..new_changes_end,
-                    ops_meta,
-                    new_ops_start..new_ops_end,
-                )
-            };
-
-        let ops = &bytes[ops_data.clone()];
-        let bundle_ops = OpSet::load_bundle_cols(&ops_meta, ops, actors.len())
-            .and_then(|o| {
-                o.validate_foreign_bundle(&ops_meta, ops)?;
-                Ok(o)
-            })
-            .map_err(|e| parse::ParseError::Error(ParseError::InvalidColumns(Box::new(e))))?;
-
-        Ok((
-            parse::Input::empty(),
-            BundleStorage {
-                bytes,
-                compressed,
-                deps,
-                actors,
-                ops_meta,
-                ops_data,
-                changes_meta,
-                changes_data,
-                changes: OnceLock::new(),
-                bundle_ops: OnceLock::from(bundle_ops),
-                _phantom: PhantomData,
-            },
-        ))
+        Ok(BundleStorage {
+            bytes: Cow::Owned(bytes),
+            compressed: stored.map_or(Compressed::AsIs, |s| Compressed::Stored(Cow::Owned(s))),
+            deps: Vec::new(),
+            actors,
+            ops_meta,
+            ops_data,
+            changes_meta,
+            changes_data: 0..changes_end,
+            change_columns: OnceLock::from(change_columns),
+            changes: OnceLock::new(),
+            bundle_ops: OnceLock::from(bundle_ops),
+            _phantom: PhantomData,
+        })
     }
 
-    /// `parse_columns` has already validated the op columns. Rows malformed
-    /// in ways a column decode cannot see (a map op with a null key, say)
-    /// are only caught by [`Self::to_changes`].
+    /// Parsing has already validated the columns. Rows malformed in ways a
+    /// column decode cannot see (a map op with a null key, say) are only
+    /// caught by [`Self::to_changes`].
     pub(crate) fn verify(self) -> Result<BundleStorage<'a, Verified>, ParseError> {
-        self.change_cols()?.validate()?;
-        for change in self.iter_change_meta()? {
-            change?;
+        let cols = self.change_cols()?;
+        for (max_op, num_ops) in cols.max_ops().zip(cols.num_ops()) {
+            start_op(max_op as u64, num_ops)?;
         }
         Ok(BundleStorage {
             bytes: self.bytes,
@@ -324,6 +273,7 @@ impl<'a> BundleStorage<'a, Unverified> {
             ops_data: self.ops_data,
             changes_meta: self.changes_meta,
             changes_data: self.changes_data,
+            change_columns: self.change_columns,
             changes: self.changes,
             bundle_ops: self.bundle_ops,
             _phantom: PhantomData,
@@ -369,7 +319,8 @@ impl BundleStorage<'_, Verified> {
         ops: &'c OpSet,
         collector: &mut ChangeCollector<'c>,
     ) -> Result<(), ParseError> {
-        let mut preds = ExternalPreds::new(&self.ops_meta, &self.bytes[self.ops_data.clone()]);
+        let mut preds =
+            ExternalPreds::new(&self.ops_meta.columns, &self.bytes[self.ops_data.clone()]);
         collector.process_all_ops_with(ops, |out| preds.next_row(out))
     }
 
@@ -382,4 +333,5 @@ pub(crate) struct MemberIds {
     pub(crate) actors: Vec<ActorIdx>,
     pub(crate) seqs: Vec<NonZeroU64>,
     pub(crate) heads: Vec<usize>,
+    pub(crate) num_deps: usize,
 }

@@ -66,7 +66,7 @@ impl<'a> DirtyIters<'a> {
     }
 }
 
-impl<H: crate::hash_retention::HashRetention> Automerge<H> {
+impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Automerge<H, S> {
     /// Patches from `before` to the current state, walking only what changed
     /// since the dirty bits were last cleared: `before` must be the view they
     /// were cleared at.

@@ -2,8 +2,8 @@ use super::meta::ValueMeta;
 use super::op::OpLike;
 use super::op_set::index::{IndexBuilder, ObjRunWalk, RareOps};
 use super::op_set::manifold::CopyRange;
-use super::op_set::MappedColumn;
 use super::op_set::MarkIndexColumn;
+use super::op_set::{MapActor, MappedColumn};
 use super::op_set::{MarkInfoIter, OpIdIter};
 use super::types::{Action, ActorIdx, ScalarValue};
 use crate::actor::ActorTable;
@@ -87,6 +87,66 @@ impl Default for Columns {
             mark_name: hexane::Column::new(),
             expand: hexane::Column::new(),
             index: Indexes::default(),
+        }
+    }
+}
+
+/// A fragment's op columns, as a bundle carries them.
+#[derive(Default)]
+pub(crate) struct BundleOpColumns {
+    pub(super) cols: Columns,
+    pub(super) pred_actor: hexane::Column<ActorIdx>,
+    pred_count: hexane::PrefixColumn<u32>,
+}
+
+impl crate::storage::bundle::SectionColumns for BundleOpColumns {
+    fn load(&mut self, spec: ColumnSpec, n: usize, data: &[u8]) -> Result<usize, PackError> {
+        use crate::storage::bundle::{ops, put};
+        use hexane::{Column, DeltaColumn, PrefixColumn, RawColumn};
+        fn mapped<T>((col, len): (Column<T>, usize)) -> (MappedColumn<T>, usize)
+        where
+            T: MapActor + Default + hexane::ColumnValueRef,
+        {
+            (MappedColumn::identity(col), len)
+        }
+        let c = &mut self.cols;
+        Ok(match spec {
+            ops::OBJ_ACTOR => put(&mut c.obj_actor, mapped(Column::load_exactly_n(n, data)?)),
+            ops::OBJ_CTR => put(&mut c.obj_ctr, Column::load_exactly_n(n, data)?),
+            ops::KEY_STR => put(&mut c.key_str, Column::load_exactly_n(n, data)?),
+            ops::ID_ACTOR => put(&mut c.id_actor, mapped(Column::load_exactly_n(n, data)?)),
+            ops::ID_CTR => put(&mut c.id_ctr, DeltaColumn::load_exactly_n(n, data)?),
+            ops::INSERT => put(&mut c.insert, PrefixColumn::load_exactly_n(n, data)?),
+            ops::ACTION => put(&mut c.action, Column::load_exactly_n(n, data)?),
+            ops::VALUE_META => put(&mut c.value_meta, PrefixColumn::load_exactly_n(n, data)?),
+            ops::VALUE => put(&mut c.value, RawColumn::load_exactly_n(n, data)?),
+            ops::PRED_COUNT => put(&mut self.pred_count, PrefixColumn::load_exactly_n(n, data)?),
+            ops::PRED_ACTOR => put(&mut self.pred_actor, Column::load_exactly_n(n, data)?),
+            ops::PRED_CTR => DeltaColumn::<u32>::load_exactly_n(n, data)?.1,
+            ops::KEY_ACTOR => put(&mut c.key_actor, mapped(Column::load_exactly_n(n, data)?)),
+            ops::KEY_CTR => put(&mut c.key_ctr, DeltaColumn::load_exactly_n(n, data)?),
+            // loaded only to be checked: the merge unwraps the hints
+            ops::HINT => DeltaColumn::<Option<i64>>::load_exactly_n(n, data)?.1,
+            ops::SUCC_COUNT => put(&mut c.succ_count, PrefixColumn::load_exactly_n(n, data)?),
+            ops::SUCC_ACTOR => put(&mut c.succ_actor, mapped(Column::load_exactly_n(n, data)?)),
+            ops::SUCC_CTR => put(&mut c.succ_ctr, DeltaColumn::load_exactly_n(n, data)?),
+            ops::EXPAND => put(&mut c.expand, Column::load_exactly_n(n, data)?),
+            ops::MARK_NAME => put(&mut c.mark_name, Column::load_exactly_n(n, data)?),
+            spec => unreachable!("{spec:?} is not in the op layout"),
+        })
+    }
+
+    fn total(&self, spec: ColumnSpec) -> usize {
+        use crate::storage::bundle::{ops, saturating_usize};
+        match spec {
+            ops::VALUE_META => {
+                saturating_usize(self.cols.value_meta.get_prefix(self.cols.value_meta.len()))
+            }
+            ops::PRED_COUNT => saturating_usize(self.pred_count.get_prefix(self.pred_count.len())),
+            ops::SUCC_COUNT => {
+                saturating_usize(self.cols.succ_count.get_prefix(self.cols.succ_count.len()))
+            }
+            spec => unreachable!("{spec:?} is not summed"),
         }
     }
 }

@@ -107,12 +107,7 @@ impl LoadOptions {
     /// Returns [`crate::AttestationAuthorError`] if `author` is not a usable
     /// Ed25519 key.
     pub fn attested(self, author: Author<'static>) -> Result<Self, crate::AttestationAuthorError> {
-        let verifier =
-            crate::signature::ed25519::VerifyingAuthor::new(author.clone()).map_err(|e| {
-                crate::AttestationAuthorError(
-                    crate::error::AttestationAuthorErrorInner::InvalidKey(e),
-                )
-            })?;
+        let verifier = crate::config::verifying_author(author.clone())?;
         Ok(Self {
             author: Some(author),
             attested: Some(verifier),
@@ -231,7 +226,7 @@ impl FragmentMeta {
 
     pub(crate) fn into_next(
         self,
-        doc: &crate::automerge::Automerge<Full>,
+        doc: &crate::automerge::Automerge<Full, crate::signing::Runtime>,
     ) -> crate::change_graph::FragmentMeta {
         crate::change_graph::FragmentMeta {
             head: self.head,
@@ -243,7 +238,7 @@ impl FragmentMeta {
     }
 
     pub(crate) fn from_next(
-        doc: &crate::automerge::Automerge<Full>,
+        doc: &crate::automerge::Automerge<Full, crate::signing::Runtime>,
         f: crate::change_graph::FragmentMeta,
     ) -> Self {
         Self {
@@ -279,7 +274,7 @@ impl Fragment {
     }
 
     fn from_next(
-        doc: &crate::automerge::Automerge<Full>,
+        doc: &crate::automerge::Automerge<Full, crate::signing::Runtime>,
         f: crate::change_graph::Fragment,
     ) -> Self {
         Self {
@@ -353,14 +348,16 @@ impl Fragment {
 /// to an author ID you can use [`Automerge::get_author_for_actor`].
 #[derive(Debug, Clone)]
 #[repr(transparent)]
-pub struct Automerge(pub(crate) crate::automerge::Automerge<Full>);
+pub struct Automerge(pub(crate) crate::automerge::Automerge<Full, crate::signing::Runtime>);
 
 impl Automerge {
     /// Create a new document with a random actor id.
     pub fn new() -> Self {
-        Self(crate::automerge::Automerge::<Full>::empty(
-            TextEncoding::platform_default(),
-        ))
+        Self(
+            crate::automerge::Automerge::<Full, crate::signing::Runtime>::empty(
+                TextEncoding::platform_default(),
+            ),
+        )
     }
 
     /// Return a copy of this document with its data anonymized.
@@ -387,12 +384,12 @@ impl Automerge {
     }
 
     pub fn new_with_encoding(encoding: TextEncoding) -> Self {
-        Self(crate::automerge::Automerge::<Full>::empty(encoding))
+        Self(crate::automerge::Automerge::<Full, crate::signing::Runtime>::empty(encoding))
     }
 
     /// Create a document from construction-time choices.
     pub fn from_config(config: crate::Config) -> Self {
-        Self(crate::automerge::Automerge::<Full>::with_config(config))
+        Self(crate::automerge::Automerge::<Full, crate::signing::Runtime>::with_config(config))
     }
 
     /// Whether this document has any operations
@@ -496,7 +493,7 @@ impl Automerge {
 
     /// Return the current [`WriteFrontier`](crate::WriteFrontier) policy.
     pub fn write_frontier(&self) -> crate::WriteFrontier {
-        super::hash_frontier(&self.0, self.0.write_frontier())
+        super::hash_frontier(&self.0, self.0.frontier_policy())
     }
 
     /// Test oracle: the current view read through the filtered, non-indexed
@@ -659,7 +656,7 @@ impl Automerge {
         let ids = super::strict_ids(&self.0, at.heads())?;
         let write_frontier = match at.write_frontier() {
             Some(frontier) => frontier.get_write_frontier().clone().into(),
-            None => self.0.write_frontier().clone(),
+            None => self.0.frontier_policy().clone(),
         };
         Ok(Self(self.0.fork_at_under(&ids, write_frontier)?))
     }
@@ -695,10 +692,10 @@ impl Automerge {
     /// * `options` - The options to use when loading
     #[tracing::instrument(skip(data), err)]
     pub fn load_with_options(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
-        Ok(Self(crate::automerge::Automerge::<Full>::load_as(
-            data,
-            options.into_next(),
-        )?))
+        Ok(Self(crate::automerge::Automerge::<
+            Full,
+            crate::signing::Runtime,
+        >::load_as(data, options.into_next())?))
     }
 
     /// Best-effort rescue for documents which fail strict loading.
@@ -1120,24 +1117,36 @@ impl Automerge {
 
     /// The next document behind this one, for the `automerge-sync` crate.
     #[doc(hidden)]
-    pub fn __next(&self) -> &crate::automerge::Automerge<Full> {
+    pub fn __next(&self) -> &crate::automerge::Automerge<Full, crate::signing::Runtime> {
         &self.0
     }
 
     /// The next document behind this one, for the `automerge-sync` crate.
     #[doc(hidden)]
-    pub fn __next_mut(&mut self) -> &mut crate::automerge::Automerge<Full> {
+    pub fn __next_mut(
+        &mut self,
+    ) -> &mut crate::automerge::Automerge<Full, crate::signing::Runtime> {
         &mut self.0
     }
 
-    pub(crate) fn from_next_mut(doc: &mut crate::automerge::Automerge<Full>) -> &mut Self {
+    pub(crate) fn from_next_mut(
+        doc: &mut crate::automerge::Automerge<Full, crate::signing::Runtime>,
+    ) -> &mut Self {
         // SAFETY: `Automerge` is a `repr(transparent)` wrapper around the next type
-        unsafe { &mut *(doc as *mut crate::automerge::Automerge<Full> as *mut Self) }
+        unsafe {
+            &mut *(doc as *mut crate::automerge::Automerge<Full, crate::signing::Runtime>
+                as *mut Self)
+        }
     }
 
-    pub(crate) fn from_next_ref(doc: &crate::automerge::Automerge<Full>) -> &Self {
+    pub(crate) fn from_next_ref(
+        doc: &crate::automerge::Automerge<Full, crate::signing::Runtime>,
+    ) -> &Self {
         // SAFETY: `Automerge` is a `repr(transparent)` wrapper around the next type
-        unsafe { &*(doc as *const crate::automerge::Automerge<Full> as *const Self) }
+        unsafe {
+            &*(doc as *const crate::automerge::Automerge<Full, crate::signing::Runtime>
+                as *const Self)
+        }
     }
 
     fn transact_with_impl<F, O, E, C>(&mut self, c: Option<C>, f: F) -> transaction::Result<O, E>
@@ -1172,7 +1181,7 @@ impl Default for Automerge {
 }
 
 impl super::AuditWrapper for Automerge {
-    type Next = crate::automerge::Automerge<Full>;
+    type Next = crate::automerge::Automerge<Full, crate::signing::Runtime>;
 
     fn next(&self) -> &Self::Next {
         &self.0
@@ -1182,19 +1191,22 @@ impl super::AuditWrapper for Automerge {
         &mut self.0
     }
 
-    fn doc(&self) -> &crate::automerge::Automerge<Full> {
+    fn doc(&self) -> &crate::automerge::Automerge<Full, crate::signing::Runtime> {
         &self.0
     }
 }
 
-impl crate::automerge::Automerge<Full> {
+impl crate::automerge::Automerge<Full, crate::signing::Runtime> {
     /// Convert to the audited API.
     pub fn into_audit(self) -> Automerge {
         Automerge(self)
     }
 }
 
-impl crate::automerge::Automerge<Retained> {
+impl<S: crate::signing::Signing> crate::automerge::Automerge<Retained, S>
+where
+    Retained: crate::hash_retention::Supports<S>,
+{
     /// Convert to the audited API, recomputing and keeping the hash of every
     /// change in the document's history.
     ///

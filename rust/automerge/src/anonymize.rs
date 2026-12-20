@@ -1,5 +1,4 @@
 use crate::automerge::Automerge;
-use crate::hash_retention::HashRetention;
 use crate::legacy::{ElementId, Key, MarkData, ObjectId, OpId, OpType};
 use crate::{ActorId, AutomergeError, Change, ChangeHash, ScalarValue};
 use rand::rngs::StdRng;
@@ -30,9 +29,9 @@ pub fn anonymize(document: &crate::Automerge) -> Result<crate::Automerge, Anonym
     Anonymization::new(rand::make_rng()).anonymize(document)
 }
 
-pub(crate) fn anonymize_doc<H: HashRetention>(
-    document: &Automerge<H>,
-) -> Result<Automerge<H>, AnonymizeError> {
+pub(crate) fn anonymize_doc<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+    document: &Automerge<H, S>,
+) -> Result<Automerge<H, S>, AnonymizeError> {
     Anonymization::new(rand::make_rng()).anonymize_doc(document)
 }
 
@@ -49,10 +48,13 @@ pub fn anonymize_with_seed(
     Anonymization::from_seed(seed).anonymize(document)
 }
 
-pub(crate) fn anonymize_doc_with_seed<H: HashRetention>(
-    document: &Automerge<H>,
+pub(crate) fn anonymize_doc_with_seed<
+    H: crate::hash_retention::Supports<S>,
+    S: crate::signing::Signing,
+>(
+    document: &Automerge<H, S>,
     seed: [u8; 32],
-) -> Result<Automerge<H>, AnonymizeError> {
+) -> Result<Automerge<H, S>, AnonymizeError> {
     Anonymization::from_seed(seed).anonymize_doc(document)
 }
 
@@ -88,16 +90,18 @@ impl Anonymization {
         self.anonymize_doc(&document.0).map(crate::Automerge)
     }
 
-    fn anonymize_doc<H: HashRetention>(
+    fn anonymize_doc<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         mut self,
-        document: &Automerge<H>,
-    ) -> Result<Automerge<H>, AnonymizeError> {
+        document: &Automerge<H, S>,
+    ) -> Result<Automerge<H, S>, AnonymizeError> {
         let changes = document.get_changes(&[])?;
         let actor_map = self.actor_map(&changes);
         let mut change_hashes = HashMap::<ChangeHash, ChangeHash>::new();
         // replaying a change chain needs every hash; converted to `H` at the end
         let mut anonymized =
-            Automerge::<crate::hash_retention::Full>::empty(document.text_encoding());
+            Automerge::<crate::hash_retention::Full, crate::signing::Runtime>::empty(
+                document.text_encoding(),
+            );
 
         for change in changes {
             let old_hash = change.hash();

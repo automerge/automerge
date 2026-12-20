@@ -1,9 +1,10 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::automerge::Automerge;
-use crate::hash_retention::HashRetention;
+use crate::hash_retention::Supports;
 use crate::iter::Span;
 use crate::read::ReadDoc;
+use crate::signing::Signing;
 use crate::{
     automerge::view::ReadAt,
     iter::{SpanInternal, SpansInternal},
@@ -14,11 +15,11 @@ mod myers;
 mod replace;
 mod utils;
 
-pub(crate) fn myers_diff<'a, S: AsRef<str>, H: HashRetention>(
-    doc: &'a mut Automerge<H>,
+pub(crate) fn myers_diff<'a, T: AsRef<str>, H: Supports<S>, S: Signing>(
+    doc: &'a mut Automerge<H, S>,
     tx: &'a mut TransactionInner,
     text_obj: &ExId,
-    new: S,
+    new: T,
 ) -> Result<(), crate::AutomergeError> {
     let old = doc.text_for(text_obj, tx.read_at(doc))?;
     let new = new.as_ref();
@@ -43,8 +44,8 @@ pub(crate) fn myers_diff<'a, S: AsRef<str>, H: HashRetention>(
     )
 }
 
-struct TxHook<'a, H: HashRetention> {
-    doc: &'a mut Automerge<H>,
+struct TxHook<'a, H: Supports<S>, S: Signing> {
+    doc: &'a mut Automerge<H, S>,
     tx: &'a mut TransactionInner,
     old: &'a [&'a str],
     new: &'a [&'a str],
@@ -53,7 +54,7 @@ struct TxHook<'a, H: HashRetention> {
     text_encoding: TextEncoding,
 }
 
-impl<H: HashRetention> myers::DiffHook for TxHook<'_, H> {
+impl<H: Supports<S>, S: Signing> myers::DiffHook for TxHook<'_, H, S> {
     type Error = crate::AutomergeError;
 
     fn equal(
@@ -120,8 +121,8 @@ impl<H: HashRetention> myers::DiffHook for TxHook<'_, H> {
     }
 }
 
-pub(crate) fn myers_block_diff<'a, I: IntoIterator<Item = Span>, H: HashRetention>(
-    doc: &'a mut Automerge<H>,
+pub(crate) fn myers_block_diff<'a, I: IntoIterator<Item = Span>, H: Supports<S>, S: Signing>(
+    doc: &'a mut Automerge<H, S>,
     tx: &'a mut TransactionInner,
     text_obj: &crate::ObjId,
     new: I,
@@ -147,8 +148,8 @@ pub(crate) fn myers_block_diff<'a, I: IntoIterator<Item = Span>, H: HashRetentio
     apply_marks_diff(doc, tx, text_obj, &new_spans, config)
 }
 
-fn apply_marks_diff<H: HashRetention>(
-    doc: &mut Automerge<H>,
+fn apply_marks_diff<H: Supports<S>, S: Signing>(
+    doc: &mut Automerge<H, S>,
     tx: &mut TransactionInner,
     text_obj: &crate::ObjId,
     new_spans: &[Span],
@@ -232,8 +233,8 @@ fn apply_marks_diff<H: HashRetention>(
     Ok(())
 }
 
-struct BlockDiffHook<'a, H: HashRetention> {
-    doc: &'a mut Automerge<H>,
+struct BlockDiffHook<'a, H: Supports<S>, S: Signing> {
+    doc: &'a mut Automerge<H, S>,
     tx: &'a mut TransactionInner,
     old: &'a [BlockOrGrapheme],
     new: &'a [BlockOrGrapheme],
@@ -256,7 +257,7 @@ impl BlockOrGrapheme {
     }
 }
 
-impl<H: HashRetention> myers::DiffHook for BlockDiffHook<'_, H> {
+impl<H: Supports<S>, S: Signing> myers::DiffHook for BlockDiffHook<'_, H, S> {
     type Error = crate::AutomergeError;
 
     fn equal(
@@ -409,8 +410,8 @@ impl<H: HashRetention> myers::DiffHook for BlockDiffHook<'_, H> {
     }
 }
 
-fn spans_as_grapheme<H: HashRetention>(
-    doc: &Automerge<H>,
+fn spans_as_grapheme<H: Supports<S>, S: Signing>(
+    doc: &Automerge<H, S>,
     text: &crate::types::ObjId,
     read: ReadAt<'_>,
 ) -> Result<Vec<BlockOrGrapheme>, crate::AutomergeError> {
@@ -452,8 +453,8 @@ fn span_as_grapheme<I: Iterator<Item = Span>>(iter: I) -> Vec<BlockOrGrapheme> {
     result
 }
 
-fn split_block<H: HashRetention>(
-    doc: &mut Automerge<H>,
+fn split_block<H: Supports<S>, S: Signing>(
+    doc: &mut Automerge<H, S>,
     tx: &mut TransactionInner,
     obj: &crate::ObjId,
     index: usize,
@@ -463,8 +464,8 @@ fn split_block<H: HashRetention>(
     tx.update_map(doc, &new_block, block)
 }
 
-fn update_block<H: HashRetention>(
-    doc: &mut Automerge<H>,
+fn update_block<H: Supports<S>, S: Signing>(
+    doc: &mut Automerge<H, S>,
     tx: &mut TransactionInner,
     obj: &crate::ObjId,
     index: usize,

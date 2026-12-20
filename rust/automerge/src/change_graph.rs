@@ -57,6 +57,10 @@ pub struct ChangeGraph<H: HashRetention = Retained> {
     leveled: ActorIndexed<Vec<NodeIdx>>,
     fragment_top: SeqClock,
     fragments: Vec<FragmentNode>,
+    /// Level > 0 changes in `leveled` whose fragments wait for
+    /// [`Self::form_held_fragments`]: a signed document's unpublished drafts.
+    held: BTreeSet<NodeIdx>,
+    holding: bool,
     gc_mode: crate::automerge::GcMode,
     gc_owed: bool,
     pins: Pins,
@@ -165,13 +169,6 @@ impl Add<usize> for NodeIdx {
     }
 }
 
-/// An elided column decodes as empty and stands for a column of defaults.
-fn pad<T: Clone>(iter: impl Iterator<Item = T>, default: T, n: usize) -> impl Iterator<Item = T> {
-    iter.chain(std::iter::repeat(default)).take(n)
-}
-
-const NO_EXTRA: ValueMeta = ValueMeta::bytes(0);
-
 #[derive(Debug, Clone)]
 pub(crate) struct BundleMember<'a> {
     /// The member's actor as a document actor index
@@ -217,6 +214,8 @@ impl<H: HashRetention> ChangeGraph<H> {
             leveled: ActorIndexed::new(actors),
             fragments: vec![],
             fragment_top: SeqClock::new(actors),
+            held: BTreeSet::new(),
+            holding: false,
         }
     }
 
@@ -1833,7 +1832,9 @@ impl<H: HashRetention> ChangeGraph<H> {
             .iter()
             .filter(|h| h.fragment_level() == 0)
             .filter_map(|h| self.nodes_by_hash.get(h).copied());
-        self.members_between(tips, &self.fragment_top)
+        let mut nodes = self.members_between(tips, &self.fragment_top);
+        nodes.retain(|n| !self.held.contains(n));
+        nodes
     }
 
     /// Everything reachable from `heads` that `dep_clock` does not
@@ -1913,6 +1914,40 @@ impl<H: HashRetention> ChangeGraph<H> {
         if level == 0 {
             return false;
         }
+        let actor = usize::from(self.actors[head.0 as usize]);
+        let at = self.leveled[actor]
+            .partition_point(|n| self.seq[n.0 as usize] < self.seq[head.0 as usize]);
+        self.leveled.as_mut_slice()[actor].insert(at, head);
+        if self.holding || self.held.contains(&head) {
+            self.held.insert(head);
+            return false;
+        }
+        self.form_fragment(head, level)
+    }
+
+    /// While `hold` is set, recorded changes join the held fragments.
+    pub(crate) fn hold_fragments(&mut self, hold: bool) {
+        self.holding = hold;
+    }
+
+    /// Forms the held fragments `published` covers, in graph order. Whether
+    /// one formed, in which case the caller owes a [`Self::gc_after_batch`].
+    pub(crate) fn form_held_fragments(&mut self, published: &SeqClock) -> bool {
+        let ready: Vec<NodeIdx> = self
+            .held
+            .iter()
+            .copied()
+            .filter(|n| self.is_covered_by(*n, published))
+            .collect();
+        let mut formed = false;
+        for head in ready {
+            self.held.remove(&head);
+            formed |= self.form_fragment(head, self.fragment_level(head));
+        }
+        formed
+    }
+
+    fn form_fragment(&mut self, head: NodeIdx, level: usize) -> bool {
         debug_assert!(
             {
                 let actor = usize::from(self.actors[head.0 as usize]);
@@ -1923,10 +1958,6 @@ impl<H: HashRetention> ChangeGraph<H> {
             },
             "fragments cached out of graph order"
         );
-        let actor = usize::from(self.actors[head.0 as usize]);
-        let at = self.leveled[actor]
-            .partition_point(|n| self.seq[n.0 as usize] < self.seq[head.0 as usize]);
-        self.leveled.as_mut_slice()[actor].insert(at, head);
         let clock = self.calculate_clock(vec![head]);
         let (deps, boundary) = self.fragment_boundary(head, &clock, level);
         let supercede: Vec<usize> = (0..self.fragments.len())
@@ -2144,6 +2175,10 @@ impl<H: HashRetention> ChangeGraph<H> {
         self.hashes.get(node)
     }
 
+    pub(crate) fn has_every_hash(&self) -> bool {
+        self.hashes.has_every_hash()
+    }
+
     /// Record a node's hash, returning whether that formed a new fragment,
     /// in which case the caller owes a [`Self::gc_after_batch`].
     #[must_use = "the caller owes a gc_after_batch"]
@@ -2236,20 +2271,13 @@ impl<H: HashRetention> ChangeGraph<H> {
         })
     }
 
-    /// Skips parents whose hash was freed.
-    pub(crate) fn parent_hashes(&self, node_idx: NodeIdx) -> Vec<ChangeHash> {
-        self.parents(node_idx)
-            .filter_map(|p| self.hashes.get(p))
-            .collect()
-    }
-
     fn parents(&self, node_idx: NodeIdx) -> impl Iterator<Item = NodeIdx> + '_ {
         self.parent_slice(node_idx).iter().copied()
     }
 
     /// Empty for a node whose edges aren't written yet: in a bulk append the
     /// node columns run ahead of `dep_range`.
-    fn parent_slice(&self, node_idx: NodeIdx) -> &[NodeIdx] {
+    pub(crate) fn parent_slice(&self, node_idx: NodeIdx) -> &[NodeIdx] {
         match self.dep_range.get(node_idx.0 as usize) {
             Some(&(off, count)) => &self.dep_target[off as usize..off as usize + count as usize],
             None => &[],
@@ -2425,6 +2453,8 @@ impl<H: HashRetention> ChangeGraph<H> {
             leveled,
             fragment_top,
             fragments,
+            held,
+            holding,
             gc_mode,
             gc_owed,
             pins,
@@ -2449,6 +2479,8 @@ impl<H: HashRetention> ChangeGraph<H> {
             leveled,
             fragment_top,
             fragments,
+            held,
+            holding,
             gc_mode,
             gc_owed,
             pins,
@@ -2729,19 +2761,8 @@ impl<H: HashRetention> ChangeGraph<H> {
         let n = member_actors.len();
         debug_assert_eq!(n, member_seqs.len());
 
-        // already in the graph's encodings: spliced in below without decoding
-        let opts = hexane::LoadOpts::new().with_length(n);
-        let num_ops = hexane::Column::<u64>::load_with(cols.num_ops, opts.with_fill(1u64))
-            .map_err(|_| bad("invalid member op-count column"))?;
-        let timestamps =
-            hexane::DeltaColumn::<i64>::load_with(cols.timestamp, opts.with_fill(0i64))
-                .map_err(|_| bad("invalid member timestamp column"))?;
-        let messages =
-            hexane::Column::<Option<String>>::load_with(cols.message, opts.with_fill(None))
-                .map_err(|_| bad("invalid member message column"))?;
-        let extra_meta =
-            hexane::PrefixColumn::<ValueMeta>::load_with(cols.extra_meta, opts.with_fill(NO_EXTRA))
-                .map_err(|_| bad("invalid member extra column"))?;
+        let columns = cols.columns;
+        let extra_meta = columns.extra_meta.clone();
         let extra_end = extra_meta.sum_range(0..n) as usize;
         if extra_end > cols.extra.len() {
             return Err(bad("member extra bytes overrun the column"));
@@ -2758,25 +2779,16 @@ impl<H: HashRetention> ChangeGraph<H> {
             actor_ids,
         )?;
 
-        let mut max_ops = Vec::with_capacity(n);
-        for m in cols.max_ops().take(n) {
-            let Some(m) = m else {
-                return Err(bad("short member max_op column"));
-            };
-            max_ops.push(m as u32);
-        }
-        if max_ops.len() != n {
-            return Err(bad("short member max_op column"));
-        }
+        let max_ops: Vec<u32> = cols.max_ops().map(|m| m as u32).collect();
 
         let mut dep_range = Vec::with_capacity(n);
         let mut dep_target: Vec<NodeIdx> = Vec::new();
         let mut dep_values = cols.dep_values();
         let dep_base = self.dep_target.len() as u32;
-        for (i, count) in pad(cols.dep_counts().map(|c| c.unwrap_or(0)), 0, n).enumerate() {
+        for (i, count) in cols.dep_counts().enumerate() {
             let off = dep_base + dep_target.len() as u32;
             for _ in 0..count {
-                let Some(Some(d)) = dep_values.next() else {
+                let Some(d) = dep_values.next() else {
                     return Err(bad("short member dep column"));
                 };
                 let d = d as usize;
@@ -2810,9 +2822,12 @@ impl<H: HashRetention> ChangeGraph<H> {
             pos: base.0 as usize,
             ..Default::default()
         };
-        self.num_ops.copy_ranges(num_ops, [tail.clone()]);
-        self.timestamps.copy_ranges(timestamps, [tail.clone()]);
-        self.messages.copy_ranges(messages, [tail.clone()]);
+        self.num_ops
+            .copy_ranges(columns.num_ops.clone(), [tail.clone()]);
+        self.timestamps
+            .copy_ranges(columns.timestamp.clone(), [tail.clone()]);
+        self.messages
+            .copy_ranges(columns.message.clone(), [tail.clone()]);
         self.extra_bytes_meta.copy_ranges(extra_meta, [tail]);
         self.extra_bytes_raw
             .extend_from_slice(&cols.extra[..extra_end]);

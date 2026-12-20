@@ -180,17 +180,18 @@ describe("fragment signing API", () => {
       )
     })
 
-    it("rejects init of an attested document outside audit mode", () => {
-      assert.throws(
-        () => Automerge.init<CounterDoc>({ ...RECEIVER, auditMode: false }),
-        RangeError,
-      )
+    it("inits an attested document outside audit mode", () => {
+      const doc = Automerge.init<CounterDoc>({ ...RECEIVER, auditMode: false })
+      assert.equal(Automerge.isAuditMode(doc), false)
+      assert.equal(Automerge.getAuthor(doc), RECEIVER_AUTHOR)
     })
 
-    it("refuses to clone an attested document out of audit mode", async () => {
+    it("clones an attested document out of audit mode with its drafts", async () => {
       const { doc } = await draftDoc()
-      assert.throws(() => Automerge.clone(doc, { auditMode: false }))
-      assert.deepEqual(Automerge.clone(doc).title, "v1")
+      const copy = Automerge.clone(doc, { auditMode: false })
+      assert.equal(Automerge.isAuditMode(copy), false)
+      assert.deepEqual(copy.title, "v1")
+      assert.equal(Automerge.hasUnpublishedChanges(copy), true)
     })
 
     it("rejects load of an attested document without an author", () => {

@@ -33,14 +33,34 @@ pub use crate::change_graph::{Fragment, FragmentMeta};
 #[doc(hidden)]
 pub use crate::automerge::AuditMode;
 
+/// A signed [`Automerge`]: every change is authored by an Ed25519 key, and
+/// history from other peers is admitted only in fragments whose signatures
+/// verify. Local changes are drafts until signed: see `signing_requests`
+/// and `insert_signatures`. Create one with [`Automerge::signed`], or load
+/// one with [`Automerge::load_signed`].
+pub type SignedAutomerge =
+    crate::automerge::Automerge<crate::hash_retention::Retained, crate::signing::Signed>;
+
+/// The [`AutoCommit`] form of a [`SignedAutomerge`].
+pub type SignedAutoCommit =
+    crate::autocommit::AutoCommit<crate::hash_retention::Retained, crate::signing::Signed>;
+
+/// A next [`AutoCommit`] whose attestation its [`Config`] or
+/// [`LoadOptions`] chooses at runtime, so one type serves both.
+#[doc(hidden)]
+pub type RuntimeSignedAutoCommit =
+    crate::autocommit::AutoCommit<crate::hash_retention::Retained, crate::signing::Runtime>;
+
 /// The [`Automerge`] that `enable_audit_mode` returns, which keeps every
 /// change hash.
 #[doc(hidden)]
-pub type AuditedAutomerge = crate::automerge::Automerge<crate::hash_retention::Full>;
+pub type AuditedAutomerge =
+    crate::automerge::Automerge<crate::hash_retention::Full, crate::signing::Runtime>;
 
 /// The [`AutoCommit`] that `enable_audit_mode` returns.
 #[doc(hidden)]
-pub type AuditedAutoCommit = crate::autocommit::AutoCommit<crate::hash_retention::Full>;
+pub type AuditedAutoCommit =
+    crate::autocommit::AutoCommit<crate::hash_retention::Full, crate::signing::Runtime>;
 
 /// Transactions on [`next`](crate::next) documents.
 pub mod transaction {

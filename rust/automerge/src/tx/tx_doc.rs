@@ -5,12 +5,12 @@ use crate::automerge::{Automerge, Parents};
 use crate::cursor::{CursorPosition, MoveCursor};
 use crate::error::UpdateObjectError;
 use crate::exid::ExId;
-use crate::hash_retention::HashRetention;
 use crate::hydrate;
 use crate::iter::{DocIter, Keys, ListRange, MapRange, Span, Spans, Values};
 use crate::marks::{ExpandMark, Mark, MarkSet, UpdateSpansConfig};
 use crate::next::ViewPoint;
 use crate::read::{ReadDoc, Stats};
+use crate::signing::Signing;
 use crate::text_diff::{myers_block_diff, myers_diff};
 use crate::tx::Transactable;
 use crate::{
@@ -21,17 +21,23 @@ use crate::{
 use super::TransactionInner;
 
 pub trait TxDoc {
-    type Retention: HashRetention;
+    type Retention: crate::hash_retention::Supports<Self::Signing>;
+    type Signing: Signing;
 
-    fn doc(&self) -> &Automerge<Self::Retention>;
+    fn doc(&self) -> &Automerge<Self::Retention, Self::Signing>;
 
     fn inner(&self) -> Option<&TransactionInner>;
 
-    fn parts_mut(&mut self) -> (&mut TransactionInner, &mut Automerge<Self::Retention>);
+    fn parts_mut(
+        &mut self,
+    ) -> (
+        &mut TransactionInner,
+        &mut Automerge<Self::Retention, Self::Signing>,
+    );
 
     fn do_tx<F, O>(&mut self, f: F) -> O
     where
-        F: FnOnce(&mut TransactionInner, &mut Automerge<Self::Retention>) -> O,
+        F: FnOnce(&mut TransactionInner, &mut Automerge<Self::Retention, Self::Signing>) -> O,
     {
         let (tx, doc) = self.parts_mut();
         f(tx, doc)
@@ -51,17 +57,19 @@ pub trait TxDoc {
 }
 
 pub trait ScopedRead {
-    type Retention: HashRetention;
+    type Retention: crate::hash_retention::Supports<Self::Signing>;
+    type Signing: Signing;
 
-    fn doc(&self) -> &Automerge<Self::Retention>;
+    fn doc(&self) -> &Automerge<Self::Retention, Self::Signing>;
 
     fn get_scope(&self, at: Option<&CoreView>) -> Result<ReadAt<'_>, AutomergeError>;
 }
 
 impl<T: TxDoc> ScopedRead for T {
     type Retention = T::Retention;
+    type Signing = T::Signing;
 
-    fn doc(&self) -> &Automerge<T::Retention> {
+    fn doc(&self) -> &Automerge<T::Retention, T::Signing> {
         TxDoc::doc(self)
     }
 

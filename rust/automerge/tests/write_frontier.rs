@@ -1525,3 +1525,22 @@ fn masked_authors_new_actor_is_hidden_on_arrival() {
         Some(Some(1))
     );
 }
+
+#[test]
+fn next_write_frontier_names_each_masked_authors_heads() {
+    use automerge::next::{transaction::Transactable as _, AutoCommit as Next};
+    let alice = Author::try_from("aaaa").unwrap();
+    let mut doc =
+        Next::from_config(automerge::Config::default().author(Some(alice.clone()))).unwrap();
+    assert!(doc.write_frontier().is_empty());
+    doc.put(ROOT, "a", 1).unwrap();
+    doc.commit();
+    let heads = doc.get_heads();
+    doc.mask_author(alice.clone(), &heads);
+    let frontier = doc.write_frontier();
+    assert_eq!(
+        frontier.get_write_frontier_for_author(&alice),
+        Some(heads.as_slice())
+    );
+    assert_eq!(frontier.get_write_frontier(), &doc.get_write_frontier());
+}

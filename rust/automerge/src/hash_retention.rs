@@ -1,5 +1,6 @@
 use crate::automerge::{AuditMode, Automerge, LoadOptions};
 use crate::change_graph::{ChangeGraph, Members, NodeIdx, UncheckedHashes};
+use crate::signing::{Runtime, Signed, Signing, Unsigned};
 use crate::storage::bundle::Bundle;
 use crate::storage::load::LoadData;
 use crate::types::ChangeHash;
@@ -43,12 +44,18 @@ pub trait HashRetention:
     fn learn(&mut self, node: NodeIdx, hash: ChangeHash) -> bool;
 
     fn collect_garbage(graph: &mut ChangeGraph<Self>);
+}
 
-    fn from_full(doc: Automerge<Full>) -> Automerge<Self>;
+/// The retention and signing pairs that make a document type.
+// Concrete impls keep these bodies, and everything they reach, compiled once
+// in this crate rather than again in every crate that names a document type.
+pub trait Supports<S: Signing>: HashRetention {
+    fn from_full(doc: Automerge<Full, Runtime>) -> Automerge<Self, S>;
 
-    fn apply_bundle(doc: &mut Automerge<Self>, bundle: Bundle) -> Result<(), AutomergeError>;
+    fn apply_bundle(doc: &mut Automerge<Self, S>, bundle: Bundle) -> Result<(), AutomergeError>;
 
-    fn load(data: LoadData<'_>, options: LoadOptions) -> Result<Automerge<Self>, AutomergeError>;
+    fn load(data: LoadData<'_>, options: LoadOptions)
+        -> Result<Automerge<Self, S>, AutomergeError>;
 }
 
 /// Every change hash is kept: audit mode.
@@ -97,18 +104,6 @@ impl HashRetention for Full {
 
     fn collect_garbage(_graph: &mut ChangeGraph<Self>) {}
 
-    fn from_full(doc: Automerge<Full>) -> Automerge<Self> {
-        doc
-    }
-
-    fn apply_bundle(doc: &mut Automerge<Self>, bundle: Bundle) -> Result<(), AutomergeError> {
-        doc.apply_bundle_verified(bundle)
-    }
-
-    fn load(data: LoadData<'_>, options: LoadOptions) -> Result<Automerge<Self>, AutomergeError> {
-        Automerge::load_parsed(data, options)
-    }
-
     fn leveled_members(&self, members: &Members<'_>) -> Vec<(NodeIdx, ChangeHash)> {
         members
             .nodes()
@@ -116,6 +111,26 @@ impl HashRetention for Full {
             .filter_map(|n| Some((*n, self.get(*n)?)))
             .filter(|(_, h)| h.fragment_level() > 0)
             .collect()
+    }
+}
+
+impl Supports<Runtime> for Full {
+    fn from_full(doc: Automerge<Full, Runtime>) -> Automerge<Self, Runtime> {
+        doc
+    }
+
+    fn apply_bundle(
+        doc: &mut Automerge<Self, Runtime>,
+        bundle: Bundle,
+    ) -> Result<(), AutomergeError> {
+        doc.apply_bundle_verified(bundle)
+    }
+
+    fn load(
+        data: LoadData<'_>,
+        options: LoadOptions,
+    ) -> Result<Automerge<Self, Runtime>, AutomergeError> {
+        Automerge::load_parsed(data, options)
     }
 }
 
@@ -176,23 +191,6 @@ impl HashRetention for Retained {
         graph.retain_hashes_only();
     }
 
-    fn from_full(doc: Automerge<Full>) -> Automerge<Self> {
-        doc.into_retained()
-    }
-
-    fn apply_bundle(doc: &mut Automerge<Self>, bundle: Bundle) -> Result<(), AutomergeError> {
-        doc.apply_bundle_columns(bundle, None)
-    }
-
-    fn load(data: LoadData<'_>, options: LoadOptions) -> Result<Automerge<Self>, AutomergeError> {
-        // only a bundle names the hashes a document outside audit mode keeps
-        if data.doc.is_none() && data.changes.is_empty() {
-            Automerge::load_parsed(data, options)
-        } else {
-            Automerge::<Full>::load_parsed(data, options).map(Self::from_full)
-        }
-    }
-
     fn leveled_members(&self, members: &Members<'_>) -> Vec<(NodeIdx, ChangeHash)> {
         // walk the smaller side: a small export of a document that hasn't
         // been GC'd holds far more hashes than members
@@ -212,5 +210,74 @@ impl HashRetention for Retained {
             .collect();
         found.sort_unstable_by_key(|(n, _)| *n);
         found
+    }
+}
+
+impl Supports<Unsigned> for Retained {
+    fn from_full(doc: Automerge<Full, Runtime>) -> Automerge<Self, Unsigned> {
+        doc.into_retained()
+    }
+
+    fn apply_bundle(
+        doc: &mut Automerge<Self, Unsigned>,
+        bundle: Bundle,
+    ) -> Result<(), AutomergeError> {
+        doc.apply_bundle_columns(bundle, None)
+    }
+
+    fn load(
+        data: LoadData<'_>,
+        options: LoadOptions,
+    ) -> Result<Automerge<Self, Unsigned>, AutomergeError> {
+        // only a bundle names the hashes a document outside audit mode keeps
+        if data.doc.is_none() && data.changes.is_empty() {
+            Automerge::load_parsed(data, options)
+        } else {
+            Automerge::<Full, Runtime>::load_parsed(data, options).map(Self::from_full)
+        }
+    }
+}
+
+impl Supports<Runtime> for Retained {
+    fn from_full(doc: Automerge<Full, Runtime>) -> Automerge<Self, Runtime> {
+        doc.into_retained()
+    }
+
+    fn apply_bundle(
+        doc: &mut Automerge<Self, Runtime>,
+        bundle: Bundle,
+    ) -> Result<(), AutomergeError> {
+        if doc.is_attested() {
+            return Err(crate::signature::error::AttestationError::UnauthenticatedChanges.into());
+        }
+        doc.apply_bundle_columns(bundle, None)
+    }
+
+    fn load(
+        data: LoadData<'_>,
+        options: LoadOptions,
+    ) -> Result<Automerge<Self, Runtime>, AutomergeError> {
+        if data.doc.is_none() && data.changes.is_empty() {
+            Automerge::load_parsed(data, options)
+        } else {
+            Automerge::<Full, Runtime>::load_parsed(data, options).map(Self::from_full)
+        }
+    }
+}
+
+impl Supports<Signed> for Retained {
+    fn from_full(doc: Automerge<Full, Runtime>) -> Automerge<Self, Signed> {
+        doc.into_retained()
+    }
+
+    fn apply_bundle(_: &mut Automerge<Self, Signed>, _: Bundle) -> Result<(), AutomergeError> {
+        Err(crate::signature::error::AttestationError::UnauthenticatedChanges.into())
+    }
+
+    fn load(
+        data: LoadData<'_>,
+        options: LoadOptions,
+    ) -> Result<Automerge<Self, Signed>, AutomergeError> {
+        Automerge::<Full, Runtime>::load_parsed(data, options).map(Self::from_full)
     }
 }

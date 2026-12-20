@@ -34,19 +34,16 @@ fn prefix_editor_round_trips() {
     assert_eq!(Prefix::parse(&b).bytes(), b);
 }
 
-/// A bundle whose declared heads leave out the member nothing depends on
-/// must be rejected, or leave the receiver with its true heads.
+/// A bundle that names an interior member but not the member nothing
+/// depends on must be rejected, or leave the receiver with its true heads.
 #[test]
 fn a_bundle_declaring_an_interior_member_as_its_only_head_is_rejected() {
     let doc = linear(1, 3);
     let bundle = doc.make_bundle(&[id(1, 3)], &[id(1, 1)]).unwrap();
     let mut p = Prefix::parse(&bundle.bytes());
-    assert_eq!(p.heads.len(), 1);
+    // name the interior member and leave out the tip
     let a2 = doc.change_id_to_hash(&id(1, 2)).unwrap().unwrap();
-    p.heads = vec![(a2.as_bytes().try_into().unwrap(), 0)];
-    // name the true tip as retained, so only the heads are wrong
-    let a3 = doc.change_id_to_hash(&id(1, 3)).unwrap().unwrap();
-    p.retained = vec![(1, a3.as_bytes().try_into().unwrap())];
+    p.named = vec![(0, a2.as_bytes().try_into().unwrap())];
     let hostile = match Bundle::try_from(&p.bytes()[..]) {
         Ok(b) => b,
         Err(e) => return eprintln!("rejected at parse: {e}"),
@@ -62,8 +59,8 @@ fn a_bundle_declaring_an_interior_member_as_its_only_head_is_rejected() {
 }
 
 /// Two actors: actor 1's last change is interior to the bundle, so the
-/// receiver must keep it (it is that actor's tip) and the bundle names it
-/// in `retained`. A bundle that leaves it out is rejected.
+/// receiver must keep it (it is that actor's tip) and the bundle names its
+/// hash. A bundle that leaves it out is rejected.
 #[test]
 fn a_bundle_leaving_out_a_receiver_tip_is_rejected() {
     let mut a = linear(1, 2);
@@ -76,8 +73,15 @@ fn a_bundle_leaving_out_a_receiver_tip_is_rejected() {
     }
     let bundle = b.make_bundle(&[id(2, 1)], &[id(1, 1)]).unwrap();
     let mut p = Prefix::parse(&bundle.bytes());
-    assert!(!p.retained.is_empty(), "fixture names actor 1's tip");
-    p.retained.clear();
+    let head: [u8; 32] = b
+        .change_id_to_hash(&id(2, 1))
+        .unwrap()
+        .unwrap()
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    assert!(p.named.len() > 1, "fixture names actor 1's tip");
+    p.named.retain(|(_, h)| *h == head);
     let hostile = Bundle::try_from(&p.bytes()[..]).expect("parses");
 
     let mut r = Automerge::new();

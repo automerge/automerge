@@ -35,7 +35,7 @@ pub(crate) use with_doc;
 #[derive(Debug, Clone)]
 pub(crate) enum Doc {
     Audit(am::AutoCommit),
-    Next(am::next::AutoCommit),
+    Next(am::next::RuntimeSignedAutoCommit),
 }
 
 /// Heads in the form the document's mode names history by. Only
@@ -173,21 +173,16 @@ impl Doc {
     }
 
     /// Fails if a hash the document already held does not match the change
-    /// it names, or when leaving audit mode in an attested document, leaving the
-    /// document as it was.
+    /// it names, leaving the document as it was.
     pub(crate) fn set_audit_mode(&mut self, enable: bool) -> Result<(), AutomergeError> {
         if enable == self.audit_mode() {
             return Ok(());
         }
-        let placeholder = Doc::Next(am::next::AutoCommit::new());
+        let placeholder = Doc::Next(am::next::RuntimeSignedAutoCommit::runtime_signed(
+            am::Config::default(),
+        ));
         match std::mem::replace(self, placeholder) {
-            Doc::Audit(doc) => match doc.into_next() {
-                Ok(doc) => *self = Doc::Next(doc),
-                Err(e) => {
-                    *self = Doc::Audit(*e.doc);
-                    return Err(e.error);
-                }
-            },
+            Doc::Audit(doc) => *self = Doc::Next(doc.into_runtime_signed_next()),
             Doc::Next(doc) => match doc.into_audit() {
                 Ok(doc) => *self = Doc::Audit(doc),
                 Err(e) => {
