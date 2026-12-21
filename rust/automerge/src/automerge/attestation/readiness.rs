@@ -3,14 +3,15 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use crate::change_graph::ChangeGraph;
-use crate::{ChangeHash, Fragment};
+use crate::admission::NodeFragment;
+use crate::change_graph::{ChangeGraph, NodeIdx};
+use crate::hash_retention::HashRetention;
 
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 struct CandidateFrontiers {
-    required: Vec<ChangeHash>,
-    missing: HashSet<ChangeHash>,
+    required: Vec<NodeIdx>,
+    missing: HashSet<NodeIdx>,
 }
 
 /// Tracker for which hard-head fragments have their required frontier signatures.
@@ -18,29 +19,26 @@ struct CandidateFrontiers {
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(super) struct FragmentReadiness {
     /// For each registered fragment head, its fixed required frontiers and remaining missing subset.
-    candidates_by_head: HashMap<ChangeHash, CandidateFrontiers>,
-    /// Reverse index from each unsigned frontier hash to the fragment heads waiting on it.
-    heads_waiting_for_frontier: HashMap<ChangeHash, HashSet<ChangeHash>>,
+    candidates_by_head: HashMap<NodeIdx, CandidateFrontiers>,
+    /// Reverse index from each unsigned frontier to the fragment heads waiting on it.
+    heads_waiting_for_frontier: HashMap<NodeIdx, HashSet<NodeIdx>>,
 }
 
 impl FragmentReadiness {
     /// Register a newly applied hard head without scanning existing candidates.
     pub(super) fn register(
         &mut self,
-        graph: &ChangeGraph,
-        head: ChangeHash,
-        mut has_signature: impl FnMut(&ChangeHash) -> bool,
+        graph: &ChangeGraph<impl HashRetention>,
+        head: NodeIdx,
+        mut has_signature: impl FnMut(NodeIdx) -> bool,
     ) {
-        if head.fragment_level() == 0 || self.candidates_by_head.contains_key(&head) {
+        if graph.node_level(head) == 0 || self.candidates_by_head.contains_key(&head) {
             return;
         }
-        let requirements = graph
-            .fragment_requirements(head)
-            .expect("registered fragment belongs to the applied graph");
-        let required: Vec<ChangeHash> = requirements.hashes().copied().collect();
+        let required = graph.fragment_frontiers(head);
         let mut missing = HashSet::new();
         for &frontier in &required {
-            if !has_signature(&frontier) {
+            if !has_signature(frontier) {
                 self.heads_waiting_for_frontier
                     .entry(frontier)
                     .or_default()
@@ -52,7 +50,7 @@ impl FragmentReadiness {
             .insert(head, CandidateFrontiers { required, missing });
     }
 
-    fn forget(&mut self, head: &ChangeHash) {
+    fn forget(&mut self, head: &NodeIdx) {
         if let Some(candidate) = self.candidates_by_head.remove(head) {
             for frontier in candidate.missing {
                 let heads = self.heads_waiting_for_frontier.get_mut(&frontier).unwrap();
@@ -74,9 +72,9 @@ impl FragmentReadiness {
     /// new evidence) still prunes.
     pub(super) fn prune_covered(
         &mut self,
-        graph: &ChangeGraph,
-        is_published: impl FnMut(&ChangeHash) -> bool,
-    ) -> HashSet<ChangeHash> {
+        graph: &ChangeGraph<impl HashRetention>,
+        is_published: impl FnMut(NodeIdx) -> bool,
+    ) -> HashSet<NodeIdx> {
         let (selected, represented) =
             OutgoingSelection::new(graph, self).select_cover(is_published);
         let selected_heads: HashSet<_> = selected.iter().map(|fragment| fragment.head).collect();
@@ -85,7 +83,11 @@ impl FragmentReadiness {
             .keys()
             .filter(|head| represented.contains(head) && !selected_heads.contains(head))
             .filter(|head| {
-                graph.historical_members_all(**head, |member| represented.contains(&member))
+                graph
+                    .node_fragment(**head)
+                    .members
+                    .iter()
+                    .all(|member| represented.contains(member))
             })
             .copied()
             .collect();
@@ -95,25 +97,25 @@ impl FragmentReadiness {
         represented
     }
 
-    /// Iterate over every required frontier hash across all currently registered candidates.
-    pub(super) fn required_frontiers(&self) -> impl Iterator<Item = &ChangeHash> {
+    /// Every required frontier across all currently registered candidates.
+    pub(super) fn required_frontiers(&self) -> impl Iterator<Item = &NodeIdx> {
         self.candidates_by_head
             .values()
             .flat_map(|candidate| candidate.required.iter())
     }
 
     /// Record first eligible evidence for `frontier`.
-    pub(super) fn signature_added(&mut self, frontier: &ChangeHash) {
-        if let Some(heads) = self.heads_waiting_for_frontier.remove(frontier) {
+    pub(super) fn signature_added(&mut self, frontier: NodeIdx) {
+        if let Some(heads) = self.heads_waiting_for_frontier.remove(&frontier) {
             for head in heads {
                 let candidate = self.candidates_by_head.get_mut(&head).unwrap();
-                let removed = candidate.missing.remove(frontier);
+                let removed = candidate.missing.remove(&frontier);
                 debug_assert!(removed);
             }
         }
     }
 
-    pub(super) fn is_ready(&self, head: &ChangeHash) -> bool {
+    pub(super) fn is_ready(&self, head: &NodeIdx) -> bool {
         self.candidates_by_head
             .get(head)
             .is_some_and(|c| c.missing.is_empty())
@@ -121,12 +123,12 @@ impl FragmentReadiness {
 
     #[cfg(test)]
     pub(super) fn from_graph(
-        graph: &ChangeGraph,
-        mut has_signature: impl FnMut(&ChangeHash) -> bool,
+        graph: &ChangeGraph<impl HashRetention>,
+        mut has_signature: impl FnMut(NodeIdx) -> bool,
     ) -> Self {
         let mut readiness = Self::default();
-        for head in graph.applied_hashes() {
-            readiness.register(graph, *head, &mut has_signature);
+        for head in 0..graph.len() {
+            readiness.register(graph, NodeIdx(head as u32), &mut has_signature);
         }
         readiness
     }
@@ -134,34 +136,30 @@ impl FragmentReadiness {
 
 /// Select an independently proved outgoing cover (newest to oldest) without
 /// mutating structural fragment decomposition.
-pub(super) struct OutgoingSelection<'a> {
-    graph: &'a ChangeGraph,
+pub(super) struct OutgoingSelection<'a, H: HashRetention> {
+    graph: &'a ChangeGraph<H>,
     readiness: &'a FragmentReadiness,
 }
 
-impl<'a> OutgoingSelection<'a> {
-    pub(super) fn new(graph: &'a ChangeGraph, readiness: &'a FragmentReadiness) -> Self {
+impl<'a, H: HashRetention> OutgoingSelection<'a, H> {
+    pub(super) fn new(graph: &'a ChangeGraph<H>, readiness: &'a FragmentReadiness) -> Self {
         Self { graph, readiness }
     }
 
     fn select_cover(
         &self,
-        mut eligible: impl FnMut(&ChangeHash) -> bool,
-    ) -> (Vec<Fragment>, HashSet<ChangeHash>) {
+        mut eligible: impl FnMut(NodeIdx) -> bool,
+    ) -> (Vec<NodeFragment>, HashSet<NodeIdx>) {
         let mut candidates: Vec<_> = self.readiness.candidates_by_head.keys().copied().collect();
-        candidates.sort_unstable_by_key(|head| Reverse(self.graph.node_rank(head).unwrap()));
+        candidates.sort_unstable_by_key(|head| Reverse(*head));
         let mut selected = Vec::new();
         let mut represented = HashSet::new();
         for head in candidates {
-            if !self.readiness.is_ready(&head) || !eligible(&head) {
+            if !self.readiness.is_ready(&head) || !eligible(head) {
                 continue;
             }
-            let fragment = self.graph.get_historical_fragment(head).unwrap();
-            if fragment
-                .members
-                .iter()
-                .any(|hash| !represented.contains(hash))
-            {
+            let fragment = self.graph.node_fragment(head);
+            if fragment.members.iter().any(|n| !represented.contains(n)) {
                 represented.extend(fragment.members.iter().copied());
                 selected.push(fragment);
             }
@@ -169,40 +167,34 @@ impl<'a> OutgoingSelection<'a> {
         (selected, represented)
     }
 
-    pub(super) fn collect(&self, has_signature: impl FnMut(&ChangeHash) -> bool) -> Vec<Fragment> {
-        self.collect_from(self.graph.heads(), |_| true, has_signature)
-    }
-
     /// Collect a proved cover within an eligibility boundary, starting from its
     /// heads. Filtering precedes cover selection, preserving published fallbacks.
     pub(super) fn collect_from(
         &self,
-        heads: impl IntoIterator<Item = ChangeHash>,
-        mut eligible: impl FnMut(&ChangeHash) -> bool,
-        mut has_signature: impl FnMut(&ChangeHash) -> bool,
-    ) -> Vec<Fragment> {
+        heads: impl IntoIterator<Item = NodeIdx>,
+        mut eligible: impl FnMut(NodeIdx) -> bool,
+        mut has_signature: impl FnMut(NodeIdx) -> bool,
+    ) -> Vec<NodeFragment> {
         let (mut result, represented) = self.select_cover(&mut eligible);
-        let seeds = heads.into_iter().chain(
-            result
-                .iter()
-                .flat_map(|fragment| fragment.boundary.iter().copied()),
-        );
-        let mut pending: BinaryHeap<(u32, ChangeHash)> = seeds
-            .map(|hash| (self.graph.node_rank(&hash).unwrap(), hash))
+        let mut pending: BinaryHeap<NodeIdx> = heads
+            .into_iter()
+            .chain(
+                result
+                    .iter()
+                    .flat_map(|fragment| fragment.boundary.iter().copied()),
+            )
             .collect();
         let mut visited = HashSet::new();
-        while let Some((_, hash)) = pending.pop() {
-            if !eligible(&hash) || represented.contains(&hash) || !visited.insert(hash) {
+        while let Some(node) = pending.pop() {
+            if !eligible(node) || represented.contains(&node) || !visited.insert(node) {
                 continue;
             }
-            for parent in self.graph.deps(&hash) {
-                pending.push((self.graph.node_rank(&parent).unwrap(), parent));
-            }
-            if hash.fragment_level() == 0 && has_signature(&hash) {
-                result.push(self.graph.get_fragment(hash).unwrap());
+            pending.extend(self.graph.parent_slice(node).iter().copied());
+            if self.graph.node_level(node) == 0 && has_signature(node) {
+                result.push(self.graph.node_fragment(node));
             }
         }
-        result.sort_unstable_by_key(|fragment| Reverse(self.graph.node_rank(&fragment.head)));
+        result.sort_unstable_by_key(|fragment| Reverse(fragment.head));
         result
     }
 }

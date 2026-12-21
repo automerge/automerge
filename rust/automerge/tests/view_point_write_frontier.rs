@@ -3,7 +3,7 @@
 
 use automerge::{
     hydrate, transaction::Transactable, Author, AutoCommit, Automerge, ChangeHash, Config, ObjType,
-    PatchLog, ReadDoc, ScalarValue, ViewPoint, ROOT,
+    ReadDoc, ScalarValue, ViewPoint, ROOT,
 };
 
 fn author(tag: &str) -> Author<'static> {
@@ -107,8 +107,7 @@ fn view_survives_a_later_mask_and_reveal() {
     let view = doc.view_point();
     let before = read_surface(&doc, &view);
 
-    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice.clone(), &epoch);
 
     assert_eq!(
         read_surface(&doc, &view),
@@ -117,8 +116,7 @@ fn view_survives_a_later_mask_and_reveal() {
     );
 
     let before = read_surface(&doc, &view);
-    doc.reveal_author(&alice, &mut PatchLog::inactive())
-        .unwrap();
+    doc.reveal_author(&alice);
 
     assert_eq!(
         read_surface(&doc, &view),
@@ -148,8 +146,7 @@ fn view_at_historical_heads_survives_a_later_mask() {
         "precondition: alice_late is visible at alice_tip"
     );
 
-    doc.mask_author(alice, &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice, &epoch);
 
     assert_eq!(
         read_surface(&doc, &view),
@@ -171,8 +168,7 @@ fn bare_heads_follow_the_document() {
     let heads = doc.get_heads();
     let before = read_surface(&doc, &ViewPoint::from(&heads));
 
-    doc.mask_author(alice, &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice, &epoch);
 
     assert_ne!(
         read_surface(&doc, &ViewPoint::from(&heads)),
@@ -200,8 +196,7 @@ fn index_soundness() {
         epoch,
         ..
     } = fixture();
-    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice.clone(), &epoch);
     let masked_view = doc.view_point();
     assert!(
         doc.get_at(ROOT, "alice_late", &masked_view)
@@ -212,8 +207,7 @@ fn index_soundness() {
 
     // The document now shows alice again and its indexes are rebuilt to match,
     // but the view is still at the current heads.
-    doc.reveal_author(&alice, &mut PatchLog::inactive())
-        .unwrap();
+    doc.reveal_author(&alice);
     assert_eq!(doc.get_heads(), masked_view.heads().to_vec());
     assert!(
         doc.get(ROOT, "alice_late").unwrap().is_some(),
@@ -238,8 +232,7 @@ fn index_soundness_mirrored() {
         ..
     } = fixture();
     let revealed_view = doc.view_point();
-    doc.mask_author(alice, &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice, &epoch);
 
     assert_eq!(doc.get_heads(), revealed_view.heads().to_vec());
     assert!(
@@ -266,8 +259,7 @@ fn an_equal_write_frontier_matches_bare_heads() {
     } = fixture();
     for masked in [false, true] {
         if masked {
-            doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
-                .unwrap();
+            doc.mask_author(alice.clone(), &epoch);
         }
         for heads in [
             doc.get_heads(),
@@ -293,8 +285,7 @@ fn view_at_is_idempotent() {
         ..
     } = fixture();
     let view = doc.view_point();
-    doc.mask_author(alice, &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice, &epoch);
 
     let again = doc.view_at(view.clone());
     assert_eq!(view, again);
@@ -310,8 +301,7 @@ fn diff_across_write_frontiers_at_equal_heads() {
         ..
     } = fixture();
     let revealed = doc.view_point();
-    doc.mask_author(alice, &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice, &epoch);
     let masked = doc.view_point();
 
     assert_eq!(
@@ -355,15 +345,13 @@ fn diff_does_not_depend_on_the_documents_write_frontier() {
         ..
     } = fixture();
     let revealed = doc.view_point();
-    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice.clone(), &epoch);
     let masked = doc.view_point();
 
     let reveal_while_masked = doc.diff(&masked, &revealed);
     let mask_while_masked = doc.diff(&revealed, &masked);
 
-    doc.reveal_author(&alice, &mut PatchLog::inactive())
-        .unwrap();
+    doc.reveal_author(&alice);
     let reveal_while_revealed = doc.diff(&masked, &revealed);
     let mask_while_revealed = doc.diff(&revealed, &masked);
 
@@ -387,16 +375,14 @@ fn diff_obj_does_not_depend_on_the_documents_write_frontier() {
     } = fixture();
     let items = doc.get(ROOT, "items").unwrap().unwrap().1;
     let revealed = doc.view_point();
-    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice.clone(), &epoch);
     let masked = doc.view_point();
 
     let while_masked = (
         doc.diff_obj(&items, &masked, &revealed, true).unwrap(),
         doc.diff_obj(&items, &revealed, &masked, true).unwrap(),
     );
-    doc.reveal_author(&alice, &mut PatchLog::inactive())
-        .unwrap();
+    doc.reveal_author(&alice);
     let while_revealed = (
         doc.diff_obj(&items, &masked, &revealed, true).unwrap(),
         doc.diff_obj(&items, &revealed, &masked, true).unwrap(),
@@ -456,11 +442,9 @@ fn transaction_read_honours_a_different_write_frontier() {
         epoch,
         ..
     } = fixture();
-    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice.clone(), &epoch);
     let masked = doc.view_point();
-    doc.reveal_author(&alice, &mut PatchLog::inactive())
-        .unwrap();
+    doc.reveal_author(&alice);
 
     let mut tx = doc.transaction();
     tx.put(ROOT, "pending", 1).unwrap();
@@ -499,73 +483,6 @@ fn a_view_masking_the_local_author_hides_pending_ops() {
     );
 }
 
-/// Assert `diffed` and `logged` describe the same visibility delta from
-/// `before` to `after`: identical patches, and replaying them over the view at
-/// `before` reaches the view at `after`.
-fn assert_equivalent_deltas(
-    doc: &Automerge,
-    before: &ViewPoint,
-    after: &ViewPoint,
-    diffed: Vec<automerge::Patch>,
-    logged: Vec<automerge::Patch>,
-) {
-    assert!(
-        !logged.is_empty(),
-        "precondition: the change hides or reveals ops"
-    );
-    assert_eq!(diffed, logged, "diff and the logged transition must agree");
-
-    let mut replayed = doc.hydrate(Some(before.clone()));
-    replayed.apply_patches(doc.text_encoding(), diffed).unwrap();
-    assert_eq!(
-        replayed,
-        doc.hydrate(Some(after.clone())),
-        "replaying the delta over `before` must reach `after`"
-    );
-}
-
-/// `diff(revealed, masked)` at equal heads produces the patches `mask_author`
-/// logs through `republish_mask`.
-#[test]
-fn diff_across_a_mask_matches_the_logged_transition() {
-    let Fixture {
-        mut doc,
-        alice,
-        epoch,
-        ..
-    } = fixture();
-    let revealed = doc.view_point();
-    let mut log = PatchLog::active();
-    doc.mask_author(alice, &epoch, &mut log).unwrap();
-    let logged = doc.make_patches(&mut log);
-    let masked = doc.view_point();
-
-    let diffed = doc.diff(&revealed, &masked);
-    assert_equivalent_deltas(&doc, &revealed, &masked, diffed, logged);
-}
-
-/// The mirror: `diff(masked, revealed)` produces the patches `reveal_author`
-/// logs.
-#[test]
-fn diff_across_a_reveal_matches_the_logged_transition() {
-    let Fixture {
-        mut doc,
-        alice,
-        epoch,
-        ..
-    } = fixture();
-    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
-        .unwrap();
-    let masked = doc.view_point();
-    let mut log = PatchLog::active();
-    doc.reveal_author(&alice, &mut log).unwrap();
-    let logged = doc.make_patches(&mut log);
-    let revealed = doc.view_point();
-
-    let diffed = doc.diff(&masked, &revealed);
-    assert_equivalent_deltas(&doc, &masked, &revealed, diffed, logged);
-}
-
 /// Through `AutoCommit`: `diff` between view points agrees with what
 /// `diff_incremental` reports for the same write-frontier change.
 #[test]
@@ -583,4 +500,40 @@ fn autocommit_diff_across_a_mask_matches_diff_incremental() {
     let diffed = doc.diff(&revealed, &masked);
     assert!(!logged.is_empty(), "precondition: the mask hides ops");
     assert_eq!(diffed, logged);
+    assert_replays(doc.document(), &revealed, &masked, diffed);
+}
+
+/// The mirror: `diff(masked, revealed)` agrees with what `diff_incremental`
+/// reports for `reveal_author`.
+#[test]
+fn autocommit_diff_across_a_reveal_matches_diff_incremental() {
+    let Fixture {
+        doc, alice, epoch, ..
+    } = fixture();
+    let mut doc = AutoCommit::load(&doc.save()).unwrap();
+    doc.mask_author(alice.clone(), &epoch);
+    doc.update_diff_cursor();
+    let masked = doc.view_point();
+    doc.reveal_author(&alice);
+    let logged = doc.diff_incremental();
+    let revealed = doc.view_point();
+
+    let diffed = doc.diff(&masked, &revealed);
+    assert!(!logged.is_empty(), "precondition: the reveal exposes ops");
+    assert_eq!(diffed, logged);
+    assert_replays(doc.document(), &masked, &revealed, diffed);
+}
+
+/// Replaying `patches` over the view at `before` reaches the view at `after`.
+fn assert_replays(
+    doc: &Automerge,
+    before: &ViewPoint,
+    after: &ViewPoint,
+    patches: Vec<automerge::Patch>,
+) {
+    let mut replayed = doc.hydrate(Some(before.clone()));
+    replayed
+        .apply_patches(doc.text_encoding(), patches)
+        .unwrap();
+    assert_eq!(replayed, doc.hydrate(Some(after.clone())));
 }

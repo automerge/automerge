@@ -7,6 +7,7 @@ use std::fmt::{Display, Error, Formatter};
 use std::ops::Range;
 
 pub use automerge;
+pub use automerge_sync as sync;
 
 pub use automerge::{
     transaction::Transactable, AutoCommit, Automerge, LoadOptions, ObjType, ScalarValue, ROOT,

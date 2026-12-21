@@ -16,7 +16,6 @@ import type {
 export type {
   ChangeToEncode,
   FragmentMeta,
-  Commit,
   Fragment,
   FragmentLevelRange,
 } from "./wasm_types.js"

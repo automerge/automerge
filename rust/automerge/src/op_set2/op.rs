@@ -1,5 +1,5 @@
 use super::op_set::{MarkIndexBuilder, ObjInfo, OpSet, ResolvedAction, SuccUndo};
-use super::types::{Action, ActorIdx, KeyRef, MarkData, OpType, PropRef, ScalarValue};
+use super::types::{Action, ActorIdx, KeyRef, MarkData, OpType, ScalarValue};
 use super::{ValueMeta, ValueRef};
 
 use crate::clock::Clock;
@@ -7,11 +7,14 @@ use crate::error::AutomergeError;
 use crate::exid::ExId;
 use crate::types;
 use crate::types::{ElemId, ObjId, ObjMeta, ObjType, OpId, SequenceType};
-use crate::{hydrate, TextEncoding};
+use crate::TextEncoding;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt::Debug;
+
+#[cfg(test)]
+mod succ_placer_tests;
 
 pub(crate) trait AsBuilder: Debug {
     fn as_builder(&self) -> &OpBuilder<'_>;
@@ -47,132 +50,28 @@ impl AsBuilder for &TxOp {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SuccessorValue {
-    id: OpId,
-    increment: Option<i64>,
-    masked: bool,
-}
-
-impl SuccessorValue {
-    /// Construct a new [`SuccessorValue`].
-    pub(crate) fn new(id: OpId, counter: Option<i64>, masked: bool) -> Self {
-        Self {
-            id,
-            increment: counter,
-            masked,
-        }
-    }
-
-    /// Reset the increment, by setting its value to `None`.
-    pub(crate) fn reset_increment(&mut self) {
-        self.increment.take();
-    }
-
-    /// Return the increment value, if there is one, and the successor is not
-    /// masked.
-    fn increment(&self) -> Option<i64> {
-        self.increment.filter(|_| !self.masked)
-    }
-
-    /// Returns `true` if the successor has no increment and is not masked.
-    fn has_succ(&self) -> bool {
-        self.increment.is_none() && !self.masked
-    }
-
-    /// Return the increment value of the successor, regardless of masking.
-    pub(crate) fn get_increment(&self) -> Option<i64> {
-        self.increment
-    }
-
-    /// Returns `true` if the successor is masked.
-    pub(crate) fn is_masked(&self) -> bool {
-        self.masked
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct ChangeOp {
-    pub(crate) succ: Vec<SuccessorValue>,
-    pub(crate) pos: Option<usize>,
-    pub(crate) subsort: usize,
+    pub(crate) succ: Vec<(OpId, Option<i64>)>,
     pub(crate) conflicted: bool,
-    /// Whether this incoming op is hidden by the mask snapshot the batch
-    /// walks under. An import-time fact only; never stored on a doc op.
-    pub(crate) masked: bool,
     pub(crate) bld: OpBuilder<'static>,
 }
 
 impl ChangeOp {
-    pub(crate) fn prop_static(&self) -> Option<PropRef<'static>> {
-        match &self.bld.key {
-            KeyRef::Map(s) => Some(PropRef::Map(Cow::Owned(String::from(s.as_ref())))),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn prop(&self) -> Option<PropRef<'_>> {
-        match &self.bld.key {
-            KeyRef::Map(Cow::Owned(s)) => Some(PropRef::Map(Cow::Borrowed(s))),
-            KeyRef::Map(Cow::Borrowed(s)) => Some(PropRef::Map(Cow::Borrowed(s))),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn mark_data(&self) -> Option<MarkData<'static>> {
-        let name = self.bld.mark_name.as_ref()?.clone();
-        let value = self.bld.value.clone();
-        Some(MarkData { name, value })
-    }
-
-    pub(crate) fn hydrate_value_and_fix_counters(
-        &self,
-        text_encoding: TextEncoding,
-    ) -> hydrate::Value {
-        if self.bld.action == Action::Set {
-            if let ScalarValue::Counter(c) = &self.bld.value {
-                let inc: i64 = self.succ.iter().filter_map(|value| value.increment()).sum();
-                hydrate::Value::Scalar(types::ScalarValue::counter(c + inc))
-            } else {
-                hydrate::Value::Scalar(self.bld.value.to_owned())
-            }
-        } else {
-            self.bld.hydrate_value(text_encoding)
-        }
-    }
-
-    pub(crate) fn width(&self, seq_type: SequenceType, text_encoding: TextEncoding) -> usize {
-        self.bld.width(seq_type, text_encoding)
-    }
-
     pub(crate) fn visible(&self) -> bool {
-        !(self.masked || self.bld.is_inc() || self.bld.is_delete() || self.has_succ())
+        !(self.bld.is_inc() || self.bld.is_delete() || self.has_succ())
     }
 
     pub(crate) fn has_succ(&self) -> bool {
-        self.succ.iter().any(|value| value.has_succ())
+        self.succ.iter().any(|(_, inc)| inc.is_none())
     }
 
     pub(crate) fn insert(&self) -> bool {
         self.bld.insert
     }
 
-    pub(crate) fn is_set_or_make(&self) -> bool {
-        matches!(
-            self.bld.action,
-            Action::Set | Action::MakeMap | Action::MakeList | Action::MakeText | Action::MakeTable
-        )
-    }
-
-    pub(crate) fn action(&self) -> Action {
-        self.bld.action
-    }
     pub(crate) fn key(&self) -> &KeyRef<'static> {
         &self.bld.key
-    }
-
-    pub(crate) fn pred(&self) -> &[OpId] {
-        &self.bld.pred
     }
 
     pub(crate) fn id(&self) -> OpId {
@@ -201,13 +100,9 @@ impl ChangeOp {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TxOp {
-    pub(crate) obj_type: ObjType,
     pub(crate) index: usize,
     pub(crate) pos: usize,
-    pub(crate) noop: bool,
-    /// Whether the visibility mask hides this op (the transaction's actor
-    /// belongs to a masked author). Mirrors `ChangeOp::masked`: a masked
-    /// op is recorded but never indexed as visible.
+    /// Hidden by the write-frontier mask, so indexed as invisible.
     pub(crate) masked: bool,
     pub(crate) bld: OpBuilder<'static>,
     pub(crate) undo: Vec<SuccUndo>,
@@ -279,20 +174,6 @@ impl OpBuilder<'_> {
             _ => None,
         }
     }
-
-    pub(crate) fn hydrate_value(&self, text_encoding: TextEncoding) -> hydrate::Value {
-        // FIXME
-        match self.action {
-            Action::Set => hydrate::Value::Scalar(self.value.to_owned()),
-            Action::MakeMap => hydrate::Value::map(),
-            Action::MakeList => hydrate::Value::list(),
-            Action::MakeText => hydrate::Value::new(ObjType::Text, text_encoding),
-            Action::MakeTable => hydrate::Value::new(ObjType::Table, text_encoding),
-            //Action::Mark if self.mark_name.is_some() => hydrate::Value::new(&self.value, text_rep),
-            //Action::Mark => hydrate::Value::Scalar("markEnd".into()),
-            _ => panic!("cant convert op into a value"),
-        }
-    }
 }
 
 impl TxOp {
@@ -316,16 +197,14 @@ impl TxOp {
         elemid: ElemId,
         pred: Vec<OpId>,
     ) -> Self {
-        let (op_type, noop) = match action {
-            ResolvedAction::ConflictResolution(action) => (action, true),
-            ResolvedAction::VisibleUpdate(action) => (action, false),
+        let op_type = match action {
+            ResolvedAction::ConflictResolution(action) => action,
+            ResolvedAction::VisibleUpdate(action) => action,
         };
         let (action, value, expand, mark_name) = op_type.decompose();
         TxOp {
-            obj_type: obj.typ,
             pos,
             index,
-            noop,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -351,16 +230,14 @@ impl TxOp {
         prop: String,
         pred: Vec<OpId>,
     ) -> Self {
-        let (action, noop) = match action {
-            ResolvedAction::ConflictResolution(action) => (action, true),
-            ResolvedAction::VisibleUpdate(action) => (action, false),
+        let action = match action {
+            ResolvedAction::ConflictResolution(action) => action,
+            ResolvedAction::VisibleUpdate(action) => action,
         };
         let (action, value, expand, mark_name) = action.clone().decompose();
         TxOp {
-            obj_type: obj.typ,
             index: 0,
             pos,
-            noop,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -388,10 +265,8 @@ impl TxOp {
     ) -> Self {
         let (action, value, expand, mark_name) = _action.clone().decompose();
         TxOp {
-            obj_type: obj.typ,
             pos,
             index,
-            noop: false,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -421,8 +296,6 @@ impl TxOp {
         TxOp {
             pos,
             index: 0,
-            obj_type: obj.typ,
-            noop: false,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -451,10 +324,8 @@ impl TxOp {
         let _action = types::OpType::Make(obj_type);
         let (action, value, expand, mark_name) = _action.clone().decompose();
         TxOp {
-            obj_type: obj.typ,
             pos,
             index,
-            noop: false,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -482,10 +353,8 @@ impl TxOp {
         let _action = types::OpType::Delete;
         let (action, value, expand, mark_name) = _action.clone().decompose();
         TxOp {
-            obj_type: obj.typ,
             pos: 0,
             index,
-            noop: false,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -503,32 +372,8 @@ impl TxOp {
         }
     }
 
-    pub(crate) fn prop(&self) -> PropRef<'_> {
-        if let KeyRef::Map(s) = &self.bld.key {
-            PropRef::Map(s.clone())
-        } else {
-            PropRef::Seq(self.index)
-        }
-    }
-
-    pub(crate) fn hydrate_value(&self, text_encoding: TextEncoding) -> hydrate::Value {
-        self.bld.hydrate_value(text_encoding)
-    }
-
     pub(crate) fn get_increment_value(&self) -> Option<i64> {
         self.bld.get_increment_value()
-    }
-
-    pub(crate) fn is_delete(&self) -> bool {
-        self.bld.is_delete()
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        self.bld.as_str()
-    }
-
-    pub(crate) fn is_mark(&self) -> bool {
-        self.bld.is_mark()
     }
 }
 
@@ -569,15 +414,12 @@ impl OpLike for &TxOp {
         Box::new(v.into_iter())
     }
 
-    fn succ(&self) -> Self::SuccIter<'_> {
-        [].into_iter()
+    fn counter_total(op: &Self) -> Option<i64> {
+        <TxOp as OpLike>::counter_total(op)
     }
 
-    fn counter_total(op: &Self) -> Option<i64> {
-        match op.bld.value {
-            ScalarValue::Counter(base) => Some(base),
-            _ => None,
-        }
+    fn succ(&self) -> Self::SuccIter<'_> {
+        [].into_iter()
     }
 
     fn id(&self) -> OpId {
@@ -632,12 +474,7 @@ impl OpLike for TxOp {
     type SuccIter<'b> = std::array::IntoIter<OpId, 0>;
 
     fn mark_index(op: &Self) -> Option<MarkIndexBuilder> {
-        // A hidden mark must not enter the mark index.
-        if op.masked {
-            None
-        } else {
-            op.bld.mark_index()
-        }
+        op.bld.mark_index()
     }
 
     fn width(op: &Self, seq_type: SequenceType, text_encoding: TextEncoding) -> u64 {
@@ -666,15 +503,15 @@ impl OpLike for TxOp {
         Box::new(v.into_iter())
     }
 
-    fn succ(&self) -> Self::SuccIter<'_> {
-        [].into_iter()
-    }
-
     fn counter_total(op: &Self) -> Option<i64> {
         match op.bld.value {
             ScalarValue::Counter(base) => Some(base),
             _ => None,
         }
+    }
+
+    fn succ(&self) -> Self::SuccIter<'_> {
+        [].into_iter()
     }
 
     fn id(&self) -> OpId {
@@ -729,11 +566,7 @@ impl OpLike for ChangeOp {
     type SuccIter<'b> = Box<dyn ExactSizeIterator<Item = OpId> + 'b>;
 
     fn mark_index(op: &Self) -> Option<MarkIndexBuilder> {
-        if op.masked {
-            None
-        } else {
-            op.bld.mark_index()
-        }
+        op.bld.mark_index()
     }
 
     fn width(op: &Self, seq_type: SequenceType, text_encoding: TextEncoding) -> u64 {
@@ -767,15 +600,7 @@ impl OpLike for ChangeOp {
     }
 
     fn succ_inc(op: &Self) -> Box<dyn Iterator<Item = Option<i64>> + '_> {
-        Box::new(
-            op.succ
-                .iter()
-                .map(|SuccessorValue { increment, .. }| *increment),
-        )
-    }
-
-    fn succ(&self) -> Self::SuccIter<'_> {
-        Box::new(self.succ.iter().map(|SuccessorValue { id, .. }| *id))
+        Box::new(op.succ.iter().map(|o| o.1))
     }
 
     fn counter_total(op: &Self) -> Option<i64> {
@@ -783,11 +608,15 @@ impl OpLike for ChangeOp {
             ScalarValue::Counter(base) => Some(
                 op.succ
                     .iter()
-                    .filter_map(|s| s.increment())
+                    .filter_map(|(_, inc)| *inc)
                     .fold(base, i64::wrapping_add),
             ),
             _ => None,
         }
+    }
+
+    fn succ(&self) -> Self::SuccIter<'_> {
+        Box::new(self.succ.iter().map(|o| o.0))
     }
 
     fn id(&self) -> OpId {
@@ -975,7 +804,7 @@ pub(crate) struct Op<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct SuccCursors<'a> {
     pub(super) len: usize,
-    pub(super) succ_actor: hexane::Iter<'a, super::types::ActorIdx>,
+    pub(super) succ_actor: super::op_set::MappedIter<'a, super::types::ActorIdx>,
     pub(super) succ_counter: hexane::DeltaIter<'a, u32>,
     pub(super) inc_values: hexane::Iter<'a, Option<i64>>,
 }
@@ -984,38 +813,78 @@ impl<'a> SuccCursors<'a> {
     pub(crate) fn pos(&self) -> usize {
         self.succ_actor.pos()
     }
-
     pub(crate) fn with_inc(self) -> SuccIncCursors<'a> {
         SuccIncCursors(self)
     }
 
-    /// The next successor and its increment value, read in place: what
-    /// [`Self::with_inc`] yields, without moving the cursors.
-    pub(crate) fn next_with_inc(&mut self) -> Option<(OpId, Option<i64>)> {
-        if self.len == 0 {
-            None
-        } else {
-            let counter = self.succ_counter.next()?;
-            let actor = self.succ_actor.next()?;
-            self.len -= 1;
-            let inc = self.inc_values.next()?;
-            let id = OpId::new(counter as u64, u64::from(actor) as usize);
-            Some((id, inc))
+    pub(crate) fn add_succ(
+        self,
+        pos: usize,
+        id: OpId,
+        inc: Option<i64>,
+        masked: bool,
+    ) -> SuccInsert {
+        // a local op is newer than every successor, and `nth` skips whole
+        // runs where the walk decodes each one
+        if self.last_id().is_some_and(|last| last < id) {
+            return SuccInsert {
+                id,
+                pos,
+                inc,
+                len: self.len as u64,
+                sub_pos: self.pos() + self.len,
+                masked,
+            };
         }
+        SuccPlacer::new(pos, self).place(id, inc, masked)
     }
 
-    /// Return the last successor id in this slice.
-    ///
-    /// Seeks to it via hexane's `nth`, which jumps by slab index and skips
-    /// whole runs, rather than decoding every preceding successor.
     fn last_id(&self) -> Option<OpId> {
-        if self.len == 0 {
-            return None;
-        }
-        let n = self.len - 1;
+        let n = self.len.checked_sub(1)?;
         let counter = self.succ_counter.clone().nth(n)?;
         let actor = self.succ_actor.clone().nth(n)?;
         Some(OpId::new(counter.into(), actor.into()))
+    }
+}
+
+/// Places new successors of one op, given in ascending order, in a single
+/// walk over its existing ones.
+pub(crate) struct SuccPlacer<'a> {
+    existing: SuccCursors<'a>,
+    /// read from `existing` and greater than every successor placed so far
+    held: Option<OpId>,
+    pos: usize,
+    len: u64,
+    sub_pos: usize,
+}
+
+impl<'a> SuccPlacer<'a> {
+    pub(crate) fn new(pos: usize, existing: SuccCursors<'a>) -> Self {
+        Self {
+            len: existing.len() as u64,
+            sub_pos: existing.pos(),
+            existing,
+            held: None,
+            pos,
+        }
+    }
+
+    pub(crate) fn place(&mut self, id: OpId, inc: Option<i64>, masked: bool) -> SuccInsert {
+        while let Some(i) = self.held.take().or_else(|| self.existing.next()) {
+            if i > id {
+                self.held = Some(i);
+                break;
+            }
+            self.sub_pos = self.existing.pos();
+        }
+        SuccInsert {
+            id,
+            pos: self.pos,
+            inc,
+            len: self.len,
+            sub_pos: self.sub_pos,
+            masked,
+        }
     }
 }
 
@@ -1034,6 +903,7 @@ struct IncCursors<'a>(SuccCursors<'a>);
 impl Iterator for SuccCursors<'_> {
     type Item = OpId;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.len == 0 {
             None
@@ -1055,14 +925,25 @@ impl ExactSizeIterator for SuccCursors<'_> {
 impl Iterator for SuccIncCursors<'_> {
     type Item = (OpId, Option<i64>);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next_with_inc()
+        if self.0.len == 0 {
+            None
+        } else {
+            let counter = self.0.succ_counter.next()?;
+            let actor = self.0.succ_actor.next()?;
+            self.0.len -= 1;
+            let inc = self.0.inc_values.next()?;
+            let id = OpId::new(counter as u64, u64::from(actor) as usize);
+            Some((id, inc))
+        }
     }
 }
 
 impl Iterator for IncCursors<'_> {
     type Item = Option<i64>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.0.len == 0 {
             None
@@ -1080,41 +961,70 @@ impl ExactSizeIterator for SuccIncCursors<'_> {
     }
 }
 
-/// A planned insertion of one new successor into an op's successor list,
-/// produced by [`Op::add_succ_with_mask`] or [`Op::add_succs`] and applied by
-/// [`OpSet::add_succ`] or [`OpSet::add_succ_with_undo`].
-///
-/// Successors are stored in columns shared by every op, with each op's
-/// successors in a contiguous run sorted by [`OpId`].
-///
-/// Every position is measured against the columns as they were when the
-/// insert was planned, before any planned insert is applied. A slice of
-/// inserts is therefore applied back to front, so that no insert shifts a
-/// position still to be applied: the slice must be ordered by `sub_pos`, and
-/// an op's inserts must be adjacent, so that the inserts sharing a `pos` can
-/// be counted to set its new successor count.
-///
-/// [`OpSet::add_succ`]: super::OpSet::add_succ
-/// [`OpSet::add_succ_with_undo`]: super::OpSet::add_succ_with_undo
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(crate) struct SuccInsert {
-    /// The new successor.
     pub(crate) id: OpId,
-    /// The row of the predecessor op, whose successor count grows.
     pub(crate) pos: usize,
-    /// The successor's increment, if it is one and the predecessor is a
-    /// counter.
     pub(crate) inc: Option<i64>,
-    /// The predecessor's successor count before any planned insert.
     pub(crate) len: u64,
-    /// The index in the successor columns at which `id` is inserted: just
-    /// after every existing successor of the predecessor with an [`OpId`] no
-    /// greater than `id`. New successors of one op that share a `sub_pos` end
-    /// up in ascending order when applied back to front.
     pub(crate) sub_pos: usize,
     /// A masked successor keeps the link in the index but must not change
     /// the predecessor's visibility or counter total.
     pub(crate) masked: bool,
+}
+
+/// A batch of document succ additions, consumed whole by `OpSet::add_succ`.
+#[derive(Debug, Default)]
+pub(crate) struct DocSucc {
+    /// pre-splice sub positions, ascending
+    pub(crate) splices: Vec<hexane::Splice>,
+    pub(crate) actors: Vec<ActorIdx>,
+    pub(crate) ctrs: Vec<u32>,
+    pub(crate) incs: Vec<Option<i64>>,
+    /// (row, new succ count), ascending
+    pub(crate) counts: Vec<(usize, u32)>,
+    /// rows that become invisible, ascending
+    pub(crate) clears: Vec<usize>,
+    /// (row, sum of its new unmasked increments), ascending
+    pub(crate) incs_by_row: Vec<(usize, i64)>,
+}
+
+impl DocSucc {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.actors.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, s: SuccInsert) {
+        debug_assert!(
+            self.splices.last().is_none_or(|sp| sp.pos <= s.sub_pos),
+            "succ entries must arrive in ascending sub order"
+        );
+        let k = self.actors.len();
+        self.actors.push(s.id.actoridx());
+        self.ctrs.push(s.id.counter() as u32);
+        self.incs.push(s.inc);
+        match self.splices.last_mut() {
+            Some(sp) if sp.pos == s.sub_pos => sp.range.end = k + 1,
+            _ => self.splices.push(hexane::Splice {
+                pos: s.sub_pos,
+                delete: 0,
+                range: k..k + 1,
+            }),
+        }
+        match self.counts.last_mut() {
+            Some((p, c)) if *p == s.pos => *c += 1,
+            _ => self.counts.push((s.pos, s.len as u32 + 1)),
+        }
+        if s.inc.is_none() && !s.masked && self.clears.last() != Some(&s.pos) {
+            self.clears.push(s.pos);
+        }
+        if let (Some(inc), false) = (s.inc, s.masked) {
+            match self.incs_by_row.last_mut() {
+                Some((p, sum)) if *p == s.pos => *sum = sum.wrapping_add(inc),
+                _ => self.incs_by_row.push((s.pos, inc)),
+            }
+        }
+    }
 }
 
 impl<'a> Op<'a> {
@@ -1131,129 +1041,20 @@ impl<'a> Op<'a> {
         }
     }
 
-    pub(crate) fn add_succ_with_mask(
-        &self,
-        id: OpId,
-        mut inc: Option<i64>,
-        masked: bool,
-    ) -> SuccInsert {
-        let pos = self.pos;
-        let mut succ = self.succ_cursors.clone();
-        let len = succ.len();
-        let start = succ.pos();
-        if inc.is_some() && !self.is_counter() {
-            inc = None;
-        }
-
-        // The new successor is newer than every existing one. Peek the last
-        // existing id and append without performing the walk.
-        if let Some(last) = succ.last_id() {
-            if last < id {
-                return SuccInsert {
-                    id,
-                    pos,
-                    inc,
-                    len: len as u64,
-                    sub_pos: start + len,
-                    masked,
-                };
-            }
-        }
-
-        let mut sub_pos = succ.pos();
-        while let Some(i) = succ.next() {
-            if i > id {
-                break;
-            }
-            sub_pos = succ.pos();
-        }
-        SuccInsert {
-            id,
-            pos,
-            inc,
-            len: len as u64,
-            sub_pos,
-            masked,
-        }
+    /// `inc` is taken as given: pass `None` for an increment of a
+    /// non-counter target. A `masked` successor keeps the link but neither
+    /// hides nor increments.
+    pub(crate) fn add_succ(&self, id: OpId, inc: Option<i64>, masked: bool) -> SuccInsert {
+        self.succ_cursors
+            .clone()
+            .add_succ(self.pos, id, inc, masked)
     }
 
-    /// Plans the insertion of several new successors of this op, yielding one
-    /// [`SuccInsert`] per item of `incoming`, in the same order.
-    ///
-    /// This merges two sorted sequences: `incoming`, and this op's existing
-    /// successors. For each incoming successor it advances through the
-    /// existing ones until it reaches one with a greater [`OpId`], and places
-    /// the new successor just before it. This is the same placement as
-    /// calling [`Self::add_succ_with_mask`] once per successor, but walks the
-    /// existing successors once in total rather than once per successor.
-    ///
-    /// # Requirements on `incoming`
-    ///
-    /// - It is in strictly ascending [`OpId`] order. The walk over the existing
-    ///   successors only moves forward, so a successor out of order would be
-    ///   placed too late. This is checked only by a debug assertion.
-    /// - Each successor is new to this op. One equal to an existing successor
-    ///   is placed after it, as a duplicate.
-    pub(crate) fn add_succs<I>(
-        &self,
-        incoming: I,
-    ) -> impl Iterator<Item = SuccInsert> + use<'_, 'a, I>
-    where
-        I: IntoIterator<Item = SuccessorValue>,
-    {
-        let is_counter = self.is_counter();
-        let pos = self.pos;
-        let mut succ = self.succ_cursors.clone();
-        let len = succ.len() as u64;
-        let mut sub_pos = succ.pos();
-        let mut pending: Option<OpId> = None;
-        // Keep track of the last `OpId` to assert that the incoming values are
-        // in ascending order
-        let mut last: Option<OpId> = None;
-
-        incoming.into_iter().map(
-            move |SuccessorValue {
-                      id,
-                      increment,
-                      masked,
-                  }| {
-                debug_assert!(
-                    Some(id) > last,
-                    "incoming is not in ascending order: {id:?} <= {last:?}"
-                );
-                let inc = if is_counter { increment } else { None };
-                loop {
-                    let next = pending.take().or_else(|| succ.next());
-                    match next {
-                        Some(i) if i <= id => sub_pos = succ.pos(),
-                        Some(i) => {
-                            pending = Some(i);
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-                last = Some(id);
-                SuccInsert {
-                    id,
-                    pos,
-                    inc,
-                    len,
-                    sub_pos,
-                    masked,
-                }
-            },
-        )
-    }
-
-    /// Replace this op's stored counter base with its current total, read
-    /// from [`OpSet`]'s counter index.
-    ///
-    /// The index is mask-aware, so this is correct for any **current** read,
-    /// masked or not. A historical read must use [`Op::fix_counter`] with
-    /// its clock instead. A non-counter op is left alone.
+    /// Replace a counter's stored base with its total from the op set's
+    /// counter index. Only valid for a current read: a historical read must
+    /// sum against its clock with [`Op::fix_counter`].
     pub(crate) fn set_counter_from_index(&mut self, op_set: &OpSet) {
-        if let ScalarValue::Counter(ref mut n) = self.value {
+        if let ScalarValue::Counter(n) = &mut self.value {
             if let Some(total) = op_set.counter_total_at(self.pos) {
                 *n = total;
             }
@@ -1262,19 +1063,15 @@ impl<'a> Op<'a> {
 
     pub(crate) fn fix_counter(&mut self, clock: Option<&Clock>) {
         if let ScalarValue::Counter(n) = self.value {
-            let mut inc = 0;
+            let mut inc = 0i64;
             for (i, val) in self.succ_inc() {
                 if let Some(v) = val {
-                    if let Some(c) = clock {
-                        if c.covers(&i) {
-                            inc += v;
-                        }
-                    } else {
-                        inc += v;
+                    if clock.is_none_or(|c| c.covers(&i)) {
+                        inc = inc.wrapping_add(v);
                     }
                 }
             }
-            self.value = ScalarValue::Counter(n + inc);
+            self.value = ScalarValue::Counter(n.wrapping_add(inc));
         }
     }
 
@@ -1330,28 +1127,7 @@ impl<'a> Op<'a> {
     }
 
     pub(crate) fn step(&self, stepper: &mut OpStepper<'a>) -> bool {
-        if self.obj != stepper.obj {
-            let ok = self.obj > stepper.obj;
-            stepper.obj = self.obj;
-            stepper.key = self.elemid_or_key();
-            stepper.id = self.id;
-            ok
-        } else {
-            let ok = if self.elemid_or_key() == stepper.key {
-                self.id > stepper.id
-            } else {
-                match (&self.key, &stepper.key) {
-                    (KeyRef::Map(s1), KeyRef::Map(s2)) => s1 > s2,
-                    (KeyRef::Seq(e1), KeyRef::Seq(e2)) if self.insert => {
-                        e1 == e2 || ElemId(self.id) < *e2
-                    }
-                    _ => false,
-                }
-            };
-            stepper.key = self.elemid_or_key();
-            stepper.id = self.id;
-            ok
-        }
+        stepper.step(self.obj, self.key.clone(), self.insert, self.id)
     }
 
     pub(crate) fn cursor(&self) -> Result<ElemId, AutomergeError> {
@@ -1386,16 +1162,6 @@ impl<'a> Op<'a> {
             }
             OpType::MarkEnd(_) => ValueRef::Scalar(ScalarValue::Str(Cow::Borrowed("markEnd"))),
             _ => panic!("cant convert op into a value - {:?}", self),
-        }
-    }
-
-    pub(crate) fn hydrate_value(&self, text_encoding: TextEncoding) -> hydrate::Value {
-        match &self.action() {
-            OpType::Make(obj_type) => hydrate::Value::new(*obj_type, text_encoding),
-            OpType::Put(scalar) => hydrate::Value::Scalar(scalar.to_owned()),
-            OpType::MarkBegin(_, mark) => hydrate::Value::new(&mark.value, text_encoding),
-            OpType::MarkEnd(_) => hydrate::Value::Scalar("markEnd".into()),
-            _ => panic!("cant convert op into a value"),
         }
     }
 
@@ -1443,11 +1209,6 @@ impl<'a> Op<'a> {
             mark_name: None,
             succ_cursors: SuccCursors::default(),
         }
-    }
-
-    pub(crate) fn prop(&self) -> Option<PropRef<'a>> {
-        let key_str = self.key.key_str()?;
-        Some(PropRef::Map(key_str))
     }
 }
 
@@ -1624,10 +1385,8 @@ pub(crate) trait OpLike: Debug {
     fn expand(op: &Self) -> bool;
     fn succ(&self) -> Self::SuccIter<'_>;
     fn succ_inc(op: &Self) -> Box<dyn Iterator<Item = Option<i64>> + '_>;
-    /// The counter's current total, i.e. base plus every unmasked increment
-    /// successor.
-    ///
-    /// Returns `None` if this `op` is not a counter.
+    /// A counter's base plus its increment successors; `None` for any
+    /// other op.
     fn counter_total(op: &Self) -> Option<i64>;
     fn mark_name(op: &Self) -> Option<&str>;
     fn mark_index(op: &Self) -> Option<MarkIndexBuilder>;
@@ -1646,6 +1405,33 @@ pub(crate) struct OpStepper<'a> {
     id: OpId,
 }
 
+impl<'a> OpStepper<'a> {
+    /// Whether an op with these fields may follow the last one stepped
+    /// in document order.
+    pub(crate) fn step(&mut self, obj: ObjId, key: KeyRef<'a>, insert: bool, id: OpId) -> bool {
+        let elemid_or_key = if insert {
+            KeyRef::Seq(ElemId(id))
+        } else {
+            key.clone()
+        };
+        let ok = if obj != self.obj {
+            obj > self.obj
+        } else if elemid_or_key == self.key {
+            id > self.id
+        } else {
+            match (&key, &self.key) {
+                (KeyRef::Map(s1), KeyRef::Map(s2)) => s1 > s2,
+                (KeyRef::Seq(e1), KeyRef::Seq(e2)) if insert => e1 == e2 || ElemId(id) < *e2,
+                _ => false,
+            }
+        };
+        self.obj = obj;
+        self.key = elemid_or_key;
+        self.id = id;
+        ok
+    }
+}
+
 impl Default for OpStepper<'_> {
     fn default() -> Self {
         OpStepper {
@@ -1655,6 +1441,3 @@ impl Default for OpStepper<'_> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

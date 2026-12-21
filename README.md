@@ -230,6 +230,7 @@ Create and push the normal tag for each crate you intend to release:
 
 - `rust/hexane-<version>`
 - `rust/automerge-<version>`
+- `rust/automerge-sync-<version>`
 - `rust/automerge-test-<version>`
 
 You can push these tags together or separately, in either order. Name the tags

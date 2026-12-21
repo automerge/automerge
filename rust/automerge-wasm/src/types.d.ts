@@ -18,8 +18,10 @@ export type FragmentLevelRange = number | { start?: number; end?: number } | nul
 export type Prop = string | number;
 /** The hex-encoded hash of a change, which identifies the change. */
 export type Hash = string;
-/** A set of change hashes identifying a point in a document's history: the state containing those changes and all of their dependencies. */
-export type Heads = Hash[];
+/** `"<seq>@<actor>"`: how history is named outside audit mode. */
+export type ChangeId = string;
+/** A set of change hashes, or outside audit mode change IDs, identifying a point in a document's history: the state containing those changes and all of their dependencies. */
+export type Heads = (Hash | ChangeId)[];
 /**
  * Per-author bounds on what a document shows: for each author, only that
  * author's changes up to and including the given heads are visible, and their
@@ -173,17 +175,6 @@ export type FragmentMeta = {
   boundary: Heads;
   checkpoints: Heads;
   members: Heads;
-};
-
-/**
- * EXPERIMENTAL: A single encoded change (`bytes`) with its hash (`head`) and
- * dependencies (`parents`), in the shape used to add commits to a document.
- * The bytes must match the given hash and parents.
- */
-export type Commit = {
-  head: Hash;
-  parents: Heads;
-  bytes: Uint8Array;
 };
 
 /** EXPERIMENTAL: A fragment's description together with its encoded `bytes`, in the shape used to add fragments to a document. */
@@ -401,9 +392,7 @@ export type Mark = {
 interface Automerge {
 
     fork(actor?: string, at?: Heads | ViewPoint): Automerge;
-    // Full fork writing as `author` (null removes the author in unattested
-    // documents). In an attested document a different author is permitted
-    // only once every local draft is published.
+    // Full fork writing as `author` (null removes the author).
     forkWithAuthor(author: string | null, actor?: string): Automerge;
 
     put(obj: ObjID, prop: Prop, value: Value, datatype?: Datatype): void;
@@ -458,9 +447,11 @@ interface Automerge {
     getFragmentMetadata(levels?: FragmentLevelRange): FragmentMeta[];
     getFragmentMetadataSince(heads: Heads, levels?: FragmentLevelRange): FragmentMeta[];
     getFragmentMeta(head: Hash): FragmentMeta | null;
+    getFragmentMetadataAfter(heads: Heads, partial?: boolean): FragmentMeta[];
+    getFragmentsAfter(heads: Heads, partial?: boolean): Fragment[];
     bundleFragmentMetadata(fragments: FragmentMeta[]): Uint8Array[];
-    addCommits(commits: Commit[]): void;
-    addFragments(fragments: Fragment[]): void;
+    applyFragments(fragments: Fragment[]): void;
+    syncFragments(fragments: Fragment[]): Fragment[];
 
     // Owned snapshot of the signatures the fixed author should produce next.
     // Commits any pending transaction first (after the attestation check).
@@ -468,7 +459,7 @@ interface Automerge {
     // Verify and attach signatures, then complete publication once. The whole
     // batch is parsed before anything is committed or mutated.
     insertSignatures(inputs: SignatureInput[]): SignatureBatchOutcome;
-    // Whether any applied history is still unpublished (always false when
+    // Whether any local history is still unpublished (always false when
     // unattested). Read-only: never commits a pending transaction.
     hasUnpublishedChanges(): boolean;
     // Frontier heads of the published history (same as `getHeads` when
@@ -487,11 +478,12 @@ interface Automerge {
 
 export type LoadOptions = {
   actor?: Actor;
+  auditMode?: boolean;
   unchecked?: boolean;
   allowMissingDeps?: boolean;
   /** @deprecated Migrate legacy scalar strings explicitly in application code. */
   convertImmutableStringsToText?: boolean;
-  // Load as an attested document. Requires `author`.
+  // Load in an attested document. Requires `author` and audit mode.
   attested?: boolean;
   // The fixed local author of the loaded document.
   author?: Author;
@@ -504,7 +496,8 @@ export type DiffOptions = {
 
 export type InitOptions = {
   actor?: Actor;
-  // Create an attested document. Requires `author`.
+  auditMode?: boolean;
+  // Create in an attested document. Requires `author` and audit mode.
   attested?: boolean;
   // The fixed local author of the new document.
   author?: Author;

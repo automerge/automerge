@@ -460,6 +460,28 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoderState<'a, T, C> {
         }
     }
 
+    /// Append the values of a [`DeltaRun`], in two appends however long the
+    /// run. `prefix` need not match the last value appended.
+    pub fn append_run(&mut self, buf: &mut Vec<u8>, run: DeltaRun) {
+        if run.count == 0 {
+            return;
+        }
+        let Some(delta) = run.delta else {
+            self.append_n(buf, T::null_value(), run.count);
+            return;
+        };
+        let first = run.prefix + delta;
+        self.append(buf, T::from_i64(first));
+        let rest = run.count - 1;
+        if rest > 0 {
+            if delta != 0 {
+                self.uniform = None;
+            }
+            self.inner.append_n_owned(buf, Some(delta), rest);
+            self.abs = first + delta * rest as i64;
+        }
+    }
+
     /// Flush any pending run into `buf`.
     pub fn finish(&mut self, buf: &mut Vec<u8>) {
         if self.low <= self.high && self.high.checked_sub(self.low).is_none() {
@@ -572,6 +594,11 @@ impl<'a, T: DeltaValue, C: Codec> DeltaEncoder<'a, T, C> {
     /// Append all values from an iterator.
     pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         self.state.extend(&mut self.data, iter);
+    }
+
+    /// See [`DeltaEncoderState::append_run`].
+    pub fn append_run(&mut self, run: DeltaRun) {
+        self.state.append_run(&mut self.data, run);
     }
 
     fn finish(&mut self) {
@@ -761,9 +788,22 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
     where
         F: crate::MaybeFill<<T::Inner as crate::ColumnValueRef>::Get<'a>>,
     {
+        Ok(Self::finish_load(data, InnerColumn::<T, C>::load_iter(data, opts))?.0)
+    }
+
+    /// Load the column of exactly `n` values at the front of `data`, and
+    /// return it with the number of bytes it took. See
+    /// [`Column::load_exactly_n`].
+    pub fn load_exactly_n(n: usize, data: &[u8]) -> Result<(Self, usize), PackError> {
+        Self::finish_load(data, InnerColumn::<T, C>::load_iter_exactly_n(n, data))
+    }
+
+    fn finish_load(
+        data: &[u8],
+        iter: crate::column::ColumnLoadIter<'_, T::Inner, C, IndexedDeltaWeightFn>,
+    ) -> Result<(Self, usize), PackError> {
         // Non-nullable T stores `Column<i64>`, whose decoder rejects null
         // runs at the segment level — no run-level null scan needed.
-        let iter = InnerColumn::<T, C>::load_iter(data, opts);
         // Domain validation per slab: the aggregates accumulated during
         // the load (exact — `accumulate_run` errors on any within-slab
         // overflow) hold each slab's realized min/max as offsets from its
@@ -777,7 +817,7 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
         // the range the values could span: nulls hold the running value,
         // so it can include a 0 that is no value
         let (mut low, mut high) = (i128::MAX, i128::MIN);
-        let col = iter.finalize_with(|w| {
+        let (col, read) = iter.finalize_with(|w| {
             if w.len == 0 {
                 return Ok(());
             }
@@ -796,15 +836,18 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
         // delete can store the difference of any two (see `DeltaValue`).
         // Only `i64`'s domain is wider than that. Where the slabs' bound
         // on the range is too wide, measure the range itself.
-        if low <= high && high - low > i64::MAX as i128 && !within_2_63::<T, C>(data) {
+        if low <= high && high - low > i64::MAX as i128 && !within_2_63::<T, C>(&data[..read]) {
             return Err(PackError::InvalidValue(
                 "delta values out of domain: they span 2^63 or more".into(),
             ));
         }
-        Ok(Self {
-            col,
-            _phantom: PhantomData,
-        })
+        Ok((
+            Self {
+                col,
+                _phantom: PhantomData,
+            },
+            read,
+        ))
     }
 
     pub fn load(data: &[u8]) -> Result<Self, PackError> {
@@ -1038,8 +1081,7 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
         if splices.is_empty() {
             return;
         }
-        let ranges: Vec<Range<usize>> = splices.iter().map(|sp| sp.range.clone()).collect();
-        let strategy = self.col.copy_strategy(&src.col, &ranges, splices.len());
+        let strategy = self.col.copy_strategy_for(&src.col, &splices);
         self.copy_splices_with(src, &splices, strategy);
     }
 
@@ -1069,6 +1111,7 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
                 }
                 e.finish();
             }
+            CopyStrategy::Take => self.col.swap_contents(&mut src.col),
             CopyStrategy::Invert => {
                 let old_len = self.len();
                 self.col.swap_contents(&mut src.col);
@@ -1109,7 +1152,7 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
                 use crate::Shiftable;
                 self.splice_runs(index, del, src.iter().runs().ranges(ranges));
             }
-            CopyStrategy::Invert => {
+            CopyStrategy::Invert | CopyStrategy::Take => {
                 let old_len = self.len();
                 self.col.swap_contents(&mut src.col);
                 self.retain_ranges(&ranges);
@@ -2009,7 +2052,30 @@ impl<'a, T: DeltaValue, C: Codec> DeltaIter<'a, T, C> {
         let mut probe = self.clone();
         if let Some(col) = probe.col {
             let (si, prefix, pos) = col.index.find_slab_at_prefix(t);
-            if pos > probe.pos() && pos < end {
+            let jump = if pos > start && pos < end {
+                Some((si, prefix, pos))
+            } else if T::NULLABLE {
+                // a null-led slab's prefix is garbage from before the window
+                None
+            } else {
+                // the descent missed the window (the column is sorted only
+                // inside it): binary search the window's own slab starts
+                let mut lo = col.index.find_slab_at_item(start).index + 1;
+                let mut hi = col.index.find_slab_at_item(end - 1).index + 1;
+                let mut found = None;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let (prefix, pos) = col.index.slab_start(mid);
+                    if prefix < t {
+                        found = Some((mid, prefix, pos));
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                found
+            };
+            if let Some((si, prefix, pos)) = jump {
                 probe.running = prefix;
                 if !probe.inner.advance_to_slab(si, pos) {
                     probe = self.clone();
@@ -3267,6 +3333,76 @@ mod overflow_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn append_run_matches_per_value_appends() {
+        let cases: Vec<(Vec<i64>, usize)> = vec![
+            (vec![10, 20, 30, 40, 5, 5, 5, 6, 7, 8], 0),
+            (vec![7, 7, 7, 7], 0),
+            (vec![1, 2, 3, 4, 5, 6], 3),
+            (vec![3, 1, 4, 1, 5, 9, 2, 6], 2),
+        ];
+        for (values, split) in cases {
+            let col = DeltaColumn::<i64>::from_values(values.clone());
+            // start the copy mid-column so the first run's prefix is not
+            // the encoder's own running value
+            let mut by_value = DeltaEncoder::<i64>::new();
+            let mut by_run = DeltaEncoder::<i64>::new();
+            by_value.append(-3);
+            by_run.append(-3);
+            by_value.extend(values[split..].iter().copied());
+            for run in col.iter_range(split..values.len()).runs() {
+                by_run.append_run(run);
+            }
+            assert_eq!(by_run.save(), by_value.save(), "{values:?} from {split}");
+        }
+    }
+
+    #[test]
+    fn append_run_keeps_uniform_and_nulls() {
+        let mut by_run = DeltaEncoder::<i64>::new();
+        by_run.append_run(DeltaRun {
+            prefix: 0,
+            delta: Some(4),
+            count: 1,
+        });
+        by_run.append_run(DeltaRun {
+            prefix: 4,
+            delta: Some(0),
+            count: 5,
+        });
+        assert_eq!(by_run.save_to_unless(&mut Vec::new(), 4), 0..0);
+
+        let mut by_run = DeltaEncoder::<i64>::new();
+        by_run.append_run(DeltaRun {
+            prefix: 0,
+            delta: Some(4),
+            count: 3,
+        });
+        assert_ne!(by_run.save_to_unless(&mut Vec::new(), 4), 0..0);
+
+        let mut by_value = DeltaEncoder::<Option<i64>>::new();
+        let mut by_run = DeltaEncoder::<Option<i64>>::new();
+        for v in [Some(2), None, None, Some(3), Some(4)] {
+            by_value.append(v);
+        }
+        by_run.append_run(DeltaRun {
+            prefix: 0,
+            delta: Some(2),
+            count: 1,
+        });
+        by_run.append_run(DeltaRun {
+            prefix: 2,
+            delta: None,
+            count: 2,
+        });
+        by_run.append_run(DeltaRun {
+            prefix: 2,
+            delta: Some(1),
+            count: 2,
+        });
+        assert_eq!(by_run.save(), by_value.save());
+    }
+
     // ── next_run / runs / splice_runs ──────────────────────────────────────
 
     #[test]
@@ -3881,6 +4017,25 @@ mod tests {
         assert_eq!(got, 10..10);
         assert_eq!(iter.pos(), 10);
         assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn seek_to_value_window_after_unsorted_slabs() {
+        // slabs of larger values before the window send the prefix
+        // descent there, so the window's own slabs are searched
+        let mut values: Vec<i64> = (0..3000).map(|i| 10_000 + (i * 7919) % 5000).collect();
+        let window = values.len()..values.len() + 3000;
+        values.extend((0..3000).map(|i| i / 3 * 2));
+        values.extend([5, 1, 9_999]);
+        let col = DeltaColumn::<i64>::from_values(values.clone());
+
+        let mut iter = col.iter();
+        for target in (0..2100).step_by(7) {
+            let want = seek_reference(&values, target, window.clone());
+            let got = iter.seek_to_value(target, window.clone());
+            assert_eq!(got, want, "target {target}");
+            assert_eq!(iter.pos(), want.start);
+        }
     }
 
     #[test]

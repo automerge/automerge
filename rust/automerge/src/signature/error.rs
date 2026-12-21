@@ -77,6 +77,12 @@ pub enum AttestationError {
     RescueNotSupported,
     #[error("local changes are still unpublished; publish or keep the current author before forking with a different author")]
     UnpublishedLocalChanges,
+    #[error("an attested document must keep every change hash")]
+    AuditModeRequired,
+    #[error("this document type cannot be attested; use next::SignedAutomerge")]
+    SignedTypeRequired,
+    #[error("a signed document needs an attested author")]
+    AttestedAuthorRequired,
     #[error("incoming group is not a canonical fragment: {0}")]
     InvalidFragment(#[from] InvalidFragment),
     #[error("incoming group has an invalid or incomplete proof: {0}")]

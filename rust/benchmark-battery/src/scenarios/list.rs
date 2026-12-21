@@ -1,7 +1,7 @@
 use super::SampledBenchmark;
 use benchmark_battery::automerge::transaction::Transactable;
 use benchmark_battery::automerge::Automerge;
-use benchmark_battery::automerge::{PatchLog, ReadDoc, ScalarValue, ROOT};
+use benchmark_battery::automerge::{ReadDoc, ScalarValue, ROOT};
 use benchmark_battery::{hidden, list_splice_100, masked, rand};
 use std::hint::black_box;
 
@@ -17,18 +17,18 @@ pub fn benchmarks() -> Vec<SampledBenchmark> {
             list_cursor_now(hidden)
         }),
         SampledBenchmark::no_setup("list", "list/list_cursor_at", list_cursor_at),
-        SampledBenchmark::no_setup("list", "list/list_update_at", list_update_at),
-        SampledBenchmark::no_setup("list", "list/list_update_now", || list_update_now(masked)),
-        SampledBenchmark::no_setup("list", "list/list_update_now_hidden", || {
+        SampledBenchmark::accumulating("list", "list/list_update_at", list_update_at),
+        SampledBenchmark::accumulating("list", "list/list_update_now", || list_update_now(masked)),
+        SampledBenchmark::accumulating("list", "list/list_update_now_hidden", || {
             list_update_now(hidden)
         }),
-        SampledBenchmark::no_setup("list", "list/list_splice_index_now", || {
+        SampledBenchmark::accumulating("list", "list/list_splice_index_now", || {
             list_splice_index_now(masked)
         }),
-        SampledBenchmark::no_setup("list", "list/list_splice_index_now_hidden", || {
+        SampledBenchmark::accumulating("list", "list/list_splice_index_now_hidden", || {
             list_splice_index_now(hidden)
         }),
-        SampledBenchmark::no_setup("list", "list/list_splice_index_at", list_splice_index_at),
+        SampledBenchmark::accumulating("list", "list/list_splice_index_at", list_splice_index_at),
     ]
 }
 
@@ -90,7 +90,7 @@ fn list_update_at() -> Box<dyn FnMut()> {
     Box::new(move || {
         let pos = rand() % len;
         let h = rand() % heads.len();
-        let mut tx = doc.transaction_at(PatchLog::null(), &heads[h]).unwrap();
+        let mut tx = doc.transaction_at(&heads[h]).unwrap();
         tx.put(&list, pos, "x").unwrap();
         tx.commit();
         heads.push(doc.get_heads());
@@ -141,7 +141,7 @@ fn list_splice_index_at() -> Box<dyn FnMut()> {
     tx.commit();
     Box::new(move || {
         let pos = rand() % len;
-        let mut tx = doc.transaction_at(PatchLog::null(), &heads).unwrap();
+        let mut tx = doc.transaction_at(&heads).unwrap();
         tx.insert(&list, pos, "x").unwrap();
         tx.commit();
     })

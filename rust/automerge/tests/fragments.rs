@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use automerge::transaction::{CommitOptions, Transactable};
 use automerge::{
-    ActorId, AutoCommit, Automerge, Change, ChangeHash, ExpandedChange, Fragment, ObjId, ObjType,
-    ReadDoc, ROOT,
+    ActorId, AutoCommit, Automerge, Change, ChangeHash, ExpandedChange, ObjId, ObjType, ReadDoc,
+    ROOT,
 };
 use proptest::prelude::*;
 use rand::{seq::SliceRandom, RngExt, SeedableRng};
@@ -62,11 +62,17 @@ fn arbitrary_step() -> impl Strategy<Value = Step> {
             },
         )
 }
-type Snapshot = Vec<(Fragment, Vec<u8>)>;
+type Snapshot = Vec<(automerge::FragmentMeta, Vec<u8>)>;
 type Dag = BTreeMap<ChangeHash, Vec<ChangeHash>>;
 
 fn level(hash: ChangeHash) -> usize {
-    hash.0.iter().take_while(|b| **b == 0).count()
+    if cfg!(feature = "small_fragments") {
+        let zero_bytes = hash.0.iter().take_while(|b| **b == 0).count();
+        let half = hash.0.get(zero_bytes).is_some_and(|b| *b >> 4 == 0);
+        zero_bytes * 2 + usize::from(half)
+    } else {
+        hash.0.iter().take_while(|b| **b == 0).count()
+    }
 }
 
 fn ancestors(dag: &Dag, heads: impl IntoIterator<Item = ChangeHash>) -> BTreeSet<ChangeHash> {
@@ -90,13 +96,18 @@ fn snapshot(doc: &Automerge) -> Snapshot {
         .iter()
         .map(|(hash, c)| (*hash, c.deps().to_vec()))
         .collect();
-    let mut fragments = doc.fragments(..);
+    let full = doc.fragments(..);
+    let by_head: BTreeMap<_, _> = full
+        .iter()
+        .map(|f| (f.meta.head, f.bytes.clone()))
+        .collect();
+    let mut fragments: Vec<_> = full.into_iter().map(|f| f.meta).collect();
     // Enumeration order is not part of the comparison; ordering *within*
     // metadata and the actual bundle bytes must nevertheless be identical.
     fragments.sort_by_key(|f| f.head);
     let mut covered = BTreeSet::new();
     for f in &fragments {
-        assert_eq!(doc.get_fragment(f.head).as_ref(), Some(f));
+        assert_eq!(doc.get_fragment(f.head).map(|x| x.meta).as_ref(), Some(f));
         assert_eq!(f.level, level(f.head));
         assert!(f.members.contains(&f.head));
 
@@ -144,7 +155,11 @@ fn snapshot(doc: &Automerge) -> Snapshot {
         covered.extend(members);
     }
     assert_eq!(covered, dag.keys().copied().collect());
-    let bundled = doc.bundle_fragments(fragments.iter().filter(|f| f.level > 0).cloned());
+    let bundled: Vec<Vec<u8>> = fragments
+        .iter()
+        .filter(|f| f.level > 0)
+        .map(|f| by_head[&f.head].clone())
+        .collect();
     assert_eq!(
         bundled.len(),
         fragments.iter().filter(|f| f.level > 0).count()
@@ -367,11 +382,16 @@ proptest! {
 
         // Fragments must cover all changes and remain loadable even when the
         // bundles themselves are delivered in a different order.
-        let mut groups: Vec<_> = expected.iter()
-            .map(|(meta, bytes)| meta.parse_with_signatures(bytes).unwrap()).collect();
-        groups.shuffle(&mut rng);
+        let mut fragments: Vec<_> = expected
+            .iter()
+            .map(|(meta, bytes)| automerge::Fragment {
+                meta: meta.clone(),
+                bytes: bytes.clone(),
+            })
+            .collect();
+        fragments.shuffle(&mut rng);
         let mut from_descriptors = Automerge::new();
-        from_descriptors.apply_changes(groups).unwrap();
+        from_descriptors.apply_fragments(&fragments).unwrap();
         assert_eq!(from_descriptors.get_heads(), source.get_heads());
 
         let mut bundles: Vec<_> = expected.iter().map(|(_, bytes)| bytes).collect();
@@ -431,7 +451,7 @@ fn unattested_published_heads_and_fragments_since_sync_incrementally() {
         with_unknown.push(ChangeHash([0xff; 32]));
         assert_eq!(sender.fragments_since(&with_unknown, ..), new_fragments);
 
-        let wire = sender.bundle_fragments(new_fragments).concat();
+        let wire: Vec<u8> = new_fragments.iter().flat_map(|f| f.bytes.clone()).collect();
         receiver.load_incremental(&wire).unwrap();
         assert_eq!(receiver.get_heads(), after);
         assert_eq!(
@@ -454,7 +474,12 @@ fn unattested_published_heads_and_fragments_since_sync_incrementally() {
     let new_fragments = sender.fragments_since(&before, ..);
     assert!(!new_fragments.is_empty());
     receiver
-        .load_incremental(&sender.bundle_fragments(new_fragments).concat())
+        .load_incremental(
+            &new_fragments
+                .iter()
+                .flat_map(|f| f.bytes.clone())
+                .collect::<Vec<u8>>(),
+        )
         .unwrap();
     assert_eq!(
         receiver

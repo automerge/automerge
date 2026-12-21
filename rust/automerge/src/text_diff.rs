@@ -1,24 +1,25 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::automerge::Automerge;
+use crate::hash_retention::Supports;
 use crate::iter::Span;
+use crate::read::ReadDoc;
+use crate::signing::Signing;
 use crate::{
     automerge::view::ReadAt,
     iter::{SpanInternal, SpansInternal},
-    patches::Events,
-    transaction::TransactionInner,
-    ObjId as ExId, ReadDoc, TextEncoding,
+    tx::TransactionInner,
+    ObjId as ExId, TextEncoding,
 };
 mod myers;
 mod replace;
 mod utils;
 
-pub(crate) fn myers_diff<'a, S: AsRef<str>>(
-    doc: &'a mut Automerge,
+pub(crate) fn myers_diff<'a, T: AsRef<str>, H: Supports<S>, S: Signing>(
+    doc: &'a mut Automerge<H, S>,
     tx: &'a mut TransactionInner,
-    patch_log: &mut Events<'_>,
     text_obj: &ExId,
-    new: S,
+    new: T,
 ) -> Result<(), crate::AutomergeError> {
     let old = doc.text_for(text_obj, tx.read_at(doc))?;
     let new = new.as_ref();
@@ -28,7 +29,6 @@ pub(crate) fn myers_diff<'a, S: AsRef<str>>(
     let mut hook = TxHook {
         tx,
         doc,
-        patch_log,
         obj: text_obj,
         idx: 0,
         old: &old_graphemes,
@@ -44,10 +44,9 @@ pub(crate) fn myers_diff<'a, S: AsRef<str>>(
     )
 }
 
-struct TxHook<'a, 'e> {
-    doc: &'a mut Automerge,
+struct TxHook<'a, H: Supports<S>, S: Signing> {
+    doc: &'a mut Automerge<H, S>,
     tx: &'a mut TransactionInner,
-    patch_log: &'a mut Events<'e>,
     old: &'a [&'a str],
     new: &'a [&'a str],
     obj: &'a ExId,
@@ -55,7 +54,7 @@ struct TxHook<'a, 'e> {
     text_encoding: TextEncoding,
 }
 
-impl myers::DiffHook for TxHook<'_, '_> {
+impl<H: Supports<S>, S: Signing> myers::DiffHook for TxHook<'_, H, S> {
     type Error = crate::AutomergeError;
 
     fn equal(
@@ -83,14 +82,8 @@ impl myers::DiffHook for TxHook<'_, '_> {
             .iter()
             .map(|s| self.text_encoding.width(s))
             .sum::<usize>();
-        self.tx.splice_text(
-            self.doc,
-            self.patch_log,
-            self.obj,
-            self.idx,
-            deleted as isize,
-            &new_chars,
-        )?;
+        self.tx
+            .splice_text(self.doc, self.obj, self.idx, deleted as isize, &new_chars)?;
         self.idx += self.text_encoding.width(&new_chars);
         Ok(())
     }
@@ -109,14 +102,8 @@ impl myers::DiffHook for TxHook<'_, '_> {
             .iter()
             .map(|s| self.text_encoding.width(s))
             .sum();
-        self.tx.splice_text(
-            self.doc,
-            self.patch_log,
-            self.obj,
-            self.idx,
-            deleted_len as isize,
-            "",
-        )?;
+        self.tx
+            .splice_text(self.doc, self.obj, self.idx, deleted_len as isize, "")?;
         Ok(())
     }
 
@@ -128,16 +115,15 @@ impl myers::DiffHook for TxHook<'_, '_> {
     ) -> Result<(), Self::Error> {
         let new_chars = self.new[new_index..new_index + new_len].concat();
         self.tx
-            .splice_text(self.doc, self.patch_log, self.obj, self.idx, 0, &new_chars)?;
+            .splice_text(self.doc, self.obj, self.idx, 0, &new_chars)?;
         self.idx += self.text_encoding.width(&new_chars);
         Ok(())
     }
 }
 
-pub(crate) fn myers_block_diff<'a, I: IntoIterator<Item = Span>>(
-    doc: &'a mut Automerge,
+pub(crate) fn myers_block_diff<'a, I: IntoIterator<Item = Span>, H: Supports<S>, S: Signing>(
+    doc: &'a mut Automerge<H, S>,
     tx: &'a mut TransactionInner,
-    patch_log: &mut Events<'_>,
     text_obj: &crate::ObjId,
     new: I,
     config: &crate::marks::UpdateSpansConfig,
@@ -151,7 +137,6 @@ pub(crate) fn myers_block_diff<'a, I: IntoIterator<Item = Span>>(
     let mut hook = replace::Replace::new(BlockDiffHook {
         tx,
         doc,
-        patch_log,
         obj: text_obj,
         idx: 0,
         old: &old,
@@ -160,13 +145,12 @@ pub(crate) fn myers_block_diff<'a, I: IntoIterator<Item = Span>>(
     myers::diff(&mut hook, &old, 0..old.len(), &new, 0..new.len())?;
 
     // Second pass: Apply marks
-    apply_marks_diff(doc, tx, patch_log, text_obj, &new_spans, config)
+    apply_marks_diff(doc, tx, text_obj, &new_spans, config)
 }
 
-fn apply_marks_diff(
-    doc: &mut Automerge,
+fn apply_marks_diff<H: Supports<S>, S: Signing>(
+    doc: &mut Automerge<H, S>,
     tx: &mut TransactionInner,
-    patch_log: &mut Events<'_>,
     text_obj: &crate::ObjId,
     new_spans: &[Span],
     config: &crate::marks::UpdateSpansConfig,
@@ -221,9 +205,7 @@ fn apply_marks_diff(
             .copied()
             .unwrap_or(config.default_expand);
 
-        tx.unmark(
-            doc, patch_log, text_obj, &mark.name, mark.start, mark.end, expand,
-        )?;
+        tx.unmark(doc, text_obj, &mark.name, mark.start, mark.end, expand)?;
     }
 
     // Add new marks that don't already exist
@@ -244,17 +226,16 @@ fn apply_marks_diff(
 
             let mark = crate::marks::Mark::new(mark_name, mark_value, start, end);
 
-            tx.mark(doc, patch_log, text_obj, mark, expand)?;
+            tx.mark(doc, text_obj, mark, expand)?;
         }
     }
 
     Ok(())
 }
 
-struct BlockDiffHook<'a, 'e> {
-    doc: &'a mut Automerge,
+struct BlockDiffHook<'a, H: Supports<S>, S: Signing> {
+    doc: &'a mut Automerge<H, S>,
     tx: &'a mut TransactionInner,
-    patch_log: &'a mut Events<'e>,
     old: &'a [BlockOrGrapheme],
     new: &'a [BlockOrGrapheme],
     obj: &'a ExId,
@@ -276,7 +257,7 @@ impl BlockOrGrapheme {
     }
 }
 
-impl myers::DiffHook for BlockDiffHook<'_, '_> {
+impl<H: Supports<S>, S: Signing> myers::DiffHook for BlockDiffHook<'_, H, S> {
     type Error = crate::AutomergeError;
 
     fn equal(
@@ -300,12 +281,10 @@ impl myers::DiffHook for BlockDiffHook<'_, '_> {
         for i in old_index..old_index + old_len {
             match &self.old[i] {
                 BlockOrGrapheme::Block(_) => {
-                    self.tx
-                        .join_block(self.doc, self.patch_log, self.obj, self.idx)?;
+                    self.tx.join_block(self.doc, self.obj, self.idx)?;
                 }
                 BlockOrGrapheme::Grapheme(_) => {
-                    self.tx
-                        .delete(self.doc, self.patch_log, self.obj, self.idx)?;
+                    self.tx.delete(self.doc, self.obj, self.idx)?;
                 }
             }
         }
@@ -324,18 +303,11 @@ impl myers::DiffHook for BlockDiffHook<'_, '_> {
             match &self.new[i] {
                 BlockOrGrapheme::Block(b) => {
                     if !run.is_empty() {
-                        self.tx.splice_text(
-                            self.doc,
-                            self.patch_log,
-                            self.obj,
-                            self.idx,
-                            0,
-                            &run,
-                        )?;
+                        self.tx.splice_text(self.doc, self.obj, self.idx, 0, &run)?;
                         self.idx += self.doc.text_encoding().width(&run);
                         run.clear();
                     }
-                    split_block(self.doc, self.tx, self.patch_log, self.obj, self.idx, b)?;
+                    split_block(self.doc, self.tx, self.obj, self.idx, b)?;
                     self.idx += 1;
                 }
                 BlockOrGrapheme::Grapheme(g) => {
@@ -344,8 +316,7 @@ impl myers::DiffHook for BlockDiffHook<'_, '_> {
             }
         }
         if !run.is_empty() {
-            self.tx
-                .splice_text(self.doc, self.patch_log, self.obj, self.idx, 0, &run)?;
+            self.tx.splice_text(self.doc, self.obj, self.idx, 0, &run)?;
             self.idx += self.doc.text_encoding().width(&run);
         }
         Ok(())
@@ -377,60 +348,52 @@ impl myers::DiffHook for BlockDiffHook<'_, '_> {
                 (None, None) => {}
                 (None, Some(val)) => match val {
                     BlockOrGrapheme::Block(b) => {
-                        split_block(self.doc, self.tx, self.patch_log, self.obj, self.idx, b)?;
+                        split_block(self.doc, self.tx, self.obj, self.idx, b)?;
                         self.idx += 1;
                         new_idx += 1;
                     }
                     BlockOrGrapheme::Grapheme(g) => {
-                        self.tx
-                            .splice_text(self.doc, self.patch_log, self.obj, self.idx, 0, g)?;
+                        self.tx.splice_text(self.doc, self.obj, self.idx, 0, g)?;
                         self.idx += self.doc.text_encoding().width(g);
                         new_idx += 1;
                     }
                 },
                 (Some(val), None) => match val {
                     BlockOrGrapheme::Block(_) => {
-                        self.tx
-                            .join_block(self.doc, self.patch_log, self.obj, self.idx)?;
+                        self.tx.join_block(self.doc, self.obj, self.idx)?;
                         old_idx += 1;
                     }
                     BlockOrGrapheme::Grapheme(_) => {
-                        self.tx
-                            .delete(self.doc, self.patch_log, self.obj, self.idx)?;
+                        self.tx.delete(self.doc, self.obj, self.idx)?;
                         old_idx += 1;
                     }
                 },
                 (Some(old), Some(new)) => match (old, new) {
                     (BlockOrGrapheme::Block(b1), BlockOrGrapheme::Block(b2)) => {
                         if b1 != b2 {
-                            update_block(self.doc, self.tx, self.patch_log, self.obj, self.idx, b2)?
+                            update_block(self.doc, self.tx, self.obj, self.idx, b2)?
                         }
                         self.idx += 1;
                         old_idx += 1;
                         new_idx += 1;
                     }
                     (BlockOrGrapheme::Grapheme(_g1), BlockOrGrapheme::Grapheme(g2)) => {
-                        self.tx
-                            .delete(self.doc, self.patch_log, self.obj, self.idx)?;
-                        self.tx
-                            .splice_text(self.doc, self.patch_log, self.obj, self.idx, 0, g2)?;
+                        self.tx.delete(self.doc, self.obj, self.idx)?;
+                        self.tx.splice_text(self.doc, self.obj, self.idx, 0, g2)?;
                         self.idx += self.doc.text_encoding().width(g2);
                         old_idx += 1;
                         new_idx += 1;
                     }
                     (BlockOrGrapheme::Block(_), BlockOrGrapheme::Grapheme(g2)) => {
-                        self.tx
-                            .join_block(self.doc, self.patch_log, self.obj, self.idx)?;
-                        self.tx
-                            .splice_text(self.doc, self.patch_log, self.obj, self.idx, 0, g2)?;
+                        self.tx.join_block(self.doc, self.obj, self.idx)?;
+                        self.tx.splice_text(self.doc, self.obj, self.idx, 0, g2)?;
                         self.idx += self.doc.text_encoding().width(g2);
                         old_idx += 1;
                         new_idx += 1;
                     }
                     (BlockOrGrapheme::Grapheme(_g1), BlockOrGrapheme::Block(b2)) => {
-                        self.tx
-                            .delete(self.doc, self.patch_log, self.obj, self.idx)?;
-                        split_block(self.doc, self.tx, self.patch_log, self.obj, self.idx, b2)?;
+                        self.tx.delete(self.doc, self.obj, self.idx)?;
+                        split_block(self.doc, self.tx, self.obj, self.idx, b2)?;
                         self.idx += 1;
                         old_idx += 1;
                         new_idx += 1;
@@ -447,8 +410,8 @@ impl myers::DiffHook for BlockDiffHook<'_, '_> {
     }
 }
 
-fn spans_as_grapheme(
-    doc: &Automerge,
+fn spans_as_grapheme<H: Supports<S>, S: Signing>(
+    doc: &Automerge<H, S>,
     text: &crate::types::ObjId,
     read: ReadAt<'_>,
 ) -> Result<Vec<BlockOrGrapheme>, crate::AutomergeError> {
@@ -490,22 +453,20 @@ fn span_as_grapheme<I: Iterator<Item = Span>>(iter: I) -> Vec<BlockOrGrapheme> {
     result
 }
 
-fn split_block(
-    doc: &mut Automerge,
+fn split_block<H: Supports<S>, S: Signing>(
+    doc: &mut Automerge<H, S>,
     tx: &mut TransactionInner,
-    patch_log: &mut Events<'_>,
     obj: &crate::ObjId,
     index: usize,
     block: &crate::hydrate::Map,
 ) -> Result<(), crate::error::AutomergeError> {
-    let new_block = tx.split_block(doc, patch_log, obj, index)?;
-    tx.update_map(doc, patch_log, &new_block, block)
+    let new_block = tx.split_block(doc, obj, index)?;
+    tx.update_map(doc, &new_block, block)
 }
 
-fn update_block(
-    doc: &mut Automerge,
+fn update_block<H: Supports<S>, S: Signing>(
+    doc: &mut Automerge<H, S>,
     tx: &mut TransactionInner,
-    patch_log: &mut Events<'_>,
     obj: &crate::ObjId,
     index: usize,
     new_block: &crate::hydrate::Map,
@@ -514,5 +475,5 @@ fn update_block(
         return Err(crate::error::AutomergeError::InvalidIndex(index));
     };
 
-    tx.update_map(doc, patch_log, &block_id, new_block)
+    tx.update_map(doc, &block_id, new_block)
 }

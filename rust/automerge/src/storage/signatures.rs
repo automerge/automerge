@@ -49,12 +49,23 @@ impl SignatureEntry {
     }
 
     fn encode(&self, buffer: &mut Vec<u8>) {
-        buffer.push(self.0.tag().inner_tag());
-        self.0.with_bytes(|bytes| {
-            leb128::write::unsigned(buffer, bytes.len() as u64).unwrap();
-            buffer.extend_from_slice(bytes);
-        });
+        encode_signature(&self.0, buffer);
     }
+}
+
+/// Parses one signature as a signatures chunk entry writes it, after its hash.
+pub(crate) fn parse_signature(input: Input<'_>) -> ParseResult<'_, Signature, ParseError> {
+    let (i, entry) = SignatureEntry::parse(input)?;
+    Ok((i, entry.0))
+}
+
+/// Writes a signature as a signatures chunk entry does, after its hash.
+pub(crate) fn encode_signature(signature: &Signature, buffer: &mut Vec<u8>) {
+    buffer.push(signature.tag().inner_tag());
+    signature.with_bytes(|bytes| {
+        leb128::write::unsigned(buffer, bytes.len() as u64).unwrap();
+        buffer.extend_from_slice(bytes);
+    });
 }
 
 impl PartialOrd for SignatureEntry {
@@ -101,6 +112,19 @@ impl HashEntries {
             inner: BTreeMap::new(),
             total: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hashes(&self) -> impl Iterator<Item = &ChangeHash> {
+        self.inner.keys()
+    }
+
+    #[cfg(test)]
+    /// Every signature with its hash, in canonical order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&ChangeHash, &Signature)> {
+        self.inner
+            .iter()
+            .flat_map(|(hash, entries)| entries.iter().map(move |entry| (hash, &entry.0)))
     }
 
     /// Borrow the retained signatures for one hash in canonical `(tag, bytes)` order.

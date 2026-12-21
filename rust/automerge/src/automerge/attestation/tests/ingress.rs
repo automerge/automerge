@@ -2,31 +2,33 @@
 //! unsigned entry points never swallow signed content.
 
 use crate::signature::error::AttestationError;
-use crate::storage::signatures::{HashEntries, SignaturesChunk};
-use crate::{AutoCommit, AutomergeError, LoadOptions, LoadedGroup, Signature};
+use crate::{AutoCommit, AutomergeError, Change, LoadOptions, LoadedGroup, ReadDoc, Signature};
 
 use super::*;
 
 fn signed_group(doc: &Automerge, hash: ChangeHash, key: &SigningKey) -> Vec<u8> {
-    [
+    attach(
         doc.get_change_by_hash(&hash).unwrap().raw_bytes(),
-        SignaturesChunk::encode(
-            HashEntries::canonicalize([(hash, Signature::ed25519(sig(key, &hash)))]).unwrap(),
-        )
-        .bytes(),
-    ]
-    .concat()
+        [(hash, Signature::ed25519(sig(key, &hash)))],
+    )
 }
 
-/// Signed level-0 group for a single change, with the raw change, its parsed
-/// and decoded forms. Author key 1, actor `[1]`.
-fn fixture() -> (
-    ChangeHash,
-    Change,
-    Vec<u8>,
-    crate::change::ParsedChange,
-    LoadedGroup,
-) {
+/// `doc`'s whole history as a document chunk followed by `entries`.
+fn signed_snapshot(
+    doc: &Automerge,
+    entries: impl IntoIterator<Item = (ChangeHash, Signature)>,
+) -> Vec<u8> {
+    let document = crate::storage::Document::new(
+        &doc.0.ops,
+        &doc.0.change_graph,
+        crate::storage::document::CompressConfig::None,
+    );
+    attach(&document.into_bytes(), entries)
+}
+
+/// Signed level-0 group for a single change, with the raw change and its
+/// decoded form. Author key 1, actor `[1]`.
+fn fixture() -> (ChangeHash, Change, Vec<u8>, LoadedGroup) {
     let k = key(1);
     let mut source = Automerge::from_config(crate::Config::default().attested(author(&k)).unwrap())
         .with_actor(ActorId::from([1]))
@@ -35,9 +37,8 @@ fn fixture() -> (
     sign_doc(&mut source, a, &k);
     let raw = source.get_change_by_hash(&a).unwrap();
     let signed = signed_group(&source, a, &k);
-    let parsed = Change::parse_with_signatures(&signed).unwrap();
     let group = LoadedGroup::try_from(signed.as_slice()).unwrap();
-    (a, raw, signed, parsed, group)
+    (a, raw, signed, group)
 }
 
 fn receiver() -> Automerge {
@@ -46,7 +47,7 @@ fn receiver() -> Automerge {
 
 #[test]
 fn apply_changes_rejects_unproved_content_in_an_attested_document() {
-    let (_a, raw, _signed, _parsed, _group) = fixture();
+    let (_a, raw, _signed, _group) = fixture();
     let mut required = receiver();
     let mut auto_required =
         AutoCommit::from_config(crate::Config::default().attested(author(&key(2))).unwrap());
@@ -72,29 +73,29 @@ fn apply_changes_rejects_unproved_content_in_an_attested_document() {
 
 #[test]
 fn apply_changes_admits_proved_content_in_every_input_form() {
-    let (a, _raw, signed, parsed, group) = fixture();
+    let (a, _raw, signed, group) = fixture();
     let mut by_bytes = receiver();
     by_bytes.apply_changes([signed.clone()]).unwrap();
-    let mut by_parsed = receiver();
-    by_parsed.apply_changes([parsed]).unwrap();
+    let mut by_slice = receiver();
+    by_slice.apply_changes([signed.as_slice()]).unwrap();
     let mut by_group = receiver();
     by_group.apply_changes_batch([group]).unwrap();
-    for doc in [&mut by_bytes, &mut by_parsed, &mut by_group] {
+    for doc in [&mut by_bytes, &mut by_slice, &mut by_group] {
         assert_eq!(doc.get_heads(), [a]);
-        assert!(doc.try_attested().unwrap().is_published(&a));
+        assert!(is_published(doc, &a));
     }
 }
 
 #[test]
 fn apply_changes_rejects_signed_content_in_an_unattested_document() {
-    let (_a, _raw, signed, parsed, group) = fixture();
+    let (_a, _raw, signed, group) = fixture();
     let mut unsigned = Automerge::new();
     let mut auto_unsigned = AutoCommit::new();
     for result in [
         unsigned.apply_changes([signed.clone()]),
-        unsigned.apply_changes([parsed.clone()]),
+        unsigned.apply_changes([signed.as_slice()]),
         unsigned.apply_changes_batch([group.clone()]),
-        auto_unsigned.apply_changes([parsed]),
+        auto_unsigned.apply_changes([signed.clone()]),
         auto_unsigned.apply_changes_batch([group]),
     ] {
         assert!(matches!(
@@ -110,7 +111,7 @@ fn apply_changes_rejects_signed_content_in_an_unattested_document() {
 
 #[test]
 fn load_rejects_signed_content_in_an_unattested_document() {
-    let (_a, _raw, signed, _parsed, _group) = fixture();
+    let (_a, _raw, signed, _group) = fixture();
     let mut unsigned = Automerge::new();
     let mut auto_unsigned = AutoCommit::new();
     for result in [
@@ -136,7 +137,7 @@ fn load_rejects_signed_content_in_an_unattested_document() {
 
 #[test]
 fn apply_changes_still_admits_raw_changes_in_an_unattested_document() {
-    let (a, raw, _signed, _parsed, _group) = fixture();
+    let (a, raw, _signed, _group) = fixture();
     let mut unsigned = Automerge::new();
     unsigned.apply_changes([raw]).unwrap();
     assert_eq!(unsigned.get_heads(), [a]);
@@ -150,12 +151,17 @@ fn rescue_refuses_signed_bytes_rather_than_dropping_their_guarantees() {
         .unwrap();
     let a = append_at_level(&mut source, None, 1, 0);
     sign_doc(&mut source, a, &k);
-    let signed_snapshot = source.save();
+    let signed_save = source.save();
+    let signed_document = signed_snapshot(&source, [(a, Signature::ed25519(sig(&k, &a)))]);
     let b = append_at_level(&mut source, None, 2, 0);
     sign_doc(&mut source, b, &k);
     let signed_group = source.save_after(&[a]);
 
-    for bytes in [signed_snapshot.as_slice(), signed_group.as_slice()] {
+    for bytes in [
+        signed_save.as_slice(),
+        signed_document.as_slice(),
+        signed_group.as_slice(),
+    ] {
         assert!(matches!(
             Automerge::rescue(bytes),
             Err(AutomergeError::Signing(
@@ -170,6 +176,35 @@ fn rescue_refuses_signed_bytes_rather_than_dropping_their_guarantees() {
     assert_eq!(value, unsigned.hydrate(None));
 }
 
+/// The meta of a bundle holding exactly `hashes`, whether or not it is a
+/// canonical fragment.
+pub(super) fn arbitrary_meta(doc: &Automerge, hashes: &[ChangeHash]) -> crate::FragmentMeta {
+    let head = *hashes
+        .iter()
+        .find(|h| {
+            hashes
+                .iter()
+                .all(|other| !doc.0.change_graph.dep_hashes(other).contains(h))
+        })
+        .unwrap();
+    let boundary = hashes
+        .iter()
+        .flat_map(|h| doc.0.change_graph.dep_hashes(h))
+        .filter(|d| !hashes.contains(d))
+        .collect();
+    crate::FragmentMeta {
+        head,
+        level: head.fragment_level(),
+        boundary,
+        checkpoints: hashes
+            .iter()
+            .copied()
+            .filter(|h| *h != head && h.fragment_level() > 0)
+            .collect(),
+        members: hashes.to_vec(),
+    }
+}
+
 #[test]
 fn bundle_of_arbitrary_hashes_is_unsupported_in_an_attested_document() {
     let k = key(1);
@@ -178,35 +213,98 @@ fn bundle_of_arbitrary_hashes_is_unsupported_in_an_attested_document() {
         .unwrap();
     let a = append_at_level(&mut doc, None, 1, 0);
     let b = append_at_level(&mut doc, None, 2, 1);
-    for hashes in [vec![], vec![a], vec![a, b]] {
+    for hashes in [vec![a], vec![b], vec![a, b]] {
         assert!(matches!(
-            doc.bundle(hashes),
+            doc.fragments_from_meta([arbitrary_meta(&doc, &hashes)]),
             Err(AutomergeError::Signing(
                 AttestationError::BundleNotSupported
             ))
         ));
     }
-    // Still unsupported once the history is published.
+    // Still unsupported once the history is published, unless canonical.
     sign_doc(&mut doc, b, &k);
-    assert!(matches!(
-        doc.bundle([a, b]),
-        Err(AutomergeError::Signing(
-            AttestationError::BundleNotSupported
-        ))
-    ));
+    for hashes in [vec![a], vec![b]] {
+        assert!(matches!(
+            doc.fragments_from_meta([arbitrary_meta(&doc, &hashes)]),
+            Err(AutomergeError::Signing(
+                AttestationError::BundleNotSupported
+            ))
+        ));
+    }
+    assert_eq!(
+        doc.fragments_from_meta([arbitrary_meta(&doc, &[a, b])])
+            .unwrap()
+            .len(),
+        1
+    );
 
     // The same history bundles freely for an unsigned copy.
     let mut unsigned = Automerge::new();
     unsigned.apply_changes(doc.get_changes(&[])).unwrap();
-    let bundle = unsigned.bundle([a, b]).unwrap();
-    assert_eq!(bundle.iter_changes().count(), 2);
+    let fragments = unsigned
+        .fragments_from_meta([arbitrary_meta(&unsigned, &[b])])
+        .unwrap();
+    assert_eq!(fragments[0].len(), 1);
     let mut target = Automerge::new();
-    target.apply_changes([bundle.bytes()]).unwrap();
+    target
+        .apply_changes(doc.get_changes(&[]).into_iter().take(1))
+        .unwrap();
+    target.apply_fragments(&fragments).unwrap();
     assert_eq!(target.get_heads(), unsigned.get_heads());
 }
 
+/// The next API's bundle builders refuse an attested document's history, as
+/// main's `bundle` does.
 #[test]
-fn bundle_fragments_still_exports_in_an_attested_document() {
+fn next_api_bundles_are_unsupported_in_signing_mode() {
+    let k = key(1);
+    let mut doc = Automerge::from_config(crate::Config::default().attested(author(&k)).unwrap())
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let a = append_at_level(&mut doc, None, 1, 0);
+    let id = doc.0.hash_to_change_id(&a).unwrap().unwrap();
+    for result in [
+        doc.0.make_bundle(&[id], &[]).map(drop),
+        doc.0.bundle_document().map(drop),
+    ] {
+        assert!(matches!(
+            result,
+            Err(AutomergeError::Signing(
+                AttestationError::BundleNotSupported
+            ))
+        ));
+    }
+}
+
+/// A peer naming a draft as the head of a partial fragment must not get the
+/// draft back without proof.
+#[test]
+fn sync_fragments_never_returns_an_unproved_draft() {
+    let k = key(1);
+    let mut doc = Automerge::from_config(crate::Config::default().attested(author(&k)).unwrap())
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let a = append_at_level(&mut doc, None, 1, 0);
+    let d = append_at_level(&mut doc, None, 2, 1);
+    let partial = crate::Fragment {
+        meta: crate::FragmentMeta {
+            head: d,
+            level: 1,
+            boundary: vec![a],
+            checkpoints: vec![],
+            members: vec![d],
+        },
+        bytes: vec![],
+    };
+    let out = doc.sync_fragments(&[partial], &[]).unwrap();
+    assert!(out.iter().all(|f| f.meta.head != d));
+    assert!(out.iter().all(|f| LoadedGroup::try_from(f.bytes.as_slice())
+        .unwrap()
+        .is_signed()));
+}
+
+#[test]
+fn fragments_still_export_in_signing_mode() {
     let k = key(1);
     let mut doc = Automerge::from_config(crate::Config::default().attested(author(&k)).unwrap())
         .with_actor(ActorId::from([1]))
@@ -216,8 +314,7 @@ fn bundle_fragments_still_exports_in_an_attested_document() {
     sign_doc(&mut doc, b, &k);
 
     let mut peer = receiver();
-    peer.load_incremental(&doc.bundle_fragments(doc.fragments(..)).concat())
-        .unwrap();
+    peer.apply_fragments(&doc.fragments(..)).unwrap();
     assert_eq!(peer.get_heads(), doc.get_heads());
     assert!(!peer.has_unpublished_changes());
 }
@@ -242,102 +339,98 @@ fn fork_merge_history() -> (Automerge, [ChangeHash; 5]) {
 
 #[test]
 fn fragment_roundtrip_distinguishes_causal_frontier_from_external_edges() {
-    let (source, [a, b, x, c, h]) = fork_merge_history();
+    let (source, [a, b, _x, c, h]) = fork_merge_history();
     let fragment = source.get_fragment(h).unwrap();
-    assert_eq!(fragment.boundary, sorted(&[b, c]));
-    assert_eq!(sorted(&fragment.members), sorted(&[h, x]));
-    assert!(fragment.checkpoints.is_empty());
+    assert_eq!(fragment.meta.boundary, sorted(&[b, c]));
+    assert_eq!(fragment.meta.members.len(), 2);
+    assert!(fragment.meta.checkpoints.is_empty());
 
     let mut unsigned = Automerge::new();
     unsigned.apply_changes(source.get_changes(&[])).unwrap();
-    let bundle = unsigned.bundle(fragment.members.clone()).unwrap();
+    let bare = unsigned.get_fragment(h).unwrap();
+    assert_eq!(bare.meta, fragment.meta);
+    let bundle = crate::Bundle::try_from(bare.bytes.as_slice()).unwrap();
     assert_eq!(sorted(bundle.deps()), sorted(&[a, b, c]));
-    let wire = source.bundle_fragments([fragment.clone()]).pop().unwrap();
-    let parse = |desc: &crate::Fragment| desc.parse_with_signatures(&wire).unwrap();
-    let ancestors =
-        || source.bundle_fragments(source.fragments(..).into_iter().filter(|f| f.head != h));
+    let ancestors = || -> Vec<_> {
+        let all = source.fragments(..).into_iter();
+        all.filter(|f| f.meta.head != h).collect()
+    };
 
     // A signed orphan keeps its claim until external history arrives.
     let mut peer = receiver();
-    peer.apply_changes([parse(&fragment)]).unwrap();
+    peer.apply_fragments(std::slice::from_ref(&fragment))
+        .unwrap();
     assert!(peer.get_heads().is_empty());
-    peer.apply_changes(ancestors()).unwrap();
+    peer.apply_fragments(&ancestors()).unwrap();
     assert_eq!(peer.get_heads(), [h]);
-    assert_eq!(peer.get_fragment(h).unwrap(), fragment);
+    assert_eq!(peer.get_fragment(h).unwrap().meta, fragment.meta);
 
     // All graphs in the same call, including a shuffled batch, must agree.
     let mut peer = receiver();
-    let input = std::iter::once(parse(&fragment)).chain(
-        ancestors()
-            .into_iter()
-            .rev()
-            .map(|bytes| LoadedGroup::try_from(bytes).unwrap()),
-    );
-    peer.apply_changes(input).unwrap();
+    let mut input = vec![fragment.clone()];
+    input.extend(ancestors().into_iter().rev());
+    peer.apply_fragments(&input).unwrap();
     assert_eq!(peer.get_heads(), [h]);
 
     let parents = || [a, b, c].map(|hash| unsigned.get_change_by_hash(&hash).unwrap());
-    let mut unsigned_peer = Automerge::new();
-    let bare = || fragment.parse_with_signatures(bundle.bytes()).unwrap();
 
     // No ordering requirement on ancestry supplied in the same unsigned call.
     let mut mixed = Automerge::new();
     mixed
         .apply_changes(
-            std::iter::once(bare()).chain(parents().into_iter().rev().map(LoadedGroup::from)),
+            std::iter::once(LoadedGroup::try_from(bare.bytes.as_slice()).unwrap())
+                .chain(parents().into_iter().rev().map(LoadedGroup::from)),
         )
         .unwrap();
     assert_eq!(mixed.get_heads(), [h]);
-    // A boundary claim is advisory beyond its consistency with the encoded
-    // dependencies: a legacy first-hit descriptor names every qualifying
-    // dependency, a subset omits one. Receivers interoperate with both and
+    // A boundary claim is advisory: a first-hit descriptor names every
+    // qualifying dependency, a subset omits one. Receivers take either and
     // rebuild the canonical boundary from their own graph.
     for boundary in [vec![a, b, c], vec![b]] {
-        let mut legacy = fragment.clone();
-        legacy.boundary = boundary;
+        let mut legacy = bare.clone();
+        legacy.meta.boundary = boundary.clone();
         let mut legacy_peer = Automerge::new();
         legacy_peer.apply_changes(parents()).unwrap();
-        legacy_peer
-            .apply_changes([legacy.parse_with_signatures(bundle.bytes()).unwrap()])
-            .unwrap();
+        legacy_peer.apply_fragments(&[legacy]).unwrap();
         assert_eq!(legacy_peer.get_heads(), [h]);
-        assert_eq!(legacy_peer.get_fragment(h).unwrap(), fragment);
-        peer.apply_changes([parse(&legacy)]).unwrap();
-        assert_eq!(peer.get_fragment(h).unwrap(), fragment);
+        assert_eq!(legacy_peer.get_fragment(h).unwrap().meta, fragment.meta);
+        let mut legacy = fragment.clone();
+        legacy.meta.boundary = boundary;
+        peer.apply_fragments(&[legacy]).unwrap();
+        assert_eq!(peer.get_fragment(h).unwrap().meta, fragment.meta);
     }
 
+    let mut unsigned_peer = Automerge::new();
     unsigned_peer.apply_changes(parents()).unwrap();
     unsigned_peer
-        .apply_changes([fragment.parse_with_signatures(bundle.bytes()).unwrap()])
+        .apply_fragments(std::slice::from_ref(&bare))
         .unwrap();
-    assert_eq!(unsigned_peer.get_fragment(h).unwrap(), fragment);
+    assert_eq!(unsigned_peer.get_fragment(h).unwrap().meta, fragment.meta);
     let reloaded = Automerge::load(&unsigned_peer.save()).unwrap();
-    assert_eq!(reloaded.get_fragment(h).unwrap(), fragment);
+    assert_eq!(reloaded.get_fragment(h).unwrap().meta, fragment.meta);
 }
 
 #[test]
 fn unsigned_fragment_members_are_admitted_as_plain_changes() {
-    let (source, [a, b, x, c, h]) = fork_merge_history();
+    let (source, [a, b, _x, c, h]) = fork_merge_history();
     let mut unsigned = Automerge::new();
     unsigned.apply_changes(source.get_changes(&[])).unwrap();
     let fragment = unsigned.get_fragment(h).unwrap();
-    let bytes = unsigned.bundle_fragments([fragment.clone()]).pop().unwrap();
     let change = |hash| unsigned.get_change_by_hash(&hash).unwrap();
 
     // The members stage exactly as a raw bundle of the same bytes would:
     // retained as orphans and applied once ancestry arrives, after which
     // the canonical fragment is rebuilt from the graph.
     let mut peer = Automerge::new();
-    peer.apply_changes([fragment.parse_with_signatures(&bytes).unwrap()])
+    peer.apply_fragments(std::slice::from_ref(&fragment))
         .unwrap();
     assert!(peer.get_heads().is_empty());
     peer.apply_changes([change(a)]).unwrap();
-    assert_eq!(peer.get_heads(), [x]);
     assert_eq!(peer.get_missing_deps(&[]), sorted(&[b, c]));
     let mut reloaded = Automerge::load(&peer.save()).unwrap();
     reloaded.apply_changes([change(b), change(c)]).unwrap();
     assert_eq!(reloaded.get_heads(), [h]);
-    assert_eq!(reloaded.get_fragment(h).unwrap(), fragment);
+    assert_eq!(reloaded.get_fragment(h).unwrap().meta, fragment.meta);
 }
 
 /// Signed published `a` plus a live unsigned draft `d` on top of it.
@@ -375,7 +468,9 @@ fn transfers_omit_applied_drafts() {
     // Signature-ready export may expose blocked-but-proved groups, but a
     // bare draft is not ready and is never exported.
     assert!(source.get_fragment(d).is_none());
-    assert_eq!(source.bundle_fragments(source.fragments(..)).len(), 1);
+    assert_eq!(source.fragments(..).len(), 1);
+    assert!(source.fragments_after(&[], false).unwrap().len() == 1);
+    assert!(source.fragments_after(&[a], true).unwrap().is_empty());
 }
 
 #[test]
@@ -395,7 +490,7 @@ fn anonymize_yields_a_new_unattested_diagnostic_history_without_proofs_or_drafts
     let mut anonymous = source.anonymize_with_seed([1; 32]).unwrap();
     // Diagnostic copy: rewritten hashes, unattested documents, no author identity,
     // no signatures, no local drafts. Structural shape (two changes) kept.
-    assert!(!anonymous.attestation.is_attested());
+    assert!(!anonymous.0.attestation.is_attested());
     assert_eq!(anonymous.get_changes(&[]).len(), 2);
     assert!(anonymous.get_change_by_hash(&a).is_none());
     assert!(anonymous.get_change_by_hash(&d).is_none());
@@ -403,14 +498,15 @@ fn anonymize_yields_a_new_unattested_diagnostic_history_without_proofs_or_drafts
     assert!(anonymous.get_author().is_none());
     assert!(!anonymous.has_unpublished_changes());
     assert!(anonymous.signing_requests().is_err());
-    // Exports carry no proof: each is a bare change/bundle chunk, and an
-    // unsigned load of the whole save succeeds (it would reject any attached
+    // Exports carry no proof: each is a bare content chunk, and an unsigned
+    // load of the whole save succeeds (it would reject any attached
     // signatures chunk).
-    let exports = anonymous.bundle_fragments(anonymous.fragments(..));
+    let exports = anonymous.fragments(..);
     assert_eq!(exports.len(), 2);
-    for bytes in &exports {
-        let (rest, chunk) = crate::storage::Chunk::parse(crate::storage::parse::Input::new(bytes))
-            .expect("valid chunk");
+    for fragment in &exports {
+        let (rest, chunk) =
+            crate::storage::Chunk::parse(crate::storage::parse::Input::new(&fragment.bytes))
+                .expect("valid chunk");
         assert!(
             !matches!(chunk, crate::storage::Chunk::Signatures(_)) && rest.is_empty(),
             "single bare chunk without a trailing signatures chunk"

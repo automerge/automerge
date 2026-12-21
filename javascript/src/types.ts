@@ -43,8 +43,8 @@ export type PatchSource =
   | "applyChanges"
   | "maskAuthor"
   | "revealAuthor"
-  | "addCommits"
-  | "addFragments"
+  | "applyFragments"
+  | "syncFragments"
   | "insertSignatures"
   | "receiveSyncMessage"
 /**

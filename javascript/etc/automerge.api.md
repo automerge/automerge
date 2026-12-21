@@ -8,12 +8,6 @@
 export type ActorId = string;
 
 // @public
-export function addCommits<T>(doc: Doc<T>, commits: Commit[], opts?: ApplyOptions<T>): Doc<T>;
-
-// @public
-export function addFragments<T>(doc: Doc<T>, fragments: Fragment[], opts?: ApplyOptions<T>): Doc<T>;
-
-// @public
 export function anonymize<T>(doc: Doc<T>): Doc<Record<string, unknown>>;
 
 // Warning: (ae-forgotten-export) The symbol "API_2" needs to be exported by the entry point index.d.ts
@@ -23,6 +17,9 @@ export type API = API_2;
 
 // @public
 export function applyChanges<T>(doc: Doc<T>, changes: Change[], opts?: ApplyOptions<T>): [Doc<T>];
+
+// @public
+export function applyFragments<T>(doc: Doc<T>, fragments: Fragment[], opts?: ApplyOptions<T>): Doc<T>;
 
 // @public
 export type ApplyOptions<T> = {
@@ -70,6 +67,9 @@ export type ChangeAtResult<T> = {
 export type ChangeFn<T> = (doc: T) => void;
 
 // @public
+export type ChangeId = string;
+
+// @public
 export type ChangeMetadata = {
     actor: ActorId;
     author: Author | null;
@@ -95,13 +95,6 @@ export type ChangeToEncode = Omit<DecodedChange, "hash"> & { hash?: Hash };
 
 // @public
 export function clone<T>(doc: Doc<T>, _opts?: ActorId | InitOptions<T>): Doc<T>;
-
-// @public
-export type Commit = {
-    head: Hash;
-    parents: Heads;
-    bytes: Uint8Array;
-};
 
 // @public
 export type ConflictPatch = {
@@ -232,6 +225,21 @@ export type FragmentMeta = {
 };
 
 // @public
+export type FragmentQuery = {
+    levels?: FragmentLevelRange;
+    after?: undefined;
+    partial?: undefined;
+} | {
+    levels?: FragmentLevelRange;
+    after: Heads;
+    partial?: false;
+} | {
+    levels?: undefined;
+    after: Heads;
+    partial: boolean;
+};
+
+// @public
 export function free<T>(doc: Doc<T>): void;
 
 // @public
@@ -273,12 +281,6 @@ export function getChangesMetaSince<T>(state: Doc<T>, heads: Heads): ChangeMetad
 export function getChangesSince<T>(state: Doc<T>, heads: Heads): Change[];
 
 // @public
-export function getCommits(doc: Doc<unknown>): Commit[];
-
-// @public
-export function getCommitsSince(doc: Doc<unknown>, heads: Heads): Commit[];
-
-// @public
 export function getConflicts<T>(doc: Doc<T>, prop: Prop): Conflicts | undefined;
 
 // @public
@@ -288,19 +290,34 @@ export function getCursor<T>(doc: Doc<T>, path: Prop[], position: CursorPosition
 export function getCursorPosition<T>(doc: Doc<T>, path: Prop[], cursor: Cursor): number;
 
 // @public
-export function getFragmentMeta(doc: Doc<unknown>, head: string): FragmentMeta | null;
+export function getFragment(doc: Doc<unknown>, head: string, opts?: {
+    bytes?: true;
+}): Fragment | null;
 
 // @public
-export function getFragmentMetadata(doc: Doc<unknown>, levels?: FragmentLevelRange): FragmentMeta[];
+export function getFragment(doc: Doc<unknown>, head: string, opts: {
+    bytes: false;
+}): FragmentMeta | null;
 
 // @public
-export function getFragmentMetadataSince(doc: Doc<unknown>, heads: Heads, levels?: FragmentLevelRange): FragmentMeta[];
+export function getFragment(doc: Doc<unknown>, head: string, opts?: {
+    bytes?: boolean;
+}): Fragment | FragmentMeta | null;
 
 // @public
-export function getFragments(doc: Doc<unknown>, levels?: FragmentLevelRange): Fragment[];
+export function getFragments(doc: Doc<unknown>, query?: FragmentQuery & {
+    bytes?: true;
+}): Fragment[];
 
 // @public
-export function getFragmentsSince(doc: Doc<unknown>, heads: Heads, levels?: FragmentLevelRange): Fragment[];
+export function getFragments(doc: Doc<unknown>, query: FragmentQuery & {
+    bytes: false;
+}): FragmentMeta[];
+
+// @public
+export function getFragments(doc: Doc<unknown>, query?: FragmentQuery & {
+    bytes?: boolean;
+}): Fragment[] | FragmentMeta[];
 
 // @public
 export function getHeads<T>(doc: Doc<T>): Heads;
@@ -336,7 +353,7 @@ export function hasOurChanges<T>(doc: Doc<T>, remoteState: SyncState): boolean;
 export function hasUnpublishedChanges<T>(doc: Doc<T>): boolean;
 
 // @public
-export type Heads = Hash[];
+export type Heads = (Hash | ChangeId)[];
 
 // @public
 export class ImmutableString {
@@ -373,6 +390,7 @@ export type InitOptions<T> = {
     unchecked?: boolean;
     allowMissingChanges?: boolean;
     convertImmutableStringsToText?: boolean;
+    auditMode?: boolean;
 };
 
 // @public
@@ -406,6 +424,9 @@ export class Int {
     constructor(value: number);
     value: number;
 }
+
+// @public
+export function isAuditMode(doc: Doc<unknown>): boolean;
 
 // @public
 export function isAuthorMasked<T>(doc: Doc<T>, author: string): boolean;
@@ -573,6 +594,7 @@ declare namespace next {
         toJS,
         isAutomerge,
         saveSince,
+        isAuditMode,
         hasHeads,
         topoHistoryTraversal,
         inspectChange,
@@ -592,17 +614,11 @@ declare namespace next {
         unmark,
         marks,
         marksAt,
-        saveBundle,
-        getFragmentMetadata,
-        getFragmentMetadataSince,
-        getFragmentMeta,
-        bundleFragmentMetadata,
-        getCommits,
-        getCommitsSince,
         getFragments,
-        getFragmentsSince,
-        addCommits,
-        addFragments,
+        getFragment,
+        bundleFragmentMetadata,
+        applyFragments,
+        syncFragments,
         readBundle,
         signingRequests,
         insertSignatures,
@@ -629,7 +645,6 @@ declare namespace next {
         PatchSource,
         ChangeMetadata,
         FragmentMeta,
-        Commit,
         Fragment,
         FragmentLevelRange,
         SigningRequest,
@@ -683,6 +698,7 @@ declare namespace next {
         DecodedChange,
         DecodedSyncMessage,
         Heads,
+        ChangeId,
         ViewPoint,
         WriteFrontier,
         MaterializeValue,
@@ -690,7 +706,8 @@ declare namespace next {
         WasmReleaseInfo,
         ReleaseInfo,
         isRawString,
-        RawString
+        RawString,
+        FragmentQuery
     }
 }
 
@@ -729,7 +746,7 @@ export type PatchInfo<T> = {
 };
 
 // @public
-export type PatchSource = "from" | "emptyChange" | "change" | "changeAt" | "merge" | "loadIncremental" | "applyChanges" | "maskAuthor" | "revealAuthor" | "addCommits" | "addFragments" | "insertSignatures" | "receiveSyncMessage";
+export type PatchSource = "from" | "emptyChange" | "change" | "changeAt" | "merge" | "loadIncremental" | "applyChanges" | "maskAuthor" | "revealAuthor" | "applyFragments" | "syncFragments" | "insertSignatures" | "receiveSyncMessage";
 
 // @public
 export type PatchValue =
@@ -779,9 +796,6 @@ export function revealAuthor<T>(doc: Doc<T>, author: string, opts?: WriteFrontie
 
 // @public
 export function save<T>(doc: Doc<T>): Uint8Array;
-
-// @public
-export function saveBundle(doc: Doc<unknown>, hashes: string[]): Uint8Array;
 
 // @public
 export function saveIncremental<T>(doc: Doc<T>): Uint8Array;
@@ -870,6 +884,9 @@ export function stats(doc: Doc<unknown>): {
     cargoPackageVersion: string;
     rustcVersion: string;
 };
+
+// @public
+export function syncFragments<T>(doc: Doc<T>, fragments: Fragment[], opts?: ApplyOptions<T>): [Doc<T>, Fragment[]];
 
 // @public
 export type SyncHave = {

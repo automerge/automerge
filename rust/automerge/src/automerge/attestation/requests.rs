@@ -5,24 +5,29 @@
 //! never establish it. Requests contain no author: the application routes this
 //! document's messages to its fixed author's signer.
 
+use crate::change_graph::NodeIdx;
 use crate::signature::{signing_message, SIGNING_MESSAGE_LEN};
 use crate::ChangeHash;
 
 /// Exact unpublished local commit hashes, in commit order.
 #[derive(Clone, Debug, Default)]
-pub(super) struct LocalDrafts(Vec<ChangeHash>);
+pub(super) struct LocalDrafts(Vec<(NodeIdx, ChangeHash)>);
 
 impl LocalDrafts {
-    pub(super) fn insert(&mut self, hash: ChangeHash) {
-        self.0.push(hash);
+    pub(super) fn insert(&mut self, node: NodeIdx, hash: ChangeHash) {
+        self.0.push((node, hash));
     }
 
-    pub(super) fn remove(&mut self, mut published: impl FnMut(&ChangeHash) -> bool) {
-        self.0.retain(|hash| !published(hash));
+    pub(super) fn remove(&mut self, mut published: impl FnMut(NodeIdx) -> bool) {
+        self.0.retain(|(node, _)| !published(*node));
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = ChangeHash> + '_ {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (NodeIdx, ChangeHash)> + '_ {
         self.0.iter().copied()
+    }
+
+    pub(super) fn node(&self, hash: &ChangeHash) -> Option<NodeIdx> {
+        self.0.iter().find(|(_, h)| h == hash).map(|(n, _)| *n)
     }
 
     pub(super) fn is_empty(&self) -> bool {

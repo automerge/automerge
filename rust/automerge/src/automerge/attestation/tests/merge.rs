@@ -2,7 +2,7 @@
 
 use crate::signature::error::AttestationError;
 use crate::storage::signatures::{HashEntries, SignaturesChunk};
-use crate::{AutoCommit, AutomergeError, LoadOptions, Signature, SigningRequest};
+use crate::{AutoCommit, AutomergeError, LoadOptions, ReadDoc, Signature, SigningRequest};
 
 use super::*;
 
@@ -15,12 +15,7 @@ fn requests(doc: &mut Automerge) -> Vec<ChangeHash> {
 }
 
 fn verified_signature_count(doc: &mut Automerge) -> usize {
-    doc.try_attested()
-        .unwrap()
-        .state
-        .signatures
-        .verified_hashes()
-        .count()
+    doc.0.try_attested().unwrap().state.signatures.len()
 }
 
 /// `a` loose, `b` an independent hard head, `c` a hard head on `[a, b]`
@@ -61,7 +56,7 @@ fn source_with_published_draft_and_pending(
     ]
     .concat();
     assert_eq!(source.load_incremental(&orphan).unwrap(), 0);
-    assert!(source.attestation.has_pending_groups());
+    assert!(source.0.attestation.has_pending_groups());
 
     (source, a, b)
 }
@@ -83,7 +78,7 @@ fn empty_documents_of_different_modes_cannot_merge() {
 }
 
 #[test]
-fn mode_mismatch_merge_leaves_both_documents_and_patch_logs_untouched() {
+fn mode_mismatch_merge_leaves_both_documents_untouched() {
     let k = key(1);
     let mut signed = signing_doc(&k, 1);
     let mut unsigned = Automerge::new().with_actor(ActorId::from([2])).unwrap();
@@ -93,24 +88,20 @@ fn mode_mismatch_merge_leaves_both_documents_and_patch_logs_untouched() {
     let d = append_at_level(&mut signed, None, 2, 0);
     let u = append_at_level(&mut unsigned, None, 3, 0);
 
-    let mut log = PatchLog::active();
     assert!(matches!(
-        signed.merge_and_log_patches(&mut unsigned, &mut log),
+        signed.merge(&mut unsigned),
         Err(AutomergeError::Signing(AttestationError::MergeModeMismatch))
     ));
-    assert!(signed.make_patches(&mut log).is_empty());
-    let mut log = PatchLog::active();
     assert!(matches!(
-        unsigned.merge_and_log_patches(&mut signed, &mut log),
+        unsigned.merge(&mut signed),
         Err(AutomergeError::Signing(AttestationError::MergeModeMismatch))
     ));
-    assert!(unsigned.make_patches(&mut log).is_empty());
 
     assert_eq!(signed.get_heads(), [d]);
     assert_eq!(unsigned.get_heads(), [u]);
     assert!(is_published(&mut signed, &s));
     assert_eq!(drafts(&mut signed), [d]);
-    assert!(!signed.attestation.has_pending_groups());
+    assert!(!signed.0.attestation.has_pending_groups());
 }
 
 #[test]
@@ -136,21 +127,18 @@ fn autocommit_mode_mismatch_is_decided_before_either_transaction_closes() {
 }
 
 #[test]
-fn merge_transfers_the_published_prefix_and_logs_patches() {
+fn merge_transfers_the_published_prefix() {
     let k = key(1);
     let rk = key(2);
     let (mut source, a, _) = source_with_published_draft_and_pending(&k);
     let mut receiver = signing_doc(&rk, 2);
 
-    let mut log = PatchLog::active();
-    let heads = receiver
-        .merge_and_log_patches(&mut source, &mut log)
-        .unwrap();
+    let heads = receiver.merge(&mut source).unwrap();
 
     assert_eq!(heads, [a]);
     assert_eq!(receiver.get_heads(), [a]);
     assert!(is_published(&mut receiver, &a));
-    assert!(!receiver.make_patches(&mut log).is_empty());
+    assert_eq!(receiver.get(ROOT, "value").unwrap().unwrap().0, 1.into());
 }
 
 #[test]
@@ -163,7 +151,7 @@ fn merge_does_not_transfer_the_source_draft() {
     receiver.merge(&mut source).unwrap();
 
     // The receiver learned no provenance and has nothing to sign.
-    assert!(!receiver.has_change(&b));
+    assert!(receiver.get_change_by_hash(&b).is_none());
     assert!(drafts(&mut receiver).is_empty());
     assert!(requests(&mut receiver).is_empty());
     assert!(!receiver.has_unpublished_changes());
@@ -182,26 +170,21 @@ fn merge_does_not_transfer_the_source_pending_group() {
 
     receiver.merge(&mut source).unwrap();
 
-    assert!(!receiver.attestation.has_pending_groups());
-    assert!(source.attestation.has_pending_groups());
+    assert!(!receiver.0.attestation.has_pending_groups());
+    assert!(source.0.attestation.has_pending_groups());
 }
 
 #[test]
-fn repeating_a_merge_applies_and_logs_nothing() {
+fn repeating_a_merge_applies_nothing() {
     let k = key(1);
     let rk = key(2);
     let (mut source, a, _) = source_with_published_draft_and_pending(&k);
     let mut receiver = signing_doc(&rk, 2);
     assert_eq!(receiver.merge(&mut source).unwrap(), [a]);
+    let before = receiver.view_point();
 
-    let mut log = PatchLog::active();
-    assert_eq!(
-        receiver
-            .merge_and_log_patches(&mut source, &mut log)
-            .unwrap(),
-        [a]
-    );
-    assert!(receiver.make_patches(&mut log).is_empty());
+    assert_eq!(receiver.merge(&mut source).unwrap(), [a]);
+    assert!(receiver.diff(before, receiver.view_point()).is_empty());
 }
 
 #[test]
@@ -219,7 +202,10 @@ fn loading_the_sources_save_matches_what_a_merge_transfers() {
     .unwrap();
 
     assert_eq!(loaded.get_heads(), receiver.get_heads());
-    assert_eq!(loaded.published_heads(), receiver.published_heads());
+    assert_eq!(
+        loaded.0.published_head_hashes(),
+        receiver.0.published_head_hashes()
+    );
     assert!(requests(&mut loaded).is_empty());
 }
 
@@ -233,22 +219,20 @@ fn proof_only_merge_publishes_a_shared_draft_without_new_hashes() {
     assert_eq!(drafts(&mut receiver), [a]);
     sign_doc(&mut source, a, &k);
     assert!(!is_published(&mut receiver, &a));
+    let before = receiver.view_point();
 
-    let mut log = PatchLog::active();
-    let heads = receiver
-        .merge_and_log_patches(&mut source, &mut log)
-        .unwrap();
+    let heads = receiver.merge(&mut source).unwrap();
     assert_eq!(heads, [a]);
     assert!(is_published(&mut receiver, &a));
     assert!(drafts(&mut receiver).is_empty());
     assert!(requests(&mut receiver).is_empty());
     assert!(!receiver.has_unpublished_changes());
-    assert!(receiver.make_patches(&mut log).is_empty());
+    assert!(receiver.diff(before, receiver.view_point()).is_empty());
     assert_eq!(verified_signature_count(&mut receiver), 1);
 }
 
 #[test]
-fn full_canonical_group_with_receiver_known_members_applies_and_patches_once() {
+fn full_canonical_group_with_receiver_known_members_applies_once() {
     let k = key(1);
     let rk = key(2);
     let mut source = Automerge::from_config(crate::Config::default().attested(author(&k)).unwrap());
@@ -261,7 +245,7 @@ fn full_canonical_group_with_receiver_known_members_applies_and_patches_once() {
     let d = {
         let mut tx = receiver.transaction();
         tx.put(ROOT, "draft", 50).unwrap();
-        tx.commit().0.unwrap()
+        tx.commit().unwrap()
     };
 
     sign_doc(&mut source, c, &k);
@@ -270,10 +254,8 @@ fn full_canonical_group_with_receiver_known_members_applies_and_patches_once() {
     assert_eq!(verified_signature_count(&mut source), 2);
     assert!(!source.has_unpublished_changes());
 
-    let mut log = PatchLog::active();
-    let heads = receiver
-        .merge_and_log_patches(&mut source, &mut log)
-        .unwrap();
+    let before = receiver.view_point();
+    let heads = receiver.merge(&mut source).unwrap();
     let mut expected = source.get_heads();
     expected.push(d);
     expected.sort();
@@ -281,20 +263,15 @@ fn full_canonical_group_with_receiver_known_members_applies_and_patches_once() {
     for hash in [a, b, c] {
         assert!(is_published(&mut receiver, &hash));
     }
-    assert!(!receiver.make_patches(&mut log).is_empty());
+    assert!(!receiver.diff(before, receiver.view_point()).is_empty());
     assert!(!is_published(&mut receiver, &d));
     assert_eq!(drafts(&mut receiver), [d]);
     assert_eq!(requests(&mut receiver), [d]);
     assert_eq!(receiver.get(ROOT, "draft").unwrap().unwrap().0, 50.into());
 
-    let mut log = PatchLog::active();
-    assert_eq!(
-        receiver
-            .merge_and_log_patches(&mut source, &mut log)
-            .unwrap(),
-        expected
-    );
-    assert!(receiver.make_patches(&mut log).is_empty());
+    let before = receiver.view_point();
+    assert_eq!(receiver.merge(&mut source).unwrap(), expected);
+    assert!(receiver.diff(before, receiver.view_point()).is_empty());
 
     // The replacement cover's proof is complete: an empty peer is reachable
     // from either the source or the merged receiver.
@@ -305,7 +282,7 @@ fn full_canonical_group_with_receiver_known_members_applies_and_patches_once() {
         for hash in [a, b, c] {
             assert!(is_published(&mut empty, &hash));
         }
-        assert!(!empty.has_change(&d));
+        assert!(empty.get_change_by_hash(&d).is_none());
     }
 }
 
@@ -315,12 +292,12 @@ fn unattested_merge_is_unchanged() {
     let mut b = Automerge::new().with_actor(ActorId::from([2])).unwrap();
     let ha = append_at_level(&mut a, None, 1, 0);
     let hb = append_at_level(&mut b, None, 2, 0);
-    let mut log = PatchLog::active();
     let mut expected = vec![ha, hb];
     expected.sort();
-    assert_eq!(a.merge_and_log_patches(&mut b, &mut log).unwrap(), expected);
-    assert!(!a.make_patches(&mut log).is_empty());
+    let before = a.view_point();
+    assert_eq!(a.merge(&mut b).unwrap(), expected);
+    assert!(!a.diff(before, a.view_point()).is_empty());
     assert_eq!(a.merge(&mut b).unwrap(), expected);
     assert_eq!(b.merge(&mut a).unwrap(), expected);
-    assert!(!a.attestation.is_attested());
+    assert!(!a.0.attestation.is_attested());
 }

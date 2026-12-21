@@ -1,21 +1,41 @@
-//! Signed snapshot and incremental persistence tests.
+//! Signed save, snapshot and incremental persistence tests.
+//!
+//! An attested document saves its published cover as fragment bundles, each
+//! followed by its proof. Loaders still accept main's signed snapshot, a
+//! document chunk followed by one signatures chunk, which
+//! [`snapshot_with_entries`] builds.
 
 use std::collections::HashMap;
 
 use crate::signature::error::AttestationError;
-use crate::storage::parse::Input;
-use crate::storage::signatures::{HashEntries, SignaturesChunk};
-use crate::storage::{Chunk, ChunkType};
-use crate::{AutoCommit, AutomergeError, LoadOptions, OnPartialLoad, Signature};
+use crate::storage::ChunkType;
+use crate::{AutoCommit, AutomergeError, Change, LoadOptions, OnPartialLoad, ReadDoc, Signature};
 
 use super::*;
 
-fn load_opts(seed: u8) -> LoadOptions<'static> {
+fn load_opts(seed: u8) -> LoadOptions {
     LoadOptions::new().attested(author(&key(seed))).unwrap()
 }
 
-/// Split a byte stream into its chunk types in order.
+fn signed(k: &SigningKey, hash: &ChangeHash) -> (ChangeHash, Signature) {
+    (*hash, Signature::ed25519(sig(k, hash)))
+}
+
+fn saved_groups(bytes: &[u8]) -> Vec<crate::LoadedGroup> {
+    crate::storage::load::parse_groups(bytes, false).unwrap()
+}
+
+/// Every change the saved groups hold, sorted.
+fn saved_hashes(bytes: &[u8]) -> Vec<ChangeHash> {
+    let hashes: Vec<_> = saved_groups(bytes)
+        .iter()
+        .flat_map(|group| group.changes().iter().map(Change::hash))
+        .collect();
+    sorted(&hashes)
+}
+
 fn chunk_types(bytes: &[u8]) -> Vec<ChunkType> {
+    use crate::storage::{parse::Input, Chunk};
     let mut input = Input::new(bytes);
     let mut types = Vec::new();
     while !input.is_empty() {
@@ -24,12 +44,17 @@ fn chunk_types(bytes: &[u8]) -> Vec<ChunkType> {
             Chunk::Document(_) => ChunkType::Document,
             Chunk::Change(_) => ChunkType::Change,
             Chunk::CompressedChange(..) => ChunkType::Compressed,
-            Chunk::Bundle(_) => ChunkType::Bundle,
+            Chunk::BundleV0(_) => ChunkType::BundleV0,
+            Chunk::Bundle(..) => ChunkType::Bundle,
             Chunk::Signatures(_) => ChunkType::Signatures,
         });
         input = rest.reset();
     }
     types
+}
+
+fn every_group_is_signed(bytes: &[u8]) -> bool {
+    saved_groups(bytes).iter().all(|group| group.is_signed())
 }
 
 /// A correctly checksummed chunk with an arbitrary (possibly unknown) type tag.
@@ -45,6 +70,64 @@ fn framed_raw(tag: u8, body: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// `doc`'s applied history as an uncompressed document chunk.
+fn document_chunk(doc: &Automerge) -> Vec<u8> {
+    crate::storage::Document::new(
+        &doc.0.ops,
+        &doc.0.change_graph,
+        crate::storage::document::CompressConfig::None,
+    )
+    .into_bytes()
+}
+
+/// Encode `doc`'s applied history as an unsigned snapshot followed by one
+/// signatures chunk holding `entries`.
+fn snapshot_with_entries(
+    doc: &Automerge,
+    entries: impl IntoIterator<Item = (ChangeHash, Signature)>,
+) -> Vec<u8> {
+    attach(&document_chunk(doc), entries)
+}
+
+/// `doc`'s history as a signed snapshot, every change signed by `k`.
+fn signed_snapshot(doc: &Automerge, k: &SigningKey) -> Vec<u8> {
+    let hashes: Vec<_> = doc.get_changes(&[]).iter().map(Change::hash).collect();
+    snapshot_with_entries(doc, hashes.iter().map(|hash| signed(k, hash)))
+}
+
+/// `bytes` with the one occurrence of `from` replaced by `to`, which has the
+/// same length.
+fn replace_once(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let at: Vec<usize> = bytes
+        .windows(from.len())
+        .enumerate()
+        .filter(|(_, window)| *window == from)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 1, "pattern must occur exactly once");
+    let mut out = bytes.to_vec();
+    out[at[0]..at[0] + to.len()].copy_from_slice(to);
+    out
+}
+
+/// A document chunk with its body edited by `edit`, reframed with a valid
+/// checksum.
+fn edited_document_chunk(document: &[u8], edit: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let (rest, crate::storage::Chunk::Document(_)) =
+        crate::storage::Chunk::parse(crate::storage::parse::Input::new(document)).unwrap()
+    else {
+        panic!("expected a document chunk");
+    };
+    assert!(rest.is_empty());
+    let mut header_len = 8 + 1;
+    let mut len_bytes = &document[header_len..];
+    let body_len = leb128::read::unsigned(&mut len_bytes).unwrap() as usize;
+    header_len = document.len() - len_bytes.len();
+    assert_eq!(document.len() - header_len, body_len);
+    framed(ChunkType::Document, &edit(&document[header_len..]))
+}
+
 /// An attested document holding one published change and one unsigned draft.
 fn one_published_one_draft(k: &SigningKey) -> (Automerge, [ChangeHash; 2]) {
     let mut doc = Automerge::from_config(crate::Config::default().attested(author(k)).unwrap())
@@ -58,24 +141,14 @@ fn one_published_one_draft(k: &SigningKey) -> (Automerge, [ChangeHash; 2]) {
     (doc, [a, b])
 }
 
-/// The document chunk of a signed save holding one published change, with its
-/// signatures chunk stripped off.
+/// The document chunk of an attested document holding one published change.
 fn published_snapshot_split(k: &SigningKey) -> (ChangeHash, Vec<u8>) {
     let mut doc = Automerge::from_config(crate::Config::default().attested(author(k)).unwrap())
         .with_actor(ActorId::from([1]))
         .unwrap();
     let a = append_at_level(&mut doc, None, 1, 0);
     sign_doc(&mut doc, a, k);
-    let bytes = doc.save();
-    (a, document_chunk(&bytes).to_vec())
-}
-
-/// The leading document chunk of a signed save.
-fn document_chunk(bytes: &[u8]) -> &[u8] {
-    let (rest, Chunk::Document(_)) = Chunk::parse(Input::new(bytes)).unwrap() else {
-        panic!("expected document");
-    };
-    &bytes[..bytes.len() - rest.unconsumed_bytes().len()]
+    (a, document_chunk(&doc))
 }
 
 #[test]
@@ -109,10 +182,24 @@ fn a_signed_save_reloads_as_fully_published_history_without_drafts() {
     assert!(is_published(&mut loaded, &a));
     assert!(!loaded.has_unpublished_changes());
     assert!(loaded.signing_requests().unwrap().is_empty());
-    assert!(loaded.try_attested().unwrap().state.local_drafts.is_empty());
+    assert!(drafts(&mut loaded).is_empty());
     assert_eq!(loaded.get(ROOT, "value").unwrap().unwrap().0, 1.into());
 
-    // Re-export from the reloaded copy yields a snapshot a third peer accepts.
+    // Re-export from the reloaded copy yields a save a third peer accepts.
+    let third = Automerge::load_with_options(&loaded.save(), load_opts(201)).unwrap();
+    assert_eq!(third.get_heads(), [a]);
+}
+
+#[test]
+fn a_signed_snapshot_reloads_as_fully_published_history() {
+    let k = key(1);
+    let (a, document) = published_snapshot_split(&k);
+    let snapshot = attach(&document, [signed(&k, &a)]);
+
+    let mut loaded = Automerge::load_with_options(&snapshot, load_opts(200)).unwrap();
+    assert_eq!(loaded.get_heads(), [a]);
+    assert!(is_published(&mut loaded, &a));
+    assert!(!loaded.has_unpublished_changes());
     let third = Automerge::load_with_options(&loaded.save(), load_opts(201)).unwrap();
     assert_eq!(third.get_heads(), [a]);
 }
@@ -120,12 +207,15 @@ fn a_signed_save_reloads_as_fully_published_history_without_drafts() {
 #[test]
 fn unattested_loaders_reject_a_signed_save() {
     let (doc, _) = one_published_one_draft(&key(1));
-    let bytes = doc.save();
+    let (a, document) = published_snapshot_split(&key(1));
+    let snapshot = attach(&document, [signed(&key(1), &a)]);
 
-    assert!(Automerge::load(&bytes).is_err());
-    let mut unsigned = Automerge::new();
-    assert!(unsigned.load_incremental(&bytes).is_err());
-    assert!(unsigned.get_heads().is_empty());
+    for bytes in [doc.save(), snapshot] {
+        assert!(Automerge::load(&bytes).is_err());
+        let mut unsigned = Automerge::new();
+        assert!(unsigned.load_incremental(&bytes).is_err());
+        assert!(unsigned.get_heads().is_empty());
+    }
 }
 
 #[test]
@@ -138,7 +228,7 @@ fn empty_signed_save_round_trips() {
     );
     let loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
     assert!(loaded.get_heads().is_empty());
-    assert!(loaded.attestation.is_attested());
+    assert!(loaded.0.attestation.is_attested());
     assert!(!loaded.has_unpublished_changes());
 }
 
@@ -149,9 +239,22 @@ fn unattested_loader_rejects_an_empty_signed_save() {
 }
 
 #[test]
+fn unsigned_loader_rejects_an_empty_signed_snapshot() {
+    let empty = Automerge::from_config(crate::Config::default().attested(author(&key(1))).unwrap());
+    let snapshot = snapshot_with_entries(&empty, []);
+    assert!(Automerge::load(&snapshot).is_err());
+    let loaded = Automerge::load_with_options(&snapshot, load_opts(200)).unwrap();
+    assert!(loaded.get_heads().is_empty());
+    assert!(loaded.0.attestation.is_attested());
+}
+
+#[test]
 fn attested_loader_rejects_a_bare_unsigned_snapshot() {
     let unsigned = Automerge::new().save();
-    assert_eq!(chunk_types(&unsigned), [ChunkType::Document]);
+    assert!(matches!(
+        crate::storage::Chunk::parse(crate::storage::parse::Input::new(&unsigned)),
+        Ok((rest, crate::storage::Chunk::Document(_))) if rest.is_empty()
+    ));
     assert!(matches!(
         Automerge::load_with_options(&unsigned, load_opts(200)),
         Err(AutomergeError::Signing(
@@ -164,12 +267,13 @@ fn attested_loader_rejects_a_bare_unsigned_snapshot() {
 }
 
 #[test]
-fn attested_receiver_accepts_a_signed_empty_snapshot_incrementally() {
-    let bytes =
-        Automerge::from_config(crate::Config::default().attested(author(&key(1))).unwrap()).save();
-    let mut receiver =
-        Automerge::from_config(crate::Config::default().attested(author(&key(3))).unwrap());
-    assert_eq!(receiver.load_incremental(&bytes).unwrap(), 0);
+fn required_receiver_accepts_a_signed_empty_save_incrementally() {
+    let empty = Automerge::from_config(crate::Config::default().attested(author(&key(1))).unwrap());
+    for bytes in [empty.save(), snapshot_with_entries(&empty, [])] {
+        let mut receiver =
+            Automerge::from_config(crate::Config::default().attested(author(&key(3))).unwrap());
+        assert_eq!(receiver.load_incremental(&bytes).unwrap(), 0);
+    }
 }
 
 #[test]
@@ -192,7 +296,7 @@ fn ready_unpublished_cover_does_not_hide_published_fallback_in_snapshot() {
     let mut doc = Automerge::from_config(crate::Config::default().attested(author(&k)).unwrap())
         .with_actor(ActorId::from([1]))
         .unwrap();
-    // F = loose a (published); G = hard fragment {a? no: c} over boundary b (unpublished).
+    // F = loose a (published); G = hard fragment {a, c} over boundary b (unpublished).
     let a = append_at_level(&mut doc, None, 1, 0);
     doc.set_actor(ActorId::from([2])).unwrap();
     let b = append_at_level(&mut doc, Some(&[]), 2, 1);
@@ -209,7 +313,7 @@ fn ready_unpublished_cover_does_not_hide_published_fallback_in_snapshot() {
     assert_eq!(loaded.get_heads(), [a]);
     assert!(is_published(&mut loaded, &a));
 
-    // Publish b (hence c), then the snapshot carries everything and reloads.
+    // Publish b (hence c), then the save carries everything and reloads.
     sign_doc(&mut doc, b, &k);
     assert!(is_published(&mut doc, &c));
     let bytes = doc.save();
@@ -243,14 +347,7 @@ fn empty_proof_for_nonempty_history_is_rejected() {
 #[test]
 fn proof_from_the_wrong_key_is_rejected() {
     let (a, document) = published_snapshot_split(&key(1));
-    let wrong = [
-        document.as_slice(),
-        SignaturesChunk::encode(
-            HashEntries::canonicalize([(a, Signature::ed25519(sig(&key(9), &a)))]).unwrap(),
-        )
-        .bytes(),
-    ]
-    .concat();
+    let wrong = attach(&document, [signed(&key(9), &a)]);
     assert!(Automerge::load_with_options(&wrong, load_opts(200)).is_err());
 }
 
@@ -275,19 +372,14 @@ fn malformed_signatures_chunk_is_rejected_under_both_partial_load_policies() {
 fn valid_proof_with_garbage_extra_entries_loads() {
     let k = key(1);
     let (a, document) = published_snapshot_split(&k);
-    let extras = [
-        document.as_slice(),
-        SignaturesChunk::encode(
-            HashEntries::canonicalize([
-                (a, Signature::ed25519(sig(&k, &a))),
-                (a, Signature::ed25519(sig(&key(9), &a))),
-                (ChangeHash([7; 32]), Signature::ed25519(sig(&key(9), &a))),
-            ])
-            .unwrap(),
-        )
-        .bytes(),
-    ]
-    .concat();
+    let extras = attach(
+        &document,
+        [
+            signed(&k, &a),
+            signed(&key(9), &a),
+            (ChangeHash([7; 32]), Signature::ed25519(sig(&key(9), &a))),
+        ],
+    );
     let mut loaded = Automerge::load_with_options(&extras, load_opts(200)).unwrap();
     assert!(is_published(&mut loaded, &a));
 }
@@ -307,24 +399,6 @@ fn dont_check_does_not_grant_publication_to_an_unsigned_snapshot() {
     .is_err());
 }
 
-/// Encode `doc`'s applied history as an unsigned snapshot followed by one
-/// signatures chunk holding `entries`.
-fn snapshot_with_entries(
-    doc: &Automerge,
-    entries: impl IntoIterator<Item = (ChangeHash, Signature)>,
-) -> Vec<u8> {
-    let document = crate::storage::Document::new(
-        &doc.ops,
-        &doc.change_graph,
-        crate::storage::document::CompressConfig::None,
-    );
-    let mut bytes = document.into_bytes();
-    bytes.extend_from_slice(
-        SignaturesChunk::encode(HashEntries::canonicalize(entries).unwrap()).bytes(),
-    );
-    bytes
-}
-
 /// Frontier signatures authenticate transitive history, but cannot bridge
 /// an actor sequence whose predecessor lies on an unrelated branch.
 #[test]
@@ -342,14 +416,7 @@ fn signed_snapshots_require_predecessor_ancestry_not_a_direct_edge() {
     doc.merge(&mut other).unwrap();
     let x2 = append_at_level(&mut doc, Some(&[y1]), 3, 0);
     assert_eq!(doc.get_change_by_hash(&x2).unwrap().deps(), &[y1]);
-    let bytes = snapshot_with_entries(
-        &doc,
-        [
-            (x1, Signature::ed25519(sig(&kx, &x1))),
-            (y1, Signature::ed25519(sig(&ky, &y1))),
-            (x2, Signature::ed25519(sig(&kx, &x2))),
-        ],
-    );
+    let bytes = snapshot_with_entries(&doc, [signed(&kx, &x1), signed(&ky, &y1), signed(&kx, &x2)]);
     let loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
     assert_eq!(loaded.get_heads(), [x2]);
 
@@ -401,8 +468,8 @@ fn signed_snapshots_require_predecessor_ancestry_not_a_direct_edge() {
     }
 }
 
-/// Two published changes by one author, with the signed save and its leading
-/// document chunk in isolation.
+/// Two published changes by one author, with the signed save and the
+/// document chunk of their history.
 fn two_published_with_document(k: &SigningKey) -> (Automerge, [ChangeHash; 2], Vec<u8>, Vec<u8>) {
     let mut doc = Automerge::from_config(crate::Config::default().attested(author(k)).unwrap())
         .with_actor(ActorId::from([1]))
@@ -412,7 +479,7 @@ fn two_published_with_document(k: &SigningKey) -> (Automerge, [ChangeHash; 2], V
     sign_doc(&mut doc, a, k);
     sign_doc(&mut doc, b, k);
     let honest = doc.save();
-    let document = document_chunk(&honest).to_vec();
+    let document = document_chunk(&doc);
     (doc, [a, b], honest, document)
 }
 
@@ -436,20 +503,18 @@ fn assert_tampered_snapshot_rejected(
     let draft = append_at_level(&mut receiver, None, 7, 0);
     let heads_before = receiver.get_heads();
     let published_before = is_published(&mut receiver, &published);
-    let mut log = PatchLog::active();
-    assert!(receiver
-        .load_incremental_log_patches(bytes, &mut log)
-        .is_err());
+    let before = receiver.view_point();
+    assert!(receiver.load_incremental(bytes).is_err());
     assert_eq!(receiver.get_heads(), heads_before);
     assert_eq!(is_published(&mut receiver, &published), published_before);
     assert!(!is_published(&mut receiver, &draft));
-    assert!(receiver.make_patches(&mut log).is_empty());
+    assert!(receiver.diff(before, receiver.view_point()).is_empty());
     for hash in absent {
         assert!(receiver.get_change_by_hash(hash).is_none());
     }
     assert!(receiver.get_author_for_actor(&ActorId::from([1])) == Some(author(k)));
 
-    // The honest snapshot still loads, pinning that only the tampering failed.
+    // The honest save still loads, pinning that only the tampering failed.
     assert_eq!(
         Automerge::load_with_options(honest, load_opts(200))
             .unwrap()
@@ -465,18 +530,7 @@ fn foreign_proof_on_the_head_is_rejected() {
     let k = key(1);
     let mallory = key(9);
     let (_doc, [a, b], honest, document) = two_published_with_document(&k);
-    let foreign_proof = [
-        document.as_slice(),
-        SignaturesChunk::encode(
-            HashEntries::canonicalize([
-                (a, Signature::ed25519(sig(&k, &a))),
-                (b, Signature::ed25519(sig(&mallory, &b))),
-            ])
-            .unwrap(),
-        )
-        .bytes(),
-    ]
-    .concat();
+    let foreign_proof = attach(&document, [signed(&k, &a), signed(&mallory, &b)]);
     assert_tampered_snapshot_rejected(&foreign_proof, &honest, &k, b, &[]);
 }
 
@@ -484,24 +538,21 @@ fn foreign_proof_on_the_head_is_rejected() {
 /// honest hashes: reconstruction detects the mismatch, and Mallory's proof for
 /// the claimed hash cannot repair it.
 #[test]
-#[allow(deprecated)]
 fn swapped_seq_one_author_footer_is_rejected() {
     let k = key(1);
     let mallory = key(9);
-    let (doc, [a, b], honest, _document) = two_published_with_document(&k);
-    let mut expanded = crate::ExpandedChange::from(&doc.get_change_by_hash(&a).unwrap());
-    expanded.extra_bytes = crate::change::encode_author_footer(&Some(author(&mallory))).to_vec();
-    expanded.hash = None;
-    let forged_a = Change::from(expanded);
+    let (_doc, [a, b], honest, _document) = two_published_with_document(&k);
     let mut single = Automerge::from_config(crate::Config::default().attested(author(&k)).unwrap())
         .with_actor(ActorId::from([1]))
         .unwrap();
     let only = append_at_level(&mut single, None, 1, 0);
     assert_eq!(only, a, "same deterministic first change");
-    single
-        .change_graph
-        .forge_head_extra_bytes_for_test(&a, &forged_a, false);
-    let swapped = snapshot_with_entries(&single, [(a, Signature::ed25519(sig(&mallory, &a)))]);
+    let honest_footer = crate::change::encode_author_footer(&Some(author(&k)));
+    let forged_footer = crate::change::encode_author_footer(&Some(author(&mallory)));
+    let forged = edited_document_chunk(&document_chunk(&single), |body| {
+        replace_once(body, &honest_footer, &forged_footer)
+    });
+    let swapped = attach(&forged, [signed(&mallory, &a)]);
     assert_tampered_snapshot_rejected(&swapped, &honest, &k, b, &[]);
 }
 
@@ -511,24 +562,32 @@ fn swapped_seq_one_author_footer_is_rejected() {
 fn author_footer_on_seq_two_is_rejected() {
     let k = key(1);
     let (doc, [a, b], honest, _document) = two_published_with_document(&k);
-    let mut expanded = crate::ExpandedChange::from(&doc.get_change_by_hash(&b).unwrap());
-    expanded.extra_bytes = crate::change::encode_author_footer(&Some(author(&k))).to_vec();
-    expanded.hash = None;
-    let forged_b = Change::from(expanded);
+    let footer = crate::change::encode_author_footer(&Some(author(&k))).to_vec();
+    let with_extra = |extra: Vec<u8>| {
+        let mut expanded = crate::ExpandedChange::from(&doc.get_change_by_hash(&b).unwrap());
+        expanded.extra_bytes = extra;
+        expanded.hash = None;
+        Change::from(expanded)
+    };
+    let forged_b = with_extra(footer.clone());
     assert_eq!(forged_b.seq(), 2);
     assert!(forged_b.author().is_some());
-    let mut forged_doc = doc.clone();
-    forged_doc
-        .change_graph
-        .forge_head_extra_bytes_for_test(&b, &forged_b, true);
+    // A same-length placeholder that is not a footer applies, and its bytes
+    // and hash are then swapped for the forged change's in the snapshot.
+    let mut placeholder = footer.clone();
+    placeholder[0] = 2;
+    let stand_in = with_extra(placeholder.clone());
+    assert!(stand_in.author().is_none());
+    let mut carrier = Automerge::new();
+    carrier
+        .apply_changes([doc.get_change_by_hash(&a).unwrap(), stand_in.clone()])
+        .unwrap();
     let fb = forged_b.hash();
-    let bytes = snapshot_with_entries(
-        &forged_doc,
-        [
-            (a, Signature::ed25519(sig(&k, &a))),
-            (fb, Signature::ed25519(sig(&k, &fb))),
-        ],
-    );
+    let forged = edited_document_chunk(&document_chunk(&carrier), |body| {
+        let body = replace_once(body, &placeholder, &footer);
+        replace_once(&body, &stand_in.hash().0, &fb.0)
+    });
+    let bytes = attach(&forged, [signed(&k, &a), signed(&k, &fb)]);
     let error = assert_tampered_snapshot_rejected(&bytes, &honest, &k, b, &[fb]);
     assert!(
         matches!(error, AutomergeError::AuthorOnNonInitialSeq(2, _)),
@@ -536,7 +595,7 @@ fn author_footer_on_seq_two_is_rejected() {
     );
 }
 
-/// `StringMigration::ConvertToText` under a signing load creates new local
+/// `StringMigration::ConvertToText` under an attested load creates new local
 /// work: an unpublished draft with a request for the configured author. The
 /// loaded history stays published and saves omit the migration until signed.
 #[test]
@@ -548,52 +607,55 @@ fn string_migration_under_attested_load_is_new_local_unpublished_work() {
         .unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "s", "hello").unwrap();
-    let a = tx.commit().0.unwrap();
+    let a = tx.commit().unwrap();
     sign_doc(&mut doc, a, &k);
-    let bytes = doc.save();
+    let saved = doc.save();
+    let snapshot = signed_snapshot(&doc, &k);
 
-    let loader = key(200);
-    let mut loaded = Automerge::load_with_options(
-        &bytes,
-        load_opts(200).migrate_strings(crate::StringMigration::ConvertToText),
-    )
-    .unwrap();
-    // The migration is a new local change by the loader, not loaded history.
-    let heads = loaded.get_heads();
-    assert_eq!(heads.len(), 1);
-    let migration = heads[0];
-    assert_ne!(migration, a);
-    assert!(is_published(&mut loaded, &a));
-    assert!(!is_published(&mut loaded, &migration));
-    assert!(loaded.has_unpublished_changes());
-    assert_eq!(requested_hashes(&mut loaded), [migration]);
-    assert_eq!(
-        loaded.get_change_by_hash(&migration).unwrap().author(),
-        Some(author(&loader))
-    );
-    let (value, _) = loaded.get(ROOT, "s").unwrap().unwrap();
-    assert!(matches!(value, crate::Value::Object(crate::ObjType::Text)));
+    for bytes in [saved, snapshot] {
+        let loader = key(200);
+        let mut loaded = Automerge::load_with_options(
+            &bytes,
+            load_opts(200).migrate_strings(crate::StringMigration::ConvertToText),
+        )
+        .unwrap();
+        // The migration is a new local change by the loader, not loaded history.
+        let heads = loaded.get_heads();
+        assert_eq!(heads.len(), 1);
+        let migration = heads[0];
+        assert_ne!(migration, a);
+        assert!(is_published(&mut loaded, &a));
+        assert!(!is_published(&mut loaded, &migration));
+        assert!(loaded.has_unpublished_changes());
+        assert_eq!(requested_hashes(&mut loaded), [migration]);
+        assert_eq!(
+            loaded.get_change_by_hash(&migration).unwrap().author(),
+            Some(author(&loader))
+        );
+        let (value, _) = loaded.get(ROOT, "s").unwrap().unwrap();
+        assert!(matches!(value, crate::Value::Object(crate::ObjType::Text)));
 
-    // Saving omits the unsigned migration; the original history is intact.
-    let resaved = loaded.save();
-    let mut reloaded = Automerge::load_with_options(&resaved, load_opts(201)).unwrap();
-    assert_eq!(reloaded.get_heads(), [a]);
-    assert!(is_published(&mut reloaded, &a));
-    assert_eq!(
-        reloaded.get(ROOT, "s").unwrap().unwrap().0,
-        crate::Value::Scalar(std::borrow::Cow::Owned("hello".into()))
-    );
+        // Saving omits the unsigned migration; the original history is intact.
+        let resaved = loaded.save();
+        let mut reloaded = Automerge::load_with_options(&resaved, load_opts(201)).unwrap();
+        assert_eq!(reloaded.get_heads(), [a]);
+        assert!(is_published(&mut reloaded, &a));
+        assert_eq!(
+            reloaded.get(ROOT, "s").unwrap().unwrap().0,
+            crate::Value::Scalar(std::borrow::Cow::Owned("hello".into()))
+        );
 
-    // Once signed, the migration is published and persists.
-    sign_doc(&mut loaded, migration, &loader);
-    assert!(!loaded.has_unpublished_changes());
-    let published = Automerge::load_with_options(&loaded.save(), load_opts(202)).unwrap();
-    assert_eq!(published.get_heads(), [migration]);
+        // Once signed, the migration is published and persists.
+        sign_doc(&mut loaded, migration, &loader);
+        assert!(!loaded.has_unpublished_changes());
+        let published = Automerge::load_with_options(&loaded.save(), load_opts(202)).unwrap();
+        assert_eq!(published.get_heads(), [migration]);
 
-    // Without migration configured no local work is manufactured.
-    let plain = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
-    assert!(!plain.has_unpublished_changes());
-    assert_eq!(plain.get_heads(), [a]);
+        // Without migration configured no local work is manufactured.
+        let plain = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
+        assert!(!plain.has_unpublished_changes());
+        assert_eq!(plain.get_heads(), [a]);
+    }
 }
 
 #[test]
@@ -621,10 +683,8 @@ fn autocommit_incremental_cursor_tracks_published_emission_only() {
     // Publishing b emits it incrementally with its proof.
     doc.insert_signatures([(b, sig(&k, &b))]);
     let inc = doc.save_incremental();
-    assert_eq!(
-        chunk_types(&inc),
-        [ChunkType::Change, ChunkType::Signatures]
-    );
+    assert_eq!(saved_hashes(&inc), [b]);
+    assert!(every_group_is_signed(&inc));
     assert!(doc.save_incremental().is_empty());
 
     let mut loaded = Automerge::load_with_options(&full, load_opts(200)).unwrap();
@@ -663,7 +723,6 @@ fn fully_published_multi_actor_history() -> (Automerge, SigningKey, [ChangeHash;
     tx.put(ROOT, "msg", "hello").unwrap();
     let a2 = tx
         .commit_with(CommitOptions::default().with_message("with a message"))
-        .0
         .unwrap();
     let a3 = alice.empty_commit(CommitOptions::default().with_time(5));
     alice.set_actor(ActorId::from([3])).unwrap();
@@ -682,23 +741,13 @@ fn fully_published_multi_actor_history() -> (Automerge, SigningKey, [ChangeHash;
     // b2 is a hard head whose canonical fragment contains b1; deliver the
     // loose b1 and the canonical bundle {b1, b2} with its frontier proofs.
     let b2_fragment = bob.get_fragment(b2).unwrap();
-    assert!(b2_fragment.members.contains(&b1));
-    let bundle = bob.bundle(b2_fragment.members.iter().copied()).unwrap();
+    assert!(b2_fragment.meta.members.contains(&b1));
     let delivery: Vec<u8> = [
-        bob.get_change_by_hash(&b1).unwrap().raw_bytes(),
-        SignaturesChunk::encode(
-            HashEntries::canonicalize([(b1, Signature::ed25519(sig(&kb, &b1)))]).unwrap(),
-        )
-        .bytes(),
-        bundle.bytes(),
-        SignaturesChunk::encode(
-            HashEntries::canonicalize([
-                (b1, Signature::ed25519(sig(&kb, &b1))),
-                (b2, Signature::ed25519(sig(&kb, &b2))),
-            ])
-            .unwrap(),
-        )
-        .bytes(),
+        attach(
+            bob.get_change_by_hash(&b1).unwrap().raw_bytes(),
+            [signed(&kb, &b1)],
+        ),
+        attach(&b2_fragment.bytes, [signed(&kb, &b1), signed(&kb, &b2)]),
     ]
     .concat();
     alice.load_incremental(&delivery).unwrap();
@@ -708,26 +757,45 @@ fn fully_published_multi_actor_history() -> (Automerge, SigningKey, [ChangeHash;
 }
 
 #[test]
-fn fully_published_multi_actor_snapshot_round_trips_metadata() {
+fn fully_published_multi_actor_save_round_trips_metadata() {
     let (alice, _kb, hashes) = fully_published_multi_actor_history();
     let [a1, a2, a3, a4, b1, b2] = hashes;
 
-    let bytes = alice.save();
-    let mut loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
-    assert_eq!(loaded.get_heads(), alice.get_heads());
-    assert_eq!(
-        loaded.get_change_by_hash(&a2).unwrap().message(),
-        Some("with a message")
-    );
-    assert_eq!(loaded.get_change_by_hash(&a3).unwrap().timestamp(), 5);
-    for hash in [a1, a2, a3, a4, b1, b2] {
-        assert!(is_published(&mut loaded, &hash), "{hash}");
+    for bytes in [alice.save(), signed_snapshot_of_two_authors(&alice)] {
+        let mut loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
+        assert_eq!(loaded.get_heads(), alice.get_heads());
         assert_eq!(
-            loaded.get_change_by_hash(&hash).unwrap().raw_bytes(),
-            alice.get_change_by_hash(&hash).unwrap().raw_bytes()
+            loaded.get_change_by_hash(&a2).unwrap().message(),
+            Some("with a message")
         );
+        assert_eq!(loaded.get_change_by_hash(&a3).unwrap().timestamp(), 5);
+        for hash in [a1, a2, a3, a4, b1, b2] {
+            assert!(is_published(&mut loaded, &hash), "{hash}");
+            assert_eq!(
+                loaded.get_change_by_hash(&hash).unwrap().raw_bytes(),
+                alice.get_change_by_hash(&hash).unwrap().raw_bytes()
+            );
+        }
+        assert!(!loaded.has_unpublished_changes());
     }
-    assert!(!loaded.has_unpublished_changes());
+}
+
+/// `doc`'s history as a signed snapshot, each change signed by its author
+/// among keys 1 and 2.
+fn signed_snapshot_of_two_authors(doc: &Automerge) -> Vec<u8> {
+    let entries: Vec<_> = doc
+        .get_changes(&[])
+        .iter()
+        .map(|change| {
+            let owner = doc.get_author_for_actor(change.actor_id()).unwrap();
+            let k = [key(1), key(2)]
+                .into_iter()
+                .find(|k| author(k) == owner)
+                .unwrap();
+            signed(&k, &change.hash())
+        })
+        .collect();
+    snapshot_with_entries(doc, entries)
 }
 
 #[test]
@@ -735,22 +803,23 @@ fn write_frontier_mask_hides_only_changes_above_the_frontier() {
     let (alice, kb, hashes) = fully_published_multi_actor_history();
     let b1 = hashes[4];
 
-    let bytes = alice.save();
-    let loaded = Automerge::load_with_options(
-        &bytes,
-        load_opts(200).write_frontier(HashMap::from([(author(&kb), vec![b1])])),
-    )
-    .unwrap();
-    // The mask hides b2 (actor 4, Bob) but not b1.
-    assert_eq!(loaded.get(ROOT, "value").unwrap().unwrap().0, 10.into());
-    assert_eq!(
-        loaded.get_author_for_actor(&ActorId::from([4])),
-        Some(author(&kb))
-    );
-    assert_eq!(
-        loaded.get_author_for_actor(&ActorId::from([2])),
-        Some(author(&kb))
-    );
+    for bytes in [alice.save(), signed_snapshot_of_two_authors(&alice)] {
+        let loaded = Automerge::load_with_options(
+            &bytes,
+            load_opts(200).write_frontier(HashMap::from([(author(&kb), vec![b1])])),
+        )
+        .unwrap();
+        // The mask hides b2 (actor 4, Bob) but not b1.
+        assert_eq!(loaded.get(ROOT, "value").unwrap().unwrap().0, 10.into());
+        assert_eq!(
+            loaded.get_author_for_actor(&ActorId::from([4])),
+            Some(author(&kb))
+        );
+        assert_eq!(
+            loaded.get_author_for_actor(&ActorId::from([2])),
+            Some(author(&kb))
+        );
+    }
 }
 
 #[test]
@@ -766,31 +835,27 @@ fn speculative_pending_groups_are_not_persisted() {
     let mut remote = replica(&doc, author(&other), ActorId::from([2]));
     let _r1 = append_at_level(&mut remote, None, 2, 0);
     let r2 = append_at_level(&mut remote, None, 3, 0);
-    let r2_bytes = [
+    let r2_bytes = attach(
         remote.get_change_by_hash(&r2).unwrap().raw_bytes(),
-        SignaturesChunk::encode(
-            HashEntries::canonicalize([(r2, Signature::ed25519(sig(&other, &r2)))]).unwrap(),
-        )
-        .bytes(),
-    ]
-    .concat();
+        [signed(&other, &r2)],
+    );
     assert_eq!(doc.load_incremental(&r2_bytes).unwrap(), 0);
-    assert!(doc.attestation.has_pending_groups());
+    assert!(doc.0.attestation.has_pending_groups());
 
     let bytes = doc.save();
     let loaded = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
     assert_eq!(loaded.get_heads(), [a]);
-    assert!(!loaded.attestation.has_pending_groups());
+    assert!(!loaded.0.attestation.has_pending_groups());
     assert!(loaded.get_missing_deps(&[]).is_empty());
-    assert!(doc.save_after(&[]).len() < bytes.len() + r2_bytes.len());
+    assert_eq!(saved_hashes(&doc.save_after(&[])), [a]);
     assert!(
-        doc.attestation.has_pending_groups(),
+        doc.0.attestation.has_pending_groups(),
         "save did not disturb pending"
     );
 }
 
 /// Published history without resident proof is an internal inconsistency.
-/// Save must fail loudly in every build instead of emitting a snapshot whose
+/// Save must fail loudly in every build instead of emitting a save whose
 /// attached proof cannot cover it (bytes no attested loader accepts).
 #[test]
 fn save_panics_in_all_builds_when_published_history_lacks_resident_proof() {
@@ -806,22 +871,21 @@ fn save_panics_in_all_builds_when_published_history_lacks_resident_proof() {
     sign_doc(&mut doc, b, &k);
     assert!(is_published(&mut doc, &b));
     let honest = doc.save();
-    let honest_groups = doc.published_groups(&[]).len();
+    let honest_groups = doc.0.published_fragments(Vec::new()).len();
 
     // Corrupt internal state: forget b's proof while b stays published.
-    let crate::automerge::attestation::AttestationState::Attested(signing) = &mut doc.attestation
-    else {
+    let crate::signing::Runtime::Attested(attested) = &mut doc.0.attestation else {
         panic!("an attested document");
     };
-    signing.signatures.retain_hashes(|hash| *hash != b);
+    attested.signatures.retain(|_, hash| *hash != b);
     assert!(is_published(&mut doc, &b));
 
     let save = catch_unwind(AssertUnwindSafe(|| doc.save()));
-    let groups = catch_unwind(AssertUnwindSafe(|| doc.published_groups(&[])));
+    let groups = catch_unwind(AssertUnwindSafe(|| doc.0.published_fragments(Vec::new())));
     let incremental = catch_unwind(AssertUnwindSafe(|| doc.save_after(&[])));
     for (label, outcome) in [
         ("save", save.as_ref().map(|_| ())),
-        ("published_groups", groups.as_ref().map(|_| ())),
+        ("published_fragments", groups.as_ref().map(|_| ())),
         ("save_after", incremental.as_ref().map(|_| ())),
     ] {
         let error = outcome.expect_err(label);
@@ -835,7 +899,7 @@ fn save_panics_in_all_builds_when_published_history_lacks_resident_proof() {
             "{label}: inconsistency must be explained, got {message:?}"
         );
     }
-    // The untouched document produced a complete, loadable snapshot.
+    // The untouched document produced a complete, loadable save.
     assert!(honest_groups >= 1);
     assert_eq!(
         Automerge::load_with_options(&honest, load_opts(200))
@@ -874,55 +938,49 @@ fn overlapping_source_and_receiver(
 }
 
 #[test]
-#[allow(deprecated)]
-fn mismatched_patch_log_rejects_a_signed_snapshot_before_mutation() {
-    let (source, mut receiver, _, _) = overlapping_source_and_receiver(&key(1));
-    let snapshot = source.save();
+fn signed_save_merges_into_a_receiver_without_disturbing_its_draft() {
+    let k = key(1);
+    for snapshot in [false, true] {
+        let (source, mut receiver, [a, b, c], d) = overlapping_source_and_receiver(&k);
+        let bytes = if snapshot {
+            signed_snapshot(&source, &k)
+        } else {
+            source.save()
+        };
 
-    let mut foreign = Automerge::new().with_actor(ActorId::from([7])).unwrap();
-    append_at_level(&mut foreign, None, 1, 0);
-    let mut bad_log = PatchLog::active();
-    foreign.log_current_state(crate::types::ObjMeta::root(), &mut bad_log, true);
-    let heads_before = receiver.get_heads();
-    assert!(matches!(
-        receiver.load_incremental_log_patches(&snapshot, &mut bad_log),
-        Err(AutomergeError::PatchLogMismatch(_))
-    ));
-    assert_eq!(receiver.get_heads(), heads_before);
-}
-
-#[test]
-fn signed_snapshot_merges_into_a_receiver_without_disturbing_its_draft() {
-    let (source, mut receiver, [a, b, c], d) = overlapping_source_and_receiver(&key(1));
-    let snapshot = source.save();
-
-    let mut log = PatchLog::active();
-    let applied = receiver
-        .load_incremental_log_patches(&snapshot, &mut log)
-        .unwrap();
-    assert!(applied > 0);
-    let mut expected = source.get_heads();
-    expected.push(d);
-    expected.sort();
-    assert_eq!(receiver.get_heads(), expected);
-    for hash in [a, b, c] {
-        assert!(is_published(&mut receiver, &hash));
+        let before = receiver.view_point();
+        let applied = receiver.load_incremental(&bytes).unwrap();
+        assert!(applied > 0);
+        let mut expected = source.get_heads();
+        expected.push(d);
+        expected.sort();
+        assert_eq!(receiver.get_heads(), expected);
+        for hash in [a, b, c] {
+            assert!(is_published(&mut receiver, &hash));
+        }
+        assert!(!is_published(&mut receiver, &d));
+        assert!(receiver.has_unpublished_changes());
+        assert_eq!(requested_hashes(&mut receiver), [d]);
+        assert!(!receiver.diff(before, receiver.view_point()).is_empty());
     }
-    assert!(!is_published(&mut receiver, &d));
-    assert!(receiver.has_unpublished_changes());
-    assert_eq!(requested_hashes(&mut receiver), [d]);
-    assert!(!receiver.make_patches(&mut log).is_empty());
 }
 
 #[test]
-fn replaying_a_signed_snapshot_into_a_receiver_applies_nothing() {
-    let (source, mut receiver, _, _) = overlapping_source_and_receiver(&key(1));
-    let snapshot = source.save();
-    receiver.load_incremental(&snapshot).unwrap();
-    let expected = receiver.get_heads();
+fn replaying_a_signed_save_into_a_receiver_applies_nothing() {
+    let k = key(1);
+    for snapshot in [false, true] {
+        let (source, mut receiver, _, _) = overlapping_source_and_receiver(&k);
+        let bytes = if snapshot {
+            signed_snapshot(&source, &k)
+        } else {
+            source.save()
+        };
+        receiver.load_incremental(&bytes).unwrap();
+        let expected = receiver.get_heads();
 
-    assert_eq!(receiver.load_incremental(&snapshot).unwrap(), 0);
-    assert_eq!(receiver.get_heads(), expected);
+        assert_eq!(receiver.load_incremental(&bytes).unwrap(), 0);
+        assert_eq!(receiver.get_heads(), expected);
+    }
 }
 
 /// Incremental groups from the source after a known cut resend complete
@@ -936,27 +994,26 @@ fn incremental_save_after_a_known_cut_applies_once() {
     let e = append_at_level(&mut source, None, 4, 0);
     sign_doc(&mut source, e, &k);
     let inc = source.save_after(&[c]);
-    assert_eq!(
-        chunk_types(&inc),
-        [ChunkType::Change, ChunkType::Signatures]
-    );
+    assert_eq!(saved_hashes(&inc), [e]);
+    assert!(every_group_is_signed(&inc));
     assert_eq!(receiver.load_incremental(&inc).unwrap(), 1);
     assert_eq!(receiver.load_incremental(&inc).unwrap(), 0);
     assert!(is_published(&mut receiver, &e));
 }
 
-/// A signed snapshot and a signed incremental group over the same history.
-fn snapshot_and_group(k: &SigningKey) -> (Vec<u8>, Vec<u8>, ChangeHash) {
+/// A signed save, the same history as a signed snapshot, and a signed
+/// incremental group on top of either.
+fn snapshot_and_group(k: &SigningKey) -> ([Vec<u8>; 2], Vec<u8>, ChangeHash) {
     let mut source = Automerge::from_config(crate::Config::default().attested(author(k)).unwrap())
         .with_actor(ActorId::from([1]))
         .unwrap();
     let a = append_at_level(&mut source, None, 1, 0);
     sign_doc(&mut source, a, k);
-    let snapshot = source.save();
+    let saves = [source.save(), signed_snapshot(&source, k)];
     let b = append_at_level(&mut source, None, 2, 0);
     sign_doc(&mut source, b, k);
     let group = source.save_after(&[a]);
-    (snapshot, group, a)
+    (saves, group, a)
 }
 
 /// Both partial-load policies reject `bytes`, and an incremental load into a
@@ -977,71 +1034,101 @@ fn assert_damaged_stream_rejected(
     let mut receiver = Automerge::load_with_options(snapshot, load_opts(200)).unwrap();
     assert!(receiver.load_incremental(bytes).is_err());
     assert_eq!(receiver.get_heads(), [head]);
-    assert!(!receiver.attestation.has_pending_groups());
+    assert!(!receiver.0.attestation.has_pending_groups());
 }
 
 #[test]
-fn truncated_signatures_chunk_in_a_signed_group_is_rejected() {
-    let (snapshot, group, a) = snapshot_and_group(&key(1));
-    let truncated = group[..group.len() - 1].to_vec();
-    assert_damaged_stream_rejected(&truncated, &snapshot, a, |_, _| {});
+fn a_forged_signature_in_a_signed_group_is_rejected() {
+    let (saves, group, a) = snapshot_and_group(&key(1));
+    let mut bundle = crate::Bundle::try_from(&group[..]).unwrap();
+    let forged: Vec<_> = bundle
+        .signature_entries()
+        .iter()
+        .map(|(h, _)| (*h, crate::Signature::ed25519(sig(&key(9), h))))
+        .collect();
+    bundle.signatures.clear();
+    let forged = attach(&bundle.bytes(), forged);
+    for save in &saves {
+        for policy in [OnPartialLoad::Error, OnPartialLoad::Ignore] {
+            let stream = [save.as_slice(), &forged].concat();
+            let opts = load_opts(200).on_partial_load(policy);
+            assert!(
+                Automerge::load_with_options(&stream, opts).is_err(),
+                "{policy:?}"
+            );
+        }
+        let mut receiver = Automerge::load_with_options(save, load_opts(200)).unwrap();
+        assert!(receiver.load_incremental(&forged).is_err());
+        assert_eq!(receiver.get_heads(), [a]);
+        assert!(!receiver.0.attestation.has_pending_groups());
+    }
 }
 
 #[test]
-fn unknown_chunk_type_after_a_signed_snapshot_is_rejected() {
-    let (snapshot, _group, a) = snapshot_and_group(&key(1));
+fn unknown_chunk_type_after_a_signed_save_is_rejected() {
+    let (saves, _group, a) = snapshot_and_group(&key(1));
     // Valid framing (magic, checksum over type+length+body) with an
     // unrecognised type, so the failure is the type itself, not a checksum.
-    let bytes = [snapshot.as_slice(), &framed_raw(9, &[])].concat();
-    assert_damaged_stream_rejected(&bytes, &snapshot, a, |error, policy| {
-        assert!(
-            matches!(
-                error,
-                AutomergeError::Load(crate::storage::load::Error::UnknownChunkType(9))
-            ),
-            "{policy:?}: {error}"
-        );
-    });
+    for save in &saves {
+        let bytes = [save.as_slice(), &framed_raw(9, &[])].concat();
+        assert_damaged_stream_rejected(&bytes, save, a, |error, policy| {
+            assert!(
+                matches!(
+                    error,
+                    AutomergeError::Load(crate::storage::load::Error::UnknownChunkType(9))
+                ),
+                "{policy:?}: {error}"
+            );
+        });
+    }
 }
 
 #[test]
 fn unknown_chunk_type_after_a_signed_group_is_rejected() {
-    let (snapshot, group, a) = snapshot_and_group(&key(1));
+    let (saves, group, a) = snapshot_and_group(&key(1));
     let bytes = [group.as_slice(), &framed_raw(9, &[])].concat();
-    assert_damaged_stream_rejected(&bytes, &snapshot, a, |error, policy| {
-        assert!(
-            matches!(
-                error,
-                AutomergeError::Load(crate::storage::load::Error::UnknownChunkType(9))
-            ),
-            "{policy:?}: {error}"
-        );
-    });
+    for save in &saves {
+        assert_damaged_stream_rejected(&bytes, save, a, |error, policy| {
+            assert!(
+                matches!(
+                    error,
+                    AutomergeError::Load(crate::storage::load::Error::UnknownChunkType(9))
+                ),
+                "{policy:?}: {error}"
+            );
+        });
+    }
 }
 
 #[test]
-fn bad_checksum_after_a_signed_snapshot_is_rejected() {
-    let (snapshot, _group, a) = snapshot_and_group(&key(1));
+fn bad_checksum_after_a_signed_save_is_rejected() {
+    let (saves, _group, a) = snapshot_and_group(&key(1));
     let mut bad_checksum = framed(ChunkType::Signatures, &[0]);
     bad_checksum[4] ^= 0xff;
-    let bytes = [snapshot.as_slice(), &bad_checksum].concat();
-    assert_damaged_stream_rejected(&bytes, &snapshot, a, |error, policy| {
-        assert!(
-            matches!(
-                error,
-                AutomergeError::Load(crate::storage::load::Error::BadChecksum)
-            ),
-            "{policy:?}: {error}"
-        );
-    });
+    for save in &saves {
+        let bytes = [save.as_slice(), &bad_checksum].concat();
+        assert_damaged_stream_rejected(&bytes, save, a, |error, policy| {
+            assert!(
+                matches!(
+                    error,
+                    AutomergeError::Load(crate::storage::load::Error::BadChecksum)
+                ),
+                "{policy:?}: {error}"
+            );
+        });
+    }
 }
 
 #[test]
-fn bare_group_prefix_without_its_proof_is_rejected() {
-    let (snapshot, group, a) = snapshot_and_group(&key(1));
-    let empty_signatures = framed(ChunkType::Signatures, &[0]);
-    let bare = group[..group.len() - empty_signatures.len()].to_vec();
-    assert_damaged_stream_rejected(&bare, &snapshot, a, |_, _| {});
+fn a_signed_group_stripped_of_its_proof_is_rejected() {
+    let (saves, group, a) = snapshot_and_group(&key(1));
+    let mut bundle = crate::Bundle::try_from(&group[..]).unwrap();
+    assert!(bundle.is_signed());
+    bundle.signatures.clear();
+    let bare = bundle.bytes();
+    for save in &saves {
+        assert_damaged_stream_rejected(&bare, save, a, |_, _| {});
+    }
 }
 
 mod properties {
@@ -1103,7 +1190,7 @@ mod properties {
             "reload re-derives publication"
         );
         assert!(!loaded.has_unpublished_changes());
-        assert!(loaded.try_attested().unwrap().state.local_drafts.is_empty());
+        assert!(drafts(&mut loaded).is_empty());
         assert!(loaded.signing_requests().unwrap().is_empty());
         for hash in &published {
             assert_eq!(
@@ -1111,7 +1198,7 @@ mod properties {
                 doc.get_change_by_hash(hash).unwrap().raw_bytes()
             );
         }
-        assert_eq!(loaded.get_heads(), doc.published_heads());
+        assert_eq!(loaded.get_heads(), doc.0.published_head_hashes());
         // An empty third peer accepts the re-export, and it equals a direct save.
         let again = loaded.save();
         let third = Automerge::load_with_options(&again, load_opts(201)).unwrap();
@@ -1146,13 +1233,15 @@ mod properties {
                             if is_published(&mut doc, &h) {
                                 continue;
                             }
-                            let signing = doc.try_attested().unwrap();
-                            if !crate::automerge::attestation::has_signature(
-                                signing.graph,
-                                signing.authors,
-                                &signing.state.signatures,
-                                &h,
-                            ) {
+                            let attested = doc.0.try_attested().unwrap();
+                            if !attested.graph.node_by_hash(&h).is_some_and(|node| {
+                                crate::automerge::attestation::has_signature(
+                                    attested.graph,
+                                    attested.authors,
+                                    &attested.state.signatures,
+                                    node,
+                                )
+                            }) {
                                 outstanding.push(h);
                             }
                         }
@@ -1165,7 +1254,7 @@ mod properties {
                     Step::Save => {
                         let bytes = doc.save();
                         let loaded = check_reload(&mut doc, &bytes);
-                        stale = Some((loaded, doc.published_heads()));
+                        stale = Some((loaded, doc.0.published_head_hashes()));
                     }
                     Step::Increment => {
                         if let Some((copy, cursor)) = stale.as_mut() {
@@ -1175,7 +1264,7 @@ mod properties {
                             prop_assert_eq!(all_set(copy), published.clone());
                             prop_assert_eq!(published_set(copy), published);
                             prop_assert!(!copy.has_unpublished_changes());
-                            *cursor = doc.published_heads();
+                            *cursor = doc.0.published_head_hashes();
                             // Replay is idempotent.
                             prop_assert_eq!(copy.load_incremental(&inc).unwrap(), 0);
                         }
@@ -1188,4 +1277,61 @@ mod properties {
             }
         }
     }
+}
+
+/// What an attested document's state shows to every caller, independent of
+/// internal ordering.
+fn attested_observables(
+    doc: &crate::automerge::Automerge<crate::hash_retention::Full, crate::signing::Runtime>,
+) -> impl PartialEq + std::fmt::Debug {
+    let state = doc.attestation.attested().unwrap();
+    let graph = &doc.change_graph;
+    let mut signed: Vec<ChangeHash> = state
+        .signatures
+        .keys()
+        .map(|node| graph.hash_for_node(*node).unwrap())
+        .collect();
+    signed.sort_unstable();
+    let mut fragments: Vec<_> = state
+        .fragment_heads(graph, &doc.authors, ..)
+        .iter()
+        .map(|fragment| graph.fragment_hashes(fragment))
+        .collect();
+    fragments.sort_unstable_by_key(|fragment| fragment.head);
+    let mut ready: Vec<_> = state
+        .fragment_readiness
+        .required_frontiers()
+        .map(|node| graph.hash_for_node(*node).unwrap())
+        .collect();
+    ready.sort_unstable();
+    (
+        signed,
+        fragments,
+        ready,
+        format!("{:?}", state.published.clock),
+        doc.save(),
+        doc.get_heads(),
+    )
+}
+
+#[test]
+fn adopting_a_verified_snapshot_matches_admitting_its_groups() {
+    let (alice, _, _) = fully_published_multi_actor_history();
+    let bytes = alice.save();
+    let adopted = Automerge::load_with_options(&bytes, load_opts(200)).unwrap();
+
+    let (groups, failure) = crate::storage::load::parse_groups_signed(&bytes);
+    assert!(failure.is_none());
+    let mut admitted = Automerge::from_config(
+        crate::Config::default()
+            .attested(author(&key(200)))
+            .unwrap(),
+    );
+    let groups = admitted.0.expand_signed_snapshots(groups).unwrap();
+    admitted.0.admit_loaded_groups(groups).unwrap();
+
+    assert_eq!(
+        attested_observables(&adopted.0),
+        attested_observables(&admitted.0)
+    );
 }

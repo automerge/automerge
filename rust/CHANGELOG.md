@@ -1,3 +1,100 @@
+## Unreleased
+
+### Breaking Changes
+
+* `PatchLog` is gone, along with `make_patches`, the `*_log_patches` methods,
+  `transaction_log_patches`, `transact_and_log_patches(_with)`,
+  `LoadOptions::patch_log`, `Success::patch_log` and `PatchLogMismatch`. To see
+  what an operation changed, take the heads before it and call
+  `diff(&before, &after)` afterwards. `Transaction::commit` now returns just the
+  change hash, `OwnedTransaction::commit` the document and the hash,
+  `Automerge::transaction_at` and `into_transaction` no longer take a patch log,
+  and `LoadOptions` no longer has a lifetime parameter.
+* Patches describe the net change between two states of the document. Their
+  order and grouping can differ from the operation-by-operation patches the
+  patch log produced (for example a conflict may arrive as a put marked
+  `conflict: true`), but applying them still takes the old state to the new.
+* The sync protocol has moved to the `automerge-sync` crate. Its types and
+  `SyncDoc` trait are unchanged apart from `receive_sync_message_log_patches`:
+  change `automerge::sync::…` imports to `automerge_sync::…`, and import
+  `automerge_sync::AutoCommitSync` for `AutoCommit::sync()` and
+  `has_our_changes()`.
+* The experimental bundle API (`bundle`, `bundle_fragments`,
+  `BundleChangeIter` and `AutomergeError::Unbundle`) is gone, and `Bundle` and
+  `BundleChange` now name the new bundle format (see Added). Bundles that API
+  saved in 0.8 to 0.12 (chunk type 3, now called BundleV0) still load.
+* `AutomergeError` has new variants (`AuditModeRequired`, `InvalidChangeId`,
+  `DecodeBundle`, `InvalidFragment`, `MalformedBundle`, `UnretainedHashes`).
+  The payloads `automerge::error::MissingDep` and
+  `automerge::error::UnretainedHashes` can now be named.
+* `Automerge::load_with` (deprecated since 0.5.2) is removed; use
+  `load_with_options`. `AutoCommit::load_with` remains.
+* `transaction_at` and `into_transaction` return `AutomergeError` rather than
+  `PatchLogMismatch`.
+* `has_our_changes` is now a method of `automerge_sync::SyncDoc` rather than
+  of `Automerge`, so implementors of `SyncDoc` must provide it.
+* `automerge-c` is 0.3.0, needs Rust 1.90 and links against `automerge-sync`.
+  Its C API is unchanged.
+* An actor's first author association is permanent, including an anonymous
+  one: a change, bundle or document naming a different author for a bound
+  actor is rejected.
+* Sync access is acquired with `automerge_sync::AutomergeSync::sync()` and
+  `automerge_sync::AutoCommitSync::sync()`.
+* Loading an unattested document rejects signed input rather than discarding its
+  signatures: a change, bundle or document followed by a signatures chunk
+  fails with `SignedContent`, and nothing of it is applied. A damaged or
+  repeated signatures chunk fails the content it follows, and `rescue` refuses
+  signed data with `AttestationError::RescueNotSupported`. An unknown chunk type is
+  reported as `UnknownChunkType`.
+
+### Added
+
+* `automerge::next`: `Automerge` and `AutoCommit` types which keep only the
+  change hashes a document needs rather than the hash of every change in its
+  history, which makes them smaller and faster to load. They name history by
+  `ChangeId` (an actor and sequence number), return errors where an operation
+  needs history the document has not kept, and save in a compact bundle
+  format by default (`SaveFormat::Legacy` writes the document format older
+  versions read). The default types convert with `into_next()`, and next
+  documents back with `into_audit()`, which recomputes every hash.
+* `ChangeId`, `Bundle` and the bundle loader: every type loads bundles
+  (chunk type 5) as well as everything earlier versions saved.
+* `next::SignedAutomerge` and `next::SignedAutoCommit` are `next` documents
+  that sign: they keep only the hashes signing needs, are made with
+  `signed(config)` and `load_signed(data, options)`, and save their published
+  history as one bundle carrying its signatures. The plain `next` types
+  refuse an attested configuration with `AttestationError::SignedTypeRequired`.
+* The `next` types have the write-frontier methods (`mask_author` and the
+  rest, and `write_frontier`), and name the heads by `ChangeId`.
+* `ViewPoint` and `WriteFrontier` are generic over how changes are named,
+  defaulting to `ChangeHash`. The `next` types use `ViewPoint<ChangeId>` and
+  `WriteFrontier<ChangeId>` (`next::ViewPoint`, `next::WriteFrontier`), built
+  with `From`, and have the same `view_point` and `view_at` methods; their
+  `*_at`, `diff`, `diff_obj` and `fork_at` take `impl Into<ViewPoint<ChangeId>>`.
+* The `next` types have `published_heads`, `fragments_since` and
+  `fragments_since_meta`, which take and return `ChangeId`s. The default types
+  keep the `ChangeHash` signatures of 0.13.0.
+
+### Changed
+
+* A change that fails to apply (a malformed actor or op data) returns an
+  error rather than panicking. The batch of ready changes it arrived in, or
+  the queued bundle, is dropped, so later applies and saves are unaffected.
+* Bundles whose dependencies are missing are queued by `load`,
+  `load_incremental` and `apply_fragments` until the dependencies arrive,
+  rather than failing; `save` keeps them, and `get_missing_deps` reports
+  what they lack. `load` tolerates missing dependencies whenever the data
+  holds a document chunk or a bundle, not only when it starts with a document.
+* A legacy-format save writes queued bundles as their changes, so versions
+  which predate bundles can read it.
+* `load_incremental` skips a bundle whose heads the document already has
+  without decoding it.
+* `transaction_at` reuses the document's actor only when the heads cover all
+  of that actor's changes, and otherwise commits under a derived actor.
+* `VerificationMode::DontCheck`, and so `load_unverified_heads` and `rescue`,
+  loads documents with misordered marks. `rescue` no longer verifies heads.
+* `save` no longer panics on unused actors in release builds.
+
 ## 0.13.0
 
 ### Changed
