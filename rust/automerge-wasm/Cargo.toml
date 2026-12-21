@@ -32,7 +32,7 @@ default = []
 # wee_alloc = { version = "^0.4", optional = true }
 automerge = { path = "../automerge", features = ["wasm", "utf16-indexing"] }
 hex = "^0.4.3"
-itertools = "0.15.0"
+itertools = "0.16.0"
 js-sys = "^0.3"
 rustc-hash = "^2.1.1"
 serde = "^1.0"
