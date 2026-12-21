@@ -147,7 +147,11 @@ function applyDelPatch(
 ) {
   const { obj: parent, prop, parentPath } = pathElemAt(path, -1)
 
-  if (!(typeof prop === "number")) {
+  if (typeof parent === "object" && parent !== null && !Array.isArray(parent)) {
+    delete parent[prop]
+    return
+  }
+  if (typeof prop !== "number") {
     throw new RangeError(`index is not a number for patch`)
   }
   if (Array.isArray(parent)) {
@@ -157,9 +161,6 @@ function applyDelPatch(
       splice(doc as Doc<unknown>, parentPath, prop, patch.length || 1)
     } else {
       const { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
-      if (typeof prop !== "number") {
-        throw new RangeError(`index is not a number for patch`)
-      }
       const target = grandParent[grandParentProp]
       if (target == null || typeof target !== "string") {
         throw new RangeError(`target is not a string for patch`)
@@ -169,7 +170,7 @@ function applyDelPatch(
       grandParent[grandParentProp] = newString
     }
   } else {
-    throw new RangeError(`target is not an array or string for patch`)
+    throw new RangeError(`target is not an array, string, or object for patch`)
   }
 }
 

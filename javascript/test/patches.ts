@@ -778,6 +778,30 @@ describe("patches", () => {
         assert.deepStrictEqual(doc.foo.bar, "qux")
       })
 
+      it("should apply a map deletion patch", () => {
+        let doc = Automerge.from<{ foo: { bar?: string } }>({
+          foo: { bar: "baz" },
+        })
+        const patch: Patch = {
+          action: "del",
+          path: ["foo", "bar"],
+        }
+        doc = Automerge.change(doc, d => Automerge.applyPatches(d, [patch]))
+        assert.deepStrictEqual(doc.foo.bar, undefined)
+      })
+
+      it("should apply a map deletion patch with numeric key", () => {
+        let doc = Automerge.from<{ foo: { 1?: string } }>({
+          foo: { 1: "baz" },
+        })
+        const patch: Patch = {
+          action: "del",
+          path: ["foo", "1"],
+        }
+        doc = Automerge.change(doc, d => Automerge.applyPatches(d, [patch]))
+        assert.deepStrictEqual(doc.foo[1], undefined)
+      })
+
       it("should apply a list update patch", () => {
         let doc = Automerge.from<{ foo: string[] }>({ foo: ["bar"] })
         const patch: Patch = {
@@ -1000,6 +1024,38 @@ describe("patches", () => {
         }
         Automerge.applyPatches(doc, [patch])
         assert.deepStrictEqual(doc.foo.bar, "qux")
+      })
+
+      it("replays a diff deleting a numeric-looking key on a plain map", () => {
+        const doc = Automerge.from<{ "0"?: number; keep: number }>({
+          "0": 1,
+          keep: 2,
+        })
+        const before = Automerge.getHeads(doc)
+        const changed = Automerge.change(doc, d => {
+          delete d["0"]
+        })
+        const patches = Automerge.diff(
+          changed,
+          before,
+          Automerge.getHeads(changed),
+        )
+        const copy = { "0": 1, keep: 2 }
+        Automerge.applyPatches(copy, patches)
+        assert.deepStrictEqual(copy, { keep: 2 })
+      })
+
+      it("rejects string indexes when deleting from a list or text", () => {
+        for (const foo of [["bar"], "bar"]) {
+          assert.throws(
+            () =>
+              Automerge.applyPatch(
+                { foo },
+                { action: "del", path: ["foo", "0"] },
+              ),
+            /index is not a number/,
+          )
+        }
       })
 
       it("should apply a list update patch", () => {
