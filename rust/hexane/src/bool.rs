@@ -1,5 +1,6 @@
 use crate::column::splice_bytes;
 use crate::encoder::BoolEncoder;
+use crate::encoding::{Bound, Limit, Unbounded};
 use crate::PackError;
 
 type Slab = crate::column::Slab<u8>;
@@ -758,6 +759,10 @@ impl<C: Codec> ColumnEncoding for BoolEncoding<C> {
     fn load_iter(data: &[u8], max_segments: usize) -> BoolLoadIter<'_, C> {
         BoolLoadIter::new(data, max_segments)
     }
+
+    fn load_iter_exactly_n(data: &[u8], n: usize, max_segments: usize) -> BoolLoadIter<'_, C> {
+        BoolLoadIter::new_exactly_n(data, n, max_segments)
+    }
 }
 
 // ── count_segments ───────────────────────────────────────────────────────────
@@ -960,9 +965,19 @@ pub struct BoolLoadIter<'a, C: Codec = Leb128> {
     target_segments: usize,
     /// items read so far, which bounds every slab's `len`
     len: usize,
+    limit: Option<Limit>,
 }
 
 impl<'a, C: Codec> BoolLoadIter<'a, C> {
+    /// Like [`new`](Self::new), for the column of exactly `n` items at the
+    /// front of `data`.
+    pub fn new_exactly_n(data: &'a [u8], n: usize, max_segments: usize) -> Self {
+        Self {
+            limit: Some(Limit::new(n)),
+            ..Self::new(data, max_segments)
+        }
+    }
+
     pub fn new(data: &'a [u8], max_segments: usize) -> Self {
         Self {
             data,
@@ -978,6 +993,7 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
             // on a false run.
             target_segments: ((max_segments / 2) & !1).max(2),
             len: 0,
+            limit: None,
         }
     }
 
@@ -996,8 +1012,29 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
     /// The next run, or `None` at end of input.
     #[inline]
     pub fn try_next_run(&mut self) -> Result<Option<Run<bool>>, PackError> {
+        match self.limit {
+            None => self.next_run_within(&mut Unbounded),
+            Some(limit) => self.next_run_bounded(limit),
+        }
+    }
+
+    // Out of line so the bounded loop's code doesn't stop the unbounded
+    // one, the document load path, from inlining its callees.
+    #[inline(never)]
+    fn next_run_bounded(&mut self, mut limit: Limit) -> Result<Option<Run<bool>>, PackError> {
+        let run = self.next_run_within(&mut limit);
+        self.limit = Some(limit);
+        run
+    }
+
+    #[inline(always)]
+    fn next_run_within<B: Bound>(&mut self, bound: &mut B) -> Result<Option<Run<bool>>, PackError> {
         loop {
+            if bound.done() {
+                return Ok(None);
+            }
             if self.pos >= self.data.len() {
+                bound.at_end()?;
                 return Ok(None);
             }
             let (cb, count) = C::read_count(&self.data[self.pos..]).ok_or(PackError::BadFormat)?;
@@ -1011,6 +1048,7 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
             if next_pos >= self.data.len() && count == 0 {
                 return Err(PackError::BadFormat);
             }
+            bound.take(count)?;
             let value = !self.run_index.is_multiple_of(2);
             self.pos = next_pos;
             self.run_index += 1;
@@ -1034,8 +1072,22 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
     }
 
     /// Drain and validate whatever the consumer did not pull, flush the
-    /// final slab, and return the finished slabs.
-    pub fn finalize(mut self) -> Result<Vec<Slab>, PackError> {
+    /// final slab, and return the finished slabs and the bytes read.
+    pub fn finalize_counted(self) -> Result<(Vec<Slab>, usize), PackError> {
+        match self.limit {
+            None => self.drain(Unbounded),
+            Some(limit) => self.drain_bounded(limit),
+        }
+    }
+
+    // Out of line for the same reason as `next_run_bounded`.
+    #[inline(never)]
+    fn drain_bounded(self, limit: Limit) -> Result<(Vec<Slab>, usize), PackError> {
+        self.drain(limit)
+    }
+
+    #[inline(always)]
+    fn drain<B: Bound>(mut self, mut bound: B) -> Result<(Vec<Slab>, usize), PackError> {
         let data = self.data;
         let mut slabs = std::mem::take(&mut self.slabs);
         let mut pos = self.pos;
@@ -1046,8 +1098,14 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
         let mut tail = self.tail;
         let target_segments = self.target_segments;
         let mut len = self.len;
+        // checked after the loop: an early return in it costs every run
+        let mut overflowed = false;
 
-        while pos < data.len() {
+        while !bound.done() {
+            if pos >= data.len() {
+                bound.at_end()?;
+                break;
+            }
             let (cb, count) = C::read_count(&data[pos..]).ok_or(PackError::BadFormat)?;
             tail = cb as u8;
             if count == 0 && run_index > 0 {
@@ -1057,11 +1115,14 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
             if next_pos >= data.len() && count == 0 {
                 return Err(PackError::BadFormat);
             }
+            bound.take(count)?;
             pos = next_pos;
             run_index += 1;
             // untrusted count: the column's length must fit a usize
-            len = len.checked_add(count).ok_or(PackError::BadFormat)?;
-            slab_items += count;
+            let (sum, carry) = len.overflowing_add(count);
+            len = sum;
+            overflowed |= carry;
+            slab_items = slab_items.wrapping_add(count);
             slab_segs += 1;
             if slab_segs >= target_segments {
                 slabs.push(Slab {
@@ -1075,6 +1136,9 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
                 slab_segs = 0;
             }
         }
+        if overflowed {
+            return Err(PackError::BadFormat);
+        }
         if slab_segs > 0 {
             slabs.push(Slab {
                 data: data[slab_start..pos].to_vec(),
@@ -1083,7 +1147,11 @@ impl<'a, C: Codec> BoolLoadIter<'a, C> {
                 tail,
             });
         }
-        Ok(slabs)
+        Ok((slabs, pos))
+    }
+
+    pub fn finalize(self) -> Result<Vec<Slab>, PackError> {
+        Ok(self.finalize_counted()?.0)
     }
 }
 
@@ -1102,8 +1170,8 @@ impl<'a, C: Codec> crate::encoding::LoadIterApi<'a, bool> for BoolLoadIter<'a, C
         self.slabs[i].len
     }
 
-    fn finalize(self) -> Result<Vec<Slab>, PackError> {
-        BoolLoadIter::finalize(self)
+    fn finalize_counted(self) -> Result<(Vec<Slab>, usize), PackError> {
+        BoolLoadIter::finalize_counted(self)
     }
 }
 

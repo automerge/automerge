@@ -24,7 +24,7 @@ ed25519-dalek = { version = "3.0", default-features = false, features = ["alloc"
 flate2 = { version = "^1.0.22", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4.3"
 hex = "^0.4.3"
-hexane = { version = "1.0.0-alpha.6", path = "../hexane" }
+hexane = { version = "1.0.0-alpha.7", path = "../hexane" }
 itertools = "0.15.0"
 leb128 = "^0.2.5"
 rustc-hash = "^2.1.1"
