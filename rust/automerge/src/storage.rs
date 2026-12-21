@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 pub(crate) mod bundle;
+pub(crate) mod bundle_next;
 pub(crate) mod change;
 mod chunk;
 pub(crate) mod columns;
@@ -20,6 +21,7 @@ pub use load::VerificationMode;
 
 pub(crate) use {
     bundle::{BundleMetadata, BundleStorage},
+    bundle_next::BundleNext,
     change::{AsChangeOp, Change, ChangeOp, Compressed, ReadChangeOpError},
     chunk::{CheckSum, Chunk, ChunkType, Header},
     columns::{ColumnSpec, Columns, RawColumn, RawColumns},

@@ -28,6 +28,7 @@ use crate::storage::document::ReconstructError;
 use crate::storage::load::{LoadedGroup, LoadedGroupBody};
 use crate::storage::signatures::HashEntries;
 use crate::storage::Document;
+use crate::Automerge;
 use crate::{Author, AutomergeError, Change, ChangeHash, Fragment, VerificationMode};
 
 use super::{has_signature, AttestedState};
@@ -126,30 +127,37 @@ pub(super) struct VerifiedSnapshot {
     pub(super) groups: Vec<LoadedGroup>,
 }
 
-/// Validate a signed snapshot without touching the receiving document.
-///
-/// Reconstructs the snapshot into a scratch document (checking heads, actor
-/// chains and author placement through the ordinary reconstruction rules),
-/// derives canonical candidates from that history, keeps those whose complete
-/// frontier proof is present and valid in `signatures`, and requires causal
-/// selection from an empty clock to publish every change. Bad surplus
-/// signatures are ignored; a missing or invalid required signature fails.
-pub(super) fn verify_snapshot(
+/// The history a signed snapshot holds, in a document of its own, checked by
+/// the ordinary reconstruction rules for heads, actor chains and author
+/// placement.
+pub(super) fn reconstruct_snapshot(
     document: &Document<'_>,
-    signatures: &HashEntries,
     text_encoding: crate::TextEncoding,
-) -> Result<VerifiedSnapshot, AutomergeError> {
+) -> Result<Automerge, AutomergeError> {
     // Head verification is never relaxed for signed snapshots: the proof is
     // checked against reconstructed hashes, and `VerificationMode::DontCheck`
     // is a debugging aid for unsigned data, not a grant of trust.
-    let scratch = document
+    document
         .reconstruct(VerificationMode::Check, text_encoding, Default::default())
         .map_err(|error| match error {
             ReconstructError::AuthorOnNonInitialSeq(seq, actor) => {
                 AutomergeError::AuthorOnNonInitialSeq(seq, actor)
             }
             other => crate::storage::load::Error::InflateDocument(Box::new(other)).into(),
-        })?;
+        })
+}
+
+/// Validate a signed snapshot, whose history `scratch` holds, without
+/// touching the receiving document.
+///
+/// Derives canonical candidates from that history, keeps those whose complete
+/// frontier proof is present and valid in `signatures`, and requires causal
+/// selection from an empty clock to publish every change. Bad surplus
+/// signatures are ignored; a missing or invalid required signature fails.
+pub(super) fn verify_snapshot(
+    scratch: &Automerge,
+    signatures: &HashEntries,
+) -> Result<VerifiedSnapshot, AutomergeError> {
     let graph = &scratch.change_graph;
     let all: HashSet<ChangeHash> = graph.applied_hashes().iter().copied().collect();
     if all.is_empty() {

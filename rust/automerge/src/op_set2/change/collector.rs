@@ -900,9 +900,8 @@ impl<'a> ChangeCollector<'a> {
             }
 
             let all_deps = BundleDeps::new(num_changes, &changes, deps);
-            let change = self.builders[change.builder]
-                .finish(&change, &all_deps, &mut self.mapper)
-                .unwrap();
+            let change =
+                self.builders[change.builder].finish(&change, &all_deps, &mut self.mapper)?;
 
             changes.push(Change::from(change));
         }

@@ -28,7 +28,7 @@ use crate::patches::{Patch, PatchAccumulator};
 use crate::staging::StagedChanges;
 use crate::storage::document::ReconstructError;
 use crate::storage::{
-    self, change, load, parse, Bundle, CompressConfig, Document, VerificationMode,
+    self, bundle_next, change, load, parse, Bundle, CompressConfig, Document, VerificationMode,
 };
 use crate::transaction::{
     self, CommitOptions, Failure, OwnedTransaction, Success, Transactable, Transaction,
@@ -1341,6 +1341,11 @@ impl Automerge {
                 changes,
                 false,
             ),
+            load::InitialLoad::History(changes) => {
+                let mut document = Self::new_with_encoding(options.text_encoding);
+                document.apply_changes(changes)?;
+                (document, Vec::new(), true)
+            }
         };
         tracing::trace!("loading remaining chunk groups");
         match reader.load_changes(options.text_encoding, &document.change_graph, mark_order) {
@@ -1681,19 +1686,32 @@ impl Automerge {
 
     /// Save the entirety of this document in a compact form.
     ///
-    /// In an attested document only *published* history is saved, as a
-    /// snapshot followed by the signatures chunk proving it; local drafts and
-    /// pending incoming groups stay in the live document. The actor table may
+    /// In an attested document only *published* history is saved, with the
+    /// signatures proving it; local drafts and pending incoming groups stay in
+    /// the live document. With [`SaveFormat::Document`] the actor table may
     /// include IDs used only by drafts; this is not a metadata-privacy boundary.
     /// See [`Self::save`].
     pub fn save_with_options(&self, options: SaveOptions) -> Vec<u8> {
         self.assert_no_unused_actors(true);
+        let bundled = options.format == SaveFormat::BundleNext;
         if self.attestation.is_attested() {
-            return self.save_published(options.compress());
+            return bundled
+                .then(|| self.save_published_bundle(options.deflate))
+                .flatten()
+                .unwrap_or_else(|| self.save_published(options.compress()));
         }
 
-        let doc = Document::new(&self.ops, &self.change_graph, options.compress());
-        let mut bytes = doc.into_bytes();
+        let mut bytes = if bundled && !self.change_graph.is_empty() {
+            bundle_next::encode_history(
+                &self.ops,
+                &self.change_graph,
+                &self.change_graph.seq_clock_for_heads(&self.get_heads()),
+                Vec::new(),
+                options.deflate,
+            )
+        } else {
+            Document::new(&self.ops, &self.change_graph, options.compress()).into_bytes()
+        };
 
         if options.retain_orphans {
             for orphaned in self.staged.iter() {
@@ -3221,6 +3239,19 @@ impl Default for Automerge {
     }
 }
 
+/// The format a save writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum SaveFormat {
+    /// A document chunk, which every release can load.
+    #[default]
+    Document,
+    /// EXPERIMENTAL: a type-5 bundle, which releases before 0.14 cannot load.
+    /// A document with no changes to save (none published, if it is attested)
+    /// is still saved as [`Self::Document`].
+    BundleNext,
+}
+
 /// Options to pass to [`Automerge::save_with_options()`] and [`crate::AutoCommit::save_with_options()`]
 #[derive(Debug)]
 pub struct SaveOptions {
@@ -3228,6 +3259,8 @@ pub struct SaveOptions {
     pub deflate: bool,
     /// Whether to save changes which we do not have the dependencies for
     pub retain_orphans: bool,
+    /// Which format to write
+    pub format: SaveFormat,
 }
 
 impl SaveOptions {
@@ -3245,6 +3278,7 @@ impl std::default::Default for SaveOptions {
         Self {
             deflate: true,
             retain_orphans: true,
+            format: SaveFormat::default(),
         }
     }
 }

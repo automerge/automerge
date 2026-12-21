@@ -270,7 +270,7 @@ impl Incoming<'_> {
         let changes = match group.body {
             // Signed snapshots are expanded into verified canonical groups
             // before admission; a snapshot reaching this point is bare.
-            LoadedGroupBody::Document(_) => {
+            LoadedGroupBody::Document(_) | LoadedGroupBody::History(_) => {
                 return Err(AttestationError::UnauthenticatedChanges.into())
             }
             LoadedGroupBody::Changes(changes) => changes,

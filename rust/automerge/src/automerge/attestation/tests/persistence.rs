@@ -26,6 +26,7 @@ fn chunk_types(bytes: &[u8]) -> Vec<ChunkType> {
             Chunk::CompressedChange(..) => ChunkType::Compressed,
             Chunk::Bundle(_) => ChunkType::Bundle,
             Chunk::Signatures(_) => ChunkType::Signatures,
+            Chunk::BundleNext(_) => ChunkType::BundleNext,
         });
         input = rest.reset();
     }
@@ -1163,6 +1164,159 @@ mod properties {
                 let bytes = doc.save();
                 prop_assert_eq!(all_set(&check_reload(&mut doc, &bytes)), published);
             }
+        }
+    }
+}
+
+fn save_bundle(doc: &Automerge) -> Vec<u8> {
+    doc.save_with_options(crate::SaveOptions {
+        format: crate::SaveFormat::BundleNext,
+        ..Default::default()
+    })
+}
+
+/// A document with a published level-1 fragment, a loose published change
+/// after it, and a draft.
+fn published_fragment_and_draft(k: &SigningKey) -> (Automerge, ChangeHash) {
+    let mut doc = signing_doc(k, 1);
+    append_at_level(&mut doc, None, 1, 0);
+    let fragment = append_at_level(&mut doc, None, 2, 1);
+    let loose = append_at_level(&mut doc, None, 3, 0);
+    sign_doc(&mut doc, fragment, k);
+    sign_doc(&mut doc, loose, k);
+    append_at_level(&mut doc, None, 4, 0);
+    assert_eq!(doc.published_heads(), vec![loose]);
+    (doc, loose)
+}
+
+#[test]
+fn a_bundle_save_of_an_attested_document_carries_its_published_history_and_proof() {
+    let k = key(7);
+    let (doc, head) = published_fragment_and_draft(&k);
+    let bytes = save_bundle(&doc);
+    assert_eq!(chunk_types(&bytes), vec![ChunkType::BundleNext]);
+
+    let loaded = Automerge::load_with_options(&bytes, load_opts(8)).unwrap();
+    assert_eq!(loaded.get_heads(), vec![head]);
+    assert_eq!(loaded.published_heads(), vec![head]);
+    assert_eq!(save_bundle(&loaded), bytes);
+
+    for incremental in [true, false] {
+        let mut receiver = signing_doc(&key(8), 2);
+        if incremental {
+            receiver.load_incremental(&bytes).unwrap();
+        } else {
+            receiver.apply_changes([bytes.clone()]).unwrap();
+        }
+        assert_eq!(receiver.published_heads(), vec![head]);
+    }
+}
+
+#[test]
+fn an_unattested_document_refuses_a_signed_bundle() {
+    let (doc, _) = published_fragment_and_draft(&key(7));
+    let bytes = save_bundle(&doc);
+    let is_refusal = |result: Result<(), AutomergeError>| {
+        matches!(
+            result,
+            Err(AutomergeError::Load(
+                crate::storage::load::Error::SignedContent
+            ))
+        )
+    };
+    assert!(is_refusal(Automerge::load(&bytes).map(drop)));
+    let mut receiver = Automerge::new();
+    assert!(is_refusal(receiver.load_incremental(&bytes).map(drop)));
+    assert!(is_refusal(receiver.apply_changes([bytes])));
+    assert!(receiver.get_heads().is_empty());
+}
+
+#[test]
+fn an_attested_document_refuses_a_bundle_without_its_whole_proof() {
+    let k = key(7);
+    let mut unsigned = Automerge::new();
+    unsigned
+        .apply_changes(published_fragment_and_draft(&k).0.get_changes(&[]))
+        .unwrap();
+    let bare = save_bundle(&unsigned);
+    assert!(Automerge::load_with_options(&bare, load_opts(8)).is_err());
+
+    // The last byte of the chunk is in its last signature.
+    let mut bytes = save_bundle(&published_fragment_and_draft(&k).0);
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    let mut rest = &bytes[9..];
+    leb128::read::unsigned(&mut rest).unwrap();
+    let body = rest.to_vec();
+    let forged = framed_raw(5, &body);
+    assert!(matches!(
+        Automerge::load_with_options(&forged, load_opts(8)),
+        Err(AutomergeError::Signing(_))
+    ));
+}
+
+#[test]
+fn a_bundle_save_with_nothing_published_loads_as_an_empty_attested_document() {
+    let mut doc = signing_doc(&key(7), 1);
+    append_at_level(&mut doc, None, 1, 0);
+    let loaded = Automerge::load_with_options(&save_bundle(&doc), load_opts(8)).unwrap();
+    assert!(loaded.get_heads().is_empty());
+}
+
+#[test]
+fn a_bundle_with_malformed_signatures_is_never_skipped() {
+    let bytes = save_bundle(&published_fragment_and_draft(&key(7)).0);
+    let mut rest = &bytes[9..];
+    leb128::read::unsigned(&mut rest).unwrap();
+    let truncated = framed_raw(5, &rest[..rest.len() - 1]);
+    let overlong = framed_raw(5, &[rest, &[1, 64]].concat());
+    let earlier = signing_doc(&key(9), 9).save();
+    for damaged in [truncated, overlong] {
+        for stream in [damaged.clone(), [earlier.clone(), damaged].concat()] {
+            let options = load_opts(8).on_partial_load(crate::OnPartialLoad::Ignore);
+            assert!(matches!(
+                Automerge::load_with_options(&stream, options),
+                Err(AutomergeError::Load(
+                    crate::storage::load::Error::InvalidSignatures(_)
+                ))
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_bundle_with_a_bad_checksum_is_skipped_wherever_the_damage_is() {
+    let earlier = signing_doc(&key(9), 9);
+    let bytes = save_bundle(&published_fragment_and_draft(&key(7)).0);
+    let mut rest = &bytes[9..];
+    leb128::read::unsigned(&mut rest).unwrap();
+    let mut damaged = framed_raw(5, &rest[..rest.len() - 1]);
+    damaged[4] ^= 1;
+    let stream = [earlier.save(), damaged].concat();
+    let options = load_opts(8).on_partial_load(crate::OnPartialLoad::Ignore);
+    let loaded = Automerge::load_with_options(&stream, options).unwrap();
+    assert_eq!(loaded.get_heads(), earlier.get_heads());
+}
+
+#[test]
+fn a_signatures_chunk_cannot_follow_a_type_5_bundle() {
+    let (doc, _) = published_fragment_and_draft(&key(7));
+    let signed = save_bundle(&doc);
+    let mut unsigned = Automerge::new();
+    unsigned.apply_changes(doc.get_changes(&[])).unwrap();
+    let signatures = framed_raw(4, &[0]);
+    for bundle in [signed, save_bundle(&unsigned)] {
+        let bytes = [bundle, signatures.clone()].concat();
+        for loaded in [
+            Automerge::load(&bytes),
+            Automerge::load_with_options(&bytes, load_opts(8)),
+        ] {
+            assert!(matches!(
+                loaded,
+                Err(AutomergeError::Load(
+                    crate::storage::load::Error::SignaturesAfterBundle
+                ))
+            ));
         }
     }
 }

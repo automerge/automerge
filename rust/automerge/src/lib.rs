@@ -300,7 +300,7 @@ pub use crate::automerge::attestation::{
     SignatureRejection, SigningRequest, SigningRequests,
 };
 pub use crate::automerge::{
-    attestation, Automerge, LoadOptions, OnPartialLoad, SaveOptions, StringMigration,
+    attestation, Automerge, LoadOptions, OnPartialLoad, SaveFormat, SaveOptions, StringMigration,
 };
 pub use author::Author;
 pub use autocommit::AutoCommit;

@@ -49,12 +49,22 @@ impl SignatureEntry {
     }
 
     fn encode(&self, buffer: &mut Vec<u8>) {
-        buffer.push(self.0.tag().inner_tag());
-        self.0.with_bytes(|bytes| {
-            leb128::write::unsigned(buffer, bytes.len() as u64).unwrap();
-            buffer.extend_from_slice(bytes);
-        });
+        encode_signature(&self.0, buffer);
     }
+}
+
+pub(crate) fn parse_signature(input: Input<'_>) -> ParseResult<'_, Signature, ParseError> {
+    let (i, entry) = SignatureEntry::parse(input)?;
+    Ok((i, entry.0))
+}
+
+/// Writes a signature as a signatures chunk entry does, after its hash.
+pub(crate) fn encode_signature(signature: &Signature, buffer: &mut Vec<u8>) {
+    buffer.push(signature.tag().inner_tag());
+    signature.with_bytes(|bytes| {
+        leb128::write::unsigned(buffer, bytes.len() as u64).unwrap();
+        buffer.extend_from_slice(bytes);
+    });
 }
 
 impl PartialOrd for SignatureEntry {

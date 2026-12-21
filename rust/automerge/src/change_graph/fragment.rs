@@ -29,6 +29,35 @@ impl FragmentCache {
         }
     }
 
+    /// The nodes whose hashes a document needs to export each cached fragment
+    /// whose head passes `include`: its members' parents outside it, and each
+    /// actor's last member.
+    pub(super) fn pinned_nodes(
+        &self,
+        graph: &ChangeGraph,
+        include: impl Fn(NodeIdx) -> bool,
+    ) -> Vec<NodeIdx> {
+        let mut pinned = Vec::new();
+        for fragment in self.fragments.iter().filter(|f| include(f.head)) {
+            let boundary = graph.calculate_clock(fragment.deps.iter().copied().collect());
+            let covered = |clock: &SeqClock, actor| {
+                clock.get_for_actor(&actor).map_or(0, |seq| seq.get()) as usize
+            };
+            for (actor, nodes) in graph.seq_index.iter().enumerate() {
+                let members = covered(&boundary, actor)..covered(&fragment.clock, actor);
+                let Some(members) = nodes.get(members) else {
+                    continue;
+                };
+                pinned.extend(members.last());
+                pinned.extend(members.iter().flat_map(|m| graph.parents(*m)).filter(|p| {
+                    let i = p.0 as usize;
+                    covered(&boundary, graph.actors[i].into()) >= graph.seq[i] as usize
+                }));
+            }
+        }
+        pinned
+    }
+
     /// Construct an empty clock with the same actor slots as this cache.
     pub(super) fn empty_clock(&self) -> SeqClock {
         self.top.empty_like()
@@ -202,10 +231,7 @@ impl FragmentCache {
     }
 
     pub(super) fn covers(&self, graph: &ChangeGraph, n: NodeIdx) -> bool {
-        let actor = graph.actors[n.0 as usize].into();
-        self.top
-            .get_for_actor(&actor)
-            .is_some_and(|seq| seq.get() >= graph.seq[n.0 as usize])
+        graph.is_covered(n, &self.top)
     }
 }
 

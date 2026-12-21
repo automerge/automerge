@@ -22,7 +22,7 @@ use crate::storage::load::{
 use crate::storage::parse;
 use crate::storage::parse::Input;
 use crate::storage::signatures::{HashEntries, SignaturesChunk};
-use crate::storage::{Bundle, Chunk, ChunkType, Document, Header};
+use crate::storage::{Bundle, BundleNext, Chunk, ChunkType, Document, Header};
 use crate::types::TextEncoding;
 
 type GroupResult<'a> = Result<Option<ReadChunkGroup<'a>>, Error<'a>>;
@@ -37,6 +37,7 @@ pub(crate) enum ChunkBody<'a> {
     Change(Change),
     CompressedChange(Change),
     Bundle(Bundle),
+    BundleNext(Box<BundleNext>),
     Document(Document<'a>),
 }
 
@@ -59,6 +60,7 @@ impl<'a> BodyOrSignatures<'a> {
                 .map(Box::new)
                 .map(Self::Body)
                 .map_err(|e| LoadError::InvalidBundleColumn(e.into())),
+            Chunk::BundleNext(bundle) => Ok(Self::Body(Box::new(ChunkBody::BundleNext(bundle)))),
             Chunk::CompressedChange(change, compressed) => {
                 Change::new_from_unverified(change, Some(compressed.into_owned()))
                     .map(ChunkBody::CompressedChange)
@@ -84,10 +86,14 @@ pub(crate) struct ChunkGroup<'a> {
 }
 
 impl<'a> ChunkGroup<'a> {
-    fn new(body: Box<ChunkBody<'a>>) -> Self {
+    fn new(mut body: Box<ChunkBody<'a>>) -> Self {
+        let embedded = match &mut *body {
+            ChunkBody::BundleNext(bundle) => bundle.take_signatures(),
+            _ => None,
+        };
         Self {
             body,
-            signatures: None,
+            signatures: embedded.map(SignaturesChunk::encode),
         }
     }
 
@@ -96,7 +102,13 @@ impl<'a> ChunkGroup<'a> {
         remaining: Input<'a>,
         signatures: SignaturesChunk<'a>,
     ) -> Result<Self, Error<'a>> {
-        if self.signatures.is_some() {
+        if matches!(*self.body, ChunkBody::BundleNext(_)) {
+            Err(Error {
+                remaining,
+                error: LoadError::SignaturesAfterBundle,
+                kind: FailureKind::Signatures,
+            })
+        } else if self.signatures.is_some() {
             Err(Error::duplicate_signatures(remaining))
         } else {
             self.signatures = Some(signatures);
@@ -124,6 +136,14 @@ impl ChunkGroup<'_> {
             ChunkBody::Bundle(bundle) => bundle
                 .to_changes()
                 .map_err(|e| LoadError::InvalidBundleChange(e.into())),
+            ChunkBody::BundleNext(bundle) => {
+                if bundle.named_hashes().all(|h| current.has_change(&h)) {
+                    return Ok(Vec::new());
+                }
+                bundle
+                    .to_changes()
+                    .map_err(|e| LoadError::InvalidBundleChange(e.into()))
+            }
             ChunkBody::Document(document) => {
                 if document.heads().iter().all(|head| current.has_change(head)) {
                     return Ok(Vec::new());
@@ -148,6 +168,8 @@ pub(crate) enum InitialLoad<T> {
     Document(T),
     /// Changes to apply to a newly created document.
     Changes(Vec<Change>),
+    /// A snapshot in the form of changes, which lack no dependency.
+    History(Vec<Change>),
 }
 
 /// A complete chunk group together with its starting position in the input.
@@ -197,6 +219,15 @@ impl<'a> ReadChunkGroup<'a> {
                     .map_err(|e| LoadError::InvalidBundleChange(e.into()))?;
                 Ok(InitialLoad::Changes(changes))
             }
+            ChunkBody::BundleNext(bundle) => {
+                let changes = bundle
+                    .to_changes()
+                    .map_err(|e| LoadError::InvalidBundleChange(e.into()))?;
+                Ok(match bundle.is_closed() {
+                    true => InitialLoad::History(changes),
+                    false => InitialLoad::Changes(changes),
+                })
+            }
             ChunkBody::Document(document) => from_document(document).map(InitialLoad::Document),
         }
     }
@@ -222,6 +253,15 @@ impl<'a> ReadChunkGroup<'a> {
                     .to_changes()
                     .map_err(|e| LoadError::InvalidBundleChange(e.into()))?;
                 LoadedGroupBody::Changes(changes)
+            }
+            ChunkBody::BundleNext(bundle) => {
+                let changes = bundle
+                    .to_changes()
+                    .map_err(|e| LoadError::InvalidBundleChange(e.into()))?;
+                match bundle.is_closed() && signatures.is_some() {
+                    true => LoadedGroupBody::History(changes),
+                    false => LoadedGroupBody::Changes(changes),
+                }
             }
             ChunkBody::Document(document) => {
                 LoadedGroupBody::Document(Box::new(document.into_owned()))
@@ -637,13 +677,15 @@ impl<'a> ChunkReader<'a> {
         // The prefix identifies which group a later decoding/checksum failure
         // belongs to. Known metadata must never be treated as a new body.
         let failed = |error| match chunk_type {
-            ChunkType::Document | ChunkType::Change | ChunkType::Compressed | ChunkType::Bundle => {
-                ChunkEvent::BodyFailed(Error {
-                    remaining: start,
-                    error,
-                    kind: FailureKind::Body,
-                })
-            }
+            ChunkType::Document
+            | ChunkType::Change
+            | ChunkType::Compressed
+            | ChunkType::Bundle
+            | ChunkType::BundleNext => ChunkEvent::BodyFailed(Error {
+                remaining: start,
+                error,
+                kind: FailureKind::Body,
+            }),
             ChunkType::Signatures => ChunkEvent::MetadataFailed(Error {
                 remaining: start,
                 error,
@@ -652,6 +694,17 @@ impl<'a> ChunkReader<'a> {
         };
         let (remaining, chunk) = match Chunk::parse(start) {
             Ok(parsed) => parsed,
+            // The proof failed with the body it is part of, and not that of
+            // the preceding group.
+            Err(parse::ParseError::Error(chunk::error::Chunk::BundleNext(error)))
+                if error.is_in_signatures() && checksum_valid(start) =>
+            {
+                return ChunkEvent::BodyFailed(Error {
+                    remaining: start,
+                    error: LoadError::InvalidSignatures(error.into()),
+                    kind: FailureKind::Signatures,
+                });
+            }
             Err(error) => return failed(LoadError::Parse(error.into())),
         };
         if !chunk.checksum_valid() {
@@ -670,6 +723,10 @@ impl<'a> ChunkReader<'a> {
             }
         }
     }
+}
+
+fn checksum_valid(start: Input<'_>) -> bool {
+    Header::parse::<chunk::error::Header>(start).is_ok_and(|(_, header)| header.checksum_valid())
 }
 
 #[cfg(test)]

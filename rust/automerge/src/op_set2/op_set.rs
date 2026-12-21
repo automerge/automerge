@@ -1593,6 +1593,37 @@ impl OpSet {
         Ok(op_set)
     }
 
+    /// In wire order.
+    pub(crate) fn save_as_bundle(&self) -> Vec<Vec<u8>> {
+        let mut no_counts = hexane::Encoder::<u32>::default();
+        let mut no_hints = hexane::DeltaEncoder::<Option<i64>>::default();
+        no_counts.append_n(0, self.len());
+        no_hints.append_n(None, self.len());
+        let c = &self.cols;
+        vec![
+            c.obj_actor.save(),
+            c.obj_ctr.save(),
+            c.key_str.save(),
+            c.id_actor.save(),
+            c.id_ctr.save(),
+            c.insert.save(),
+            c.action.save(),
+            c.value_meta.save(),
+            c.value.save(),
+            no_counts.save(),
+            Vec::new(),
+            Vec::new(),
+            c.key_actor.save(),
+            c.key_ctr.save(),
+            no_hints.save(),
+            c.succ_count.save(),
+            c.succ_actor.save(),
+            c.succ_ctr.save(),
+            c.expand.save(),
+            c.mark_name.save(),
+        ]
+    }
+
     pub(crate) fn export(&self) -> (RawColumns<Uncompressed>, Vec<u8>) {
         self.cols.export()
     }

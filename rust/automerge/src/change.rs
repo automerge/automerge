@@ -150,7 +150,9 @@ impl Change {
             ChunkBody::Change(change) | ChunkBody::CompressedChange(change) => {
                 Ok(ParsedChange { change, signatures })
             }
-            ChunkBody::Bundle(_) | ChunkBody::Document(_) => Err(LoadError::WrongChunkType),
+            ChunkBody::Bundle(_) | ChunkBody::BundleNext(_) | ChunkBody::Document(_) => {
+                Err(LoadError::WrongChunkType)
+            }
         }
     }
 

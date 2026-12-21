@@ -46,6 +46,7 @@ impl Automerge {
             if groups.iter().any(|group| group.signatures.is_none()) {
                 return Err(AttestationError::UnauthenticatedChanges.into());
             }
+            let groups = self.expand_signed_snapshots(groups)?;
             self.admit_loaded_groups(groups)
         } else {
             // Unattested documents never strips a proof: decoded, parsed and encoded
@@ -54,7 +55,7 @@ impl Automerge {
                 return Err(crate::storage::load::Error::SignedContent.into());
             }
             let changes = groups.into_iter().flat_map(|group| match group.body {
-                LoadedGroupBody::Changes(changes) => changes,
+                LoadedGroupBody::Changes(changes) | LoadedGroupBody::History(changes) => changes,
                 LoadedGroupBody::Document(_) => {
                     unreachable!("apply_changes inputs exclude snapshots")
                 }

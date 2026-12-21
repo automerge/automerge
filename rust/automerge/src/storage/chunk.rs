@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 pub(crate) mod group;
 
 use super::{
-    change::Unverified, parse, signatures::SignaturesChunk, BundleStorage, Change, Compressed,
-    Document, MAGIC_BYTES,
+    change::Unverified, parse, signatures::SignaturesChunk, BundleNext, BundleStorage, Change,
+    Compressed, Document, MAGIC_BYTES,
 };
 use crate::{columnar::encoding::leb128::ulebsize, ChangeHash};
 
@@ -19,13 +19,14 @@ pub(crate) enum Chunk<'a> {
     Document(Document<'a>),
     Change(Change<'a, Unverified>),
     Bundle(BundleStorage<'a, Unverified>),
+    BundleNext(Box<BundleNext>),
     CompressedChange(Change<'static, Unverified>, Compressed<'a>),
     Signatures(SignaturesChunk<'a>),
 }
 
 pub(crate) mod error {
     use super::parse;
-    use crate::storage::{bundle, change, document, signatures};
+    use crate::storage::{bundle, bundle_next, change, document, signatures};
 
     #[derive(thiserror::Error, Debug)]
     pub(crate) enum Chunk {
@@ -35,6 +36,8 @@ pub(crate) mod error {
         Leb128(#[from] parse::leb128::Error),
         #[error("failed to parse bundle: {0}")]
         Bundle(#[from] bundle::ParseError),
+        #[error("failed to parse bundle: {0}")]
+        BundleNext(#[from] bundle_next::ParseError),
         #[error("failed to parse header: {0}")]
         Header(#[from] Header),
         #[error("bad change chunk: {0}")]
@@ -115,6 +118,11 @@ impl<'a> Chunk<'a> {
                 }
                 Chunk::Bundle(bundle)
             }
+            ChunkType::BundleNext => {
+                let bundle = BundleNext::parse_following_header(chunk_input, header)
+                    .map_err(|e| parse::ParseError::Error(e.into()))?;
+                Chunk::BundleNext(Box::new(bundle))
+            }
             ChunkType::Signatures => {
                 let (remaining, signatures) =
                     SignaturesChunk::parse_following_header(chunk_input, header)
@@ -136,6 +144,7 @@ impl<'a> Chunk<'a> {
                 compressed.checksum() == change.checksum() && change.checksum_valid()
             }
             Self::Bundle(b) => b.checksum_valid(),
+            Self::BundleNext(b) => b.checksum_valid(),
             Self::Signatures(s) => s.checksum_valid(),
         }
     }
@@ -148,6 +157,7 @@ pub(crate) enum ChunkType {
     Compressed,
     Bundle,
     Signatures,
+    BundleNext,
 }
 
 impl TryFrom<u8> for ChunkType {
@@ -160,6 +170,7 @@ impl TryFrom<u8> for ChunkType {
             2 => Ok(Self::Compressed),
             3 => Ok(Self::Bundle),
             4 => Ok(Self::Signatures),
+            5 => Ok(Self::BundleNext),
             other => Err(other),
         }
     }
@@ -173,6 +184,7 @@ impl From<ChunkType> for u8 {
             ChunkType::Compressed => 2,
             ChunkType::Bundle => 3,
             ChunkType::Signatures => 4,
+            ChunkType::BundleNext => 5,
         }
     }
 }
@@ -365,6 +377,7 @@ mod tests {
             ChunkType::Compressed,
             ChunkType::Bundle,
             ChunkType::Signatures,
+            ChunkType::BundleNext,
         ] {
             let header = Header::new(chunk_type, &[1, 2, 3]);
             let mut bytes = Vec::new();
@@ -451,6 +464,7 @@ mod tests {
             (ChunkType::Change, 1u8),
             (ChunkType::Compressed, 2u8),
             (ChunkType::Bundle, 3u8),
+            (ChunkType::BundleNext, 5u8),
         ] {
             assert_eq!(u8::from(chunk_type), byte);
             assert_eq!(ChunkType::try_from(byte), Ok(chunk_type));
@@ -459,7 +473,7 @@ mod tests {
 
     #[test]
     fn unassigned_chunk_types_return_the_original_byte() {
-        for byte in 5u8..=u8::MAX {
+        for byte in 6u8..=u8::MAX {
             assert_eq!(ChunkType::try_from(byte), Err(byte));
         }
     }

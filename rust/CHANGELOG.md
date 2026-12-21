@@ -1,5 +1,15 @@
 ## 0.14.0
 
+### Added
+
+* EXPERIMENTAL: `SaveOptions::format` chooses the format a save writes.
+  `SaveFormat::BundleNext` writes a type-5 bundle, which also holds what a
+  document that does not keep every change's hash needs. The default,
+  `SaveFormat::Document`, is unchanged. An attested document's bundle holds
+  its published history and the signatures for it.
+* `load` and `load_incremental` accept type-5 bundles. Earlier releases cannot
+  read them.
+
 ### Changed
 
 * Applying changes merges each batch into the document in a single pass
@@ -40,6 +50,8 @@
   never did.
 * `Automerge::load_with` (deprecated since 0.5.2) is removed; use
   `load_with_options`. `AutoCommit::load_with` remains.
+* `SaveOptions` has a new field, `format`. Code that lists every field needs
+  `..Default::default()`.
 
 ### Fixed
 

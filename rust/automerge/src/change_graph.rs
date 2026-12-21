@@ -24,6 +24,7 @@ mod boundary_memo;
 use boundary_memo::BoundaryMemo;
 mod fragment;
 use fragment::FragmentCache;
+mod members;
 
 /// The graph of changes
 ///
@@ -61,7 +62,7 @@ pub(crate) struct ChangeGraphCols(ChangeGraph);
 const CACHE_STEP: u32 = 16;
 
 #[derive(Hash, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct NodeIdx(u32);
+pub(crate) struct NodeIdx(u32);
 
 impl Add<usize> for NodeIdx {
     type Output = Self;
@@ -316,7 +317,7 @@ impl ChangeGraph {
     /// operations.
     ///
     /// Relies on an actor's sequence numbers being contiguous, so that
-    /// [`ChangeGraph::seq_for_actor`] names its latest change: [`ChangeGraph::add_change`]
+    /// [`ChangeGraph::seq_for_actor`] names its latest change: [`ChangeGraph::add_changes`]
     /// asserts this, and non-contiguous sequences are rejected on load before
     /// the graph is built.
     pub(crate) fn is_actor_chain_within(&self, actor_index: usize, seq_clock: &SeqClock) -> bool {
@@ -1106,6 +1107,31 @@ impl ChangeGraph {
             let edge = &self.edges[this_edge_idx.get()];
             edge_idx = edge.next;
             Some(edge.target)
+        })
+    }
+
+    pub(crate) fn hash(&self, node: NodeIdx) -> ChangeHash {
+        self.hashes[node.0 as usize]
+    }
+
+    fn level(&self, node: NodeIdx) -> usize {
+        self.hash(node).fragment_level()
+    }
+
+    pub(crate) fn nodes_within(&self, clock: &SeqClock) -> BTreeSet<NodeIdx> {
+        self.nodes_by_actor(clock)
+            .flat_map(|(within, _)| within)
+            .copied()
+            .collect()
+    }
+
+    fn nodes_by_actor<'a>(
+        &'a self,
+        clock: &'a SeqClock,
+    ) -> impl Iterator<Item = (&'a [NodeIdx], &'a [NodeIdx])> {
+        self.seq_index.iter().enumerate().map(|(actor, nodes)| {
+            let covered = clock.get_for_actor(&actor).map_or(0, |seq| seq.get());
+            nodes.split_at(covered as usize)
         })
     }
 
@@ -2666,6 +2692,12 @@ impl Fragment {
                     .map_err(|e| LoadError::InvalidBundleChange(e.into()))?;
                 let deps = bundle.deps().to_vec();
                 (changes, deps)
+            }
+            ChunkBody::BundleNext(bundle) => {
+                let changes = bundle
+                    .to_changes()
+                    .map_err(|e| LoadError::InvalidBundleChange(e.into()))?;
+                (changes, bundle.deps().to_vec())
             }
             ChunkBody::Document(_) => return Err(InvalidFragmentBytes::WrongChunkType),
         };

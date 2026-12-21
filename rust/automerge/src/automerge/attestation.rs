@@ -102,7 +102,7 @@ mod requests;
 
 use crate::storage::document::CompressConfig;
 use crate::storage::load::{LoadedGroup, LoadedGroupBody};
-use crate::storage::Document;
+use crate::storage::{bundle_next, Document};
 use crate::AutomergeError;
 pub use batch::{
     PublicationError, SignatureBatchOutcome, SignatureInsertError, SignatureInsertOutcome,
@@ -973,8 +973,42 @@ impl Automerge {
         let AttestationState::Attested(attested) = &self.attestation else {
             unreachable!("published save requires an attested document");
         };
-        let cover = persistence::published_cover(&self.change_graph, &self.authors, attested);
-        let entries: Vec<(ChangeHash, Signature)> = cover
+        let entries = HashEntries::canonicalize(self.published_proof(attested))
+            .expect("one signature per distinct frontier is within wire limits");
+
+        let document = Document::at_clock(
+            &self.ops,
+            &self.change_graph,
+            &attested.published.clock,
+            compress,
+        );
+        let mut bytes = document.into_bytes();
+        bytes.extend_from_slice(SignaturesChunk::encode(entries).bytes());
+        bytes
+    }
+
+    /// The published projection as one type-5 bundle carrying its proof;
+    /// `None` when nothing is published.
+    pub(crate) fn save_published_bundle(&self, deflate: bool) -> Option<Vec<u8>> {
+        let AttestationState::Attested(attested) = &self.attestation else {
+            unreachable!("published save requires an attested document");
+        };
+        let clock = &attested.published.clock;
+        if self.change_graph.heads_at_clock(clock).is_empty() {
+            return None;
+        }
+        Some(bundle_next::encode_history(
+            &self.ops,
+            &self.change_graph,
+            clock,
+            self.published_proof(attested),
+            deflate,
+        ))
+    }
+
+    /// A signature for each frontier of a published cover.
+    fn published_proof(&self, attested: &AttestedState) -> Vec<(ChangeHash, Signature)> {
+        persistence::published_cover(&self.change_graph, &self.authors, attested)
             .iter()
             .flat_map(|fragment| {
                 let requirements = self
@@ -995,19 +1029,7 @@ impl Automerge {
                     })
                     .collect::<Vec<_>>()
             })
-            .collect();
-        let entries = HashEntries::canonicalize(entries)
-            .expect("one signature per distinct frontier is within wire limits");
-
-        let document = Document::at_clock(
-            &self.ops,
-            &self.change_graph,
-            &attested.published.clock,
-            compress,
-        );
-        let mut bytes = document.into_bytes();
-        bytes.extend_from_slice(SignaturesChunk::encode(entries).bytes());
-        bytes
+            .collect()
     }
 
     /// Expand snapshot groups in a signed delivery into verified canonical
@@ -1023,9 +1045,17 @@ impl Automerge {
                     let Some(signatures) = &group.signatures else {
                         return Err(AttestationError::UnauthenticatedChanges.into());
                     };
-                    let snapshot =
-                        persistence::verify_snapshot(&document, signatures, self.text_encoding())?;
-                    expanded.extend(snapshot.groups);
+                    let history =
+                        persistence::reconstruct_snapshot(&document, self.text_encoding())?;
+                    expanded.extend(persistence::verify_snapshot(&history, signatures)?.groups);
+                }
+                LoadedGroupBody::History(changes) => {
+                    let Some(signatures) = &group.signatures else {
+                        return Err(AttestationError::UnauthenticatedChanges.into());
+                    };
+                    let mut history = Automerge::new_with_encoding(self.text_encoding());
+                    history.apply_changes(changes)?;
+                    expanded.extend(persistence::verify_snapshot(&history, signatures)?.groups);
                 }
                 LoadedGroupBody::Changes(_) => expanded.push(group),
             }

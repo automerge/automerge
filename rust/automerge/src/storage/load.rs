@@ -55,6 +55,8 @@ pub enum Error {
     DuplicateSignatures,
     #[error("attached signatures require loading as an attested document")]
     SignedContent,
+    #[error("a bundle carries its signatures; a signatures chunk cannot follow it")]
+    SignaturesAfterBundle,
 }
 
 pub(crate) enum LoadedChanges<'a> {
@@ -80,6 +82,9 @@ pub(crate) enum LoadedChanges<'a> {
 pub(crate) enum LoadedGroupBody {
     Document(Box<super::Document<'static>>),
     Changes(Vec<Change>),
+    /// Signed changes which depend on nothing else: a snapshot, whose proof
+    /// may be that of many fragments.
+    History(Vec<Change>),
 }
 
 /// A decoded change or bundle chunk together with its own optional trailing
@@ -99,7 +104,7 @@ impl LoadedGroup {
     /// Borrow the decoded changes without discarding their attached proof.
     pub fn changes(&self) -> &[Change] {
         match &self.body {
-            LoadedGroupBody::Changes(changes) => changes,
+            LoadedGroupBody::Changes(changes) | LoadedGroupBody::History(changes) => changes,
             // Snapshot groups are only constructed by the internal stream loader.
             LoadedGroupBody::Document(_) => &[],
         }
@@ -144,6 +149,18 @@ impl TryFrom<&[u8]> for LoadedGroup {
             ChunkBody::Bundle(bundle) => bundle
                 .to_changes()
                 .map_err(|error| Error::InvalidBundleChange(Box::new(error)))?,
+            ChunkBody::BundleNext(bundle) => {
+                let changes = bundle
+                    .to_changes()
+                    .map_err(|error| Error::InvalidBundleChange(Box::new(error)))?;
+                if bundle.is_closed() && signatures.is_some() {
+                    return Ok(Self {
+                        body: LoadedGroupBody::History(changes),
+                        signatures,
+                    });
+                }
+                changes
+            }
             ChunkBody::Document(_) => return Err(crate::LoadChangeError::WrongChunkType.into()),
         };
         Ok(Self {
