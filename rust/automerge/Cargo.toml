@@ -25,7 +25,7 @@ flate2 = { version = "^1.0.22", default-features = false, features = ["zlib-rs"]
 getrandom = "0.4.3"
 hex = "^0.4.3"
 hexane = { version = "1.0.0-alpha.6", path = "../hexane" }
-itertools = "0.15.0"
+itertools = "0.16.0"
 leb128 = "^0.2.5"
 rustc-hash = "^2.1.1"
 serde = { version = "^1.0", features = ["derive"] }
