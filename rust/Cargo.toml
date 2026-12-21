@@ -17,3 +17,10 @@ codegen-units = 1
 
 [profile.bench]
 debug = true
+
+# The shipped wasm: opt-level 3 is 9% larger for no consistent speed gain
+# (opt-level "s" is 43% smaller but 30-85% slower).
+[profile.wasm-release]
+inherits = "release"
+opt-level = 2
+

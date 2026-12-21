@@ -133,7 +133,7 @@ function buildWasm(outputDir, gitHead) {
   const toolchain = process.env.WASM_TOOLCHAIN ?? "nightly"
   const cargo = process.env.WASM_CARGO ?? `cargo +${toolchain}`
   execSync(
-    `${cargo} build --target wasm32-unknown-unknown --release ` +
+    `${cargo} build --target wasm32-unknown-unknown --profile wasm-release ` +
       "-Zbuild-std=std,panic_unwind",
     {
       cwd: automergeWasmPath,
@@ -145,8 +145,7 @@ function buildWasm(outputDir, gitHead) {
     rustProjectDir,
     "target",
     "wasm32-unknown-unknown",
-    "release",
-    //"debug",
+    "wasm-release",
     "automerge_wasm.wasm",
   )
 
