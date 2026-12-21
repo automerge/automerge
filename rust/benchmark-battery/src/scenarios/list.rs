@@ -17,18 +17,18 @@ pub fn benchmarks() -> Vec<SampledBenchmark> {
             list_cursor_now(hidden)
         }),
         SampledBenchmark::no_setup("list", "list/list_cursor_at", list_cursor_at),
-        SampledBenchmark::no_setup("list", "list/list_update_at", list_update_at),
-        SampledBenchmark::no_setup("list", "list/list_update_now", || list_update_now(masked)),
-        SampledBenchmark::no_setup("list", "list/list_update_now_hidden", || {
+        SampledBenchmark::accumulating("list", "list/list_update_at", list_update_at),
+        SampledBenchmark::accumulating("list", "list/list_update_now", || list_update_now(masked)),
+        SampledBenchmark::accumulating("list", "list/list_update_now_hidden", || {
             list_update_now(hidden)
         }),
-        SampledBenchmark::no_setup("list", "list/list_splice_index_now", || {
+        SampledBenchmark::accumulating("list", "list/list_splice_index_now", || {
             list_splice_index_now(masked)
         }),
-        SampledBenchmark::no_setup("list", "list/list_splice_index_now_hidden", || {
+        SampledBenchmark::accumulating("list", "list/list_splice_index_now_hidden", || {
             list_splice_index_now(hidden)
         }),
-        SampledBenchmark::no_setup("list", "list/list_splice_index_at", list_splice_index_at),
+        SampledBenchmark::accumulating("list", "list/list_splice_index_at", list_splice_index_at),
     ]
 }
 
