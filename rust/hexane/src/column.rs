@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use std::ops::{AddAssign, Range, SubAssign};
 
 use crate::btree::{FindByValue, FindByValueRange, SlabAgg, SlabBTree};
+use crate::edit::Edit;
 use crate::encoding::{ColumnEncoding, RunDecoder};
 use crate::index::ColumnIndex;
 use crate::PackError;
@@ -85,7 +86,7 @@ pub trait WeightFn<T: ColumnValueRef, C: Codec = Leb128>: Sealed {
     /// via `AddAssign`/`SubAssign`).  For the B-tree-backed path it only needs
     /// [`SlabAggregate`](SlabAggregate), which permits
     /// non-invertible aggregates like min/max.
-    type Weight: Clone + Default + std::fmt::Debug;
+    type Weight: Clone + Default + std::fmt::Debug + SlabAggregate;
     fn compute(slab: &Slab<TailOf<T, C>>) -> Self::Weight;
 
     /// `true` when `compute` has to re-decode the slab bytes (prefix sums,
@@ -106,6 +107,32 @@ pub trait WeightFn<T: ColumnValueRef, C: Codec = Leb128>: Sealed {
         count: usize,
         value: T::Get<'_>,
     ) -> Result<(), PackError>;
+
+    /// `true` when the weights of a column's slabs can overflow together
+    /// where none of them does on its own (prefix sums), so that every
+    /// load checks [`check_total`](Self::check_total), and every edit
+    /// [`check_splice`](Self::check_splice), before the weights reach the
+    /// index.
+    const CHECKS_TOTAL: bool = false;
+
+    /// Check that one column of `len` items can hold slabs of weights
+    /// `ws`. The default accepts any.
+    #[inline(always)]
+    fn check_total(_ws: &[Self::Weight], _len: usize) -> Result<(), PackError> {
+        Ok(())
+    }
+
+    /// Check that `index` can take `new` in place of the weights of slabs
+    /// `old`, leaving a column of `len` items; panic if not. The default
+    /// accepts any.
+    #[inline(always)]
+    fn check_splice<Idx: ColumnIndex<Self::Weight>>(
+        _index: &Idx,
+        _old: Range<usize>,
+        _new: &[Self::Weight],
+        _len: usize,
+    ) {
+    }
 }
 
 /// Default weight strategy: BIT stores only slab lengths.
@@ -189,14 +216,32 @@ pub(crate) fn try_merge_range_skeleton(
     let mut end = range.end;
 
     if !range.is_empty() {
-        // external right — keep merging outward
-        while try_merge_pair(end - 1, end) {}
-        // internal left
-        if (start..end).len() > 1 && try_merge_pair(end - 2, end - 1) {
+        // Only three slabs of a rebuilt range can be undersized, so only
+        // the pairs around them are worth testing — a splice that spills
+        // a thousand slabs should not walk them.
+        //
+        //   [ edited | spill | spill | … | spill | partial ]
+        //
+        // The spills in the middle were cut at the segment budget, so
+        // they are full by construction. What can be short is the *first*
+        // slab (a delete shrank the one being edited), the *last spill*
+        // (it holds whatever was left over), and the *last* slab (one a
+        // cascading delete only partly consumed). `check_invariants`
+        // asserts the result globally, so a violation of that reasoning
+        // fails the fuzz rather than passing silently.
+        //
+        // Right end first: merging there shortens the range, and the left
+        // end's indices do not move.
+        if end >= start + 3 && try_merge_pair(end - 3, end - 2) {
             end -= 1;
         }
-        // internal right
-        if (start..end).len() > 1 && try_merge_pair(start, start + 1) {
+        if end >= start + 2 && try_merge_pair(end - 2, end - 1) {
+            end -= 1;
+        }
+        // external right — keep merging outward
+        while try_merge_pair(end - 1, end) {}
+        // the edited slab against the first slab that follows it
+        if end >= start + 2 && try_merge_pair(start, start + 1) {
             end -= 1;
         }
         // external left — keep merging outward
@@ -221,12 +266,13 @@ pub(crate) fn normalize_range_max<R: std::ops::RangeBounds<usize>>(
     let start = match range.start_bound() {
         Bound::Unbounded => usize::MIN,
         Bound::Included(n) => *n,
-        Bound::Excluded(n) => *n - 1,
+        // past `usize::MAX` there are no items: saturating is exact
+        Bound::Excluded(n) => n.saturating_add(1),
     };
 
     let end = match range.end_bound() {
         Bound::Unbounded => max,
-        Bound::Included(n) => *n + 1,
+        Bound::Included(n) => n.saturating_add(1),
         Bound::Excluded(n) => *n,
     };
     if start > end {
@@ -306,6 +352,7 @@ pub(crate) fn find_slab_bit<W: SlabWeight>(bit: &[W], index: usize, n: usize) ->
 /// Object-safe view of a `Column` used by [`Iter`] for index-assisted
 /// slab lookups, independent of the column's `WF` / `Idx` parameters.
 pub(crate) trait ColumnRef<T: ColumnValueRef> {
+    fn len(&self) -> usize;
     fn find_slab(&self, index: usize) -> (usize, usize);
     fn slab_data(&self, index: usize) -> &[u8];
     fn slab_start(&self, index: usize) -> usize;
@@ -318,6 +365,10 @@ where
     WF: WeightFn<T, C>,
     Idx: ColumnIndex<WF::Weight>,
 {
+    fn len(&self) -> usize {
+        self.total_len
+    }
+
     fn find_slab(&self, index: usize) -> (usize, usize) {
         self.index.find_slab(index)
     }
@@ -354,7 +405,7 @@ impl<T: ColumnValueRef, C: Codec> Default for Iter<'_, T, C> {
             slabs: &[],
             col: None,
             slab_idx: 0,
-            decoder: T::Encoding::<C>::decoder(&[]),
+            decoder: T::Encoding::<C>::slab_decoder(&[], crate::sealed::Trusted),
             items_left: 0,
             slab_remaining: 0,
             pos: 0,
@@ -384,7 +435,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
                 return None;
             }
             self.slab_remaining = self.slabs[self.slab_idx].len;
-            self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+            self.decoder = T::Encoding::<C>::slab_decoder(
+                &self.slabs[self.slab_idx].data,
+                crate::sealed::Trusted,
+            );
         }
     }
 
@@ -407,9 +461,18 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
 
         // Use the column's index for O(log S) slab lookup.
         let target_pos = self.pos + n;
-        let col = self.col.unwrap();
-        let (si, offset) = col.find_slab(target_pos);
-        if !self.advance_to_slab(si, target_pos - offset) {
+        let (si, offset) = match self.col {
+            Some(col) => col.find_slab(target_pos),
+            // a default iterator: no column, no slabs
+            None => (0, target_pos),
+        };
+        // past the data (the window can run past it), stop at its end
+        let pos = if si < self.slabs.len() {
+            target_pos - offset
+        } else {
+            self.col.map_or(0, |col| col.slab_start(self.slabs.len()))
+        };
+        if !self.advance_to_slab(si, pos) {
             return None;
         }
         self.slab_remaining -= offset + 1;
@@ -421,7 +484,12 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.items_left, Some(self.items_left))
+        // the window (`set_max`) can run past the column's end
+        let left = match self.col {
+            Some(col) => self.items_left.min(col.len().saturating_sub(self.pos)),
+            None => 0,
+        };
+        (left, Some(left))
     }
 
     fn fold<B, F>(mut self, init: B, mut f: F) -> B
@@ -442,7 +510,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iterator for Iter<'a, T, C> {
                 if self.slab_idx >= self.slabs.len() {
                     break;
                 }
-                self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+                self.decoder = T::Encoding::<C>::slab_decoder(
+                    &self.slabs[self.slab_idx].data,
+                    crate::sealed::Trusted,
+                );
                 self.slab_remaining = self.slabs[self.slab_idx].len;
             }
         }
@@ -519,14 +590,27 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
     ///
     /// After this call the iterator yields the items in `range` and then
     /// returns `None`. Equivalent to `set_max(range.end)` followed by
-    /// `advance_to(range.start)`.
+    /// `advance_to(range.start)`. It moves only forwards: if `range`
+    /// starts before [`pos`](Self::pos), it yields the items from `pos()`
+    /// to `range.end`.
+    ///
+    /// ```
+    /// let col = hexane::Column::<u64>::from_values(vec![10, 20, 30, 40, 50]);
+    /// let mut it = col.iter();
+    /// it.shift(1..3);
+    /// assert_eq!(it.collect::<Vec<_>>(), vec![20, 30]);
+    /// let mut it = col.iter();
+    /// it.nth(2);
+    /// it.shift(1..4); // already at 3
+    /// assert_eq!(it.collect::<Vec<_>>(), vec![40]);
+    /// ```
     pub fn shift(&mut self, range: Range<usize>) {
         self.set_max(range.end);
         self.advance_to(range.start);
     }
 
     pub fn advance_by(&mut self, amount: usize) {
-        self.advance_to(self.pos + amount)
+        self.advance_to(self.pos.saturating_add(amount))
     }
 
     /// Returns the next run of identical values, merging across slab boundaries.
@@ -558,7 +642,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
                 return None;
             }
             self.slab_remaining = self.slabs[self.slab_idx].len;
-            self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+            self.decoder = T::Encoding::<C>::slab_decoder(
+                &self.slabs[self.slab_idx].data,
+                crate::sealed::Trusted,
+            );
         };
 
         let value = run.value;
@@ -575,7 +662,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
                 break;
             }
             self.slab_remaining = self.slabs[self.slab_idx].len;
-            self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+            self.decoder = T::Encoding::<C>::slab_decoder(
+                &self.slabs[self.slab_idx].data,
+                crate::sealed::Trusted,
+            );
 
             let _max = self.items_left.min(self.slab_remaining).min(max);
             if let Some(next_run) = self.decoder.next_run_max(_max) {
@@ -590,7 +680,10 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
                 } else {
                     // Value doesn't match — reset decoder so the consumed
                     // run can be re-read by subsequent calls.
-                    self.decoder = T::Encoding::<C>::decoder(&self.slabs[self.slab_idx].data);
+                    self.decoder = T::Encoding::<C>::slab_decoder(
+                        &self.slabs[self.slab_idx].data,
+                        crate::sealed::Trusted,
+                    );
                 }
             }
             break;
@@ -621,6 +714,9 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
             self.slab_idx = si;
             self.pos = pos;
             self.items_left = 0;
+            // else a later re-extend decodes items already passed
+            self.slab_remaining = 0;
+            self.decoder = T::Encoding::<C>::slab_decoder(&[], crate::sealed::Trusted);
             false
         } else {
             debug_assert!(pos >= self.pos);
@@ -628,7 +724,8 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
             self.pos = pos;
             self.slab_idx = si;
             self.slab_remaining = self.slabs[si].len;
-            self.decoder = T::Encoding::<C>::decoder(&self.slabs[si].data);
+            self.decoder =
+                T::Encoding::<C>::slab_decoder(&self.slabs[si].data, crate::sealed::Trusted);
             self.items_left -= skipped;
             true
         }
@@ -637,14 +734,17 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
 
 // ── copy_ranges support ─────────────────────────────────────────────────────
 
-/// Copy strategy - if you try to copy 1,000,000 items into a column with 10 items
-/// it will mem-swap the two columns, invert the ranges, and copy the 10 items in to
-/// the 1,000,000 instead
+/// Execution strategy for `copy_ranges`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CopyStrategy {
     Direct,
     Invert,
 }
+
+/// Safety factor favouring Direct in [`Column::copy_strategy`].  The
+/// seam term is already a gross upper bound, so 1 is not aggressive;
+/// see `copy_ranges_bench`.
+pub(crate) const COPY_INVERT_FACTOR: usize = 1;
 
 /// Clamp `ranges` to `len`, drop empties, merge touching neighbours,
 /// and assert ascending/non-overlapping.
@@ -676,11 +776,26 @@ pub(crate) fn normalize_ranges(
 /// One point of a multi-point [`Column::copy_ranges`]: at destination
 /// position `pos` (pre-splice coordinates), delete `delete` rows and
 /// insert the source rows `range`.
+///
+/// The default is *all of the source, inserted at the front, deleting
+/// nothing* — source ranges are clamped to the source's length, so
+/// `0..usize::MAX` is the whole column. Copying a whole column onto the
+/// end of another is then `Splice { pos: dst.len(), ..Default::default() }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Splice {
     pub pos: usize,
     pub delete: usize,
     pub range: Range<usize>,
+}
+
+impl Default for Splice {
+    fn default() -> Self {
+        Self {
+            pos: 0,
+            delete: 0,
+            range: 0..usize::MAX,
+        }
+    }
 }
 
 /// Normalize a multi-point splice list: clamp src ranges to `src_len`,
@@ -701,7 +816,11 @@ pub(crate) fn normalize_splices(
             sp.pos >= dst_pos,
             "destination regions must be ascending and non-overlapping"
         );
-        assert!(sp.pos + sp.delete <= dst_len, "splice out of bounds");
+        // `pos + delete` could overflow
+        assert!(
+            sp.pos <= dst_len && sp.delete <= dst_len - sp.pos,
+            "splice out of bounds"
+        );
         assert!(
             sp.range.start >= src_pos,
             "src ranges must be ascending and non-overlapping"
@@ -710,9 +829,17 @@ pub(crate) fn normalize_splices(
         src_pos = src_pos.max(sp.range.end);
         let start = sp.range.start.min(src_len);
         let end = sp.range.end.min(src_len);
-        if end == start && sp.delete == 0 {
+        // an empty range (a reversed one too, as a `Range`) copies
+        // nothing, and stays where the copying is: at the end of the last
+        // range kept, so the ranges kept still ascend
+        let (start, end) = if start < end {
+            (start, end)
+        } else if sp.delete == 0 {
             continue;
-        }
+        } else {
+            let at = out.last().map_or(0, |last| last.range.end);
+            (at, at)
+        };
         match out.last_mut() {
             Some(last) if last.pos + last.delete == sp.pos && last.range.end == start => {
                 last.delete += sp.delete;
@@ -763,7 +890,8 @@ impl IterState {
     /// Restores the iterator position in any column.
     ///
     /// Returns [`PackError::InvalidResume`] if `column` was mutated since
-    /// [`Iter::suspend`].
+    /// [`Iter::suspend`], or if the position doesn't fit it (a state taken
+    /// from another column).
     pub fn try_resume<'a, T, C, WF, Idx>(
         &self,
         column: &'a Column<T, C, WF, Idx>,
@@ -782,11 +910,15 @@ impl IterState {
         }
         let slabs = &column.slabs[..];
         if self.slab_idx >= slabs.len() {
+            // past the last slab: at or past the column's end
+            if self.pos < column.len() {
+                return Err(PackError::InvalidResume);
+            }
             return Ok(Iter {
                 slabs,
                 col: Some(column),
                 slab_idx: slabs.len(),
-                decoder: T::Encoding::<C>::decoder(&[]),
+                decoder: T::Encoding::<C>::slab_decoder(&[], crate::sealed::Trusted),
                 items_left: 0,
                 slab_remaining: 0,
                 pos: self.pos,
@@ -794,7 +926,16 @@ impl IterState {
             });
         }
         let slab = &slabs[self.slab_idx];
-        let mut decoder = T::Encoding::<C>::decoder(&slab.data);
+        // the slab and the offset in it must put the iterator where the
+        // state says, in this column
+        let slab_start = column.index.items_before(self.slab_idx);
+        if self.slab_consumed > slab.len
+            || slab_start.checked_add(self.slab_consumed) != Some(self.pos)
+            || self.pos.checked_add(self.items_left).is_none()
+        {
+            return Err(PackError::InvalidResume);
+        }
+        let mut decoder = T::Encoding::<C>::slab_decoder(&slab.data, crate::sealed::Trusted);
         if self.slab_consumed > 0 {
             decoder.nth(self.slab_consumed - 1);
         }
@@ -832,25 +973,16 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
 }
 
 impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
-    /// Narrow the iterator window to the contiguous run of `value` within a
-    /// sorted range, returning that range.
-    ///
-    /// If the value is not found, returns an empty range at the insertion
-    /// point and the iterator is positioned past the search area.
-    ///
-    /// Assumes values within `range` are sorted.  If they aren't, the
-    /// result is unspecified — a wrong or empty range may be returned —
-    /// but never a panic, memory unsafety, or column corruption.
     /// Scan forward for the next occurrence of `target`.
     ///
     /// Unlike [`Self::seek_to_value`] the values need not be sorted —
     /// this is a find, walked run-at-a-time (for RLE data that is one
-    /// step per run, not per item). On a hit, returns `Some((pos,
-    /// value))` with the value consumed: iteration continues with the
-    /// item after it — so repeated calls walk successive occurrences,
-    /// including consecutive items inside one run, with no caller-side
-    /// run state. On a miss, returns `None` with the iterator at the
-    /// end of its window.
+    /// step per run, not per item). On a hit, returns `Some(pos)` with
+    /// the value consumed: iteration continues with the item after it —
+    /// so repeated calls walk successive occurrences, including
+    /// consecutive items inside one run, with no caller-side run state.
+    /// On a miss, returns `None` with the iterator at the end of its
+    /// window.
     pub fn scan_to_value<'t>(&mut self, target: T::Get<'t>) -> Option<usize> {
         let end = self.end_pos();
         let mut probe = self.clone();
@@ -870,6 +1002,25 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
         None
     }
 
+    /// Find the items equal to `target` within `range` of the window,
+    /// whose values are sorted, and move the iterator to the first of
+    /// them: returns their range, or, if there are none, the empty range
+    /// where `target` would go, with the iterator there. The window keeps
+    /// its end.
+    ///
+    /// Assumes values within `range` are sorted.  If they aren't, the
+    /// result is unspecified — a wrong or empty range may be returned —
+    /// but never a panic, memory unsafety, or column corruption.
+    ///
+    /// ```
+    /// let col = hexane::Column::<u64>::from_values(vec![1, 2, 4, 4, 5]);
+    /// let mut it = col.iter();
+    /// assert_eq!(it.seek_to_value(4, ..), 2..4);
+    /// assert_eq!(it.next(), Some(4));
+    /// let mut it = col.iter();
+    /// assert_eq!(it.seek_to_value(3, ..), 2..2);
+    /// assert_eq!((it.pos(), it.next()), (2, Some(4)));
+    /// ```
     pub fn seek_to_value<'t>(
         &mut self,
         target: T::Get<'t>,
@@ -879,6 +1030,8 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
         for<'x> T::Get<'x>: Ord + crate::AsColumnRef<T>,
     {
         let (start, end) = normalize_range_max(range, self.end_pos());
+        // the iterator cannot leave its window, so neither can the search
+        let end = end.min(self.end_pos());
 
         if start > self.pos {
             self.advance_to(start);
@@ -917,6 +1070,9 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
             Ordering::Greater => start..start,
             Ordering::Less => {
                 let (si_end, _) = col.find_slab(end - 1);
+                // a window running past the column's end lands one past
+                // the last slab; search only the slabs there are
+                let si_end = si_end.min(self.slabs.len() - 1);
 
                 // Binary search slabs si_start+1..=si_end by first element.
                 let mut lo = si_start + 1;
@@ -925,7 +1081,8 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
 
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
-                    let mut dec = T::Encoding::<C>::decoder(col.slab_data(mid));
+                    let mut dec =
+                        T::Encoding::<C>::slab_decoder(col.slab_data(mid), crate::sealed::Trusted);
                     let head = dec.next_run().unwrap();
                     match T::shorten(&head.value).cmp(&T::shorten(&target)) {
                         Ordering::Less => {
@@ -1043,6 +1200,30 @@ where
     }
 }
 
+/// Call `f` for each gap between `splices`, with the source range to read
+/// and the position in the retained column it belongs at.
+///
+/// Positions are the copied ranges' running length: the rows a gap brings
+/// back land before the next copied range and do not move it.
+pub(crate) fn for_each_gap(
+    splices: &[Splice],
+    src_len: usize,
+    mut f: impl FnMut(usize, Range<usize>),
+) {
+    let mut end = 0;
+    let mut at = 0;
+    for sp in splices {
+        if sp.pos > end {
+            f(at, end..sp.pos);
+        }
+        end = sp.pos + sp.delete;
+        at += sp.range.len();
+    }
+    if src_len > end {
+        f(at, end..src_len);
+    }
+}
+
 impl<T, C, WF, Idx> Column<T, C, WF, Idx>
 where
     T: ColumnValueRef,
@@ -1076,7 +1257,7 @@ where
 
     pub fn from_values_with_max_segments(values: Vec<T>, max_segments: usize) -> Self {
         let mut col = Self::with_max_segments(max_segments);
-        col.splice(0, 0, values);
+        col.splice_inner(0, 0, values.into_iter().map(|v| (v, 1)));
         col
     }
 
@@ -1112,7 +1293,12 @@ where
     {
         assert!(opts.max_segments >= 2, "max_segments must be at least 2");
         let fill = match (data.is_empty(), opts.length) {
-            (true, Some(len)) => opts.fill.fill_value().map(|value| (value, len)),
+            // a fill is one run, which holds at most `i64::MAX` items
+            // (`Column::fill`); past that, the empty data loads as it is
+            // and the length check rejects it
+            (true, Some(len)) if len <= i64::MAX as usize => {
+                opts.fill.fill_value().map(|value| (value, len))
+            }
             _ => None,
         };
         ColumnLoadIter {
@@ -1124,6 +1310,7 @@ where
             weights: Vec::new(),
             cur_weight: WF::Weight::default(),
             cur_emitted: 0,
+            failed: false,
             _phantom: PhantomData,
         }
     }
@@ -1148,7 +1335,15 @@ where
             debug_assert!(s.segments <= max_segments);
         }
         let total_len: usize = slabs.iter().map(|s| s.len).sum();
-        let index = Idx::from_weights(slabs.iter().map(WF::compute));
+        let index = if WF::CHECKS_TOTAL {
+            let weights: Vec<WF::Weight> = slabs.iter().map(WF::compute).collect();
+            if let Err(e) = WF::check_total(&weights, total_len) {
+                panic!("from_slabs: {e}");
+            }
+            Idx::from_weights(weights)
+        } else {
+            Idx::from_weights(slabs.iter().map(WF::compute))
+        };
         Self {
             slabs,
             index,
@@ -1161,6 +1356,10 @@ where
 
     /// Create a column of `len` copies of `value`.
     pub fn fill(len: usize, value: T::Get<'_>) -> Self {
+        assert!(
+            len <= i64::MAX as usize,
+            "fill length {len} is not encodable"
+        );
         if len == 0 {
             return Self::new();
         }
@@ -1200,9 +1399,84 @@ where
     pub fn remap<F>(&mut self, f: F)
     where
         F: Fn(T) -> T,
-        WF::Weight: SlabAggregate,
     {
+        let counter = self.counter;
         *self = T::Encoding::<C>::remap(self.iter(), self.max_segments, f);
+        // a write like any other: iterators suspended before it can't
+        // resume (the rebuilt column's count starts again at 0)
+        self.counter = counter.wrapping_add(1);
+    }
+
+    /// Check the *structural* invariants of the slab vector and index —
+    /// the things [`save`](Self::save) cannot catch, because it
+    /// re-encodes canonically and so hides slab layout entirely:
+    ///
+    /// * no empty slab (they carry no weight but are not transparent to
+    ///   sequential readers)
+    /// * no slab over the segment budget
+    /// * no adjacent pair that the merge policy should have coalesced —
+    ///   i.e. one of them under `max_segments / 4` and the two fitting
+    ///   in one slab
+    /// * each slab's cached `len` / `segments` / `tail` agrees with a
+    ///   fresh parse of its own bytes
+    /// * `total_len` is the sum of the slab lengths, and the index has
+    ///   one entry per slab with the matching weight
+    ///
+    /// Debug/test helper: O(items).
+    #[doc(hidden)]
+    pub fn check_invariants(&self)
+    where
+        WF::Weight: PartialEq + std::fmt::Debug,
+    {
+        let max = self.max_segments;
+        let min = (max / 4).max(1);
+        if self.total_len == 0 {
+            // an empty column keeps one empty slab to land the next
+            // splice in; more than that is a leak
+            assert!(
+                self.slabs.len() <= 1,
+                "empty column holds {} slabs",
+                self.slabs.len()
+            );
+            return;
+        }
+        for (i, slab) in self.slabs.iter().enumerate() {
+            assert_ne!(slab.len, 0, "slab {i} of {} is empty", self.slabs.len());
+            assert!(
+                slab.segments <= max || slab.segments == 1,
+                "slab {i} has {} segments, over the budget of {max} \
+                 (only a single oversize value may exceed it)",
+                slab.segments
+            );
+            let info = T::Encoding::<C>::validate_encoding(&slab.data)
+                .unwrap_or_else(|e| panic!("slab {i} does not parse: {e}"));
+            assert_eq!(info.len, slab.len, "slab {i} cached len");
+            assert_eq!(info.segments, slab.segments, "slab {i} cached segments");
+        }
+        for i in 1..self.slabs.len() {
+            let (a, b) = (self.slabs[i - 1].segments, self.slabs[i].segments);
+            assert!(
+                !((a < min || b < min) && a + b <= max),
+                "slabs {} and {i} ({a} and {b} segments) should have been merged \
+                 (min {min}, max {max})",
+                i - 1
+            );
+        }
+        assert_eq!(
+            self.total_len,
+            self.slabs.iter().map(|s| s.len).sum::<usize>(),
+            "total_len"
+        );
+        assert_eq!(self.index.len(), self.slabs.len(), "index length");
+        let mut before = 0usize;
+        for (i, slab) in self.slabs.iter().enumerate() {
+            assert_eq!(
+                self.index.items_before(i),
+                before,
+                "index items_before({i})"
+            );
+            before += slab.len;
+        }
     }
 
     /// Validate that the canonical encoding is well-formed.
@@ -1257,7 +1531,7 @@ where
                 slabs: &self.slabs,
                 col: Some(self),
                 slab_idx: self.slabs.len(),
-                decoder: T::Encoding::<C>::decoder(&[]),
+                decoder: T::Encoding::<C>::slab_decoder(&[], crate::sealed::Trusted),
                 items_left: 0,
                 slab_remaining: 0,
                 pos: start,
@@ -1265,7 +1539,8 @@ where
             };
         }
         let (si, offset) = self.index.find_slab(start);
-        let mut decoder = T::Encoding::<C>::decoder(&self.slabs[si].data);
+        let mut decoder =
+            T::Encoding::<C>::slab_decoder(&self.slabs[si].data, crate::sealed::Trusted);
         if offset > 0 {
             decoder.nth(offset - 1);
         }
@@ -1293,7 +1568,7 @@ where
                 if s.len == 0 {
                     return true;
                 }
-                let mut dec = T::Encoding::<C>::decoder(&s.data);
+                let mut dec = T::Encoding::<C>::slab_decoder(&s.data, crate::sealed::Trusted);
                 match dec.next_run() {
                     Some(run) => {
                         run.count == s.len && T::eq(run.value, value) && dec.next_run().is_none()
@@ -1324,7 +1599,7 @@ where
     pub fn dump_slabs(&self) {
         let mut offset = 0;
         for (i, s) in self.slabs.iter().enumerate() {
-            let mut dec = T::Encoding::<C>::decoder(&s.data);
+            let mut dec = T::Encoding::<C>::slab_decoder(&s.data, crate::sealed::Trusted);
             let first = dec.next_run();
             let last = T::Encoding::<C>::last_run(s);
             log!(
@@ -1369,12 +1644,12 @@ where
     // ── Mutations ───────────────────────────────────────────────────────
 
     pub fn insert(&mut self, index: usize, value: impl AsColumnRef<T>) {
-        self.splice(index, 0, [value]);
+        self.splice_inner(index, 0, [(value, 1)]);
     }
 
     pub fn remove(&mut self, index: usize) {
         if index < self.total_len {
-            self.splice::<T, _>(index, 1, std::iter::empty());
+            self.splice_inner::<T, _>(index, 1, std::iter::empty());
         }
     }
 
@@ -1388,25 +1663,25 @@ where
     /// `splice`'s contract).
     pub fn remove_n(&mut self, index: usize, n: usize) {
         if n > 0 {
-            self.splice::<T, _>(index, n, std::iter::empty());
+            self.splice_inner::<T, _>(index, n, std::iter::empty());
         }
     }
 
     pub fn push(&mut self, value: impl AsColumnRef<T>) {
         let len = self.total_len;
-        self.splice(len, 0, [value]);
+        self.splice_inner(len, 0, [(value, 1)]);
     }
 
     pub fn clear(&mut self) {
         let len = self.total_len;
         if len > 0 {
-            self.splice::<T, _>(0, len, std::iter::empty());
+            self.splice_inner::<T, _>(0, len, std::iter::empty());
         }
     }
 
     pub fn truncate(&mut self, len: usize) {
         if len < self.total_len {
-            self.splice::<T, _>(len, self.total_len - len, std::iter::empty());
+            self.splice_inner::<T, _>(len, self.total_len - len, std::iter::empty());
         }
     }
 
@@ -1415,7 +1690,7 @@ where
         V: AsColumnRef<T>,
         I: IntoIterator<Item = V>,
     {
-        let _ = self.splice_inner(index, del, values.into_iter().map(|v| (v, 1)));
+        self.splice_inner(index, del, values.into_iter().map(|v| (v, 1)));
     }
 
     /// Splice [`Run`]s in — the run-aware fast path for bulk uniform data.
@@ -1426,7 +1701,7 @@ where
         V: AsColumnRef<T>,
         I: IntoIterator<Item = Run<V>>,
     {
-        let _ = self.splice_inner(index, del, runs.into_iter().map(|r| (r.value, r.count)));
+        self.splice_inner(index, del, runs.into_iter().map(|r| (r.value, r.count)));
     }
 
     /// Splice `ranges` of `src` into `self` at `index`, deleting `del`
@@ -1467,31 +1742,35 @@ where
         use crate::shift::Shiftable;
         match strategy {
             CopyStrategy::Direct => {
-                let mut shift = 0isize;
+                // Two forward passes that never restart. The source
+                // ranges ascend and never overlap, so one iterator covers
+                // them; the splice positions ascend in the original
+                // coordinates a cursor seeks in, so one cursor covers
+                // those, and the ones landing in a slab share its rebuild.
+                let mut runs = src.iter().runs();
+                let mut e = self.edit();
                 for sp in splices {
-                    let at = (sp.pos as isize + shift) as usize;
-                    self.splice_runs(at, sp.delete, src.iter().runs().ranges([sp.range.clone()]));
-                    shift += sp.range.len() as isize - sp.delete as isize;
+                    runs.shift(sp.range.clone());
+                    e.seek(sp.pos).delete(sp.delete).insert_runs(&mut runs);
                 }
+                e.finish();
             }
             CopyStrategy::Invert => {
+                // keep src's slabs: swap, drop the gaps (interior slabs
+                // undecoded), then splice the old column's kept
+                // segments in between the retained groups (deleted old
+                // rows simply never come back)
                 let old_len = self.len();
                 self.swap_contents(&mut src);
                 let ranges: Vec<Range<usize>> = splices.iter().map(|sp| sp.range.clone()).collect();
                 self.retain_ranges(&ranges);
-                let mut out_pos = 0usize;
-                let mut prev_end = 0usize;
-                for sp in splices {
-                    if sp.pos > prev_end {
-                        self.splice_runs(out_pos, 0, src.iter_range(prev_end..sp.pos).runs());
-                        out_pos += sp.pos - prev_end;
-                    }
-                    prev_end = sp.pos + sp.delete;
-                    out_pos += sp.range.len();
-                }
-                if old_len > prev_end {
-                    self.splice_runs(out_pos, 0, src.iter_range(prev_end..old_len).runs());
-                }
+                let mut runs = src.iter().runs();
+                let mut e = self.edit();
+                for_each_gap(splices, old_len, |at, gap| {
+                    runs.shift(gap);
+                    e.seek(at).insert_runs(&mut runs);
+                });
+                e.finish();
             }
         }
     }
@@ -1524,6 +1803,10 @@ where
         // Segments the direct path would decode + re-encode.
         let mut retained_segs = 0usize;
         for r in ranges {
+            // a splice that only deletes copies nothing
+            if r.is_empty() {
+                continue;
+            }
             let sa = slab_of(r.start);
             let sb = slab_of(r.end - 1);
             if sa == sb {
@@ -1545,7 +1828,7 @@ where
         let seam_segs = (ranges.len() + points) * 2 * self.max_segments;
         let invert_cost = dest_segs + seam_segs + src.slabs.len();
 
-        if direct_cost > invert_cost {
+        if direct_cost > COPY_INVERT_FACTOR * invert_cost {
             CopyStrategy::Invert
         } else {
             CopyStrategy::Direct
@@ -1566,7 +1849,11 @@ where
     ) where
         for<'b> T::Get<'b>: AsColumnRef<T>,
     {
-        assert!(index + del <= self.len(), "splice range out of bounds");
+        // `index + del` could overflow
+        assert!(
+            index <= self.len() && del <= self.len() - index,
+            "splice range out of bounds"
+        );
         match strategy {
             CopyStrategy::Direct => {
                 use crate::shift::Shiftable;
@@ -1621,135 +1908,23 @@ where
     ///
     /// Each iterator item is `(value, count)` — pass `count = 1` for a single
     /// value, or a larger count to insert a run of identical values in bulk.
-    pub(crate) fn splice_inner<V, I>(&mut self, index: usize, del: usize, values: I) -> Range<usize>
+    /// The one write path: every mutation goes through the edit cursor.
+    pub(crate) fn splice_inner<V, I>(&mut self, index: usize, del: usize, values: I)
     where
         V: AsColumnRef<T>,
         I: IntoIterator<Item = (V, usize)>,
     {
-        self.counter += 1;
-        assert!(index + del <= self.total_len, "splice range out of bounds");
-
-        let mut iter = values.into_iter().peekable();
-        if del == 0 && iter.peek().is_none() {
-            return 0..0;
-        }
-
-        if self.slabs.is_empty() {
-            let empty = T::Encoding::<C>::empty_slab();
-            self.index.splice(0..0, [WF::compute(&empty)]);
-            self.slabs.push(empty);
-        }
-
-        let (mut si, mut offset) = self.find_slab(index);
-        if si >= self.slabs.len() {
-            si = self.slabs.len() - 1;
-            offset = self.slabs[si].len;
-        }
-
-        let range = self.encoder_splice(si, offset, del, iter);
-
-        if self.index.len() == self.slabs.len() && range.len() == 1 {
-            // Fast path: single slab mutated, no count change.
-            // update_slab is O(log n) on both BIT and B-tree.
-            let new_weight = WF::compute(&self.slabs[range.start]);
-            self.index.update_slab(range.start, new_weight);
-        } else {
-            // Structural change — splice the stale region of the index.
-            let new_weights = self.slabs[range.clone()].iter().map(WF::compute);
-            let old_end = range.end + self.index.len() - self.slabs.len();
-            self.index.splice(range.start..old_end, new_weights);
-            debug_assert_eq!(self.index.len(), self.slabs.len());
-        }
-
-        range
-    }
-
-    /// Inlined body of [`ColumnEncoding::splice_slab`]'s default, adapted to
-    /// `&mut Column`.  Mutates `self.slabs` + `self.total_len` + runs
-    /// `try_merge_range`; leaves the index untouched (the outer
-    /// `splice_inner` reconciles it).
-    fn encoder_splice<V, I>(
-        &mut self,
-        si: usize,
-        offset: usize,
-        del: usize,
-        values: I,
-    ) -> Range<usize>
-    where
-        V: AsColumnRef<T>,
-        I: Iterator<Item = (V, usize)>,
-    {
-        let mut range = si..(si + 1);
-        let mut old_slab_len = self.slabs[si].len;
-
-        let (overflow, overflow_del) = T::Encoding::<C>::splice_slab(
-            &mut self.slabs[si],
-            offset,
-            del,
-            values,
-            self.max_segments,
+        // `index + del` could overflow
+        assert!(
+            index <= self.total_len && del <= self.total_len - index,
+            "splice range out of bounds"
         );
-
-        let overflow_len = overflow.len();
-
-        // Walk subsequent slabs to satisfy overflow_del (cascade delete).
-        // Don't shift the slab Vec yet — just identify what's consumed.
-        let consume_start = si + 1;
-        let mut consume_end = consume_start;
-        let mut remaining = overflow_del;
-        let mut has_partial = false;
-
-        while remaining > 0 && consume_end < self.slabs.len() {
-            let slab_len = self.slabs[consume_end].len;
-            if remaining >= slab_len {
-                old_slab_len += slab_len;
-                remaining -= slab_len;
-                consume_end += 1;
-            } else {
-                old_slab_len += self.slabs[consume_end].len;
-                let (partial_overflow, _) = T::Encoding::<C>::splice_slab(
-                    &mut self.slabs[consume_end],
-                    0,
-                    remaining,
-                    std::iter::empty::<(V, usize)>(),
-                    self.max_segments,
-                );
-                consume_end += 1;
-                has_partial = true;
-                assert!(partial_overflow.is_empty());
-                break;
-            }
+        let mut e = self.edit_at(index);
+        e.delete(del);
+        for (v, n) in values {
+            e.insert_run(v, n);
         }
-
-        // How many slabs were fully consumed (should be removed)?
-        let fully_consumed = if has_partial {
-            consume_end - consume_start - 1
-        } else {
-            consume_end - consume_start
-        };
-
-        // Single Vec::splice replaces fully-consumed slabs with overflow
-        // slabs.  For replace ops (overflow_len ≈ fully_consumed), this
-        // is nearly a no-op — overwrites in place instead of shifting
-        // the entire tail twice.
-        self.slabs
-            .splice(consume_start..consume_start + fully_consumed, overflow);
-
-        // Compute range: landing slab + overflow + any partial slab.
-        let partial_kept = if has_partial { 1 } else { 0 };
-        range.end = consume_start + overflow_len + partial_kept;
-
-        self.total_len += self.slabs[range.clone()]
-            .iter()
-            .map(|s| s.len)
-            .sum::<usize>();
-        self.total_len -= old_slab_len;
-        debug_assert_eq!(
-            self.total_len,
-            self.slabs.iter().map(|s| s.len).sum::<usize>()
-        );
-
-        self.try_merge_range(range)
+        e.finish();
     }
 
     fn try_merge(&mut self, index_a: usize, index_b: usize) -> bool {
@@ -1769,7 +1944,7 @@ where
         false
     }
 
-    fn try_merge_range(&mut self, range: Range<usize>) -> Range<usize> {
+    pub(crate) fn try_merge_range(&mut self, range: Range<usize>) -> Range<usize> {
         try_merge_range_skeleton(range, |a, b| self.try_merge(a, b))
     }
 }
@@ -1830,6 +2005,8 @@ pub struct ColumnLoadIter<
     cur_weight: WF::Weight,
     /// items already attributed to the slab currently being cut
     cur_emitted: usize,
+    /// an error ended the load: the runs after it don't make a column
+    failed: bool,
     _phantom: PhantomData<(WF, Idx)>,
 }
 
@@ -1841,8 +2018,18 @@ where
     Idx: ColumnIndex<WF::Weight>,
 {
     /// The next canonical run, or `None` at end of input. A fill emits
-    /// its entire contents as one run.
+    /// its entire contents as one run. An error ends the load: later calls,
+    /// and [`finalize`](Self::finalize), return [`PackError::BadFormat`].
     pub fn try_next_run(&mut self) -> Result<Option<Run<T::Get<'a>>>, PackError> {
+        if self.failed {
+            return Err(PackError::BadFormat);
+        }
+        let r = self.next_run_inner();
+        self.failed = r.is_err();
+        r
+    }
+
+    fn next_run_inner(&mut self) -> Result<Option<Run<T::Get<'a>>>, PackError> {
         use crate::encoding::LoadIterApi;
         if let Some((value, len)) = self.fill {
             if self.fill_emitted || len == 0 {
@@ -1895,11 +2082,25 @@ where
         mut check: impl FnMut(&WF::Weight) -> Result<(), PackError>,
     ) -> Result<Column<T, C, WF, Idx>, PackError> {
         use crate::encoding::LoadIterApi;
+        if self.failed {
+            return Err(PackError::BadFormat);
+        }
         if let Some((value, len)) = self.fill {
+            // the fill's one slab is `len` copies of `value`: its weight
+            // gets the checks a loaded slab's does
+            if WF::ACCUMULATES && len > 0 {
+                let mut w = WF::Weight::default();
+                WF::accumulate_run(&mut w, len, value)?;
+                check(&w)?;
+            }
             if len == 0 {
                 return Ok(Column::with_max_segments(self.max_segments));
             }
-            return Ok(Column::fill(len, value));
+            let mut col = Column::fill(len, value);
+            // `fill` makes one slab of at most two segments, within any
+            // budget `load_iter` accepts
+            col.max_segments = self.max_segments;
+            return Ok(col);
         }
         if WF::ACCUMULATES {
             // `iter.finalize()` below drains and validates whatever is
@@ -1930,6 +2131,9 @@ where
         };
         for w in &weights {
             check(w)?;
+        }
+        if WF::CHECKS_TOTAL {
+            WF::check_total(&weights, total_len)?;
         }
         let index = Idx::from_weights(weights);
         Ok(Column {
@@ -1973,14 +2177,39 @@ where
 {
     fn extend<I: IntoIterator<Item = V>>(&mut self, iter: I) {
         let len = self.total_len;
-        self.splice(len, 0, iter);
+        self.splice_inner(len, 0, iter.into_iter().map(|v| (v, 1)));
+    }
+}
+
+impl<T, C, WF, Idx> Column<T, C, WF, Idx>
+where
+    T: ColumnValueRef,
+    C: Codec,
+    WF: WeightFn<T, C>,
+    Idx: ColumnIndex<WF::Weight>,
+{
+    /// Open a forward-only read/write cursor at the start of the column.
+    ///
+    /// ```ignore
+    /// col.edit()
+    ///     .seek(10).delete(2).insert(value)
+    ///     .seek(100).replace(|n| n + 1)
+    ///     .finish();
+    /// ```
+    pub fn edit(&mut self) -> Edit<'_, T, C, WF, Idx> {
+        Edit::new(self, 0)
+    }
+
+    /// [`edit`](Self::edit) starting at original position `at`.
+    pub fn edit_at(&mut self, at: usize) -> Edit<'_, T, C, WF, Idx> {
+        Edit::new(self, at)
     }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::column::Column;
     use crate::index::BitIndex;
@@ -2134,5 +2363,1443 @@ mod tests {
         let loaded = Column::<u32>::load(&bytes);
         assert!(loaded.is_ok(), "Column<u32> should accept u32::MAX");
         assert_eq!(loaded.unwrap().get(0), Some(u32::MAX));
+    }
+
+    /// Pull up to `pulled` runs of `bytes` through `load_iter`, then
+    /// `finalize`. If a run failed, every later call fails too, and so
+    /// does `load`. Otherwise `finalize` gives what `load` does, to the
+    /// byte.
+    fn check_errors_are_final<T, WF>(
+        bytes: &[u8],
+        pulled: usize,
+    ) -> Result<(), proptest::test_runner::TestCaseError>
+    where
+        T: ColumnValueRef,
+        WF: WeightFn<T, crate::Leb128>,
+    {
+        use proptest::{prop_assert, prop_assert_eq};
+        let loaded = Column::<T, crate::Leb128, WF>::load(bytes)
+            .ok()
+            .map(|c| c.save());
+        let mut it = Column::<T, crate::Leb128, WF>::load_iter(bytes, LoadOpts::new());
+        for _ in 0..pulled {
+            match it.try_next_run() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    prop_assert!(matches!(it.try_next_run(), Err(PackError::BadFormat)));
+                    prop_assert!(matches!(it.try_next_run(), Err(PackError::BadFormat)));
+                    prop_assert!(it.finalize().is_err());
+                    prop_assert!(loaded.is_none());
+                    return Ok(());
+                }
+            }
+        }
+        prop_assert_eq!(it.finalize().ok().map(|c| c.save()), loaded);
+        Ok(())
+    }
+
+    // `try_next_run` returned an error for a bad run, but the loader had
+    // already moved past it, so a caller could go on pulling runs and
+    // `finalize` a wrong column: a delta run whose sum left `i64` was in
+    // the slabs but not the index, and a non-canonical run's bytes were
+    // copied into a slab without being counted.
+
+    proptest::proptest! {
+        /// Columns saved one after another (so that the runs where they
+        /// meet may not be canonical), of values at the ends of `i64` and
+        /// small ones, loaded as `i64`, `u64` and delta columns: an error
+        /// pulling a run ends the load, and a load without one gives the
+        /// column `load` does.
+        #[test]
+        fn load_iter_errors_are_final(
+            parts in proptest::collection::vec(
+                proptest::collection::vec(
+                    proptest::sample::select(vec![0i64, 3, 5, -1, i64::MAX, i64::MIN]),
+                    1..4,
+                ),
+                1..4,
+            ),
+            pulled in 0usize..8,
+        ) {
+            use crate::delta::indexed::IndexedDeltaWeightFn;
+            let bytes: Vec<u8> = parts
+                .iter()
+                .flat_map(|part| Column::<i64>::from_values(part.clone()).save())
+                .collect();
+            check_errors_are_final::<i64, LenWeight>(&bytes, pulled)?;
+            check_errors_are_final::<u64, LenWeight>(&bytes, pulled)?;
+            check_errors_are_final::<i64, IndexedDeltaWeightFn>(&bytes, pulled)?;
+        }
+    }
+
+    /// Check a filled load of empty data with the length `len`: of the
+    /// length when one run can hold it, `InvalidLength(0, len)` past that,
+    /// and never a panic.
+    #[cfg(target_pointer_width = "64")]
+    fn check_filled_load(
+        name: &str,
+        len: usize,
+        load: impl FnOnce() -> Result<usize, PackError>,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+            .map_err(|_| proptest::test_runner::TestCaseError::fail(format!("{name}: panicked")))?;
+        match got {
+            Ok(n) => proptest::prop_assert!(len <= i64::MAX as usize && n == len, "{name}: {n}"),
+            Err(PackError::InvalidLength(0, n)) => {
+                proptest::prop_assert!(len > i64::MAX as usize && n == len, "{name}: {n}")
+            }
+            Err(e) => proptest::prop_assert!(false, "{name}: {e}"),
+        }
+        Ok(())
+    }
+
+    // A filled load of empty data builds one run of the fill, which holds
+    // at most `i64::MAX` items, and `Column::fill` asserted that, so a
+    // longer length panicked. The length isn't always the caller's own:
+    // automerge loads its op columns with the length of the id column it
+    // loaded first.
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// A filled load of empty data, with lengths around `i64::MAX` and
+        /// up to `usize::MAX`, gives a column of that length when one run
+        /// can hold it, and `InvalidLength` past that: for plain, nullable,
+        /// bool, prefix and delta columns.
+        #[test]
+        fn a_filled_load_holds_one_run(
+            len in proptest::sample::select(vec![
+                0usize,
+                1,
+                5,
+                i64::MAX as usize - 1,
+                i64::MAX as usize,
+                i64::MAX as usize + 1,
+                (i64::MAX as usize) * 2,
+                usize::MAX,
+            ]),
+            fill in proptest::option::of(0u64..10),
+            flag in proptest::prelude::any::<bool>(),
+        ) {
+            let opts = || LoadOpts::new().with_length(len);
+            check_filled_load("Column<Option<u64>>", len, || {
+                Column::<Option<u64>>::load_with(&[], opts().with_fill(fill)).map(|c| c.len())
+            })?;
+            check_filled_load("Column<u64>", len, || {
+                Column::<u64>::load_with(&[], opts().with_fill(fill.unwrap_or(7))).map(|c| c.len())
+            })?;
+            check_filled_load("Column<bool>", len, || {
+                Column::<bool>::load_with(&[], opts().with_fill(flag)).map(|c| c.len())
+            })?;
+            check_filled_load("PrefixColumn<bool>", len, || {
+                crate::PrefixColumn::<bool>::load_with(&[], opts().with_fill(flag)).map(|c| c.len())
+            })?;
+            check_filled_load("DeltaColumn<i64>", len, || {
+                crate::DeltaColumn::<i64>::load_with(&[], opts().with_fill(0i64)).map(|c| c.len())
+            })?;
+            if len > 0 && len <= i64::MAX as usize {
+                let col = Column::<Option<u64>>::load_with(&[], opts().with_fill(fill)).unwrap();
+                proptest::prop_assert_eq!(col.get(len - 1), Some(fill));
+            }
+        }
+    }
+
+    // A filled load built its column with `Column::fill`, which takes the
+    // default segment budget, whatever `with_max_segments` asked for.
+
+    proptest::proptest! {
+        /// A filled load of empty data keeps the load's segment budget:
+        /// after the same splice, its slabs match those of the same values
+        /// loaded from bytes with that budget, for nullable, bool and
+        /// prefix columns.
+        #[test]
+        fn a_filled_load_keeps_the_segment_budget(
+            len in 1usize..40,
+            max_seg in 2usize..9,
+            fill in proptest::option::of(0u64..4),
+            flag in proptest::prelude::any::<bool>(),
+            at in proptest::prelude::any::<proptest::sample::Index>(),
+            inserted in proptest::collection::vec(proptest::option::of(0u64..4), 0..200),
+        ) {
+            use proptest::prop_assert_eq;
+            let opts = || LoadOpts::new().with_length(len).with_max_segments(max_seg);
+            let at = at.index(len + 1);
+
+            let mut filled = Column::<Option<u64>>::load_with(&[], opts().with_fill(fill)).unwrap();
+            let bytes = Column::<Option<u64>>::from_values(vec![fill; len]).save();
+            let mut loaded = Column::<Option<u64>>::load_with(&bytes, opts()).unwrap();
+            prop_assert_eq!(filled.max_segments, max_seg);
+            filled.splice(at, 0, inserted.iter().copied());
+            loaded.splice(at, 0, inserted.iter().copied());
+            prop_assert_eq!(filled.slab_segments(), loaded.slab_segments());
+
+            let flags: Vec<bool> = inserted.iter().map(|v| v.is_some()).collect();
+            let mut filled = Column::<bool>::load_with(&[], opts().with_fill(flag)).unwrap();
+            let bytes = Column::<bool>::from_values(vec![flag; len]).save();
+            let mut loaded = Column::<bool>::load_with(&bytes, opts()).unwrap();
+            prop_assert_eq!(filled.max_segments, max_seg);
+            filled.splice(at, 0, flags.iter().copied());
+            loaded.splice(at, 0, flags.iter().copied());
+            prop_assert_eq!(filled.slab_segments(), loaded.slab_segments());
+
+            let mut filled =
+                crate::PrefixColumn::<bool>::load_with(&[], opts().with_fill(flag)).unwrap();
+            let mut loaded = crate::PrefixColumn::<bool>::load_with(&bytes, opts()).unwrap();
+            filled.splice(at, 0, flags.iter().copied());
+            loaded.splice(at, 0, flags.iter().copied());
+            prop_assert_eq!(filled.values().slab_segments(), loaded.values().slab_segments());
+        }
+    }
+
+    /// A range of positions as a pair of bounds, of any kind.
+    pub(crate) type Bounds = (std::ops::Bound<usize>, std::ops::Bound<usize>);
+
+    /// Bounds of every kind: unbounded, or included or excluded at a
+    /// position below `near`, or at the end of `usize`.
+    pub(crate) fn bounds(near: usize) -> impl proptest::strategy::Strategy<Value = Bounds> {
+        use proptest::strategy::{Just, Strategy};
+        use std::ops::Bound;
+        let at = move || proptest::prop_oneof![0..near, (0usize..2).prop_map(|k| usize::MAX - k)];
+        let bound = move || {
+            proptest::prop_oneof![
+                Just(Bound::Unbounded),
+                at().prop_map(Bound::Included),
+                at().prop_map(Bound::Excluded),
+            ]
+        };
+        (bound(), bound())
+    }
+
+    /// The positions `bounds` holds below `end`, worked out without
+    /// arithmetic that can overflow. Empty, it starts where the bounds
+    /// start (a reversed `5..2` is `5..5`), or at `end` if that comes
+    /// first.
+    pub(crate) fn positions_below(bounds: &Bounds, end: usize) -> std::ops::Range<usize> {
+        use std::ops::Bound;
+        let start = match bounds.0 {
+            Bound::Unbounded => 0,
+            Bound::Included(n) => n as u128,
+            Bound::Excluded(n) => n as u128 + 1,
+        };
+        let stop = match bounds.1 {
+            Bound::Unbounded => end as u128,
+            Bound::Included(n) => n as u128 + 1,
+            Bound::Excluded(n) => n as u128,
+        };
+        let start = start.min(end as u128);
+        let stop = stop.min(end as u128).max(start);
+        start as usize..stop as usize
+    }
+
+    // `seek_to_value` binary-searched slabs up to the one holding the
+    // window's last row. For a window running past the column's end (by
+    // its range, or an earlier `set_max`) that was one past the last
+    // slab, and a target above the values reached read it and panicked.
+    // And `normalize_range_max` read an excluded start `n` as `n - 1`,
+    // underflowing at 0, and overflowed on an inclusive end at
+    // `usize::MAX`.
+
+    proptest::proptest! {
+        /// On sorted columns of many slabs or one, empty ones included,
+        /// `seek_to_value` over bounds of every kind, in a window that may
+        /// run past the column's end, returns the items equal to the
+        /// target within the range (or where it would go) and moves the
+        /// iterator to their start, as a model over the values does. So
+        /// does `Column::scope_to_value`.
+        #[test]
+        fn seek_to_value_matches_a_model(
+            steps in proptest::collection::vec(0u64..3, 0..120),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            target in 0u64..60,
+            range in bounds(160),
+            window in proptest::option::of(0usize..160),
+        ) {
+            use proptest::prop_assert_eq;
+            // sorted, with repeats
+            let values: Vec<u64> = steps
+                .iter()
+                .scan(0u64, |v, &s| {
+                    *v += s;
+                    Some(*v)
+                })
+                .collect();
+            let len = values.len();
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let mut it = col.iter();
+            if let Some(w) = window {
+                it.set_max(w);
+            }
+            let got = it.seek_to_value(target, range);
+            // the search stays in the window, and in the column
+            let window_end = window.unwrap_or(len).min(len);
+            let within = positions_below(&range, window_end);
+            if !within.is_empty() {
+                let (start, end) = (within.start, within.end);
+                let lo = start + values[start..end].partition_point(|&v| v < target);
+                let hi = start + values[start..end].partition_point(|&v| v <= target);
+                prop_assert_eq!(got.clone(), lo..hi, "{:?}", range);
+                prop_assert_eq!(it.pos(), lo);
+            } else {
+                proptest::prop_assert!(got.is_empty(), "{:?}", got);
+            }
+
+            let within = positions_below(&range, len);
+            let want = if within.is_empty() {
+                None
+            } else {
+                let (start, end) = (within.start, within.end);
+                let lo = start + values[start..end].partition_point(|&v| v < target);
+                let hi = start + values[start..end].partition_point(|&v| v <= target);
+                Some(lo..hi)
+            };
+            let got = col.scope_to_value(target, range);
+            match want {
+                Some(want) => prop_assert_eq!(got, want, "{:?}", range),
+                None => proptest::prop_assert!(got.is_empty(), "{:?} in {:?}", got, range),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Write {
+        Push(u64),
+        Splice(usize, usize, Vec<u64>),
+        Truncate(usize),
+        Remap(u64),
+        /// not a write: suspend an iterator `n` items in
+        Suspend(usize),
+    }
+
+    fn write() -> impl proptest::strategy::Strategy<Value = Write> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            (0u64..5).prop_map(Write::Push),
+            (
+                0usize..20,
+                0usize..3,
+                proptest::collection::vec(0u64..5, 1..3)
+            )
+                .prop_map(|(at, del, vals)| Write::Splice(at, del, vals)),
+            (0usize..20).prop_map(Write::Truncate),
+            (1u64..5).prop_map(Write::Remap),
+            (0usize..20).prop_map(Write::Suspend),
+        ]
+    }
+
+    // `remap` rebuilt the column, starting its write count again at 0, so
+    // a state suspended before earlier writes could match the count again
+    // and resume over values it never described.
+
+    proptest::proptest! {
+        /// Over writes of every kind, `remap` among them, an iterator
+        /// state resumes exactly when the column hasn't been written since
+        /// it was suspended, and then reads the column from where it was.
+        #[test]
+        fn a_suspended_state_resumes_only_without_writes_since(
+            values in proptest::collection::vec(0u64..5, 0..20),
+            steps in proptest::collection::vec(write(), 0..12),
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            let mut col = Column::<u64>::from_values(values.clone());
+            let mut values = values;
+            // states, with the writes made before each and its position
+            let mut states = vec![];
+            let mut writes = 0usize;
+            for step in &steps {
+                match step {
+                    Write::Push(v) => {
+                        col.push(*v);
+                        values.push(*v);
+                        writes += 1;
+                    }
+                    Write::Splice(at, del, vals) => {
+                        let at = (*at).min(values.len());
+                        let del = (*del).min(values.len() - at);
+                        col.splice(at, del, vals.iter().copied());
+                        values.splice(at..at + del, vals.iter().copied());
+                        writes += 1;
+                    }
+                    // only a truncate that removes something is a write
+                    Write::Truncate(n) if *n < values.len() => {
+                        col.truncate(*n);
+                        values.truncate(*n);
+                        writes += 1;
+                    }
+                    Write::Truncate(_) => continue,
+                    Write::Remap(k) => {
+                        col.remap(|v| v + k);
+                        values.iter_mut().for_each(|v| *v += k);
+                        writes += 1;
+                    }
+                    Write::Suspend(n) => {
+                        let n = (*n).min(values.len());
+                        let mut it = col.iter();
+                        it.advance_by(n);
+                        states.push((it.suspend(), writes, n));
+                    }
+                }
+                for (state, at, pos) in &states {
+                    let resumed = state.try_resume(&col);
+                    prop_assert_eq!(resumed.is_ok(), *at == writes, "{:?}", steps);
+                    if let Ok(it) = resumed {
+                        prop_assert_eq!(it.pos(), *pos);
+                        prop_assert!(it.eq(values[*pos..].iter().copied()), "{:?}", steps);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `values` saved and loaded, so that columns loaded alike share an
+    /// edit count.
+    pub(crate) fn loaded(values: &[u64], max_seg: usize) -> Column<u64> {
+        let bytes = Column::<u64>::from_values(values.to_vec()).save();
+        Column::<u64>::load_with(&bytes, LoadOpts::new().with_max_segments(max_seg)).unwrap()
+    }
+
+    // `IterState::try_resume` checked a state's edit count and slab count
+    // and took the rest on trust, so a state from another column loaded
+    // alike resumed at a position that didn't fit it: debug builds
+    // panicked, and release builds gave an iterator past its end.
+
+    proptest::proptest! {
+        /// A state suspended from one column resumes on another loaded
+        /// alike exactly when its slab and the offset in it put it at its
+        /// position there, or it is past the last slab and at or past the
+        /// end. Resumed, it reads that column from its position, to its
+        /// window's end. It always resumes on its own column.
+        #[test]
+        fn a_state_resumes_where_it_fits(
+            a in proptest::collection::vec(0u64..3, 0..40),
+            b in proptest::collection::vec(0u64..3, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 4]),
+            n in 0usize..45,
+            window in proptest::option::of(0usize..60),
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            let (col_a, col_b) = (loaded(&a, max_seg), loaded(&b, max_seg));
+            let mut it = col_a.iter();
+            if let Some(w) = window {
+                it.set_max(w);
+            }
+            it.advance_by(n);
+            let state = it.suspend();
+            let end = it.end_pos();
+
+            for (col, values) in [(&col_a, &a), (&col_b, &b)] {
+                let fits = state.num_slabs == col.slabs.len()
+                    && if state.slab_idx >= col.slabs.len() {
+                        state.pos >= col.len()
+                    } else {
+                        state.slab_consumed <= col.slabs[state.slab_idx].len
+                            && col.index.items_before(state.slab_idx) + state.slab_consumed
+                                == state.pos
+                    };
+                let resumed = state.try_resume(col);
+                prop_assert_eq!(resumed.is_ok(), fits, "{:?} on {:?}", (state.slab_idx, state.slab_consumed, state.pos), values);
+                if let Ok(it) = resumed {
+                    prop_assert_eq!(it.pos(), state.pos);
+                    let to = end.min(values.len()).max(state.pos.min(values.len()));
+                    let from = state.pos.min(to);
+                    prop_assert!(it.eq(values[from..to].iter().copied()), "{:?}", (state.slab_idx, state.slab_consumed, state.pos));
+                }
+            }
+            prop_assert!(state.try_resume(&col_a).is_ok());
+        }
+    }
+
+    // `iter_range` over a reversed range (`4..2`) left a delta or prefix
+    // column's iterator at the range's end rather than its start, so
+    // extending the window yielded items before the start.
+
+    proptest::proptest! {
+        /// `iter_range` over any range, reversed or past the end included,
+        /// yields the items in it and sits at its start (clamped to the
+        /// column), with its window ending at the range's end, or its
+        /// start if that comes later. Extended with `set_max`, it goes on
+        /// from there. So it is for plain, delta and prefix columns, and a
+        /// prefix column's running totals count from the column's start.
+        #[test]
+        fn iter_range_matches_a_model(
+            values in proptest::collection::vec(0u64..20, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            start in 0usize..50,
+            end in 0usize..50,
+            extend in 0usize..50,
+        ) {
+            use proptest::{prop_assert, prop_assert_eq};
+            let len = values.len();
+            let from = start.min(len);
+            let to = end.min(len).max(from);
+            let then = extend.min(len).max(from);
+
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let mut delta = crate::DeltaColumn::<u64>::with_max_segments(max_seg);
+            delta.splice(0, 0, values.iter().copied());
+            let mut prefix = crate::PrefixColumn::<u64>::with_max_segments(max_seg);
+            prefix.splice(0, 0, values.iter().copied());
+
+            let it = col.iter_range(start..end);
+            prop_assert_eq!((it.pos(), it.end_pos()), (from, to));
+            prop_assert!(it.eq(values[from..to].iter().copied()));
+            let it = delta.iter_range(start..end);
+            prop_assert_eq!((it.pos(), it.end_pos()), (from, to));
+            prop_assert!(it.eq(values[from..to].iter().copied()));
+            let it = prefix.iter_range(start..end);
+            prop_assert_eq!((it.pos(), it.end_pos()), (from, to));
+            prop_assert!(it.map(|v| v.value).eq(values[from..to].iter().copied()));
+
+            let mut it = col.iter_range(start..end);
+            it.set_max(extend);
+            prop_assert!(it.eq(values[from..then].iter().copied()));
+            let mut it = delta.iter_range(start..end);
+            it.set_max(extend);
+            prop_assert!(it.eq(values[from..then].iter().copied()));
+            let mut it = prefix.iter_range(start..end);
+            it.set_max(extend);
+            let totals = values
+                .iter()
+                .scan(0u128, |sum, &v| {
+                    *sum += v as u128;
+                    Some(*sum)
+                })
+                .collect::<Vec<_>>();
+            prop_assert!(it.map(|v| v.total()).eq(totals[from..then].iter().copied()));
+        }
+    }
+
+    // The run iterators override `seek_to`, and didn't check its direction:
+    // a backwards `seek_to` returned the run at the current position
+    // rather than `None`, as `Shiftable::seek_to` documents.
+
+    proptest::proptest! {
+        /// Seeks on `Iter::runs` and `DeltaIter::runs` to any position: one
+        /// behind the iterator is `None` and doesn't move it. One ahead
+        /// returns the run from that position (its items equal for a plain
+        /// column, following its delta for a delta column), and leaves the
+        /// iterator at the run's end. Past the column it is `None`.
+        #[test]
+        fn run_seeks_match_a_model(
+            values in proptest::collection::vec(0u64..3, 0..40),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            seeks in proptest::collection::vec(0usize..45, 0..10),
+        ) {
+            use crate::Shiftable;
+            use proptest::{prop_assert, prop_assert_eq};
+            let len = values.len();
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let delta = crate::DeltaColumn::<u64>::with_max_segments(max_seg);
+            let mut delta = delta;
+            delta.splice(0, 0, values.iter().copied());
+            let mut runs = col.iter().runs();
+            let mut delta_runs = delta.iter().runs();
+            for &at in &seeks {
+                let (before, delta_before) = (runs.get_pos(), delta_runs.get_pos());
+                let run = runs.seek_to(at);
+                let delta_run = delta_runs.seek_to(at);
+                if at < before {
+                    prop_assert!(run.is_none(), "{} from {}", at, before);
+                    prop_assert_eq!(runs.get_pos(), before);
+                } else if let Some(run) = run {
+                    prop_assert!(run.count > 0 && at + run.count <= len);
+                    prop_assert!(values[at..at + run.count].iter().all(|&v| v == run.value));
+                    prop_assert_eq!(runs.get_pos(), at + run.count);
+                } else {
+                    prop_assert!(at >= len, "nothing at {} of {}", at, len);
+                }
+                if at < delta_before {
+                    prop_assert!(delta_run.is_none(), "{} from {}", at, delta_before);
+                    prop_assert_eq!(delta_runs.get_pos(), delta_before);
+                } else if let Some(run) = delta_run {
+                    prop_assert!(run.count > 0 && at + run.count <= len);
+                    let before = if at == 0 { 0 } else { values[at - 1] as i64 };
+                    prop_assert_eq!(run.prefix, before);
+                    let delta = run.delta.unwrap();
+                    for (k, &v) in values[at..at + run.count].iter().enumerate() {
+                        prop_assert_eq!(v as i64, before + (k as i64 + 1) * delta);
+                    }
+                    prop_assert_eq!(delta_runs.get_pos(), at + run.count);
+                } else {
+                    prop_assert!(at >= len, "nothing at {} of {}", at, len);
+                }
+            }
+        }
+    }
+
+    /// Run `f`, returning its panic's message as `Err`.
+    fn caught<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Result<R, String> {
+        std::panic::catch_unwind(f).map_err(|e| {
+            e.downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default()
+        })
+    }
+
+    /// A small amount, or one near `usize::MAX`.
+    fn small_or_near_usize_max() -> impl proptest::strategy::Strategy<Value = usize> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![0usize..25, (0usize..3).prop_map(|k| usize::MAX - k)]
+    }
+
+    // Splices checked `index + del <= len`, which could overflow: with
+    // `del` near `usize::MAX` it wrapped in release builds, so the check
+    // passed and the splice deleted the rest of the column. Debug builds
+    // panicked on the add.
+
+    proptest::proptest! {
+        /// `Column::splice` and `remove_n`, `DeltaColumn::splice`,
+        /// `PrefixColumn::splice`, and both columns' `copy_ranges` (in
+        /// each strategy), at indices and
+        /// deletions up to `usize::MAX`, panic with their out-of-bounds
+        /// message exactly when the range runs past the column, and
+        /// otherwise splice as a `Vec` does.
+        #[test]
+        fn splices_check_their_bounds(
+            values in proptest::collection::vec(0u64..5, 0..20),
+            index in small_or_near_usize_max(),
+            del in small_or_near_usize_max(),
+            insert in proptest::collection::vec(0u64..5, 0..3),
+        ) {
+            use proptest::prop_assert_eq;
+            use std::panic::AssertUnwindSafe;
+            let len = values.len();
+            let fits = index <= len && del <= len - index;
+            let model = |insert: &[u64]| {
+                let mut want = values.clone();
+                want.splice(index..index + del, insert.iter().copied());
+                want
+            };
+            let out = |msg: &str| Err(msg.to_string());
+
+            let mut col = Column::<u64>::from_values(values.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                col.splice(index, del, insert.iter().copied());
+                col.to_vec()
+            }));
+            let want = if fits { Ok(model(&insert)) } else { out("splice range out of bounds") };
+            prop_assert_eq!(got, want.clone(), "splice");
+
+            let mut col = Column::<u64>::from_values(values.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                col.remove_n(index, del);
+                col.to_vec()
+            }));
+            // removing nothing is a no-op, even past the end
+            let removed = if del == 0 {
+                Ok(values.clone())
+            } else if fits {
+                Ok(model(&[]))
+            } else {
+                out("splice range out of bounds")
+            };
+            prop_assert_eq!(got, removed, "remove_n");
+
+            let mut delta = crate::DeltaColumn::<u64>::from_values(values.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                delta.splice(index, del, insert.iter().copied());
+                delta.to_vec()
+            }));
+            prop_assert_eq!(got, want.clone(), "delta");
+
+            let mut prefix = crate::PrefixColumn::<u64>::from_values(values.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                prefix.splice(index, del, insert.iter().copied());
+                prefix.iter().map(|v| v.value).collect::<Vec<_>>()
+            }));
+            prop_assert_eq!(got, want.clone(), "prefix");
+
+            let mut col = Column::<u64>::from_values(values.clone());
+            let src = Column::<u64>::from_values(insert.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                let splice = crate::Splice { pos: index, delete: del, range: 0..insert.len() };
+                col.copy_ranges(src, [splice]);
+                col.to_vec()
+            }));
+            let want = if fits { Ok(model(&insert)) } else { out("splice out of bounds") };
+            prop_assert_eq!(got, want.clone(), "copy_ranges");
+
+            let mut delta = crate::DeltaColumn::<u64>::from_values(values.clone());
+            let src = crate::DeltaColumn::<u64>::from_values(insert.clone());
+            let got = caught(AssertUnwindSafe(|| {
+                let splice = crate::Splice { pos: index, delete: del, range: 0..insert.len() };
+                delta.copy_ranges(src, [splice]);
+                delta.to_vec()
+            }));
+            prop_assert_eq!(got, want.clone(), "delta copy_ranges");
+
+            // each strategy, as `copy_ranges` picks one
+            let want = if fits { Ok(model(&insert)) } else { out("splice range out of bounds") };
+            for strategy in [CopyStrategy::Direct, CopyStrategy::Invert] {
+                let mut col = Column::<u64>::from_values(values.clone());
+                let src = Column::<u64>::from_values(insert.clone());
+                let got = caught(AssertUnwindSafe(|| {
+                    col.copy_ranges_with(index, del, src, std::iter::once(0..insert.len()).collect(), strategy);
+                    col.to_vec()
+                }));
+                prop_assert_eq!(got, want.clone(), "copy_ranges_with {:?}", strategy);
+                let mut delta = crate::DeltaColumn::<u64>::from_values(values.clone());
+                let src = crate::DeltaColumn::<u64>::from_values(insert.clone());
+                let got = caught(AssertUnwindSafe(|| {
+                    delta.copy_ranges_with(index, del, src, std::iter::once(0..insert.len()).collect(), strategy);
+                    delta.to_vec()
+                }));
+                prop_assert_eq!(got, want.clone(), "delta copy_ranges_with {:?}", strategy);
+            }
+
+        }
+    }
+
+    // `Unshift` holds the next item as a lookahead, so its inner iterator
+    // sits one item further on. `shift` to a range starting at the
+    // lookahead's own item asked the inner iterator to go back, and
+    // panicked.
+
+    #[derive(Clone, Copy, Debug)]
+    enum UnshiftStep {
+        Next,
+        Nth(usize),
+        /// a range starting `k` items after the lookahead (or the inner
+        /// position, with no lookahead), `len` long
+        Shift(usize, usize),
+    }
+
+    fn unshift_step() -> impl proptest::strategy::Strategy<Value = UnshiftStep> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            proptest::strategy::Just(UnshiftStep::Next),
+            (0usize..4).prop_map(UnshiftStep::Nth),
+            (0usize..3, 0usize..6).prop_map(|(k, n)| UnshiftStep::Shift(k, n)),
+        ]
+    }
+
+    proptest::proptest! {
+        /// Over `next`, `nth` and `shift`, to ranges starting at the
+        /// lookahead or after it, an `Unshift` over a plain, delta or prefix
+        /// iterator peeks and yields what a model does. Shifting to a range
+        /// at the lookahead keeps it, hidden while the range is empty: a
+        /// later range starting there shows it again.
+        #[test]
+        fn unshift_matches_a_model(
+            values in proptest::collection::vec(0u64..5, 0..30),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            steps in proptest::collection::vec(unshift_step(), 0..10),
+        ) {
+            use crate::Shiftable;
+            use proptest::prop_assert_eq;
+            let len = values.len();
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let mut delta = crate::DeltaColumn::<u64>::with_max_segments(max_seg);
+            delta.splice(0, 0, values.iter().copied());
+            let mut prefix = crate::PrefixColumn::<u64>::with_max_segments(max_seg);
+            prefix.splice(0, 0, values.iter().copied());
+            let mut plain = col.iter().unshift();
+            let mut deltas = delta.iter().unshift();
+            let mut prefixes = prefix.iter().unshift();
+
+            // the model: the inner iterator's position and window end, and
+            // the lookahead's position
+            let (mut pos, mut max) = (0usize, len);
+            // the inner iterator's `nth(n)`, as `iter_steps_match_a_model`
+            let nth = |n: usize, pos: &mut usize, max: &mut usize| -> Option<usize> {
+                let end = (*max).min(len);
+                match pos.checked_add(n).filter(|&at| at < end) {
+                    Some(at) => {
+                        *pos = at + 1;
+                        Some(at)
+                    }
+                    None => {
+                        (*pos, *max) = (end.max(*pos), end.max(*pos));
+                        None
+                    }
+                }
+            };
+            let mut ahead = nth(0, &mut pos, &mut max);
+            // an empty shift at the lookahead hides it
+            let mut hidden = false;
+            for step in &steps {
+                match *step {
+                    UnshiftStep::Next | UnshiftStep::Nth(_) => {
+                        let n = match *step {
+                            UnshiftStep::Nth(n) => n,
+                            _ => 0,
+                        };
+                        // item `n` from the lookahead, then the next one ahead
+                        let want = if hidden {
+                            None
+                        } else if n == 0 {
+                            let at = ahead;
+                            ahead = nth(0, &mut pos, &mut max);
+                            at.map(|at| values[at])
+                        } else {
+                            let at = nth(n - 1, &mut pos, &mut max);
+                            ahead = nth(0, &mut pos, &mut max);
+                            at.map(|at| values[at])
+                        };
+                        let take = |it: &mut dyn Iterator<Item = u64>| if n == 0 { it.next() } else { it.nth(n) };
+                        prop_assert_eq!(take(&mut plain), want, "{:?}", steps);
+                        prop_assert_eq!(take(&mut deltas), want, "delta {:?}", steps);
+                        let got = if n == 0 { prefixes.next() } else { prefixes.nth(n) };
+                        prop_assert_eq!(got.map(|v| v.value), want, "prefix {:?}", steps);
+                    }
+                    UnshiftStep::Shift(k, n) => {
+                        let start = ahead.unwrap_or(pos) + k;
+                        let range = start..start + n;
+                        if ahead == Some(start) {
+                            // the lookahead's own item: kept, and hidden while
+                            // the range is empty
+                            max = range.end.max(pos);
+                            hidden = range.is_empty();
+                        } else {
+                            // `shift_next`: the window, then `nth`
+                            hidden = false;
+                            max = range.end.max(pos);
+                            ahead = nth(start - pos, &mut pos, &mut max);
+                        }
+                        plain.shift(range.clone());
+                        deltas.shift(range.clone());
+                        prefixes.shift(range);
+                    }
+                }
+                let want = ahead.filter(|_| !hidden).map(|at| values[at]);
+                prop_assert_eq!(plain.peek().copied(), want, "{:?}", steps);
+                prop_assert_eq!(deltas.peek().copied(), want, "delta {:?}", steps);
+                prop_assert_eq!(prefixes.peek().map(|v| v.value), want, "prefix {:?}", steps);
+            }
+            // a hidden lookahead ends iteration
+            let rest: Vec<u64> = if hidden {
+                vec![]
+            } else {
+                ahead.into_iter().chain(pos..max.min(len)).map(|at| values[at]).collect()
+            };
+            prop_assert_eq!(plain.collect::<Vec<_>>(), rest.clone());
+            prop_assert_eq!(deltas.collect::<Vec<_>>(), rest.clone());
+            prop_assert_eq!(prefixes.map(|v| v.value).collect::<Vec<_>>(), rest);
+        }
+    }
+
+    // A filled load took a shortcut, `Column::fill`, past the checks a
+    // load makes of each slab's weight: a delta column filled with deltas
+    // whose sums leave `i64` panicked or held values outside its domain,
+    // and a prefix column's sums wrapped.
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// A filled load of empty data loads exactly when the same run,
+        /// saved as data, loads, and then holds the same values at its
+        /// ends and the same total: for delta columns of `i64`, `u64` and
+        /// `u32` filled with deltas near the ends of `i64`, and prefix
+        /// columns of `u32` and `u64` filled with values near their ends.
+        #[test]
+        fn a_filled_load_checks_its_weight_as_loaded_data(
+            len in proptest::sample::select(vec![1usize, 2, 3, 5, 1 << 33, 1 << 40, i64::MAX as usize]),
+            delta in proptest::sample::select(vec![0i64, 1, 2, -1, 1 << 31, 1 << 62, i64::MAX, i64::MIN]),
+            value in proptest::sample::select(vec![0u64, 1, u32::MAX as u64, u64::MAX / 2, u64::MAX]),
+        ) {
+            use proptest::prop_assert_eq;
+            let opts = || LoadOpts::new().with_length(len);
+            let run = Column::<i64>::fill(len, delta).save();
+            macro_rules! same_as_data {
+                ($t:ty) => {{
+                    let filled = crate::DeltaColumn::<$t>::load_with(&[], opts().with_fill(delta));
+                    let loaded = crate::DeltaColumn::<$t>::load(&run);
+                    let ends = |c: &crate::DeltaColumn<$t>| (c.len(), c.get(0), c.get(len - 1));
+                    prop_assert_eq!(
+                        filled.as_ref().map(ends).ok(),
+                        loaded.as_ref().map(ends).ok(),
+                        "{} filled with {} x {}",
+                        stringify!($t),
+                        len,
+                        delta
+                    );
+                }};
+            }
+            same_as_data!(i64);
+            same_as_data!(u64);
+            same_as_data!(u32);
+
+            let v32 = value.min(u32::MAX as u64) as u32;
+            let filled = crate::PrefixColumn::<u32>::load_with(&[], opts().with_fill(v32));
+            let loaded = crate::PrefixColumn::<u32>::load(&Column::<u32>::fill(len, v32).save());
+            let total = |c: &crate::PrefixColumn<u32>| (c.len(), c.get_total(len - 1));
+            prop_assert_eq!(filled.as_ref().map(total).ok(), loaded.as_ref().map(total).ok(), "u32 {} x {}", len, v32);
+            let filled = crate::PrefixColumn::<u64>::load_with(&[], opts().with_fill(value));
+            let loaded = crate::PrefixColumn::<u64>::load(&Column::<u64>::fill(len, value).save());
+            let total = |c: &crate::PrefixColumn<u64>| (c.len(), c.get_total(len - 1));
+            prop_assert_eq!(filled.as_ref().map(total).ok(), loaded.as_ref().map(total).ok(), "u64 {} x {}", len, value);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum IterStep {
+        Next,
+        Nth(usize),
+        SetMax(usize),
+        Shift(usize, usize),
+        SeekTo(usize),
+        AdvanceTo(usize),
+    }
+
+    fn iter_step() -> impl proptest::strategy::Strategy<Value = IterStep> {
+        use proptest::strategy::Strategy;
+        // positions near the ends of the columns, and far past them
+        let at = || proptest::prop_oneof![0usize..80, (0usize..3).prop_map(|k| usize::MAX - k)];
+        proptest::prop_oneof![
+            proptest::strategy::Just(IterStep::Next),
+            at().prop_map(IterStep::Nth),
+            at().prop_map(IterStep::SetMax),
+            (at(), at()).prop_map(|(a, b)| IterStep::Shift(a, b)),
+            at().prop_map(IterStep::SeekTo),
+            at().prop_map(IterStep::AdvanceTo),
+        ]
+    }
+
+    /// Take `step` with `it`, returning whether it yielded an item.
+    fn take_step<I: crate::Shiftable>(it: &mut I, step: &IterStep) -> bool {
+        match *step {
+            IterStep::Next => it.next().is_some(),
+            IterStep::Nth(n) => it.nth(n).is_some(),
+            IterStep::SetMax(m) => {
+                it.set_max(m);
+                false
+            }
+            IterStep::Shift(a, b) => {
+                it.shift(a..b);
+                false
+            }
+            IterStep::AdvanceTo(at) => {
+                it.advance_to(at);
+                false
+            }
+            IterStep::SeekTo(at) => it.seek_to(at).is_some(),
+        }
+    }
+
+    /// [`take_step`], but through `$it`'s inherent `shift` and `advance_to`
+    /// where it has its own, rather than [`crate::Shiftable`]'s.
+    macro_rules! inherent_step {
+        ($it:expr, $step:expr) => {
+            match *$step {
+                IterStep::Shift(a, b) => {
+                    $it.shift(a..b);
+                    false
+                }
+                IterStep::AdvanceTo(at) => {
+                    $it.advance_to(at);
+                    false
+                }
+                _ => take_step(&mut $it, $step),
+            }
+        };
+    }
+
+    // A column iterator's window can run past the column's end
+    // (`set_max`). `nth` to an item past the data returned `None` but
+    // left `pos()` at that item, a position the column doesn't have.
+
+    proptest::proptest! {
+        /// Over steps of `next`, `nth`, `set_max`, `shift`, `seek_to` and
+        /// `advance_to`, with amounts near the columns' ends and up to
+        /// `usize::MAX`, a column iterator yields what a model over the
+        /// values does, and stays within the column. So do a bool
+        /// column's, and the delta and prefix iterators over the same
+        /// values. `shift` and `advance_to` go through the plain, delta and
+        /// prefix iterators' own methods, and the bool one's `Shiftable`'s;
+        /// both move only forwards. Each one's `len()` is
+        /// the number of items it will yield, and a default iterator
+        /// behaves as an empty column's.
+        #[test]
+        fn iter_steps_match_a_model(
+            values in proptest::collection::vec(0u64..3, 0..60),
+            max_seg in proptest::sample::select(vec![2usize, 4, 64]),
+            steps in proptest::collection::vec(iter_step(), 0..10),
+        ) {
+            use proptest::prop_assert_eq;
+            let len = values.len();
+            let col = Column::<u64>::from_values_with_max_segments(values.clone(), max_seg);
+            let flags = Column::<bool>::from_values_with_max_segments(
+                values.iter().map(|&v| v == 0).collect(),
+                max_seg,
+            );
+            let delta = crate::DeltaColumn::<u64>::from_values(values.clone());
+            let prefix = crate::PrefixColumn::<u64>::from_values(values.clone());
+            let (mut it, mut flag_it) = (col.iter(), flags.iter());
+            let (mut delta_it, mut prefix_it) = (delta.iter(), prefix.iter());
+            // a default iterator, which has no column, is an empty one's
+            let mut default_it = values.is_empty().then(crate::Iter::<u64>::default);
+
+            // the model: the next position, and the window's end
+            let (mut pos, mut max) = (0usize, len);
+            for step in &steps {
+                let before = pos;
+                // `nth(n)`: the item `n` on, if the window and the data
+                // hold it, or else the end of both
+                let nth = |n: usize, pos: &mut usize, max: &mut usize| -> Option<u64> {
+                    let end = (*max).min(len);
+                    match pos.checked_add(n).filter(|&at| at < end) {
+                        Some(at) => {
+                            *pos = at + 1;
+                            Some(values[at])
+                        }
+                        None => {
+                            (*pos, *max) = (end.max(*pos), end.max(*pos));
+                            None
+                        }
+                    }
+                };
+                let want = match *step {
+                    IterStep::Next => nth(0, &mut pos, &mut max),
+                    IterStep::Nth(n) => nth(n, &mut pos, &mut max),
+                    IterStep::SetMax(m) => {
+                        max = m.max(pos);
+                        None
+                    }
+                    IterStep::Shift(a, b) => {
+                        max = b.max(pos);
+                        if a > pos {
+                            nth(a - pos - 1, &mut pos, &mut max);
+                        }
+                        None
+                    }
+                    // behind the iterator, nothing and no move
+                    IterStep::SeekTo(at) if at < pos => None,
+                    IterStep::SeekTo(at) => nth(at - pos, &mut pos, &mut max),
+                    IterStep::AdvanceTo(at) => {
+                        if at > pos {
+                            nth(at - pos - 1, &mut pos, &mut max);
+                        }
+                        None
+                    }
+                };
+                let got = match *step {
+                    IterStep::Next => it.next(),
+                    IterStep::Nth(n) => it.nth(n),
+                    IterStep::SeekTo(at) => crate::Shiftable::seek_to(&mut it, at),
+                    _ => {
+                        inherent_step!(it, step);
+                        None
+                    }
+                };
+                prop_assert_eq!(got, want, "{:?} from {} in {:?}", step, before, steps);
+                prop_assert_eq!(it.pos(), pos, "{:?} from {} in {:?}", step, before, steps);
+                proptest::prop_assert!(pos <= len);
+
+                let hit = want.is_some();
+                prop_assert_eq!(take_step(&mut flag_it, step), hit, "bool {:?}", steps);
+                prop_assert_eq!(flag_it.pos(), pos, "bool {:?}", steps);
+                prop_assert_eq!(inherent_step!(delta_it, step), hit, "delta {:?}", steps);
+                prop_assert_eq!(delta_it.pos(), pos, "delta {:?}", steps);
+                prop_assert_eq!(inherent_step!(prefix_it, step), hit, "prefix {:?}", steps);
+                prop_assert_eq!(prefix_it.pos(), pos, "prefix {:?}", steps);
+
+                // each counts the items it will yield
+                let left = max.min(len) - pos;
+                prop_assert_eq!((it.len(), it.size_hint()), (left, (left, Some(left))));
+                prop_assert_eq!(it.clone().count(), left);
+                prop_assert_eq!(flag_it.len(), left);
+                prop_assert_eq!(flag_it.clone().count(), left);
+                prop_assert_eq!(delta_it.len(), left);
+                prop_assert_eq!(delta_it.clone().count(), left);
+                prop_assert_eq!(prefix_it.len(), left);
+                prop_assert_eq!(prefix_it.clone().count(), left);
+                if let Some(default_it) = &mut default_it {
+                    prop_assert_eq!(take_step(default_it, step), false);
+                    prop_assert_eq!((default_it.pos(), default_it.len()), (0, 0));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    /// The cursor and a loop of one-shot splices must agree exactly —
+    /// values, saved bytes and length — for every edit script.
+    fn check(input: Vec<u64>, script: Vec<(usize, usize, Vec<u64>)>, max_seg: usize) {
+        let mut a = Column::<u64>::from_values_with_max_segments(input.clone(), max_seg);
+        let mut b = a.clone();
+
+        // via the cursor: one pass, forward only
+        {
+            let mut e = a.edit_at(0);
+            for (pos, del, ins) in &script {
+                e.seek(*pos)
+                    .delete(*del)
+                    .insert_runs(ins.iter().map(|v| Run {
+                        count: 1,
+                        value: *v,
+                    }));
+            }
+            e.finish();
+        }
+
+        // via one-shot splices. The cursor seeks in *original*
+        // coordinates, so the equivalent splice sequence is back to
+        // front — each splice then sees the same positions the cursor
+        // did, with no shift bookkeeping on either side.
+        for (pos, del, ins) in script.iter().rev() {
+            b.splice(*pos, *del, ins.iter().copied());
+        }
+
+        a.check_invariants();
+        b.check_invariants();
+        assert_eq!(
+            a.iter().collect::<Vec<_>>(),
+            b.iter().collect::<Vec<_>>(),
+            "values for {script:?}"
+        );
+        assert_eq!(a.len(), b.len(), "len for {script:?}");
+        assert_eq!(a.save(), b.save(), "bytes for {script:?}");
+    }
+
+    #[test]
+    fn single_insert() {
+        check(vec![1, 1, 2, 3], vec![(2, 0, vec![9])], 64);
+    }
+
+    #[test]
+    fn two_edits_same_slab() {
+        check(
+            vec![1, 1, 1, 1, 1, 1, 1, 1],
+            vec![(1, 0, vec![7]), (4, 0, vec![8, 8])],
+            64,
+        );
+    }
+
+    #[test]
+    fn edits_with_deletes() {
+        check(
+            (0..40u64).map(|i| i / 3).collect(),
+            vec![(3, 2, vec![9]), (10, 1, vec![]), (20, 0, vec![5, 5, 5])],
+            64,
+        );
+    }
+
+    #[test]
+    fn peek_and_replace() {
+        let mut col = Column::<u64>::from_values_with_max_segments(vec![1, 2, 2, 3, 9], 4);
+        {
+            let mut e = col.edit();
+            assert_eq!(e.peek(), Some(1));
+            e.seek(1);
+            assert_eq!(e.peek(), Some(2));
+            // read-modify-write, the succ-count / visibility shape
+            e.replace(|v| v + 10);
+            assert_eq!(e.pos(), 2, "replace consumes the item it rewrote");
+            e.seek(4).replace(|v| v * 2);
+            e.finish();
+        }
+        assert_eq!(col.iter().collect::<Vec<_>>(), vec![1, 12, 2, 3, 18]);
+    }
+
+    /// A replace that does not change the value must leave the slab
+    /// clean — no rebuild at all.
+    #[test]
+    fn noop_replace_stays_clean() {
+        let mut col = Column::<u64>::from_values_with_max_segments(vec![5, 5, 5, 7, 7], 4);
+        let before = col.save();
+        {
+            let mut e = col.edit();
+            e.seek(1).replace(|v| v); // same value
+            e.seek(3).replace(|v| v);
+            assert_eq!(e.rebuilds(), 0, "a no-op replace must not rebuild");
+            e.finish();
+            // and the cursor is still where a real replace would leave it
+        }
+        assert_eq!(col.save(), before, "bytes unchanged");
+        col.check_invariants();
+
+        // one real change rebuilds exactly one slab
+        let mut e = col.edit();
+        e.seek(1).replace(|v| v + 1);
+        assert_eq!(e.rebuilds(), 0, "not yet — the rebuild closes at finish");
+        e.finish();
+        assert_eq!(e.rebuilds(), 1, "one slab touched");
+        drop(e);
+        assert_eq!(col.iter().collect::<Vec<_>>(), vec![5, 6, 5, 7, 7]);
+        col.check_invariants();
+    }
+
+    #[test]
+    fn peek_past_the_end_is_none() {
+        let mut col = Column::<u64>::from_values(vec![1, 2]);
+        let mut e = col.edit();
+        e.seek(2);
+        assert_eq!(e.peek(), None);
+        e.finish();
+    }
+
+    #[test]
+    fn across_slabs() {
+        // small budget so the column has many slabs
+        check(
+            (0..500u64).collect(),
+            vec![(5, 0, vec![9]), (100, 3, vec![7]), (400, 0, vec![1, 1])],
+            8,
+        );
+    }
+
+    #[test]
+    fn overflowing_insert() {
+        // insert enough distinct values in one place to outgrow the budget
+        check(
+            (0..100u64).collect(),
+            vec![(50, 0, (1000..1100u64).collect())],
+            8,
+        );
+    }
+
+    #[test]
+    fn delete_across_slabs() {
+        check((0..300u64).collect(), vec![(10, 120, vec![7])], 8);
+    }
+}
+
+#[cfg(test)]
+mod edit_fuzz {
+    use super::*;
+
+    /// xorshift, so the cases are reproducible without a dev-dependency
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next() % n as u64) as usize
+            }
+        }
+    }
+
+    /// An edit script in original coordinates: ascending positions, each
+    /// with a delete count and a run of inserts.
+    fn script(rng: &mut Rng, len: usize, edits: usize) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        for _ in 0..edits {
+            pos += rng.below(len / edits.max(1) + 2);
+            if pos > len {
+                break;
+            }
+            let del = rng.below(4).min(len - pos);
+            let ins = rng.below(5);
+            out.push((pos, del, ins));
+            pos += del;
+            if pos > len {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The cursor and a loop of one-shot splices must agree exactly, for
+    /// every value shape and every slab budget.
+    fn run<T, F>(seed: u64, make: F, max_seg: usize)
+    where
+        T: ColumnValueRef + Clone + PartialEq + std::fmt::Debug,
+        for<'x> T::Get<'x>: AsColumnRef<T> + PartialEq + std::fmt::Debug,
+        F: Fn(&mut Rng) -> T,
+    {
+        let mut rng = Rng(seed.max(1));
+        let len = 1 + rng.below(120);
+        let vals: Vec<T> = (0..len).map(|_| make(&mut rng)).collect();
+        let mut a = Column::<T>::from_values_with_max_segments(vals.clone(), max_seg);
+        let mut b = a.clone();
+        let edits = 1 + rng.below(6);
+        let plan = script(&mut rng, len, edits);
+        let inserts: Vec<Vec<T>> = plan
+            .iter()
+            .map(|(_, _, n)| (0..*n).map(|_| make(&mut rng)).collect())
+            .collect();
+
+        {
+            let mut e = a.edit();
+            for ((pos, del, _), ins) in plan.iter().zip(&inserts) {
+                e.seek(*pos).delete(*del);
+                for v in ins {
+                    e.insert(v.clone());
+                }
+            }
+            e.finish();
+        }
+        for ((pos, del, _), ins) in plan.iter().zip(&inserts).rev() {
+            b.splice(*pos, *del, ins.iter().cloned());
+        }
+
+        a.check_invariants();
+        b.check_invariants();
+        let av: Vec<T> = a.iter().map(T::to_owned).collect();
+        let bv: Vec<T> = b.iter().map(T::to_owned).collect();
+        assert_eq!(av, bv, "values seed={seed} max_seg={max_seg} plan={plan:?}");
+        assert_eq!(a.len(), b.len(), "len seed={seed}");
+        assert_eq!(a.save(), b.save(), "bytes seed={seed} plan={plan:?}");
+    }
+
+    #[test]
+    fn u64_columns() {
+        for seed in 1..300u64 {
+            for max_seg in [4usize, 8, 64] {
+                // a mix of long runs and distinct values, so slabs hold
+                // both repeat runs and literal groups
+                run::<u64, _>(seed, |r| r.below(6) as u64, max_seg);
+                run::<u64, _>(seed, |r| r.next() % 10_000, max_seg);
+            }
+        }
+    }
+
+    #[test]
+    fn nullable_columns() {
+        for seed in 1..200u64 {
+            for max_seg in [4usize, 64] {
+                run::<Option<u64>, _>(
+                    seed,
+                    |r| match r.below(3) {
+                        0 => None,
+                        _ => Some(r.below(5) as u64),
+                    },
+                    max_seg,
+                );
+            }
+        }
+    }
+
+    /// The clone the owned cursor state pays only shows up here.
+    #[test]
+    fn string_columns() {
+        for seed in 1..150u64 {
+            for max_seg in [4usize, 64] {
+                run::<Option<String>, _>(
+                    seed,
+                    |r| match r.below(4) {
+                        0 => None,
+                        _ => Some(format!("v{}", r.below(4))),
+                    },
+                    max_seg,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod merge_skeleton {
+    use super::try_merge_range_skeleton;
+
+    /// Merge the pair when either side is under `min` and the two fit —
+    /// `Column::try_merge`'s rule, over a list of segment counts.
+    fn walk(segs: &mut Vec<usize>, range: std::ops::Range<usize>, min: usize, max: usize) {
+        try_merge_range_skeleton(range, |a, b| {
+            if b >= segs.len() {
+                return false;
+            }
+            if (segs[a] < min || segs[b] < min) && segs[a] + segs[b] <= max {
+                segs[a] += segs[b];
+                segs.remove(b);
+                return true;
+            }
+            false
+        });
+    }
+
+    /// The undersized slab is in the middle of the range, which is where
+    /// a rebuild that spills and then cascades a delete puts it.
+    #[test]
+    fn merges_an_interior_pair() {
+        let mut segs = vec![8, 4, 1, 8];
+        walk(&mut segs, 0..4, 2, 8);
+        assert_eq!(segs, vec![8, 5, 8]);
+    }
+
+    /// The last spill and the partly-consumed slab both short: the merge
+    /// walks from the right end, so the second pair sees the first's
+    /// result.
+    #[test]
+    fn merges_both_short_slabs_at_the_right_end() {
+        let mut segs = vec![8, 4, 1, 1];
+        walk(&mut segs, 0..4, 2, 8);
+        assert_eq!(segs, vec![8, 6]);
+    }
+
+    /// Merging outward, past the right end of the range.
+    #[test]
+    fn merges_past_the_right_end() {
+        let mut segs = vec![3, 1, 3];
+        walk(&mut segs, 1..2, 2, 8);
+        assert_eq!(segs, vec![3, 4]);
+    }
+
+    /// And past the left end.
+    #[test]
+    fn merges_past_the_left_end() {
+        let mut segs = vec![1, 3, 5];
+        walk(&mut segs, 1..2, 2, 8);
+        assert_eq!(segs, vec![4, 5]);
+    }
+
+    /// Neighbours too big to absorb an undersized slab are left alone —
+    /// merging is bounded by the budget, not obligatory.
+    #[test]
+    fn leaves_a_pair_that_would_overflow() {
+        let mut segs = vec![8, 1, 8];
+        walk(&mut segs, 1..2, 2, 8);
+        assert_eq!(segs, vec![8, 1, 8]);
+    }
+}
+
+#[cfg(test)]
+mod edit_small {
+    use super::*;
+
+    /// Exhaustive over small scripts — cheap, and it is what caught the
+    /// end-of-column reposition bug (a delete, then a seek to the end,
+    /// then an insert, landing through a stale slab offset).
+    #[test]
+    fn small_scripts_exhaustive() {
+        for len in 2..10usize {
+            for max_seg in [4usize] {
+                let vals: Vec<u64> = (0..len as u64).collect();
+                for p0 in 0..len {
+                    for d0 in 0..=(len - p0).min(3) {
+                        for p1 in (p0 + d0)..=len {
+                            for i1 in 0..2usize {
+                                let mut a = Column::<u64>::from_values_with_max_segments(
+                                    vals.clone(),
+                                    max_seg,
+                                );
+                                let mut b = a.clone();
+                                {
+                                    let mut e = a.edit();
+                                    e.seek(p0).delete(d0).seek(p1);
+                                    for k in 0..i1 {
+                                        e.insert(100 + k as u64);
+                                    }
+                                    e.finish();
+                                }
+                                b.splice(p1, 0, (0..i1).map(|k| 100 + k as u64));
+                                b.splice(p0, d0, std::iter::empty::<u64>());
+                                b.check_invariants();
+                                a.check_invariants();
+                                let av: Vec<u64> = a.iter().collect();
+                                let bv: Vec<u64> = b.iter().collect();
+                                if av != bv {
+                                    panic!(
+                                        "len={len} p0={p0} d0={d0} p1={p1} ins={i1}\n cursor={av:?}\n splice={bv:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

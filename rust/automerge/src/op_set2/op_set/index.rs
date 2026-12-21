@@ -1,7 +1,11 @@
+use crate::actor::{ActorRefs, ActorRemoval, ActorShift, HasActorIndices};
+use crate::clock::Clock;
 use crate::op_set2::op_set::{MarkIndexBuilder, MarkIndexColumn};
-use crate::op_set2::{ChangeOp, Op, OpBuilder, OpSet};
+use crate::op_set2::{ChangeOp, Op, OpBuilder, OpSet, ScalarValue};
 use crate::types::{ObjId, ObjType, OpId, SequenceType, TextEncoding};
 use std::collections::HashMap;
+
+use super::CounterIndex;
 
 // TODO : this could be faster and use less memory if
 // hexane::Encoder was used here instead of Vec<>
@@ -13,6 +17,7 @@ pub(crate) struct IndexBuilder {
     widths: Vec<u64>,
     incs: Vec<Option<i64>>,
     marks: Vec<Option<MarkIndexBuilder>>,
+    totals: Vec<Option<i64>>,
     obj_info: ObjIndex,
     last_flush: usize,
     text_encoding: TextEncoding,
@@ -75,7 +80,7 @@ impl MarkOrderValidator {
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct ObjIndex(pub(crate) HashMap<OpId, ObjInfo>);
+pub(crate) struct ObjIndex(pub(crate) ActorRefs<HashMap<OpId, ObjInfo>>);
 
 impl ObjIndex {
     pub(crate) fn object_type(&self, obj: &ObjId) -> Option<ObjType> {
@@ -109,17 +114,17 @@ pub(crate) struct ObjInfo {
     pub(crate) obj_type: ObjType,
 }
 
-impl ObjInfo {
-    pub(crate) fn with_new_actor(self, idx: usize) -> Self {
+impl HasActorIndices for ObjInfo {
+    fn shifted(self, shift: &ActorShift) -> Self {
         Self {
-            parent: self.parent.with_new_actor(idx),
+            parent: self.parent.shifted(shift),
             obj_type: self.obj_type,
         }
     }
 
-    pub(crate) fn without_actor(self, idx: usize) -> Option<Self> {
+    fn removed(self, removal: &ActorRemoval) -> Option<Self> {
         Some(Self {
-            parent: self.parent.without_actor(idx)?,
+            parent: self.parent.removed(removal)?,
             obj_type: self.obj_type,
         })
     }
@@ -153,6 +158,7 @@ pub(crate) struct Indexes {
     pub(crate) visible: hexane::Column<bool>,
     pub(crate) inc: hexane::Column<Option<i64>>,
     pub(crate) mark: MarkIndexColumn,
+    pub(crate) counter: CounterIndex,
     pub(crate) obj_info: ObjIndex,
 }
 
@@ -165,6 +171,7 @@ impl IndexBuilder {
             widths: Vec::with_capacity(op_set.len()),
             incs: Vec::with_capacity(op_set.sub_len()),
             marks: Vec::with_capacity(op_set.len()),
+            totals: Vec::with_capacity(op_set.len()),
             obj_info: ObjIndex::default(),
             last_flush: 0,
             text_encoding: encoding,
@@ -182,28 +189,56 @@ impl IndexBuilder {
         }
         self.last_flush = len;
     }
-    pub(crate) fn process_op(&mut self, op: &Op<'_>) {
+
+    /// Add `op` and its successors to the indexes being built.
+    ///
+    /// When `clock` is `None`, all operations are included. Otherwise, only
+    /// covered operations contribute to visibility: uncovered successors do
+    /// not hide values, and uncovered increments do not affect counter values.
+    ///
+    /// Mark ordering is validated and object and successor metadata are
+    /// recorded regardless of coverage. Marks outside the clock are omitted
+    /// from the mark index.
+    ///
+    /// Call [`Self::flush`] between registers. Successor indexing is handled
+    /// here, that is, callers must not also call [`Self::process_succ`] for
+    /// this op.
+    pub(crate) fn process_op(&mut self, op: &Op<'_>, clock: Option<&Clock>) {
+        let visible = clock.is_none_or(|clock| clock.covers(&op.id));
+
         let mark_index = op.mark_index();
         self.mark_order.process_mark_index(op, &mark_index);
-        self.marks.push(mark_index);
+        self.marks.push(if visible { mark_index } else { None });
 
-        self.succ.push(vis_num(op));
+        self.succ.push(vis_num(op, clock));
         self.top.push(false);
-
         self.widths
             .push(op.width(SequenceType::Text, self.text_encoding) as u64);
+        self.totals.push(match op.value {
+            ScalarValue::Counter(n) => Some(n),
+            _ => None,
+        });
 
         let count = self.counters.remove(&op.id);
 
         if let Some(i) = op.get_increment_value() {
             for (succ_idx, op_idx) in count.into_iter().flatten() {
                 self.incs[succ_idx] = Some(i);
-                self.succ[op_idx] -= 1;
+                if visible {
+                    self.succ[op_idx] -= 1;
+                    if let Some(total) = &mut self.totals[op_idx] {
+                        *total = total.wrapping_add(i);
+                    }
+                }
             }
         }
 
         if let Some(obj_info) = op.obj_info() {
             self.obj_info.insert(op.id, obj_info);
+        }
+
+        for succ_id in op.succ() {
+            self.process_succ(op.is_counter(), succ_id);
         }
     }
 
@@ -234,6 +269,7 @@ impl IndexBuilder {
         let top = hexane::PrefixColumn::from_values(top);
 
         let inc = hexane::Column::from_values(self.incs);
+        let counter = CounterIndex::from_values(self.totals);
 
         let mut mark = MarkIndexColumn::new();
         mark.extend(0, self.marks);
@@ -247,6 +283,7 @@ impl IndexBuilder {
                 visible,
                 inc,
                 mark,
+                counter,
                 obj_info,
             },
             self.mark_order,
@@ -254,10 +291,14 @@ impl IndexBuilder {
     }
 }
 
-fn vis_num(op: &Op<'_>) -> u32 {
+fn vis_num(op: &Op<'_>, clock: Option<&Clock>) -> u32 {
     if op.is_inc() {
-        u32::MAX
-    } else {
-        op.succ().len() as u32
+        return u32::MAX;
+    }
+
+    match clock {
+        None => op.succ().len() as u32,
+        Some(clock) if !clock.covers(&op.id) => u32::MAX,
+        Some(clock) => op.succ().filter(|id| clock.covers(id)).count() as u32,
     }
 }

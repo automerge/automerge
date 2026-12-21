@@ -1,5 +1,4 @@
 import {
-  isCounter,
   isImmutableString,
   rootProxy,
   validateForBatchInsert,
@@ -9,13 +8,10 @@ import { STATE } from "./constants.js"
 
 import {
   type AutomergeValue,
-  type ConflictPatch,
   Counter,
   type Cursor,
   type CursorPosition,
   type Mark,
-  type MarkPatch,
-  type UnmarkPatch,
   type MarkSet,
   type MarkRange,
   type MarkValue,
@@ -49,6 +45,7 @@ import type {
   Automerge,
   API as WasmAPI,
   Actor as ActorId,
+  Author,
   Prop,
   ObjID,
   Change,
@@ -60,12 +57,17 @@ import type {
   DecodedChange,
   DiffOptions,
   Heads,
+  ViewPoint,
+  WriteFrontier,
   MaterializeValue,
   JsSyncState,
   SyncMessage,
   Span,
   DecodedSyncMessage,
   UpdateSpansConfig,
+  SigningRequest,
+  SignatureInput,
+  SignatureBatchOutcome,
 } from "./wasm_types.js"
 export type {
   ChangeMetadata,
@@ -73,6 +75,11 @@ export type {
   Commit,
   Fragment,
   FragmentLevelRange,
+  SigningRequest,
+  SignatureInput,
+  SignatureInsert,
+  SignatureInsertion,
+  SignatureBatchOutcome,
   PutPatch,
   DelPatch,
   DiffOptions,
@@ -82,9 +89,23 @@ export type {
   Span,
   SyncMessage,
   UpdateSpansConfig,
+  Hash,
+  Op,
+  SyncHave,
+  PatchValue,
+  Value,
+  CursorPosition,
+  MarkPatch,
+  UnmarkPatch,
+  ConflictPatch,
 } from "./wasm_types.js"
 
-/** @hidden **/
+/**
+ * The low-level interface implemented by the WebAssembly module, as passed to
+ * {@link use}.
+ *
+ * @hidden
+ **/
 type API = WasmAPI
 
 const _SyncStateSymbol = Symbol("_syncstate")
@@ -116,6 +137,8 @@ import {
   _clear_cache,
   _trace,
   _obj,
+  _isOutdated,
+  _pinnedAt,
 } from "./internal_state.js"
 
 export { applyPatch, applyPatches } from "./apply_patches.js"
@@ -146,36 +169,42 @@ export type ApplyOptions<T> = { patchCallback?: PatchCallback<T> }
  * A List is an extended Array that adds the two helper methods `deleteAt` and `insertAt`.
  */
 export interface List<T> extends Array<T> {
+  /**
+   * Insert `args` into the list at `index`, inside a {@link change} callback.
+   * Returns the list. See also {@link insertAt}.
+   */
   insertAt(index: number, ...args: T[]): List<T>
+  /**
+   * Delete `numDelete` values, defaulting to 1, starting at `index`, inside a
+   * {@link change} callback. Returns the list. See also {@link deleteAt}.
+   */
   deleteAt(index: number, numDelete?: number): List<T>
 }
 
 /**
  * Function for use in {@link change} which inserts values into a list at a given index
- * @param list
- * @param index
- * @param values
+ * @param list - The list to insert into
+ * @param index - The index to insert at
+ * @param values - The values to insert
  */
 export function insertAt<T>(list: T[], index: number, ...values: T[]) {
   if (!_is_proxy(list)) {
     throw new RangeError("object cannot be modified outside of a change block")
   }
-  //eslint-disable-next-line no-extra-semi
   ;(list as List<T>).insertAt(index, ...values)
 }
 
 /**
  * Function for use in {@link change} which deletes values from a list at a given index
- * @param list
- * @param index
- * @param numDelete
+ * @param list - The list to delete from
+ * @param index - The index of the first value to delete
+ * @param numDelete - The number of values to delete, defaults to 1
  */
 export function deleteAt<T>(list: T[], index: number, numDelete?: number) {
   if (!_is_proxy(list)) {
     throw new RangeError("object cannot be modified outside of a change block")
   }
 
-  //eslint-disable-next-line no-extra-semi
   ;(list as List<T>).deleteAt(index, numDelete)
 }
 
@@ -187,13 +216,32 @@ export function deleteAt<T>(list: T[], index: number, numDelete?: number) {
  */
 export type ChangeFn<T> = (doc: T) => void
 
-/** @hidden **/
+/**
+ * One entry of the history returned by {@link getHistory}.
+ *
+ * @hidden
+ **/
 export interface State<T> {
+  /** The change at this point in the history, decoded. */
   change: DecodedChange
+  /**
+   * The document's value after applying every change up to and including
+   * this one. It is computed, by replaying those changes into a new
+   * document, each time it is read.
+   */
   snapshot: T
 }
 
-/** @hidden **/
+/**
+ * Set the low-level WebAssembly interface that the library calls into.
+ *
+ * @remarks
+ * The library's entry points do this when they load the WebAssembly module
+ * (with the `/slim` entry point, {@link initializeWasm} does it), so
+ * applications do not normally call it.
+ *
+ * @hidden
+ **/
 export function use(api: API) {
   UseApi(api)
 }
@@ -203,8 +251,22 @@ export function use(api: API) {
  * @typeParam T - The type of the value the document contains
  */
 export type InitOptions<T> = {
-  /** The actor ID to use for this document, a random one will be generated if `null` is passed */
+  /**
+   * The actor ID to use for this document, a random one will be generated if
+   * `null` is passed. In an attested document an actor already bound to a different
+   * author than `author` is rejected with a `RangeError` (on `load` and
+   * `clone`); an attested document only writes through actors its fixed author
+   * owns.
+   */
   actor?: ActorId
+  /** The author for this document. Required when `attested` is enabled. */
+  author?: Author
+  /**
+   * Require valid attached Ed25519 proofs on incoming history and sign
+   * outgoing fragments. An attested document always has a current `author`,
+   * whose bytes must form a usable Ed25519 public key.
+   */
+  attested?: boolean
   freeze?: boolean
   /** A callback which will be called with the initial patch once the document has finished loading */
   patchCallback?: PatchCallback<T>
@@ -212,11 +274,22 @@ export type InitOptions<T> = {
   unchecked?: boolean
   /** Allow loading a document with missing changes */
   allowMissingChanges?: boolean
-  /** @hidden */
+  /**
+   * @hidden
+   * @deprecated Migrate legacy scalar strings explicitly in application code.
+   */
   convertImmutableStringsToText?: boolean
 }
 
-/** @hidden */
+/**
+ * Get the low-level WebAssembly document that backs `doc`.
+ *
+ * @remarks
+ * Mutating the returned object bypasses this library's bookkeeping, so the
+ * functions in this package may no longer see a consistent document.
+ *
+ * @hidden
+ */
 export function getBackend<T>(doc: Doc<T>): Automerge {
   return _state(doc).handle
 }
@@ -229,11 +302,30 @@ function importOpts<T>(_actor?: ActorId | InitOptions<T>): InitOptions<T> {
   }
 }
 
+/**
+ * Get the changes in `state` which are not in the history of `heads`, encoded
+ * as binary changes.
+ *
+ * @remarks
+ * Pass an empty array of heads to get every change. The result can be
+ * applied to another document with {@link applyChanges}.
+ *
+ * @param state - The document to get changes from
+ * @param heads - The heads the recipient already has
+ */
 export function getChangesSince<T>(state: Doc<T>, heads: Heads): Change[] {
   const n = _state(state)
   return n.handle.getChanges(heads)
 }
 
+/**
+ * Like {@link getChangesSince}, but returns the metadata of each change (its
+ * hash, actor, dependencies, message, time and so on) rather than the encoded
+ * change.
+ *
+ * @param state - The document to get changes from
+ * @param heads - The heads to get changes since
+ */
 export function getChangesMetaSince<T>(
   state: Doc<T>,
   heads: Heads,
@@ -242,14 +334,28 @@ export function getChangesMetaSince<T>(
   return n.handle.getChangesMeta(heads)
 }
 
+/**
+ * The view point to read `doc` at, which may be a nested object. Every object
+ * of a view reads at the view's view point. A nested object of any other
+ * document may be shared with later versions of it, so it reads the latest
+ * document rather than where its state was superseded.
+ */
+function readViewPoint<T>(
+  doc: Doc<T>,
+  state: InternalState<T>,
+): ViewPoint | undefined {
+  return _obj(doc) === "_root" ? _pinnedAt(state) : state.viewedAt
+}
+
 function cursorToIndex<T>(
   state: InternalState<T>,
   value: string,
   index: number | Cursor,
+  at?: ViewPoint,
 ): number {
   if (typeof index == "string") {
     if (/^-?[0-9]+@[0-9a-zA-Z]+$|^[se]$/.test(index)) {
-      return state.handle.getCursorPosition(value, index)
+      return state.handle.getCursorPosition(value, index, at)
     } else {
       throw new RangeError("index must be a number or cursor")
     }
@@ -272,12 +378,17 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
   const freeze = !!opts.freeze
   const patchCallback = opts.patchCallback
   const actor = opts.actor
-  const handle = ApiHandler.create({ actor })
+  // The author is fixed at construction in both modes.
+  const handle = ApiHandler.create({
+    actor,
+    attested: opts.attested,
+    author: opts.author,
+  })
   handle.enableFreeze(!!opts.freeze)
   registerDatatypes(handle)
   const doc = handle.materialize("/", undefined, {
     handle,
-    heads: undefined,
+    viewedAt: undefined,
     freeze,
     patchCallback,
   }) as Doc<T>
@@ -295,17 +406,37 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
  * Note that this function will throw an error if any of the hashes in `heads`
  * are not in the document.
  *
+ * Every read through the view (including {@link toJS}, {@link spans},
+ * {@link marks}, {@link marksAt}, {@link block}, {@link getConflicts},
+ * {@link getObjectId}, {@link getCursor} and {@link getCursorPosition}) is at
+ * `at`, and keeps showing the same document after a later {@link maskAuthor}
+ * or {@link revealAuthor}.
+ *
  * @typeParam T - The type of the value contained in the document
  * @param doc - The document to create a view of
- * @param heads - The hashes of the heads to create a view at
+ * @param at - The heads, or {@link ViewPoint}, to create a view at. Bare
+ *   heads, or a view point without a write-frontier, read under the
+ *   write-frontier of `doc`.
  */
-export function view<T>(doc: Doc<T>, heads: Heads): Doc<T> {
+export function view<T>(doc: Doc<T>, at: Heads | ViewPoint): Doc<T> {
   const state = _state(doc)
   const handle = state.handle
-  return state.handle.materialize("/", heads, {
+  const viewPoint = resolveViewPoint(state, at)
+  // The patches cached for `diff` were computed under the write-frontier of
+  // `doc`, so they only hold for a view that shares it.
+  const docViewPoint = _pinnedAt(state) ?? handle.getViewPoint()
+  const mostRecentPatch = equalsWriteFrontier(
+    viewPoint.writeFrontier ?? {},
+    docViewPoint.writeFrontier ?? {},
+  )
+    ? state.mostRecentPatch
+    : { before: undefined, after: undefined, patches: [] }
+  return state.handle.materialize("/", viewPoint, {
     ...state,
     handle,
-    heads,
+    viewedAt: viewPoint,
+    supersededAt: undefined,
+    mostRecentPatch,
   }) as Doc<T>
 }
 
@@ -320,6 +451,12 @@ export function view<T>(doc: Doc<T>, heads: Heads): Doc<T> {
  * the actor ID which is generated you can pass the actor ID as the second
  * argument
  *
+ * The local author is fixed per document and the requested
+ * actor is checked against it: an actor whose history was recorded under a
+ * different named or anonymous identity is rejected with a `RangeError` before the copy is made,
+ * so one author can never continue another author's chain. Actors already
+ * owned by the same author, and brand-new actors, are accepted as before.
+ *
  * @typeParam T - The type of the value contained in the document
  * @param doc - The document to clone
  * @param _opts - Either an actor ID to use for the new doc or an {@link InitOptions}
@@ -329,16 +466,96 @@ export function clone<T>(
   _opts?: ActorId | InitOptions<T>,
 ): Doc<T> {
   const state = _state(doc)
-  const heads = state.heads
+  // A view or a superseded document is copied at its whole view point, so
+  // the clone reads under the same write-frontier.
+  const at = _pinnedAt(state)
   const opts = importOpts(_opts)
-  const handle = state.handle.fork(opts.actor, heads)
+  if (opts.attested !== undefined) {
+    throw new RangeError(
+      "Attestation is fixed when a document is created and inherited by clones",
+    )
+  }
+  // A clone inherits the author unless one is requested. A new author goes
+  // through the guarded full fork: in an attested document a different author is
+  // permitted only when no local change is unpublished, and a signed
+  // historical view cannot be cloned at all (historical forks are
+  // unsupported there). Unattested historical views keep their semantics: fork
+  // the view first, then take the authored full fork of that copy.
+  let handle
+  if (typeof opts.author == "string") {
+    if (at !== undefined) {
+      const historical = state.handle.fork(undefined, at)
+      try {
+        handle = historical.forkWithAuthor(opts.author, opts.actor)
+      } finally {
+        historical.free()
+      }
+    } else {
+      handle = state.handle.forkWithAuthor(opts.author, opts.actor)
+    }
+  } else {
+    handle = state.handle.fork(opts.actor, at)
+  }
   handle.updateDiffCursor()
 
-  // `change` uses the presence of state.heads to determine if we are in a view
-  // set it to undefined to indicate that this is a full fat document
-  const { heads: _oldHeads, ...stateSansHeads } = state
-  stateSansHeads.patchCallback = opts.patchCallback
-  return handle.applyPatches(doc, { ...stateSansHeads, handle })
+  // A clone has its own handle and is writable, even when cloned from a view.
+  // Writes such as `change` reject an outdated state, so leave out where the
+  // source was viewed or superseded.
+  const { viewedAt: _viewedAt, supersededAt: _supersededAt, ...current } = state
+  current.patchCallback = opts.patchCallback
+  return handle.applyPatches(doc, { ...current, viewedAt: undefined, handle })
+}
+
+/**
+ * Return a copy of an Automerge document with its private data anonymized.
+ *
+ * The complete change history is retained, but actor IDs, map keys, mark names,
+ * scalar values, change metadata, and extra bytes are replaced. The resulting
+ * document still exposes structural information including its change graph,
+ * object and value types, collection sizes, string lengths, and whitespace.
+ * Review the result before publishing it.
+ *
+ * Write-frontiers do not apply: the copy has no authors to mask, so it holds
+ * every change up to the heads of `doc`, including those of masked authors.
+ *
+ * The returned document has an unknown schema because its map keys and values
+ * no longer correspond to those of the input document.
+ *
+ * This is a diagnostic transformation, not a mode conversion. The copy is
+ * always a new **unattested** document: its change hashes are rewritten, and it
+ * carries no authors, signatures, publication state or signing requests, even
+ * when `doc` is an attested document. It therefore has no signature or
+ * publication guarantee and cannot be merged or loaded into an attested
+ * document. `doc` itself is unchanged, unpublished drafts included.
+ */
+export function anonymize<T>(doc: Doc<T>): Doc<Record<string, unknown>> {
+  const state = _state(doc)
+  if (_is_proxy(doc)) {
+    throw new RangeError("Calls to Automerge.anonymize cannot be nested")
+  }
+  let source = state.handle
+  let temporarySource = false
+  const at = _pinnedAt(state)
+  if (at !== undefined) {
+    source = state.handle.fork(undefined, at.heads)
+    temporarySource = true
+  }
+
+  let handle: Automerge
+  try {
+    handle = source.anonymize()
+  } finally {
+    if (temporarySource) {
+      source.free()
+    }
+  }
+
+  handle.enableFreeze(state.freeze)
+  return handle.materialize("/", undefined, {
+    handle,
+    viewedAt: undefined,
+    freeze: state.freeze,
+  }) as Doc<Record<string, unknown>>
 }
 
 /** Explicity free the memory backing a document. Note that this is note
@@ -369,8 +586,6 @@ export function from<T extends Record<string, unknown>>(
   initialState: T | Doc<T>,
   _opts?: ActorId | InitOptions<T>,
 ): Doc<T> {
-  const opts = importOpts(_opts)
-
   if (typeof initialState !== "object" || Array.isArray(initialState)) {
     initialState = Object.assign({}, initialState)
   }
@@ -488,7 +703,7 @@ export type ChangeAtResult<T> = {
  * const heads = automerge.getHeads(doc)
  *
  * // fork the document make a change
- * let fork = automerge.fork(doc)
+ * let fork = automerge.clone(doc)
  * fork = automerge.change(fork, () => {...})
  * const headsOnFork = automerge.getHeads(fork)
  *
@@ -502,7 +717,7 @@ export type ChangeAtResult<T> = {
  * // The heads of the document will now be (headsOnFork, headsOnOriginal)
  * ```
  *
- * {@link ChangeAt} produces an equivalent history, but without having to
+ * {@link changeAt} produces an equivalent history, but without having to
  * create a fork of the document. In particular the `newHeads` field of the
  * returned {@link ChangeAtResult} will be the same as `headsOnFork`.
  *
@@ -545,14 +760,18 @@ export function changeAt<T>(
 function progressDocument<T>(
   doc: Doc<T>,
   source: PatchSource,
-  heads: Heads | null,
+  viewPoint: ViewPoint | null,
   callback?: PatchCallback<T>,
 ): Doc<T> {
-  if (heads == null) {
+  if (viewPoint == null) {
     return doc
   }
   const state = _state(doc)
-  const nextState = { ...state, heads: undefined }
+  const nextState = { ...state, supersededAt: undefined }
+  // Freeze the superseded document at its whole view point, before the patch
+  // callback reads it as `before`. With only its heads it would read under the
+  // latest document's write-frontier.
+  state.supersededAt = viewPoint
 
   const { value: nextDoc, patches } = state.handle.applyAndReturnPatches(
     doc,
@@ -567,15 +786,19 @@ function progressDocument<T>(
     const newState = _state(nextDoc)
 
     newState.mostRecentPatch = {
-      before: _state(doc).heads,
+      // The patches start where `doc` is left, which is `viewPoint`.
+      before: viewPoint.heads,
       after: newState.handle.getHeads(),
       patches,
     }
   }
 
-  state.heads = heads
   return nextDoc
 }
+
+// Track active change callbacks by handle so captured roots and aliases cannot
+// bypass the proxy checks on document-level operations.
+const activeChanges = new WeakSet<Automerge>()
 
 function _change<T>(
   doc: Doc<T>,
@@ -593,7 +816,7 @@ function _change<T>(
   if (doc === undefined || state === undefined) {
     throw new RangeError("must be the document root")
   }
-  if (state.heads) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -601,23 +824,29 @@ function _change<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  let heads = state.handle.getHeads()
-  if (scope && headsEqual(scope, heads)) {
+  // `doc` stays at its own view point, even when the change is at `scope`.
+  const before = state.handle.getViewPoint()
+  if (scope && headsEqual(scope, before.heads)) {
     scope = undefined
   }
   if (scope) {
     state.handle.isolate(scope)
-    heads = scope
   }
   if (!("time" in options)) {
     options.time = Math.floor(Date.now() / 1000)
   }
+  let newHead: string | null
   try {
-    state.heads = heads
+    state.supersededAt = before
     const root: T = rootProxy(state.handle)
-    callback(root)
+    activeChanges.add(state.handle)
+    try {
+      callback(root)
+    } finally {
+      activeChanges.delete(state.handle)
+    }
     if (state.handle.pendingOps() === 0) {
-      state.heads = undefined
+      state.supersededAt = undefined
       if (scope) {
         state.handle.integrate()
       }
@@ -625,23 +854,24 @@ function _change<T>(
         newDoc: doc,
         newHeads: null,
       }
-    } else {
-      const newHead = state.handle.commit(options.message, options.time)
-      state.handle.integrate()
-      return {
-        newDoc: progressDocument(
-          doc,
-          source,
-          heads,
-          options.patchCallback || state.patchCallback,
-        ),
-        newHeads: newHead != null ? [newHead] : null,
-      }
     }
+    newHead = state.handle.commit(options.message, options.time)
+    state.handle.integrate()
   } catch (e) {
-    state.heads = undefined
+    state.supersededAt = undefined
     state.handle.rollback()
     throw e
+  }
+  // The change is committed, so `doc` stays superseded even if the patch
+  // callback throws.
+  return {
+    newDoc: progressDocument(
+      doc,
+      source,
+      before,
+      options.patchCallback || state.patchCallback,
+    ),
+    newHeads: newHead != null ? [newHead] : null,
   }
 }
 
@@ -672,7 +902,7 @@ export function emptyChange<T>(
 
   const state = _state(doc)
 
-  if (state.heads) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -681,9 +911,9 @@ export function emptyChange<T>(
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
 
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.emptyChange(options.message, options.time)
-  return progressDocument(doc, "emptyChange", heads)
+  return progressDocument(doc, "emptyChange", before)
 }
 
 /**
@@ -720,12 +950,14 @@ export function load<T>(
     unchecked,
     allowMissingDeps,
     convertImmutableStringsToText,
+    attested: opts.attested,
+    author: opts.author,
   })
   handle.enableFreeze(!!opts.freeze)
   registerDatatypes(handle)
   const doc = handle.materialize("/", undefined, {
     handle,
-    heads: undefined,
+    viewedAt: undefined,
     patchCallback,
   }) as Doc<T>
   return doc
@@ -757,7 +989,7 @@ export function loadIncremental<T>(
     opts = {}
   }
   const state = _state(doc)
-  if (state.heads) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an out of date document - set at: " + _trace(doc),
     )
@@ -765,12 +997,12 @@ export function loadIncremental<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.loadIncremental(data)
   return progressDocument(
     doc,
     "loadIncremental",
-    heads,
+    before,
     opts.patchCallback || state.patchCallback,
   )
 }
@@ -788,7 +1020,7 @@ export function loadIncremental<T>(
  */
 export function saveIncremental<T>(doc: Doc<T>): Uint8Array {
   const state = _state(doc)
-  if (state.heads) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an out of date document - set at: " + _trace(doc),
     )
@@ -811,6 +1043,85 @@ export function save<T>(doc: Doc<T>): Uint8Array {
 }
 
 /**
+ * Options passed to {@link maskAuthor} and {@link revealAuthor}.
+ *
+ * @remarks
+ * `patchCallback` is called with the patches describing how the document's
+ * view changed. If it is not given, the document's own patch callback, if
+ * any, is used.
+ *
+ * @typeParam T - The type of value contained in the document
+ */
+export type WriteFrontierOptions<T> = { patchCallback?: PatchCallback<T> }
+
+/** Mask all changes by `author` after `heads` from the document view. */
+export function maskAuthor<T>(
+  doc: Doc<T>,
+  author: string,
+  heads: Heads,
+  opts: WriteFrontierOptions<T> = {},
+): Doc<T> {
+  return applyVisibilityMutation(doc, "maskAuthor", opts, handle =>
+    handle.maskAuthor(author, heads),
+  )
+}
+
+/**
+ * Whether `author` is currently masked in this document's view, e.g. so an
+ * application can disable editing for a masked local author.
+ */
+export function isAuthorMasked<T>(doc: Doc<T>, author: string): boolean {
+  return _state(doc).handle.isAuthorMasked(author)
+}
+
+/** Remove a view-local write-frontier for `author`. */
+export function revealAuthor<T>(
+  doc: Doc<T>,
+  author: string,
+  opts: WriteFrontierOptions<T> = {},
+): Doc<T> {
+  return applyVisibilityMutation(doc, "revealAuthor", opts, handle =>
+    handle.revealAuthor(author),
+  )
+}
+
+function applyVisibilityMutation<T>(
+  doc: Doc<T>,
+  source: "maskAuthor" | "revealAuthor",
+  opts: WriteFrontierOptions<T>,
+  mutate: (handle: Automerge) => void,
+): Doc<T> {
+  const state = _state(doc)
+  if (_isOutdated(state)) {
+    throw new RangeError(
+      "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
+    )
+  }
+  if (_is_proxy(doc)) {
+    throw new RangeError(
+      "Calls to Automerge.maskAuthor/revealAuthor cannot be nested inside a change callback",
+    )
+  }
+
+  const before = state.handle.getViewPoint()
+  mutate(state.handle)
+  const next = progressDocument(
+    doc,
+    source,
+    before,
+    opts.patchCallback || state.patchCallback,
+  )
+  // A write-frontier changes the visibility of historical states without moving
+  // the heads, so any cached historical diff is now invalid.
+  _state(next).mostRecentPatch = {
+    before: undefined,
+    after: undefined,
+    patches: [],
+  }
+  return next
+}
+
+/**
  * Merge `remote` into `local`
  * @typeParam T - The type of values contained in each document
  * @param local - The document to merge changes into
@@ -824,20 +1135,32 @@ export function save<T>(doc: Doc<T>): Uint8Array {
  * an error which says "Attempting to change an out of date document". To
  * overcome this call {@link clone} on the argument before passing it to {@link
  * merge}.
+ *
+ * Between two attested documents only `remote`'s *published* history (with its
+ * complete proofs) is merged; `remote`'s unpublished drafts are left out and
+ * `local`'s own drafts are kept. Merging an attested document with an unattested
+ * one throws in either direction before anything is changed.
  */
 export function merge<T>(local: Doc<T>, remote: Doc<T>): Doc<T> {
   const localState = _state(local)
+  const remoteState = _state(remote)
+  if (
+    _is_proxy(local) ||
+    _is_proxy(remote) ||
+    activeChanges.has(localState.handle) ||
+    activeChanges.has(remoteState.handle)
+  ) {
+    throw new RangeError("Merge cannot run inside an active change callback")
+  }
 
-  if (localState.heads) {
+  if (_isOutdated(localState)) {
     throw new RangeError(
       "Attempting to change an out of date document - set at: " + _trace(local),
     )
   }
-  const heads = localState.handle.getHeads()
-  const remoteState = _state(remote)
-  const changes = localState.handle.getChangesAdded(remoteState.handle)
-  localState.handle.applyChanges(changes)
-  return progressDocument(local, "merge", heads, localState.patchCallback)
+  const before = localState.handle.getViewPoint()
+  localState.handle.merge(remoteState.handle)
+  return progressDocument(local, "merge", before, localState.patchCallback)
 }
 
 /**
@@ -846,6 +1169,55 @@ export function merge<T>(local: Doc<T>, remote: Doc<T>): Doc<T> {
 export function getActorId<T>(doc: Doc<T>): ActorId {
   const state = _state(doc)
   return state.handle.getActorId()
+}
+
+/**
+ * Get the author of this document, which is attributed with the changes it
+ * makes, or `null` if it has none.
+ *
+ * @remarks
+ * The author is set with the `author` option of {@link init}, {@link from},
+ * {@link load} or {@link clone}, and does not change for the lifetime of the
+ * document.
+ */
+export function getAuthor<T>(doc: Doc<T>): Author | null {
+  const state = _state(doc)
+  return state.handle.getAuthor()
+}
+
+/**
+ * Get every author known to this document, including authors of changes
+ * merged in from other documents.
+ */
+export function getAuthors<T>(doc: Doc<T>): Author[] {
+  const state = _state(doc)
+  return state.handle.getAuthors()
+}
+
+/**
+ * Get the author that `actor` belongs to, or `null` if the actor has no
+ * author in this document.
+ *
+ * @param doc - The document
+ * @param actor - The actor ID, as returned by {@link getActorId}
+ */
+export function getAuthorForActor<T>(
+  doc: Doc<T>,
+  actor: ActorId,
+): Author | null {
+  const state = _state(doc)
+  return state.handle.getAuthorForActor(actor)
+}
+
+/**
+ * Get the actor IDs this document has seen for `author`.
+ *
+ * @param doc - The document
+ * @param author - The author to look up
+ */
+export function getActorsForAuthor<T>(doc: Doc<T>, author: Author): ActorId[] {
+  const state = _state(doc)
+  return state.handle.getActorsForAuthor(author)
 }
 
 /**
@@ -912,7 +1284,13 @@ export function getConflicts<T>(
   const objectId = _obj(doc)
   if (objectId != null) {
     const withinChangeCallback = _is_proxy(doc)
-    return conflictAt(state.handle, objectId, prop, withinChangeCallback)
+    return conflictAt(
+      state.handle,
+      objectId,
+      prop,
+      withinChangeCallback,
+      readViewPoint(doc, state),
+    )
   } else {
     return undefined
   }
@@ -944,7 +1322,7 @@ export function getObjectId(doc: any, prop?: Prop): ObjID | null {
     if (!state || !objectId) {
       return null
     }
-    return state.handle.get(objectId, prop) as ObjID
+    return state.handle.get(objectId, prop, readViewPoint(doc, state)) as ObjID
   } else {
     return _obj(doc)
   }
@@ -965,7 +1343,7 @@ export function getChanges<T>(oldState: Doc<T>, newState: Doc<T>): Change[] {
  * Get all the changes in a document
  *
  * This is different to {@link save} because the output is an array of changes
- * which can be individually applied via {@link applyChanges}`
+ * which can be individually applied via {@link applyChanges}
  *
  */
 export function getAllChanges<T>(doc: Doc<T>): Change[] {
@@ -993,7 +1371,7 @@ export function applyChanges<T>(
   if (!opts) {
     opts = {}
   }
-  if (state.heads) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1001,20 +1379,28 @@ export function applyChanges<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.applyChanges(changes)
-  state.heads = heads
   return [
     progressDocument(
       doc,
       "applyChanges",
-      heads,
+      before,
       opts.patchCallback || state.patchCallback,
     ),
   ]
 }
 
-/** @hidden */
+/**
+ * Get the history of `doc` as a list of states, one per change, in the order
+ * of {@link getAllChanges}.
+ *
+ * @remarks
+ * Each state's `snapshot` replays the history into a new document when it is
+ * read, so reading many snapshots of a long history is slow.
+ *
+ * @hidden
+ */
 export function getHistory<T>(doc: Doc<T>): State<T>[] {
   const history = getAllChanges(doc)
   return history.map((change, index) => ({
@@ -1029,47 +1415,70 @@ export function getHistory<T>(doc: Doc<T>): State<T>[] {
 }
 
 /**
- * Create a set of patches representing the change from one set of heads to another
+ * Create a set of patches representing the change from one view point to another.
+ *
+ * Each of `before` and `after` may be bare heads or a {@link ViewPoint}.
+ * Bare heads, or a view point without a write-frontier, read under the
+ * write-frontier of `doc`. A view point with a write-frontier can read the
+ * document under a different one.
+ *
+ * To get a snapshot of a document's view point, along with its write-frontier,
+ * use {@link getViewPoint} or {@link viewAt}.
  *
  * If either of the heads are missing from the document the returned set of patches will be empty
  */
-export function diff(doc: Doc<unknown>, before: Heads, after: Heads): Patch[] {
-  checkHeads(before, "before heads")
-  checkHeads(after, "after heads")
+export function diff(
+  doc: Doc<unknown>,
+  before: Heads | ViewPoint,
+  after: Heads | ViewPoint,
+): Patch[] {
+  checkViewPoint(before, "before")
+  checkViewPoint(after, "after")
   const state = _state(doc)
   if (
     state.mostRecentPatch &&
+    Array.isArray(before) &&
+    Array.isArray(after) &&
     equals(state.mostRecentPatch.before, before) &&
     equals(state.mostRecentPatch.after, after)
   ) {
     return state.mostRecentPatch.patches
   }
-  return state.handle.diff(before, after)
+  return state.handle.diff(
+    resolveViewPoint(state, before, "before"),
+    resolveViewPoint(state, after, "after"),
+  )
 }
 
 /**
  * Create a set of patches representing the change from one set of heads to another at a given path
  * @experimental
  * @param doc - The document to update
- * @param path - path of the object to diff
+ * @param path - path of the object to diff, followed at `after`, or at `before`
+ *               if it names nothing at `after`
  * @param before - before Heads for the diff
  * @param after - after Heads for the diff
- * @param opts - Options is { recursive: bool } to diff sub objects as well.  Default is true
+ * @param opts - Options is `{ recursive: bool }` to diff sub objects as well. Default is true
  *
  * This is an experimental API
  */
 export function diffPath(
   doc: Doc<unknown>,
   path: Prop[],
-  before: Heads,
-  after: Heads,
+  before: Heads | ViewPoint,
+  after: Heads | ViewPoint,
   opts?: DiffOptions,
 ): Patch[] {
-  checkHeads(before, "before")
-  checkHeads(after, "after")
+  checkViewPoint(before, "before")
+  checkViewPoint(after, "after")
   const state = _state(doc)
   const objPath = absoluteObjPath(doc, path, "diff")
-  return state.handle.diffPath(objPath, before, after, opts)
+  return state.handle.diffPath(
+    objPath,
+    resolveViewPoint(state, before, "before"),
+    resolveViewPoint(state, after, "after"),
+    opts,
+  )
 }
 
 function headsEqual(heads1: Heads, heads2: Heads): boolean {
@@ -1084,13 +1493,26 @@ function headsEqual(heads1: Heads, heads2: Heads): boolean {
   return true
 }
 
-function checkHeads(heads: Heads, fieldname: string) {
-  if (!Array.isArray(heads)) {
-    throw new Error(`invalid ${fieldname}: must be an array`)
+function checkViewPoint(at: Heads | ViewPoint, fieldname: string) {
+  if (Array.isArray(at)) return
+  if (!isObject(at) || !Array.isArray((at as ViewPoint).heads)) {
+    throw new Error(
+      `invalid ${fieldname}: must be an array of heads or a view point`,
+    )
   }
 }
 
-/** @hidden */
+/** The heads of a {@link ViewPoint}, or of bare heads. */
+function viewPointHeads(at: Heads | ViewPoint): Heads {
+  return Array.isArray(at) ? at : at.heads
+}
+
+/**
+ * Compare two values for deep equality: objects are equal when they have the
+ * same keys with equal values, and anything else is compared with `===`.
+ *
+ * @hidden
+ */
 // FIXME : no tests
 // FIXME can we just use deep equals now?
 export function equals(val1: unknown, val2: unknown): boolean {
@@ -1159,7 +1581,7 @@ export function generateSyncMessage<T>(
  * @param doc     - The doc the sync message is about
  * @param inState - The {@link SyncState} for the peer we are communicating with
  * @param message - The message which was received
- * @param opts    - Any {@link ApplyOption}s, used for passing a
+ * @param opts    - Any {@link ApplyOptions}, used for passing a
  *                  {@link PatchCallback} which will be informed of any changes
  *                  in `doc` which occur because of the received sync message.
  *
@@ -1183,7 +1605,7 @@ export function receiveSyncMessage<T>(
     opts = {}
   }
   const state = _state(doc)
-  if (state.heads) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1191,14 +1613,14 @@ export function receiveSyncMessage<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.receiveSyncMessage(syncState, message)
   const outSyncState = ApiHandler.exportSyncState(syncState) as SyncState
   return [
     progressDocument(
       doc,
       "receiveSyncMessage",
-      heads,
+      before,
       opts.patchCallback || state.patchCallback,
     ),
     outSyncState,
@@ -1228,9 +1650,9 @@ export function hasOurChanges<T>(doc: Doc<T>, remoteState: SyncState): boolean {
  * When communicating with a peer for the first time use this to generate a new
  * {@link SyncState} for them
  *
- * @param options - Optional configuration for the sync state
- * @param options.readOnly - If true, incoming changes from the peer will not be
- *   applied to the document. Our changes are still sent to the peer.
+ * @param options - Optional configuration for the sync state. If `readOnly` is
+ *   true, incoming changes from the peer will not be applied to the document.
+ *   Our changes are still sent to the peer.
  *
  * @group sync
  */
@@ -1245,22 +1667,43 @@ export function initSyncState(options?: { readOnly?: boolean }): SyncState {
   return ApiHandler.exportSyncState(ApiHandler.initSyncState()) as SyncState
 }
 
-/** @hidden */
+/**
+ * Encode a change described as a plain object into the binary change format.
+ * This is the inverse of {@link decodeChange}.
+ *
+ * @hidden
+ */
 export function encodeChange(change: ChangeToEncode): Change {
   return ApiHandler.encodeChange(change)
 }
 
-/** @hidden */
+/**
+ * Decode a binary change, such as one returned by {@link getAllChanges}, into
+ * a plain object describing its metadata and operations.
+ *
+ * @hidden
+ */
 export function decodeChange(data: Change): DecodedChange {
   return ApiHandler.decodeChange(data)
 }
 
-/** @hidden */
+/**
+ * Encode a sync message described as a plain object into the binary format
+ * sent between peers. This is the inverse of {@link decodeSyncMessage}.
+ *
+ * @hidden
+ */
 export function encodeSyncMessage(message: DecodedSyncMessage): SyncMessage {
   return ApiHandler.encodeSyncMessage(message)
 }
 
-/** @hidden */
+/**
+ * Decode a binary sync message, such as one returned by
+ * {@link generateSyncMessage}, into a plain object, for example to inspect it
+ * while debugging.
+ *
+ * @hidden
+ */
 export function decodeSyncMessage(message: SyncMessage): DecodedSyncMessage {
   return ApiHandler.decodeSyncMessage(message)
 }
@@ -1278,24 +1721,141 @@ export function getMissingDeps<T>(doc: Doc<T>, heads: Heads): Heads {
  */
 export function getHeads<T>(doc: Doc<T>): Heads {
   const state = _state(doc)
-  return state.heads || state.handle.getHeads()
+  return _pinnedAt(state)?.heads ?? state.handle.getHeads()
 }
 
-/** @hidden */
+/**
+ * Get the {@link ViewPoint} of this document: its heads together with its
+ * write-frontier. For a {@link view}, this is the view point it was made at.
+ * A document that has been superseded, for instance by a {@link change} or
+ * {@link maskAuthor}, keeps the view point it had.
+ *
+ * Unlike bare heads, a view point keeps describing the same view of the
+ * document after the write-frontier changes, so it is the right thing to
+ * store if you intend to {@link diff} against it later.
+ */
+export function getViewPoint<T>(doc: Doc<T>): ViewPoint {
+  const state = _state(doc)
+  const at = _pinnedAt(state)
+  if (at) {
+    return state.handle.viewAt(at)
+  }
+  return state.handle.getViewPoint()
+}
+
+/**
+ * If `at` is {@link Heads} or a {@link ViewPoint} that does not specify a
+ * write-frontier, then a {@link ViewPoint} is returned that specifies the
+ * write-frontier of `doc`: for a {@link view} or a superseded document, the
+ * one it reads under, not the latest document's.
+ *
+ * If the {@link ViewPoint} already specifies a write-frontier, then it is
+ * returned unchanged.
+ */
+export function viewAt<T>(doc: Doc<T>, at: Heads | ViewPoint): ViewPoint {
+  checkViewPoint(at, "at")
+  return resolveViewPoint(_state(doc), at)
+}
+
+/**
+ * `at` as a whole view point. Bare heads, or a view point without a
+ * write-frontier, take the write-frontier the document reads under.
+ *
+ * If `fieldname` is given, an invalid `at` is reported under that name.
+ */
+function resolveViewPoint<T>(
+  state: InternalState<T>,
+  at: Heads | ViewPoint,
+  fieldname?: string,
+): ViewPoint {
+  const own = _pinnedAt(state)?.writeFrontier
+  try {
+    const resolved =
+      own === undefined || (!Array.isArray(at) && at.writeFrontier)
+        ? at
+        : { heads: viewPointHeads(at), writeFrontier: own }
+    return state.handle.viewAt(resolved)
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e)
+    throw new RangeError(
+      fieldname === undefined
+        ? `bad view point: ${message}`
+        : `invalid ${fieldname}: ${message}`,
+      { cause: e },
+    )
+  }
+}
+
+/**
+ * Whether two view points describe the same view.
+ *
+ * Heads are compared as sets. A view point with a write-frontier is never
+ * equal to one without, even if that is the document's current
+ * write-frontier. Use {@link viewAt} on both first to compare them with
+ * respect to a document.
+ */
+export function equalsViewPoint(
+  a: Heads | ViewPoint,
+  b: Heads | ViewPoint,
+): boolean {
+  const headsA = viewPointHeads(a)
+  const headsB = viewPointHeads(b)
+  if (!equalsHeads(headsA, headsB)) return false
+  const frontierA = Array.isArray(a) ? undefined : a.writeFrontier
+  const frontierB = Array.isArray(b) ? undefined : b.writeFrontier
+  if (frontierA === undefined || frontierB === undefined) {
+    return frontierA === frontierB
+  }
+  return equalsWriteFrontier(frontierA, frontierB)
+}
+
+function equalsHeads(a: Heads, b: Heads): boolean {
+  return headsEqual([...a].sort(), [...b].sort())
+}
+
+function equalsWriteFrontier(a: WriteFrontier, b: WriteFrontier): boolean {
+  const authorsA = Object.keys(a).sort()
+  const authorsB = Object.keys(b).sort()
+  if (!equalsHeads(authorsA, authorsB)) return false
+  return authorsA.every(author => equalsHeads(a[author], b[author]))
+}
+
+/**
+ * Log the internal operations of `doc`, for debugging the library itself. The
+ * output is unspecified and may change.
+ *
+ * @hidden
+ */
 export function dump<T>(doc: Doc<T>) {
   const state = _state(doc)
   state.handle.dump()
 }
 
-/** @hidden */
+/**
+ * Copy the value of `doc` into a plain JavaScript object.
+ *
+ * @remarks
+ * The result is not frozen, even if the document is, and is not an Automerge
+ * document: changing it does not affect `doc`. It has the same value as
+ * `doc`, including when `doc` is a view of an earlier point in history.
+ *
+ * @hidden
+ */
 export function toJS<T>(doc: Doc<T>): T {
   const state = _state(doc)
   const enabled = state.handle.enableFreeze(false)
-  const result = state.handle.materialize("/", state.heads)
+  const result = state.handle.materialize("/", _pinnedAt(state))
   state.handle.enableFreeze(enabled)
   return result as T
 }
 
+/**
+ * Check whether `doc` is an Automerge document.
+ *
+ * @remarks
+ * Returns `false` for objects nested inside a document, and for plain
+ * objects such as the result of {@link toJS}.
+ */
 export function isAutomerge(doc: unknown): boolean {
   if (typeof doc == "object" && doc !== null) {
     return getObjectId(doc) === "_root" && !!Reflect.get(doc, STATE)
@@ -1308,6 +1868,19 @@ function isObject(obj: unknown): obj is Record<string, unknown> {
   return typeof obj === "object" && obj !== null
 }
 
+/**
+ * Save the changes in `doc` which are not in the history of `heads`.
+ *
+ * @remarks
+ * Like {@link saveIncremental}, the result is a series of individual changes
+ * rather than a compacted document, and can be passed to
+ * {@link loadIncremental}. Unlike `saveIncremental`, the caller chooses the
+ * starting point: saving since the heads of the last `saveIncremental` gives
+ * the same bytes as calling `saveIncremental` again.
+ *
+ * @param doc - The document to save
+ * @param heads - The heads the recipient already has
+ */
 export function saveSince(doc: Doc<unknown>, heads: Heads): Uint8Array {
   const state = _state(doc)
   const result = state.handle.saveSince(heads)
@@ -1330,7 +1903,10 @@ export function hasHeads(doc: Doc<unknown>, heads: Heads): boolean {
 export type {
   API,
   SyncState,
+  JsSyncState,
+  ChangeToEncode,
   ActorId,
+  Author,
   Conflicts,
   Prop,
   Change,
@@ -1338,6 +1914,8 @@ export type {
   DecodedChange,
   DecodedSyncMessage,
   Heads,
+  ViewPoint,
+  WriteFrontier,
   MaterializeValue,
 }
 
@@ -1365,6 +1943,9 @@ function registerDatatypes(handle: Automerge) {
 }
 
 /**
+ * Get the hashes of every change in `doc`, in a topological order: each
+ * change comes after all of its dependencies.
+ *
  * @hidden
  */
 export function topoHistoryTraversal(doc: Doc<unknown>): string[] {
@@ -1413,10 +1994,19 @@ export function stats(doc: Doc<unknown>): {
   }
 }
 
+/**
+ * Release information about the JavaScript part of the library, part of
+ * {@link ReleaseInfo}. `gitHead` is the git commit it was built from.
+ */
 export type JsReleaseInfo = {
   gitHead: string
 }
 
+/**
+ * Release information about the WebAssembly module, part of
+ * {@link ReleaseInfo}: the git commit it was built from, the name and version
+ * of the Rust crate, and the version of the Rust compiler used.
+ */
 export type WasmReleaseInfo = {
   gitHead: string
   cargoPackageName: string
@@ -1424,6 +2014,10 @@ export type WasmReleaseInfo = {
   rustcVersion: string
 }
 
+/**
+ * Release information about the library, as returned by {@link releaseInfo}.
+ * `wasm` is `null` if the WebAssembly module has not been initialized.
+ */
 export type ReleaseInfo = {
   js: JsReleaseInfo
   wasm: WasmReleaseInfo | null
@@ -1488,7 +2082,7 @@ export function splice<T>(
   try {
     return state.handle.splice(objPath, index, del, newText)
   } catch (e) {
-    throw new RangeError(`Cannot splice: ${e}`)
+    throw new RangeError(`Cannot splice: ${e}`, { cause: e })
   }
 }
 
@@ -1522,7 +2116,7 @@ export function updateText(doc: Doc<unknown>, path: Prop[], newText: string) {
   try {
     return state.handle.updateText(objPath, newText)
   } catch (e) {
-    throw new RangeError(`Cannot updateText: ${e}`)
+    throw new RangeError(`Cannot updateText: ${e}`, { cause: e })
   }
 }
 
@@ -1541,9 +2135,9 @@ export function spans<T>(doc: Doc<T>, path: Prop[]): Span[] {
   const objPath = absoluteObjPath(doc, path, "spans")
 
   try {
-    return state.handle.spans(objPath, state.heads)
+    return state.handle.spans(objPath, readViewPoint(doc, state))
   } catch (e) {
-    throw new RangeError(`Cannot splice: ${e}`)
+    throw new RangeError(`Cannot splice: ${e}`, { cause: e })
   }
 }
 
@@ -1553,13 +2147,14 @@ export function spans<T>(doc: Doc<T>, path: Prop[]): Span[] {
 export function block<T>(doc: Doc<T>, path: Prop[], index: number | Cursor) {
   const objPath = absoluteObjPath(doc, path, "splitBlock")
   const state = _state(doc, false)
+  const at = readViewPoint(doc, state)
 
-  index = cursorToIndex(state, objPath, index)
+  index = cursorToIndex(state, objPath, index, at)
 
   try {
-    return state.handle.getBlock(objPath, index)
+    return state.handle.getBlock(objPath, index, at)
   } catch (e) {
-    throw new RangeError(`Cannot get block: ${e}`)
+    throw new RangeError(`Cannot get block: ${e}`, { cause: e })
   }
 }
 
@@ -1584,7 +2179,7 @@ export function splitBlock<T>(
   try {
     state.handle.splitBlock(objPath, index, block)
   } catch (e) {
-    throw new RangeError(`Cannot splice: ${e}`)
+    throw new RangeError(`Cannot splice: ${e}`, { cause: e })
   }
 }
 
@@ -1608,7 +2203,7 @@ export function joinBlock<T>(
   try {
     state.handle.joinBlock(objPath, index)
   } catch (e) {
-    throw new RangeError(`Cannot joinBlock: ${e}`)
+    throw new RangeError(`Cannot joinBlock: ${e}`, { cause: e })
   }
 }
 
@@ -1633,7 +2228,7 @@ export function updateBlock<T>(
   try {
     state.handle.updateBlock(objPath, index, block)
   } catch (e) {
-    throw new RangeError(`Cannot updateBlock: ${e}`)
+    throw new RangeError(`Cannot updateBlock: ${e}`, { cause: e })
   }
 }
 
@@ -1669,7 +2264,7 @@ export function updateSpans<T>(
   try {
     state.handle.updateSpans(objPath, newSpans, config)
   } catch (e) {
-    throw new RangeError(`Cannot updateSpans: ${e}`)
+    throw new RangeError(`Cannot updateSpans: ${e}`, { cause: e })
   }
 }
 
@@ -1717,9 +2312,14 @@ export function getCursor<T>(
   const state = _state(doc, false)
 
   try {
-    return state.handle.getCursor(objPath, position, state.heads, move)
+    return state.handle.getCursor(
+      objPath,
+      position,
+      readViewPoint(doc, state),
+      move,
+    )
   } catch (e) {
-    throw new RangeError(`Cannot getCursor: ${e}`)
+    throw new RangeError(`Cannot getCursor: ${e}`, { cause: e })
   }
 }
 
@@ -1741,12 +2341,34 @@ export function getCursorPosition<T>(
   const state = _state(doc, false)
 
   try {
-    return state.handle.getCursorPosition(objPath, cursor, state.heads)
+    return state.handle.getCursorPosition(
+      objPath,
+      cursor,
+      readViewPoint(doc, state),
+    )
   } catch (e) {
-    throw new RangeError(`Cannot getCursorPosition: ${e}`)
+    throw new RangeError(`Cannot getCursorPosition: ${e}`, { cause: e })
   }
 }
 
+/**
+ * Add a mark, a named formatting span such as bold or a link, to a range of a
+ * string.
+ *
+ * @remarks
+ * Marks can only be added inside a {@link change} callback. A mark covers
+ * the characters from `range.start` up to but not including `range.end`.
+ * `range.expand` says whether text inserted at the start or end of the range
+ * later is covered by the mark too: `"before"`, `"after"` (the default),
+ * `"both"` or `"none"`.
+ *
+ * @typeParam T - The type of the value contained in the document
+ * @param doc - The document to modify
+ * @param path - The path to the string
+ * @param range - The range of characters to mark
+ * @param name - The name of the mark
+ * @param value - The value of the mark
+ */
 export function mark<T>(
   doc: Doc<T>,
   path: Prop[],
@@ -1763,10 +2385,23 @@ export function mark<T>(
   try {
     return state.handle.mark(objPath, range, name, value)
   } catch (e) {
-    throw new RangeError(`Cannot mark: ${e}`)
+    throw new RangeError(`Cannot mark: ${e}`, { cause: e })
   }
 }
 
+/**
+ * Remove the mark called `name` from a range of a string, as added by
+ * {@link mark}. Parts of the mark outside `range` are kept.
+ *
+ * @remarks
+ * Marks can only be removed inside a {@link change} callback.
+ *
+ * @typeParam T - The type of the value contained in the document
+ * @param doc - The document to modify
+ * @param path - The path to the string
+ * @param range - The range of characters to remove the mark from
+ * @param name - The name of the mark to remove
+ */
 export function unmark<T>(
   doc: Doc<T>,
   path: Prop[],
@@ -1782,28 +2417,45 @@ export function unmark<T>(
   try {
     return state.handle.unmark(objPath, range, name)
   } catch (e) {
-    throw new RangeError(`Cannot unmark: ${e}`)
+    throw new RangeError(`Cannot unmark: ${e}`, { cause: e })
   }
 }
 
+/**
+ * Get the marks on a string, each with its name, value and the range of
+ * characters it covers.
+ *
+ * @typeParam T - The type of the value contained in the document
+ * @param doc - The document
+ * @param path - The path to the string
+ */
 export function marks<T>(doc: Doc<T>, path: Prop[]): Mark[] {
   const objPath = absoluteObjPath(doc, path, "marks")
   const state = _state(doc, false)
 
   try {
-    return state.handle.marks(objPath)
+    return state.handle.marks(objPath, readViewPoint(doc, state))
   } catch (e) {
-    throw new RangeError(`Cannot call marks(): ${e}`)
+    throw new RangeError(`Cannot call marks(): ${e}`, { cause: e })
   }
 }
 
+/**
+ * Get the marks which apply to the character at `index` of a string, as an
+ * object mapping each mark's name to its value.
+ *
+ * @typeParam T - The type of the value contained in the document
+ * @param doc - The document
+ * @param path - The path to the string
+ * @param index - The index of the character
+ */
 export function marksAt<T>(doc: Doc<T>, path: Prop[], index: number): MarkSet {
   const objPath = absoluteObjPath(doc, path, "marksAt")
   const state = _state(doc, false)
   try {
-    return state.handle.marksAt(objPath, index)
+    return state.handle.marksAt(objPath, index, readViewPoint(doc, state))
   } catch (e) {
-    throw new RangeError(`Cannot call marksAt(): ${e}`)
+    throw new RangeError(`Cannot call marksAt(): ${e}`, { cause: e })
   }
 }
 
@@ -1822,10 +2474,14 @@ function absoluteObjPath(
 }
 
 /**
+ * The former name of {@link isImmutableString}.
+ *
  * @deprecated This method has been renamed to {@link isImmutableString}
  */
 export const isRawString = isImmutableString
 /**
+ * The former name of {@link ImmutableString}.
+ *
  * @deprecated This type has been renamed to {@link ImmutableString}
  */
 export const RawString = ImmutableString
@@ -1860,6 +2516,32 @@ export function getFragmentMetadata(
 ): FragmentMeta[] {
   const state = _state(doc, false)
   return state.handle.getFragmentMetadata(levels)
+}
+
+/**
+ * EXPERIMENTAL: Return the fragments covering changes published since `heads`
+ * at the given levels, ordered oldest-to-newest.
+ *
+ * In an attested document this selects from the published cover only (excluding
+ * unpublished drafts and ready-but-unpublished fragments); pass heads obtained
+ * from {@link getPublishedHeads}. A covering fragment is included whole
+ * whenever any of its members lies outside the causal past of `heads`. In an
+ * unattested document all applied changes are treated as published.
+ *
+ * Passing a number returns only that fragment level. Passing `{ start, end }`
+ * returns levels in the half-open range `[start, end)`. Omitting `levels`
+ * returns all levels, including loose commits at level 0.
+ *
+ * @experimental
+ * @hidden
+ */
+export function getFragmentMetadataSince(
+  doc: Doc<unknown>,
+  heads: Heads,
+  levels?: FragmentLevelRange,
+): FragmentMeta[] {
+  const state = _state(doc, false)
+  return state.handle.getFragmentMetadataSince(heads, levels)
 }
 
 /**
@@ -1912,6 +2594,24 @@ export function getCommits(doc: Doc<unknown>): Commit[] {
 }
 
 /**
+ * EXPERIMENTAL: Return level-0 commits published since `heads` in the object
+ * shape expected by Subduction's `addCommits` path.
+ *
+ * @experimental
+ * @hidden
+ */
+export function getCommitsSince(doc: Doc<unknown>, heads: Heads): Commit[] {
+  const state = _state(doc, false)
+  const commits = state.handle.getFragmentMetadataSince(heads, 0)
+  const bytes = state.handle.bundleFragmentMetadata(commits)
+  return commits.map((fragment, index) => ({
+    head: fragment.head,
+    parents: fragment.boundary,
+    bytes: bytes[index],
+  }))
+}
+
+/**
  * EXPERIMENTAL: Return bundled Automerge fragments in the object shape
  * expected by Subduction's `addFragments` path. By default this excludes
  * level-0 loose commits; use {@link getCommits} for those.
@@ -1925,6 +2625,31 @@ export function getFragments(
 ): Fragment[] {
   const state = _state(doc, false)
   const fragmentMetadata = state.handle.getFragmentMetadata(
+    levels ?? { start: 1 },
+  )
+  const bytes = state.handle.bundleFragmentMetadata(fragmentMetadata)
+  return fragmentMetadata.map((fragment, index) => ({
+    ...fragment,
+    bytes: bytes[index],
+  }))
+}
+
+/**
+ * EXPERIMENTAL: Return bundled Automerge fragments published since `heads` in
+ * the object shape expected by Subduction's `addFragments` path. By default
+ * this excludes level-0 loose commits; use {@link getCommitsSince} for those.
+ *
+ * @experimental
+ * @hidden
+ */
+export function getFragmentsSince(
+  doc: Doc<unknown>,
+  heads: Heads,
+  levels?: FragmentLevelRange,
+): Fragment[] {
+  const state = _state(doc, false)
+  const fragmentMetadata = state.handle.getFragmentMetadataSince(
+    heads,
     levels ?? { start: 1 },
   )
   const bytes = state.handle.bundleFragmentMetadata(fragmentMetadata)
@@ -1953,7 +2678,7 @@ export function addCommits<T>(
   if (!opts) {
     opts = {}
   }
-  if (state.heads) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1961,13 +2686,12 @@ export function addCommits<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.addCommits(commits)
-  state.heads = heads
   return progressDocument(
     doc,
     "addCommits",
-    heads,
+    before,
     opts.patchCallback || state.patchCallback,
   )
 }
@@ -1991,7 +2715,7 @@ export function addFragments<T>(
   if (!opts) {
     opts = {}
   }
-  if (state.heads) {
+  if (_isOutdated(state)) {
     throw new RangeError(
       "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
     )
@@ -1999,13 +2723,12 @@ export function addFragments<T>(
   if (_is_proxy(doc)) {
     throw new RangeError("Calls to Automerge.change cannot be nested")
   }
-  const heads = state.handle.getHeads()
+  const before = state.handle.getViewPoint()
   state.handle.addFragments(fragments)
-  state.heads = heads
   return progressDocument(
     doc,
     "addFragments",
-    heads,
+    before,
     opts.patchCallback || state.patchCallback,
   )
 }
@@ -2020,4 +2743,161 @@ export function readBundle(bundle: Uint8Array): {
   deps: Heads
 } {
   return ApiHandler.readBundle(bundle)
+}
+
+/**
+ * EXPERIMENTAL: The signatures this document's fixed author should produce
+ * next, as an owned snapshot.
+ *
+ * Each {@link SigningRequest} carries the local change `hash` and exact
+ * `message` bytes to sign. The application supplies the document's signer. Sign
+ * `message` externally (the private key never enters Automerge) and hand the
+ * results to {@link insertSignatures}. The snapshot stays valid for its exact
+ * hashes after the document moves on, so late or duplicate responses are
+ * harmless. An empty result does not mean everything is published; see
+ * {@link hasUnpublishedChanges}.
+ *
+ * Throws if `doc` is not an attested document.
+ *
+ * @example
+ * ```ts
+ * // Signing happens outside Automerge, e.g. in a worker holding the key.
+ * const requests = Automerge.signingRequests(doc)
+ * const inputs = await Promise.all(
+ *   requests.map(async r => ({ message: r.message, signature: await sign(r.message) })),
+ * )
+ * ;({ doc } = Automerge.insertSignatures(doc, inputs))
+ * ```
+ *
+ * @experimental
+ */
+export function signingRequests<T>(doc: Doc<T>): SigningRequest[] {
+  const state = _state(doc, false)
+  return state.handle.signingRequests()
+}
+
+/**
+ * EXPERIMENTAL: Verify and attach a batch of signatures, then complete
+ * publication once. Accepts one input or an array; both return an array of
+ * insertion results. Cannot run inside an active change callback.
+ *
+ * The whole batch is parsed before anything changes: if any entry is
+ * malformed, or `doc` is not an attested document, the outcome is `rejected`
+ * (with the offending index in `reason`), nothing is processed and the
+ * original `doc` is returned unchanged and still usable. Otherwise every
+ * entry, duplicates included, gets an owned {@link SignatureInsertion} in
+ * input order; a signature that fails verification or names an unknown
+ * change fails individually while later entries continue.
+ *
+ * `completed` means the batch was processed and publication settled, not that
+ * every change is published (missing dependencies or proof are normal waiting
+ * states). `publicationFailed` means inserted evidence and local publication
+ * were kept but applying newly enabled incoming history hit a recoverable
+ * conflict. In both cases the returned `doc` supersedes the input one and any
+ * incoming history applied by completion is reported through the patch
+ * callback with source `"insertSignatures"`.
+ *
+ * @example Shutdown: stop editing, finish signing, then wait with your own
+ * timeout before saving. {@link save} only returns bytes; durability is the
+ * application's job. The saved bytes contain published history only:
+ * unpublished drafts stay in the live document and are still editable and
+ * signable afterwards, but they are not recoverable from the bytes once the
+ * process exits. So a save while {@link hasUnpublishedChanges} is `true` is
+ * fine as a checkpoint, and only exiting afterwards loses the drafts.
+ * No requests plus unpublished history means publication is blocked on
+ * peers (for example a dependency they still have to sign), which only
+ * external progress can unblock: wait for it within the deadline, and
+ * decide explicitly what to do if the deadline passes. The application
+ * owns the signer's timeout as well: Automerge never waits, so a signer
+ * that ignores `remaining` can block the shutdown past the deadline.
+ * ```ts
+ * const deadline = Date.now() + 5_000
+ * while (Automerge.hasUnpublishedChanges(doc)) {
+ *   const remaining = deadline - Date.now()
+ *   if (remaining <= 0) {
+ *     // Still unpublished: exiting now would drop the drafts. Abort the
+ *     // shutdown (or deliberately accept the loss) instead of exiting.
+ *     throw new Error("shutdown timed out with unpublished changes")
+ *   }
+ *   const requests = Automerge.signingRequests(doc)
+ *   if (requests.length > 0) {
+ *     // External signer, bounded by the application's own deadline.
+ *     const inputs = await signAll(requests, { timeoutMs: remaining })
+ *     ;({ doc } = Automerge.insertSignatures(doc, inputs))
+ *   } else {
+ *     // Blocked on peers: let the network deliver their signatures, then
+ *     // re-check, bounded by what is left of the deadline.
+ *     doc = await waitForPeerProgress(doc, Math.min(remaining, 250))
+ *   }
+ * }
+ * await storage.write(Automerge.save(doc)) // complete: nothing unpublished
+ * ```
+ *
+ * @experimental
+ */
+export function insertSignatures<T>(
+  doc: Doc<T>,
+  inputs: SignatureInput | SignatureInput[],
+  opts?: ApplyOptions<T>,
+): { doc: Doc<T>; outcome: SignatureBatchOutcome } {
+  const state = _state(doc)
+  if (_isOutdated(state)) {
+    throw new RangeError(
+      "Attempting to change an outdated document.  Use Automerge.clone() if you wish to make a writable copy.",
+    )
+  }
+  if (_is_proxy(doc)) {
+    throw new RangeError("Calls to Automerge.change cannot be nested")
+  }
+  if (activeChanges.has(state.handle)) {
+    throw new RangeError(
+      "Signature insertion cannot run inside an active change callback",
+    )
+  }
+  const before = state.handle.getViewPoint()
+  const outcome = state.handle.insertSignatures(
+    Array.isArray(inputs) ? inputs : [inputs],
+  )
+  if (outcome.status === "rejected") {
+    // Nothing was processed or mutated: the input document stays current.
+    return { doc, outcome }
+  }
+  const next = progressDocument(
+    doc,
+    "insertSignatures",
+    before,
+    opts?.patchCallback || state.patchCallback,
+  )
+  return { doc: next, outcome }
+}
+
+/**
+ * EXPERIMENTAL: Whether any locally committed draft awaits publication.
+ * Always `false` for unattested documents; excludes unapplied incoming groups.
+ *
+ * Read-only: it never commits or triggers publication, and it is not the
+ * same as having signing requests. History blocked on missing proof from
+ * other authors is unpublished with nothing to request.
+ *
+ * @experimental
+ */
+export function hasUnpublishedChanges<T>(doc: Doc<T>): boolean {
+  return _state(doc, false).handle.hasUnpublishedChanges()
+}
+
+/**
+ * EXPERIMENTAL: Get the frontier heads of the published history of this
+ * document.
+ *
+ * In an attested document these exclude unpublished local drafts and unapplied
+ * pending groups; pass them to {@link getFragmentMetadataSince},
+ * {@link getFragmentsSince}, {@link getCommitsSince}, or {@link saveSince} to
+ * retrieve everything published since that point. In an unattested document
+ * this returns the document's current heads.
+ *
+ * @experimental
+ */
+export function getPublishedHeads<T>(doc: Doc<T>): Heads {
+  const state = _state(doc, false)
+  return state.handle.getPublishedHeads()
 }

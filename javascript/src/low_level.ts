@@ -12,10 +12,6 @@ import type {
   InitOptions,
   DecodedBundle,
   WasmReleaseInfo,
-  FragmentMeta,
-  Commit,
-  Fragment,
-  FragmentLevelRange,
 } from "./wasm_types.js"
 export type {
   ChangeToEncode,
@@ -28,12 +24,12 @@ import { default as initWasm } from "./wasm_bindgen_output/web/automerge_wasm.js
 import * as WasmApi from "./wasm_bindgen_output/web/automerge_wasm.js"
 
 let _initialized = false
-let _initializeListeners: (() => void)[] = []
+const _initializeListeners: (() => void)[] = []
 
 export function UseApi(api: API) {
   for (const k in api) {
-    // eslint-disable-next-line no-extra-semi
-    ;(ApiHandler as any)[k] = (api as any)[k]
+    const key = k as keyof API
+    ;(ApiHandler as Record<keyof API, unknown>)[key] = api[key]
   }
   _initialized = true
   for (const listener of _initializeListeners) {

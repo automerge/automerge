@@ -1,22 +1,48 @@
+use crate::author::Author;
+use crate::signature::error::AttestationError;
 use crate::storage::load::Error as LoadError;
 use crate::types::{ActorId, ScalarValue};
 use crate::value::DataType;
-use crate::{ChangeHash, Cursor, LoadChangeError, ObjType, PatchAction};
-use hexane::PackError;
+use crate::{Change, ChangeHash, Cursor, LoadChangeError, ObjType, PatchAction};
 use thiserror::Error;
 
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[error("patch logs cannot be shared between documents; this probably means a PatchLog created for one document was reused with another")]
 pub struct PatchLogMismatch;
 
+/// An attested document's current author is absent or cannot supply a usable
+/// Ed25519 key.
+///
+/// Returned by attested construction, loading and [`Automerge::fork_with_author`].
+/// Rejection leaves the source document unchanged. No signing key is required.
+///
+/// [`Automerge::fork_with_author`]: crate::Automerge::fork_with_author
+#[derive(Error, Debug)]
+#[error("{0}")]
+pub struct AttestationAuthorError(#[source] pub(crate) AttestationAuthorErrorInner);
+
+#[derive(Error, Debug)]
+pub(crate) enum AttestationAuthorErrorInner {
+    #[error("an attested document needs an author")]
+    MissingAuthor,
+    #[error("attested author is unusable: {0}")]
+    InvalidKey(#[source] crate::signature::ed25519::error::VerifyingAuthor),
+}
+
 #[derive(Error, Debug)]
 pub enum AutomergeError {
+    #[error("actor {actor} is associated with a different author identity")]
+    ActorAuthorMismatch { actor: ActorId },
     #[error(transparent)]
     ChangeGraph(#[from] crate::change_graph::MissingDep),
     #[error("failed to load compressed data: {0}")]
     Deflate(#[source] std::io::Error),
     #[error("duplicate seq {0} found for actor {1}")]
     DuplicateSeqNumber(u64, ActorId),
+    #[error("duplicate author assignment {0} for actor {1} found for seq {2}")]
+    DuplicateAuthor(Author<'static>, ActorId, u64),
+    #[error("change for actor {1} has an author footer but seq is {0}, expected 1")]
+    AuthorOnNonInitialSeq(u64, ActorId),
     #[error("duplicate actor {0}: possible document clone")]
     DuplicateActorId(ActorId),
     #[error("general failure")]
@@ -71,9 +97,42 @@ pub enum AutomergeError {
     #[error(transparent)]
     PatchLogMismatch(#[from] PatchLogMismatch),
     #[error(transparent)]
-    EncodingError(#[from] PackError),
+    SigningAuthor(#[from] AttestationAuthorError),
+    #[error("{0}")]
+    EncodingError(String),
     #[error("failed to unbundle: {0}")]
     Unbundle(Box<dyn std::error::Error + Send + Sync + 'static>),
+    #[error(transparent)]
+    Signing(#[from] AttestationError),
+}
+
+impl From<std::convert::Infallible> for AutomergeError {
+    fn from(error: std::convert::Infallible) -> Self {
+        match error {}
+    }
+}
+
+impl AutomergeError {
+    pub(crate) fn encoding(error: impl std::fmt::Display) -> Self {
+        Self::EncodingError(error.to_string())
+    }
+
+    pub(crate) fn duplicate_seq(c: &Change) -> Self {
+        Self::DuplicateSeqNumber(c.seq(), c.actor_id().clone())
+    }
+
+    pub(crate) fn duplicate_author(c: &Change) -> Self {
+        Self::DuplicateAuthor(
+            c.author()
+                .map_or(Author::from(vec![]), |author| author.into_owned()),
+            c.actor_id().clone(),
+            c.seq(),
+        )
+    }
+
+    pub(crate) fn author_on_non_initial_seq(c: &Change) -> Self {
+        Self::AuthorOnNonInitialSeq(c.seq(), c.actor_id().clone())
+    }
 }
 
 impl PartialEq for AutomergeError {
@@ -92,6 +151,10 @@ impl From<AutomergeError> for wasm_bindgen::JsValue {
 #[derive(Error, Debug)]
 #[error("Invalid actor ID: {0}")]
 pub struct InvalidActorId(pub String);
+
+#[derive(Error, Debug)]
+#[error("Invalid author: {0}")]
+pub struct InvalidAuthor(pub String);
 
 #[derive(Error, Debug, PartialEq)]
 #[error("Invalid scalar value, expected {expected} but received {unexpected}")]

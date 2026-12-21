@@ -1,12 +1,13 @@
-use crate::change_queue::ChangeBatch;
+use crate::actor::ActorTable;
+use crate::automerge::view::Mask;
 use crate::hydrate::Value;
 use crate::iter::RichTextDiff;
+use crate::op_set2::op::SuccessorValue;
 use crate::op_set2::types::{Action, KeyRef, MarkData, PropRef, ScalarValue as OpScalarValue};
 use crate::op_set2::SuccInsert;
-use crate::types::{
-    ActorId, ElemId, ObjId, ObjType, OpId, Prop, ScalarValue, SequenceType, SmallHashMap,
-};
-use crate::{Automerge, Change, ChangeHash, PatchLog, PatchLogMismatch};
+use crate::patches::Events;
+use crate::types::{ElemId, ObjId, ObjType, OpId, ScalarValue, SequenceType, SmallHashMap};
+use crate::{Automerge, Change, PatchLog, PatchLogMismatch};
 use crate::{AutomergeError, TextEncoding};
 
 use super::super::op::{ChangeOp, Op, OpBuilder};
@@ -14,19 +15,33 @@ use super::super::op_set::{ObjIdIter, ObjIndex, OpIter, OpSet};
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
-type PredCache = SmallHashMap<OpId, Vec<(OpId, Option<i64>)>>;
+mod transition;
+use transition::{CandidateSummary, ValueTransition};
 
+type PredCache = SmallHashMap<OpId, Vec<SuccessorValue>>;
+
+/// Operation scratch data for a dependency-ordered batch of changes.
+///
+/// The coordinator establishes actors and history before importing operations,
+/// then walks the document and installs the resulting updates.
 #[derive(Debug, Clone, Default)]
-struct BatchApply {
+pub(crate) struct BatchApply<'change> {
     ops: Vec<ChangeOp>,
-    changes: Vec<Change>,
-    actor_seq: HashMap<ActorId, HashSet<u64>>,
-    hashes: HashSet<ChangeHash>,
+    changes: Vec<&'change Change>,
     pred: PredCache,
     obj_spans: Vec<ObjSpan>,
+}
+
+/// Operation-set updates calculated by [`BatchApply::walk_and_record`].
+///
+/// Pass to [`BatchApply::install`] against the same operation set without
+/// intervening mutations. The recorded positions refer to that operation set.
+pub(crate) struct BatchUpdates {
+    succ: Vec<SuccInsert>,
+    conflicts: Vec<Adjust>,
 }
 
 struct Untangler<'a> {
@@ -59,33 +74,38 @@ struct Untangler<'a> {
 }
 
 impl<'a> Untangler<'a> {
-    fn flush(&mut self, log: &mut PatchLog) {
+    fn flush(&mut self, log: &mut Events<'_>) {
         self.value.list_flush(self.index, log);
         self.top.reset(self.conflicts);
         self.index += self.width;
         self.width = 0;
     }
 
-    fn handle_doc_op(&mut self, doc_op: &Op<'a>, succ: &mut Vec<SuccInsert>, log: &mut PatchLog) {
-        let mut deleted = false;
-        if let Some(mut successors) = self.pred.remove(&doc_op.id) {
-            normalize_increment_successors(doc_op.is_counter(), &mut successors);
-            for (id, inc) in successors {
-                deleted |= inc.is_none();
-                succ.push(doc_op.add_succ(id, inc));
-            }
-        }
+    fn handle_doc_op(&mut self, doc_op: &Op<'a>, succ: &mut Vec<SuccInsert>, log: &mut Events<'_>) {
+        let effect @ SuccessorEffect { deleted, .. } = process_pred(doc_op, self.pred, succ);
 
         if doc_op.insert {
             self.flush(log);
             self.value.key = Some(PropRef::Seq(self.index));
         }
 
-        if doc_op.visible() && !deleted {
+        // A doc op hidden by the mask snapshot is invisible: it occupies no
+        // width in the patch index and takes no part in top/conflict tracking.
+        // Mask-aware visibility is computed once here and shared by the
+        // width accounting, the candidate summaries and top/conflict
+        // tracking: an op whose only deleting successor is hidden by the
+        // mask is visible (restored), so raw `Op::visible()` must not be
+        // consulted for any of them.
+        let hidden = self.value.hides(&doc_op.id);
+        let visible = !hidden && self.value.masked_visible(doc_op);
+        if visible && !deleted {
             self.width = doc_op.width(self.seq_type, self.text_encoding);
         }
-        self.value.process_doc_op(doc_op, deleted);
-        self.top.process_doc_op(self.change_ops, doc_op, deleted);
+        self.value.process_doc_op(doc_op, effect);
+        if !hidden {
+            self.top
+                .process_doc_op(self.change_ops, doc_op, deleted, visible);
+        }
     }
 
     fn element_update(&mut self, doc_op: &Op<'_>) {
@@ -111,7 +131,10 @@ impl<'a> Untangler<'a> {
         for i in self.updates_stack.iter().rev() {
             self.change_ops[*i].pos = Some(self.max);
             self.change_ops[*i].subsort = self.count;
-            self.width = 0;
+            // as in `element_update`: the doc op's walk already counted the
+            // element, unless a successor in this batch deletes it; an
+            // update that isn't visible (an increment, or one the mask
+            // hides) leaves it as it is
             if self.change_ops[*i].visible() {
                 self.width = self.change_ops[*i].width(self.seq_type, self.text_encoding);
             }
@@ -124,13 +147,13 @@ impl<'a> Untangler<'a> {
         }
     }
 
-    fn finish_inserts(&mut self, log: &mut PatchLog) {
+    fn finish_inserts(&mut self, log: &mut Events<'_>) {
         while !self.stack.is_empty() {
             self.untangle_inner(self.max, log);
         }
     }
 
-    fn finish(mut self, log: &mut PatchLog) {
+    fn finish(mut self, log: &mut Events<'_>) {
         self.finish_updates();
 
         self.flush(log);
@@ -151,7 +174,7 @@ impl<'a> Untangler<'a> {
         });
     }
 
-    fn untangle_inserts(&mut self, id: OpId, insert_pos: usize, log: &mut PatchLog) {
+    fn untangle_inserts(&mut self, id: OpId, insert_pos: usize, log: &mut Events<'_>) {
         self.flush(log);
 
         if let Err(n) = self
@@ -170,7 +193,7 @@ impl<'a> Untangler<'a> {
         }
     }
 
-    fn untangle_inner(&mut self, insert_pos: usize, log: &mut PatchLog) -> Option<()> {
+    fn untangle_inner(&mut self, insert_pos: usize, log: &mut Events<'_>) -> Option<()> {
         let mut pos = self.stack.pop()?;
         let op = self.change_ops.get_mut(pos)?;
 
@@ -184,9 +207,9 @@ impl<'a> Untangler<'a> {
         op.subsort = self.count;
         self.count += 1;
 
-        if op.is_set_or_make() && !op.has_succ() {
+        if op.is_set_or_make() && !op.has_succ() && !op.masked {
             vis = Some(pos);
-        } else if op.action() == Action::Mark {
+        } else if op.action() == Action::Mark && !op.masked {
             self.value.process_mark(op.id(), op.mark_data());
         }
 
@@ -208,7 +231,7 @@ impl<'a> Untangler<'a> {
                 next_op.subsort = self.count;
                 self.count += 1;
 
-                next_op.is_set_or_make() && !next_op.has_succ()
+                next_op.is_set_or_make() && !next_op.has_succ() && !next_op.masked
             };
 
             if next_vis {
@@ -252,9 +275,7 @@ impl<'a> Untangler<'a> {
     }
 
     fn new(
-        obj: ObjId,
-        encoding: SequenceType,
-        text_encoding: TextEncoding,
+        value: ValueState<'a>,
         conflicts: &'a mut Vec<Adjust>,
         change_ops: &'a mut [ChangeOp],
         pred: &'a mut PredCache,
@@ -266,7 +287,6 @@ impl<'a> Untangler<'a> {
         let mut stack: Vec<usize> = Vec::with_capacity(change_ops.len());
         let mut updates: SmallHashMap<ElemId, Vec<usize>> = HashMap::default();
         let mut last_e = None;
-        let value = ValueState::new(obj, encoding, text_encoding);
         for (i, op) in change_ops.iter_mut().enumerate() {
             if let Some(mut successors) = pred.remove(&op.id()) {
                 let is_counter = matches!(op.bld.value, OpScalarValue::Counter(_));
@@ -300,8 +320,8 @@ impl<'a> Untangler<'a> {
             pred,
             change_ops,
             updates,
-            seq_type: encoding,
-            text_encoding,
+            seq_type: value.seq_type,
+            text_encoding: value.text_encoding,
             conflicts,
             updates_stack,
             top: Top::Nothing,
@@ -318,7 +338,7 @@ fn walk_list<'a>(
     mut ut: Untangler<'a>,
     doc_ops: OpIter<'a>,
     succ: &mut Vec<SuccInsert>,
-    log: &mut PatchLog,
+    log: &mut Events<'_>,
 ) {
     for op in doc_ops {
         ut.element_update(&op);
@@ -333,9 +353,9 @@ fn walk_list<'a>(
     ut.finish(log);
 }
 
-struct MapWalker<'a, 'b> {
+struct MapWalker<'a, 'b, 'c> {
     ops: OpIter<'a>,
-    log: &'b mut PatchLog,
+    log: &'b mut Events<'c>,
     pred: &'b mut PredCache,
     succ: &'b mut Vec<SuccInsert>,
     value: ValueState<'a>,
@@ -367,8 +387,10 @@ impl Top {
         *self = Top::Nothing;
     }
 
-    fn process_doc_op(&mut self, ops: &mut [ChangeOp], d: &Op<'_>, deleted: bool) {
-        if d.visible() {
+    fn process_doc_op(&mut self, ops: &mut [ChangeOp], d: &Op<'_>, deleted: bool, visible: bool) {
+        // `visible` is the caller's mask-aware visibility for `d`; the raw
+        // successor check would miss values restored by the mask.
+        if visible {
             if deleted {
                 if let Top::Doc(i) = self {
                     *self = Top::Expose(*i)
@@ -394,19 +416,17 @@ impl Top {
     }
 }
 
-impl<'a, 'b> MapWalker<'a, 'b> {
+impl<'a, 'b, 'c> MapWalker<'a, 'b, 'c> {
     fn new(
-        obj: ObjId,
+        value: ValueState<'a>,
         mut ops: OpIter<'a>,
-        text_encoding: TextEncoding,
         pred: &'b mut PredCache,
         succ: &'b mut Vec<SuccInsert>,
-        log: &'b mut PatchLog,
+        log: &'b mut Events<'c>,
         conflicts: &'b mut Vec<Adjust>,
     ) -> Self {
         let pos = ops.pos();
         let doc_op = ops.next();
-        let value = ValueState::new(obj, SequenceType::List, text_encoding);
         let top = Top::Nothing;
         MapWalker {
             ops,
@@ -454,14 +474,18 @@ impl<'a, 'b> MapWalker<'a, 'b> {
                 Some(Ordering::Greater) => break,
                 Some(Ordering::Equal) if d.id > ops[pos].id() => break,
                 _ => {
-                    let deleted = process_pred(self.doc_op.as_ref(), self.pred, self.succ);
+                    let effect @ SuccessorEffect { deleted, .. } =
+                        process_pred(d, self.pred, self.succ);
                     if d.prop() != self.value.key {
                         self.value.map_flush(self.log);
                         self.value.key = d.prop();
                         self.top.reset(self.conflicts);
                     }
-                    self.value.process_doc_op(d, deleted);
-                    self.top.process_doc_op(ops, d, deleted);
+                    self.value.process_doc_op(d, effect);
+                    if !self.value.hides(&d.id) {
+                        let visible = self.value.masked_visible(d);
+                        self.top.process_doc_op(ops, d, deleted, visible);
+                    }
                 }
             }
             self.next_doc_op();
@@ -470,10 +494,13 @@ impl<'a, 'b> MapWalker<'a, 'b> {
 
     fn finish(&mut self, ops: &mut [ChangeOp]) {
         while let Some(d) = self.doc_op.as_ref() {
-            let deleted = process_pred(self.doc_op.as_ref(), self.pred, self.succ);
+            let effect @ SuccessorEffect { deleted, .. } = process_pred(d, self.pred, self.succ);
             if d.prop() == self.value.key {
-                self.top.process_doc_op(ops, d, deleted);
-                self.value.process_doc_op(d, deleted);
+                if !self.value.hides(&d.id) {
+                    let visible = self.value.masked_visible(d);
+                    self.top.process_doc_op(ops, d, deleted, visible);
+                }
+                self.value.process_doc_op(d, effect);
                 self.next_doc_op();
             } else {
                 break;
@@ -484,134 +511,130 @@ impl<'a, 'b> MapWalker<'a, 'b> {
     }
 }
 
-fn normalize_increment_successors(is_counter: bool, successors: &mut [(OpId, Option<i64>)]) {
+/// For a non-counter predecessor, replace increment amounts with `None` so
+/// those successors are treated as overwrites. Counter predecessors retain
+/// their increment amounts.
+fn normalize_increment_successors(is_counter: bool, successors: &mut [SuccessorValue]) {
     if !is_counter {
-        for (_, increment) in successors {
-            // Increment operations preserve and update counter predecessors,
-            // but act as ordinary overwrites for non-counter predecessors.
-            if increment.is_some() {
-                *increment = None;
-            }
+        for value in successors {
+            value.reset_increment();
         }
     }
 }
 
-fn process_pred(doc_op: Option<&Op<'_>>, pred: &mut PredCache, succ: &mut Vec<SuccInsert>) -> bool {
-    if let Some(d) = doc_op {
-        let mut deleted = false;
-        if let Some(mut successors) = pred.remove(&d.id) {
-            normalize_increment_successors(d.is_counter(), &mut successors);
-            for (id, inc) in successors {
-                deleted |= inc.is_none();
-                succ.push(d.add_succ(id, inc));
-            }
-        }
-        deleted
-    } else {
-        false
+/// The combined effect of this batch’s successors on an existing operation:
+/// whether they suppress it, and their total counter increment.
+#[derive(Debug, Default, Clone, Copy)]
+struct SuccessorEffect {
+    deleted: bool,
+    increment: i64,
+}
+
+impl SuccessorEffect {
+    fn increment(&mut self, n: i64) {
+        self.increment += n
+    }
+
+    fn deleted(&mut self) {
+        self.deleted = true;
     }
 }
 
+/// Collect the incoming successors of `d`, append their links to the deferred
+/// successor buffer, and return their combined effect on `d`.
+///
+/// After normalization, a `None` increment denotes a suppressing successor;
+/// `Some(n)` contributes a counter increment. A masked successor keeps its
+/// link in the index but contributes neither.
+fn process_pred(d: &Op<'_>, pred: &mut PredCache, succ: &mut Vec<SuccInsert>) -> SuccessorEffect {
+    let Some(mut successors) = pred.remove(&d.id) else {
+        return SuccessorEffect::default();
+    };
+    normalize_increment_successors(d.is_counter(), &mut successors);
+    let (effect, items) = successors.iter().fold(
+        (
+            SuccessorEffect::default(),
+            Vec::with_capacity(successors.len()),
+        ),
+        |(mut effect, mut items), v| {
+            let inc = v.get_increment();
+            if !v.is_masked() {
+                match inc {
+                    Some(n) => effect.increment(n),
+                    None => effect.deleted(),
+                }
+            }
+            items.push(*v);
+            (effect, items)
+        },
+    );
+    succ.extend(d.add_succs(items));
+    effect
+}
+
+/// Tracks one map property or sequence element while a batch is walked: its
+/// visible candidates before and after the batch, and its formatting context.
+///
+/// Flushing hands the two summaries to the private `transition` module, which
+/// classifies and encodes the change into the patch log.
 #[derive(Debug, Clone)]
 struct ValueState<'a> {
     obj: ObjId,
     seq_type: SequenceType,
     text_encoding: TextEncoding,
     key: Option<PropRef<'a>>,
-    doc: OpValueOption,
-    change: OpValueOption,
+    before: CandidateSummary,
+    after: CandidateSummary,
     marks: RichTextDiff<'a>,
-}
-
-#[derive(Debug, Clone)]
-struct OpValue {
-    id: OpId,
-    value: Value,
-    deleted: bool,
-    conflict: bool,
-    expose: bool,
-    replaced: Option<Value>,
-}
-
-#[derive(Debug, Default, Clone)]
-struct OpValueOption(Option<OpValue>);
-
-impl OpValueOption {
-    fn id(&self) -> Option<OpId> {
-        self.value().map(|o| o.id)
-    }
-
-    fn increment(&mut self, n: i64) {
-        if let Self(Some(ov)) = self {
-            if let Value::Scalar(ScalarValue::Counter(c)) = &mut ov.value {
-                c.increment(n);
-            }
-        }
-    }
-
-    fn expose(&mut self, replaced: Value) {
-        if let Self(Some(ov)) = self {
-            ov.expose = true;
-            ov.replaced = Some(replaced);
-        }
-    }
-
-    fn set(&mut self, value: Value, id: OpId, deleted: bool) {
-        if deleted && self.is_visible() {
-            self.expose(value);
-        } else {
-            let conflict = self.is_visible();
-            let expose = !deleted && self.is_deleted();
-            *self = Self(Some(OpValue {
-                value,
-                id,
-                conflict,
-                deleted,
-                expose,
-                replaced: None,
-            }));
-        }
-    }
-
-    fn is_none(&self) -> bool {
-        self.value().is_none()
-    }
-
-    fn value(&self) -> Option<&OpValue> {
-        self.0.as_ref()
-    }
-
-    fn is_visible(&self) -> bool {
-        self.value().map(|o| !o.deleted).unwrap_or(false)
-    }
-
-    fn is_deleted(&self) -> bool {
-        self.value().map(|o| o.deleted).unwrap_or(false)
-    }
-
-    fn take(&mut self) -> Self {
-        Self(self.0.take())
-    }
-
-    fn into_value(self) -> Option<OpValue> {
-        self.0
-    }
+    /// The mask snapshot the batch walks under; fixed for the whole walk.
+    /// A doc op it hides is not a candidate in either summary.
+    mask: Option<&'a Mask>,
+    /// The op set the batch walks over, for its visibility index. The walk
+    /// completes before the batch mutates the op set, so the index is the
+    /// one derived under `mask`.
+    op_set: &'a OpSet,
 }
 
 impl<'a> ValueState<'a> {
-    fn new(obj: ObjId, encoding: SequenceType, text_encoding: TextEncoding) -> Self {
+    fn new(
+        obj: ObjId,
+        encoding: SequenceType,
+        text_encoding: TextEncoding,
+        mask: Option<&'a Mask>,
+        op_set: &'a OpSet,
+    ) -> Self {
         Self {
             obj,
             seq_type: encoding,
             text_encoding,
             key: None,
-            doc: OpValueOption(None),
-            change: OpValueOption(None),
+            before: CandidateSummary::default(),
+            after: CandidateSummary::default(),
             marks: RichTextDiff::default(),
+            mask,
+            op_set,
         }
     }
 
-    fn process_doc_op(&mut self, doc_op: &Op<'a>, deleted: bool) {
+    /// Whether the mask snapshot hides this doc op.
+    fn hides(&self, id: &OpId) -> bool {
+        self.mask.is_some_and(|m| m.hides(id))
+    }
+
+    /// Whether this doc op is visible under the mask snapshot: a stored
+    /// successor only overwrites it if the mask does not hide that
+    /// successor too. The visibility index is built under the mask, so it
+    /// holds the answer.
+    fn masked_visible(&self, doc_op: &Op<'a>) -> bool {
+        self.op_set.indexed_visible(doc_op.pos)
+    }
+
+    fn process_doc_op(&mut self, doc_op: &Op<'a>, effect: SuccessorEffect) {
+        // A hidden doc op is invisible before and after the batch: it enters
+        // neither summary and its mark must not leak into the rich-text diff.
+        if self.hides(&doc_op.id) {
+            return;
+        }
         match doc_op.action {
             Action::Increment => {}
             Action::Mark => {
@@ -619,25 +642,22 @@ impl<'a> ValueState<'a> {
                 self.marks.after.process(doc_op.id, doc_op.action());
             }
             _ => {
-                if doc_op.visible() {
-                    self.doc
-                        .set(doc_op.hydrate_value(self.text_encoding), doc_op.id, deleted);
+                if self.masked_visible(doc_op) {
+                    // OpIter yields stored counter bases, not their current
+                    // totals. Under a mask only un-hidden increments count.
+                    let mut doc_op = doc_op.clone();
+                    doc_op.set_counter_from_index(self.op_set);
+                    let mut value = doc_op.hydrate_value(self.text_encoding);
+                    // Before always includes this candidate, even if the batch
+                    // deletes it. Only after gets new counter contributions.
+                    self.before.add_existing(doc_op.id, value.clone());
+                    if !effect.deleted {
+                        if let Value::Scalar(ScalarValue::Counter(c)) = &mut value {
+                            c.increment(effect.increment);
+                        }
+                        self.after.add_existing(doc_op.id, value);
+                    }
                 }
-            }
-        }
-    }
-
-    fn do_increment(&mut self, op: &ChangeOp) {
-        if self.change.is_none() {
-            if let Some(id) = self.doc.id() {
-                if op.pred().contains(&id) && !self.doc.is_deleted() {
-                    self.change = self.doc.clone();
-                }
-            }
-        }
-        if let Some(id) = self.change.id() {
-            if op.pred().contains(&id) {
-                self.change.increment(op.value().as_i64());
             }
         }
     }
@@ -651,293 +671,166 @@ impl<'a> ValueState<'a> {
     }
 
     fn process_change_op(&mut self, op: &ChangeOp) {
+        // A masked incoming op is never a candidate and its mark is skipped.
+        if op.masked {
+            return;
+        }
         match op.action() {
-            Action::Delete => {}
-            Action::Increment => self.do_increment(op),
+            // Successor lists already supply the complete counter contribution.
+            Action::Delete | Action::Increment => {}
             Action::Mark => self.process_mark(op.id(), op.mark_data()),
             _ => {
                 if op.visible() {
-                    self.change
-                        .set(op.hydrate_value(self.text_encoding), op.id(), false);
+                    self.after.add_incoming(
+                        op.id(),
+                        op.hydrate_value_and_fix_counters(self.text_encoding),
+                    );
                 }
             }
         }
     }
 
-    fn map_flush(&mut self, log: &mut PatchLog) {
-        let obj = self.obj;
-        let change = self.change.take();
-        let doc = self.doc.take();
+    fn map_flush(&mut self, log: &mut Events<'_>) {
+        let before = std::mem::take(&mut self.before);
+        let after = std::mem::take(&mut self.after);
         if let Some(PropRef::Map(key)) = self.key.take() {
-            Self::map_process(obj, &key, doc, change, log);
+            ValueTransition::new(before, after).emit_map(self.obj, &key, log);
         }
     }
 
-    fn list_flush(&mut self, index: usize, log: &mut PatchLog) {
+    fn list_flush(&mut self, index: usize, log: &mut Events<'_>) {
         if self.key.take().is_none() {
             return;
         }
-        let obj = self.obj;
-        let encoding = self.seq_type;
-        if encoding == SequenceType::List {
-            match (self.doc.0.take(), self.change.0.take()) {
-                (None, Some(c)) => log.insert(obj, index, c.value, c.id, c.conflict),
-                (Some(d), Some(c)) if d.id == c.id => {
-                    let n = c.value.as_i64() - d.value.as_i64();
-                    if n != 0 {
-                        log.increment_seq(obj, index, n, c.id);
-                    }
-                }
-                (Some(d), Some(c)) if c.id < d.id => {
-                    log.flag_conflict(obj, &Prop::from(index));
-                }
-                (Some(d), Some(c)) => {
-                    let conflict = !d.deleted || c.conflict;
-                    log.put_seq(obj, index, c.value, c.id, conflict, false)
-                }
-                (Some(d), None) => {
-                    if d.expose {
-                        log.put_seq(obj, index, d.value, d.id, d.conflict, true);
-                    } else if d.deleted {
-                        log.delete_seq(obj, index, 1);
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            match (self.doc.0.take(), self.change.0.take()) {
-                (None, Some(c)) => {
-                    match c.value {
-                        Value::Scalar(_) => {
-                            // I don't think this branch can ever actually happen in practice. If we
-                            // reach here it's because there is a non-inserting operation (i.e. an
-                            // update) to the operation at `index`, but we only allow insertions
-                            // into text objects. Regardless, we handle this is a splice just in
-                            // case
-                            log.splice(obj, index, c.value.as_str(), self.marks.current().export());
-                        }
-                        _ => log.insert(obj, index, c.value, c.id, c.conflict),
-                    }
-                }
-                (Some(d), Some(c)) if d.deleted => {
-                    // A text update replaces one Automerge sequence element, but that element can
-                    // render as more than one unit in the configured text encoding. Express the
-                    // update as a deletion and insertion so materialized text removes the full
-                    // width of the old value.
-                    log.replace_seq(
-                        obj,
-                        index,
-                        &d.value,
-                        c.value,
-                        c.id,
-                        c.conflict,
-                        false,
-                        self.seq_type,
-                        self.text_encoding,
-                        self.marks.current().export(),
-                    );
-                }
-                (Some(d), Some(c)) if d.id == c.id => {
-                    // Counter increments do not change the rendered text.
-                }
-                (Some(d), Some(c)) if c.id > d.id => {
-                    let conflict = !d.deleted || c.conflict;
-                    log.replace_seq(
-                        obj,
-                        index,
-                        &d.value,
-                        c.value,
-                        c.id,
-                        conflict,
-                        false,
-                        self.seq_type,
-                        self.text_encoding,
-                        self.marks.current().export(),
-                    );
-                }
-                (Some(d), Some(_)) if !d.conflict => {
-                    log.flag_conflict(obj, &Prop::from(index));
-                }
-                (Some(d), None) if d.expose => {
-                    let replaced = d
-                        .replaced
-                        .clone()
-                        .expect("exposed value must record the value it replaces");
-                    log.replace_seq(
-                        obj,
-                        index,
-                        &replaced,
-                        d.value,
-                        d.id,
-                        d.conflict,
-                        true,
-                        self.seq_type,
-                        self.text_encoding,
-                        self.marks.current().export(),
-                    );
-                }
-                (Some(d), None) if d.deleted => {
-                    let w = d.value.width(self.seq_type, self.text_encoding);
-                    log.delete_seq(obj, index, w);
-                }
-                (Some(d), None) => {
-                    if let Some(m) = self.marks.current().export() {
-                        log.mark(
-                            obj,
-                            index,
-                            d.value.width(self.seq_type, self.text_encoding),
-                            &m,
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn map_process(
-        obj: ObjId,
-        key: &str,
-        doc: OpValueOption,
-        change: OpValueOption,
-        log: &mut PatchLog,
-    ) {
-        match (doc.into_value(), change.into_value()) {
-            (None, Some(c)) => {
-                log.put_map(obj, key, c.value, c.id, c.conflict, false);
-            }
-            (Some(d), None) => {
-                if d.expose {
-                    log.put_map(obj, key, d.value, d.id, d.conflict, true);
-                } else if d.deleted {
-                    log.delete_map(obj, key);
-                }
-            }
-            (Some(d), Some(c)) if c.id > d.id => {
-                let conflict = (c.conflict && !d.conflict) || !d.deleted;
-                log.put_map(obj, key, c.value, c.id, conflict, false);
-            }
-            (Some(d), Some(c)) if c.id < d.id => {
-                if !d.conflict {
-                    log.flag_conflict(obj, &Prop::from(key));
-                }
-            }
-            (Some(d), Some(c)) if d.id == c.id => {
-                let n = c.value.as_i64() - d.value.as_i64();
-                if n != 0 {
-                    log.increment_map(obj, key, n, c.id);
-                }
-            }
-            _ => {}
-        }
+        let before = std::mem::take(&mut self.before);
+        let after = std::mem::take(&mut self.after);
+        ValueTransition::new(before, after).emit_sequence(
+            self.obj,
+            index,
+            self.seq_type,
+            self.text_encoding,
+            &self.marks,
+            log,
+        );
     }
 }
 
-fn walk_map(mw: &mut MapWalker<'_, '_>, change_ops: &mut [ChangeOp]) {
+fn walk_map(mw: &mut MapWalker<'_, '_, '_>, change_ops: &mut [ChangeOp]) {
     for pos in 0..change_ops.len() {
         mw.change_op(change_ops, pos);
     }
     mw.finish(change_ops);
 }
 
-impl BatchApply {
-    fn push(&mut self, c: Change) {
-        assert!(!self.has_actor_seq(&c));
-        self.record_actor_seq(&c);
-
-        assert!(!self.hashes.contains(&c.hash()));
-        self.hashes.insert(c.hash());
-
-        self.changes.push(c);
-    }
-
-    fn record_actor_seq(&mut self, c: &Change) {
-        if let Some(set) = self.actor_seq.get_mut(c.actor_id()) {
-            set.insert(c.seq());
-        } else {
-            self.actor_seq
-                .insert(c.actor_id().clone(), HashSet::from([c.seq()]));
+impl<'change> BatchApply<'change> {
+    pub(crate) fn new(changes: Vec<&'change Change>) -> Self {
+        Self {
+            ops: Vec::default(),
+            changes,
+            pred: PredCache::default(),
+            obj_spans: Vec::default(),
         }
     }
 
-    fn has_actor_seq(&self, c: &Change) -> bool {
-        self.actor_seq
-            .get(c.actor_id())
-            .map(|set| set.contains(&c.seq()))
-            .unwrap_or(false)
+    pub(crate) fn changes(&self) -> &[&'change Change] {
+        &self.changes
     }
 
-    fn insert_new_actors(&mut self, doc: &mut Automerge) {
-        for c in self.changes.iter().filter(|c| c.seq() == 1) {
-            doc.put_actor_ref(c.actor_id());
+    /// Convert incoming operations using the actor table and mask snapshot.
+    pub(crate) fn import_ops(&mut self, actors: &ActorTable, mask: Option<&Mask>) {
+        for change in &self.changes {
+            self.ops
+                .extend(import_change_ops(change, actors, mask).unwrap());
         }
     }
 
-    fn import_ops(&mut self, doc: &mut Automerge) {
-        for c in &self.changes {
-            doc.import_ops_to(c, &mut self.ops).unwrap();
-            doc.update_history(c);
+    pub(crate) fn install(&mut self, ops: &mut OpSet, updates: BatchUpdates) {
+        for adjustment in updates.conflicts {
+            match adjustment {
+                Adjust::Conflict(index) => ops.conflict(index),
+                Adjust::Expose(index) => ops.expose(index),
+            }
         }
-        doc.remove_unused_actors(true);
+
+        ops.add_succ(&updates.succ);
+        self.insert_runs_of_ops(ops);
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn walk_and_record(
         &mut self,
-        doc: &mut Automerge,
+        doc: &Automerge,
         log: &mut PatchLog,
-    ) -> Result<(), PatchLogMismatch> {
-        self.insert_new_actors(doc);
-
-        log.migrate_actors(&doc.ops().actors)?;
-
-        self.import_ops(doc);
-
+        mask: Option<&Mask>,
+    ) -> Result<BatchUpdates, PatchLogMismatch> {
         let mut obj_info = doc.ops().obj_info.clone();
 
         self.order_ops_for_doc(&mut obj_info);
 
         let mut succ = vec![];
 
-        let mut walker = ObjWalker::new(doc.ops());
-
         let mut conflicts = vec![];
 
-        for os in &self.obj_spans {
-            let obj_range = walker.seek_to_obj(os.obj);
-            let doc_ops = doc.ops().iter_range(&obj_range);
-            match obj_info.object_type(&os.obj) {
-                Some(ObjType::Map) => {
-                    let mut walker = MapWalker::new(
-                        os.obj,
-                        doc_ops,
-                        doc.text_encoding(),
-                        &mut self.pred,
-                        &mut succ,
-                        log,
-                        &mut conflicts,
-                    );
-                    let change_ops = &mut self.ops[os.span.clone()];
-                    walk_map(&mut walker, change_ops);
-                }
-                Some(otype) if otype.is_sequence() => {
-                    let sequence_type = match otype {
-                        ObjType::Text => SequenceType::Text,
-                        ObjType::List => SequenceType::List,
-                        _ => unreachable!(),
-                    };
-                    let ut = Untangler::new(
-                        os.obj,
-                        sequence_type,
-                        doc.text_encoding(),
-                        &mut conflicts,
-                        &mut self.ops[os.span.clone()],
-                        &mut self.pred,
-                        doc_ops.end_pos(),
-                    );
-                    walk_list(ut, doc_ops, &mut succ, log);
-                }
-                _ => panic!("Obj {:?} Missing from Index", os.obj),
-            }
+        // The walk records the batch's events and moves the observed view past
+        // it in one operation. That view only depends on the change graph and
+        // the mask (`mask`), so computing it here — before the deferred op-set
+        // mutations in install — names the same view as after them. The
+        // coordinator already aligned the log with the pre-insertion actors, so
+        // migrating onto the superset of actors cannot fail.
+        {
+            let ops = &mut self.ops;
+            let pred = &mut self.pred;
+            let obj_spans = &self.obj_spans;
+            let succ = &mut succ;
+            let conflicts = &mut conflicts;
+            log.record(
+                doc,
+                |log| {
+                    let mut walker = ObjWalker::new(doc.ops());
+                    for os in obj_spans {
+                        let obj_range = walker.seek_to_obj(os.obj);
+                        let doc_ops = doc.ops().iter_range(&obj_range);
+                        match obj_info.object_type(&os.obj) {
+                            Some(ObjType::Map) => {
+                                let value = ValueState::new(
+                                    os.obj,
+                                    SequenceType::List,
+                                    doc.text_encoding(),
+                                    mask,
+                                    doc.ops(),
+                                );
+                                let mut walker =
+                                    MapWalker::new(value, doc_ops, pred, succ, log, conflicts);
+                                let change_ops = &mut ops[os.span.clone()];
+                                walk_map(&mut walker, change_ops);
+                            }
+                            Some(otype) if otype.is_sequence() => {
+                                let sequence_type = match otype {
+                                    ObjType::Text => SequenceType::Text,
+                                    ObjType::List => SequenceType::List,
+                                    _ => unreachable!(),
+                                };
+                                let value = ValueState::new(
+                                    os.obj,
+                                    sequence_type,
+                                    doc.text_encoding(),
+                                    mask,
+                                    doc.ops(),
+                                );
+                                let ut = Untangler::new(
+                                    value,
+                                    conflicts,
+                                    &mut ops[os.span.clone()],
+                                    pred,
+                                    doc_ops.end_pos(),
+                                );
+                                walk_list(ut, doc_ops, succ, log);
+                            }
+                            _ => panic!("Obj {:?} Missing from Index", os.obj),
+                        }
+                    }
+                },
+                |d| d.visible_current(),
+            )?;
         }
 
         #[cfg(feature = "slow_path_assertions")]
@@ -954,22 +847,10 @@ impl BatchApply {
             debug_assert_eq!(succ, tmp_succ);
         }
 
-        for a in conflicts {
-            match a {
-                Adjust::Conflict(index) => doc.ops.conflict(index),
-                Adjust::Expose(index) => doc.ops.expose(index),
-            }
-        }
-
-        doc.ops.add_succ(&succ);
-
-        self.insert_runs_of_ops(doc);
-
-        debug_assert!(doc.ops.validate_op_order());
-        Ok(())
+        Ok(BatchUpdates { succ, conflicts })
     }
 
-    fn insert_runs_of_ops(&mut self, doc: &mut Automerge) {
+    fn insert_runs_of_ops(&mut self, ops: &mut OpSet) {
         let mut last_pos = None;
         let mut start = 0;
         let mut shift = 0;
@@ -977,25 +858,25 @@ impl BatchApply {
             if op.pos != last_pos {
                 if let Some(pos) = last_pos {
                     let end = i;
-                    shift += self.insert_ops(doc, pos + shift, start..end);
+                    shift += self.insert_ops(ops, pos + shift, start..end);
                     start = end;
                 }
                 last_pos = op.pos;
             }
         }
         if let Some(pos) = last_pos {
-            self.insert_ops(doc, pos + shift, start..self.ops.len());
+            self.insert_ops(ops, pos + shift, start..self.ops.len());
         }
     }
 
-    pub(crate) fn insert_ops(&self, doc: &mut Automerge, pos: usize, range: Range<usize>) -> usize {
+    fn insert_ops(&self, ops: &mut OpSet, pos: usize, range: Range<usize>) -> usize {
         let batch = &self.ops[range];
-        let start = doc.ops().len();
-        doc.ops_mut().splice(pos, batch);
-        doc.ops().len() - start
+        let start = ops.len();
+        ops.splice(pos, batch);
+        ops.len() - start
     }
 
-    pub(crate) fn order_ops_for_doc(&mut self, obj_info: &mut ObjIndex) {
+    fn order_ops_for_doc(&mut self, obj_info: &mut ObjIndex) {
         self.ops.sort_by(|a, b| {
             a.bld.obj.cmp(&b.bld.obj).then_with(|| {
                 match a.elemid_or_key().partial_cmp(&b.elemid_or_key()) {
@@ -1008,10 +889,11 @@ impl BatchApply {
         let mut last_obj = None;
         for (i, o) in self.ops.iter().enumerate() {
             for p in o.pred().iter() {
-                self.pred
-                    .entry(*p)
-                    .or_default()
-                    .push((o.id(), o.get_increment_value()));
+                self.pred.entry(*p).or_default().push(SuccessorValue::new(
+                    o.id(),
+                    o.get_increment_value(),
+                    o.masked,
+                ))
             }
             if let Some(info) = o.obj_info() {
                 obj_info.insert(o.id(), info)
@@ -1056,113 +938,58 @@ struct ObjSpan {
     span: Range<usize>,
 }
 
-impl Automerge {
-    pub fn apply_changes_batch(
-        &mut self,
-        changes: impl IntoIterator<Item = Change> + Clone,
-    ) -> Result<(), AutomergeError> {
-        self.apply_changes_batch_log_patches(changes, &mut PatchLog::inactive())
-    }
+/// Convert a change's operations to document-local actor indices.
+///
+/// Every actor referenced by the change must already be in `actors`. The mask
+/// uses those same indices. Neither input is modified, and returned operations
+/// have not been installed into the operation set.
+fn import_change_ops(
+    change: &Change,
+    actors: &ActorTable,
+    mask: Option<&Mask>,
+) -> Result<Vec<ChangeOp>, AutomergeError> {
+    let actors: Vec<_> = change.actors().map(|a| actors.lookup(a).unwrap()).collect();
 
-    pub fn apply_changes_batch_log_patches<I: IntoIterator<Item = Change>>(
-        &mut self,
-        changes: I,
-        log: &mut PatchLog,
-    ) -> Result<(), AutomergeError> {
-        // Add new changes, deduplicating and checking for duplicate seq numbers.
-        let mut batch = ChangeBatch::new();
-        for c in changes {
-            let hash = c.hash();
-            if self.change_graph.has_change(&hash) {
-                continue;
-            }
-            if self.queue.has_hash(&c.hash()) {
-                continue;
-            }
-            if self.has_actor_seq(&c) {
-                self.queue
-                    .remove_actor_branch_from(c.actor_id(), c.seq().saturating_add(1));
-                return Err(AutomergeError::DuplicateSeqNumber(
-                    c.seq(),
-                    c.actor_id().clone(),
-                ));
-            }
-            if self.queue.has_actor_seq(&c) {
-                return Err(AutomergeError::DuplicateSeqNumber(
-                    c.seq(),
-                    c.actor_id().clone(),
-                ));
-            }
-            batch.push(c)?;
-        }
-
-        self.queue.extend(batch);
-
-        if self.queue.is_empty() {
-            return Ok(());
-        }
-
-        let mut chap = BatchApply::default();
-        for c in self.queue.pop_topo_sorted_ready(&self.change_graph) {
-            chap.push(c);
-        }
-
-        Ok(chap.apply(self, log)?)
-    }
-
-    fn import_ops_to(
-        &mut self,
-        change: &Change,
-        ops: &mut Vec<ChangeOp>,
-    ) -> Result<(), AutomergeError> {
-        let new_ops = self.import_ops(change)?;
-        ops.extend(new_ops);
-        Ok(())
-    }
-
-    fn import_ops(&mut self, change: &Change) -> Result<Vec<ChangeOp>, AutomergeError> {
-        let actors: Vec<_> = change
-            .actors()
-            .map(|a| self.ops.lookup_actor(a).unwrap())
-            .collect();
-
-        change
-            .iter_ops()
-            .enumerate()
-            .map(|(i, c)| {
-                let id = OpId::new(change.start_op().get() + i as u64, 0).map(&actors)?;
-                let key = c.key.map(&actors)?;
-                let obj = c.obj.map(&actors)?;
-                let pred = c
-                    .pred
-                    .into_iter()
-                    .map(|id| id.map(&actors))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let bld = OpBuilder {
-                    id,
-                    obj,
-                    key,
-                    action: c.action.try_into()?,
-                    value: c.val.into_ref(),
-                    mark_name: c.mark_name.map(String::from).map(Cow::Owned),
-                    expand: c.expand,
-                    insert: c.insert,
-                    pred,
-                };
-                let change = ChangeOp {
-                    pos: None,
-                    subsort: 0,
-                    conflicted: false,
-                    succ: vec![],
-                    bld,
-                };
-                Ok(change)
-            })
-            .collect()
-    }
+    change
+        .iter_ops()
+        .enumerate()
+        .map(|(i, c)| {
+            let id = OpId::new(change.start_op().get() + i as u64, 0).map(&actors)?;
+            let key = c.key.map(&actors)?;
+            let obj = c.obj.map(&actors)?;
+            let pred = c
+                .pred
+                .into_iter()
+                .map(|id| id.map(&actors))
+                .collect::<Result<Vec<_>, _>>()?;
+            let bld = OpBuilder {
+                id,
+                obj,
+                key,
+                action: c.action.try_into().map_err(AutomergeError::encoding)?,
+                value: c.val.into_ref(),
+                mark_name: c.mark_name.map(String::from).map(Cow::Owned),
+                expand: c.expand,
+                insert: c.insert,
+                pred,
+            };
+            let change = ChangeOp {
+                pos: None,
+                subsort: 0,
+                conflicted: false,
+                succ: vec![],
+                // The invariant fact for this batch: hidden by the mask
+                // snapshot taken before the graph was updated.
+                masked: mask.is_some_and(|m| m.hides(&id)),
+                bld,
+            };
+            Ok(change)
+        })
+        .collect()
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::marks::{ExpandMark, Mark};
@@ -1171,6 +998,39 @@ mod tests {
     use crate::types;
     use crate::{make_rng, ActorId, AutoCommit, ROOT};
     use rand::prelude::*;
+
+    /// InsertQuery::resolve had a bug where an increment op before a trailing
+    /// insert made the insert resolve to the wrong position. That corrupted the
+    /// op grouping so that reconstructing the change via get_changes wrote two
+    /// ops into the same column slot.
+    #[test]
+    fn increment_plus_trailing_insert_keeps_group_order() {
+        let mut doc = AutoCommit::new()
+            .with_actor("aa".try_into().unwrap())
+            .unwrap();
+        let list = doc.put_object(&ROOT, "list", crate::ObjType::List).unwrap();
+        doc.insert(&list, 0, crate::ScalarValue::counter(5))
+            .unwrap();
+        let heads = doc.get_heads();
+
+        let mut f = doc.fork().with_actor("bb".try_into().unwrap()).unwrap();
+        f.increment(&list, 0, 1).unwrap();
+        f.insert(&list, 1, "x").unwrap();
+
+        doc.merge(&mut f).unwrap();
+
+        assert_eq!(doc.length(&list), 2);
+        assert_eq!(
+            doc.get(&list, 0).unwrap().map(|(v, _)| v),
+            Some(crate::Value::counter(6))
+        );
+        assert_eq!(doc.get(&list, 1).unwrap().map(|(v, _)| v), Some("x".into()));
+
+        let changes = doc.doc.get_changes(&heads);
+        let mut replayed = doc.fork_at(&heads).unwrap();
+        replayed.apply_changes(changes).unwrap();
+        replayed.doc.debug_cmp(&doc.doc);
+    }
 
     impl AutoCommit {
         fn apply_changes_iter(
@@ -1192,14 +1052,14 @@ mod tests {
         let actor2 = ActorId::try_from("bbbbbb").unwrap();
         let actor1 = ActorId::try_from("cccccc").unwrap();
 
-        let mut doc1 = AutoCommit::new().with_actor(actor1);
+        let mut doc1 = AutoCommit::new().with_actor(actor1).unwrap();
         let map1 = doc1.put_object(&ROOT, "map", ObjType::Map).unwrap();
         doc1.put(&map1, "key1", "val1").unwrap();
         doc1.put(&map1, "key2", "val2").unwrap();
 
         let heads1 = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(actor2);
+        let mut doc2 = doc1.fork().with_actor(actor2).unwrap();
         doc2.put(&map1, "key1", "val3a").unwrap();
         doc2.put(&map1, "key1", "val3a.1").unwrap();
         doc2.put(&map1, "key1", "val3a.2").unwrap();
@@ -1212,7 +1072,7 @@ mod tests {
         doc1.put(&map1, "key1", "val6a").unwrap();
         doc1.put(&map3, "key1", "val7a").unwrap();
 
-        let mut doc3 = doc1.fork().with_actor(actor3);
+        let mut doc3 = doc1.fork().with_actor(actor3).unwrap();
         doc3.put(&map1, "key1", "val3b").unwrap();
         doc3.put(&map1, "key3", "val4b").unwrap();
 
@@ -1237,7 +1097,7 @@ mod tests {
         let actor2 = ActorId::try_from("bbbbbb").unwrap();
         let actor1 = ActorId::try_from("cccccc").unwrap();
 
-        let mut doc1 = AutoCommit::new().with_actor(actor1);
+        let mut doc1 = AutoCommit::new().with_actor(actor1).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "val1").unwrap();
         doc1.insert(&list, 1, "val2").unwrap();
@@ -1245,7 +1105,7 @@ mod tests {
 
         let heads1 = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(actor2);
+        let mut doc2 = doc1.fork().with_actor(actor2).unwrap();
         doc2.insert(&list, 1, "val4a").unwrap();
         doc2.insert(&list, 1, "val4b").unwrap();
         doc2.insert(&list, 2, "val4c").unwrap();
@@ -1253,7 +1113,7 @@ mod tests {
         doc2.insert(&list, 0, "val4e").unwrap();
         doc2.insert(&list, 0, "val4f").unwrap();
 
-        let mut doc3 = doc1.fork().with_actor(actor3);
+        let mut doc3 = doc1.fork().with_actor(actor3).unwrap();
         doc3.insert(&list, 1, "val5a").unwrap();
         doc3.insert(&list, 1, "val5b").unwrap();
         doc3.insert(&list, 2, "val5c").unwrap();
@@ -1284,17 +1144,17 @@ mod tests {
         let actor2 = ActorId::try_from("bbbbbb").unwrap();
         let actor1 = ActorId::try_from("cccccc").unwrap();
 
-        let mut doc1 = AutoCommit::new().with_actor(actor1);
+        let mut doc1 = AutoCommit::new().with_actor(actor1).unwrap();
         let text = doc1.put_object(&ROOT, "text", ObjType::Text).unwrap();
         doc1.splice_text(&text, 0, 0, "the quick fox jumped over the lazy dog")
             .unwrap();
 
         let heads1 = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(actor2);
+        let mut doc2 = doc1.fork().with_actor(actor2).unwrap();
         doc2.splice_text(&text, 0, 0, "abc").unwrap();
 
-        let mut doc3 = doc1.fork().with_actor(actor3);
+        let mut doc3 = doc1.fork().with_actor(actor3).unwrap();
         doc3.splice_text(&text, 3, 1, "aalks").unwrap();
 
         let mut doc1_test = doc1.fork();
@@ -1316,16 +1176,16 @@ mod tests {
     #[test]
     fn multi_put_batch_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "a").unwrap();
         doc1.insert(&list, 1, "b").unwrap();
         doc1.insert(&list, 2, "c").unwrap();
         let heads = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
         for i in 0..10 {
-            let mut tmp = doc1.fork().with_actor(rng.random());
+            let mut tmp = doc1.fork().with_actor(rng.random()).unwrap();
             tmp.put(&list, 0, i).unwrap();
             doc2.merge(&mut tmp).unwrap();
         }
@@ -1338,17 +1198,17 @@ mod tests {
     #[test]
     fn multi_insert_batch_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "a").unwrap();
         doc1.insert(&list, 1, "b").unwrap();
         doc1.insert(&list, 2, "c").unwrap();
         let heads = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for i in 0..10 {
-            let mut tmp = doc1.fork().with_actor(rng.random());
+            let mut tmp = doc1.fork().with_actor(rng.random()).unwrap();
             tmp.insert(&list, 1, i).unwrap();
             //let change = tmp.get_last_local_change().unwrap();
             doc2.merge(&mut tmp).unwrap();
@@ -1363,17 +1223,17 @@ mod tests {
     #[test]
     fn multi_update_batch_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "a").unwrap();
         doc1.insert(&list, 1, "b").unwrap();
         doc1.insert(&list, 2, "c").unwrap();
         let heads = doc1.get_heads();
 
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for i in 0..3 {
-            let mut tmp = doc1.fork().with_actor(rng.random());
+            let mut tmp = doc1.fork().with_actor(rng.random()).unwrap();
             tmp.put(&list, 2, i).unwrap();
             doc2.merge(&mut tmp).unwrap();
         }
@@ -1387,7 +1247,7 @@ mod tests {
     #[test]
     fn fuzz_batch_list_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list = doc1.put_object(&ROOT, "list", ObjType::List).unwrap();
         doc1.insert(&list, 0, "a").unwrap();
         doc1.insert(&list, 1, "b").unwrap();
@@ -1399,12 +1259,12 @@ mod tests {
         };
         let heads = doc1.get_heads();
 
-        let mut doc1_tmp = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc1_tmp = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for _ in 0..3 {
             for _ in 0..30 {
-                let mut tmp = doc1_tmp.fork().with_actor(rng.random());
+                let mut tmp = doc1_tmp.fork().with_actor(rng.random()).unwrap();
                 let num_inserts = rng.random::<u32>() % 10 + 1;
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
@@ -1437,7 +1297,7 @@ mod tests {
     #[test]
     fn fuzz_batch_map1_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let map1 = doc1.put_object(&ROOT, "map1", ObjType::Map).unwrap();
         let map2 = doc1.put_object(&map1, "map2", ObjType::Map).unwrap();
         let map3 = doc1.put_object(&map2, "map3", ObjType::Map).unwrap();
@@ -1449,12 +1309,12 @@ mod tests {
         };
         let heads = doc1.get_heads();
 
-        let mut doc1_tmp = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc1_tmp = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for _ in 0..3 {
             for _ in 0..30 {
-                let mut tmp = doc1_tmp.fork().with_actor(rng.random());
+                let mut tmp = doc1_tmp.fork().with_actor(rng.random()).unwrap();
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
                 for _ in 0..num_updates {
@@ -1481,7 +1341,7 @@ mod tests {
     #[test]
     fn fuzz_batch_map2_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let map1 = doc1.put_object(&ROOT, "map1", ObjType::Map).unwrap();
         let map2 = doc1.put_object(&map1, "map2", ObjType::Map).unwrap();
         let map3 = doc1.put_object(&map2, "map3", ObjType::Map).unwrap();
@@ -1493,12 +1353,12 @@ mod tests {
         };
         let heads = doc1.get_heads();
 
-        let mut doc1_tmp = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc1_tmp = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for _ in 0..3 {
             for _ in 0..30 {
-                let mut tmp = doc1_tmp.fork().with_actor(rng.random());
+                let mut tmp = doc1_tmp.fork().with_actor(rng.random()).unwrap();
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
                 for _ in 0..num_updates {
@@ -1551,7 +1411,7 @@ mod tests {
     #[test]
     fn fuzz_batch_map_counter_apply() {
         let mut rng = make_rng();
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let map1 = doc1.put_object(&ROOT, "map1", ObjType::Map).unwrap();
         doc1.put(&map1, "key1", ScalarValue::counter(10)).unwrap();
         doc1.increment(&map1, "key1", 15).unwrap();
@@ -1574,12 +1434,12 @@ mod tests {
         };
         let heads = doc1.get_heads();
 
-        let mut doc1_tmp = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
+        let mut doc1_tmp = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
 
         for _ in 0..4 {
             for _ in 0..30 {
-                let mut tmp = doc1_tmp.fork().with_actor(rng.random());
+                let mut tmp = doc1_tmp.fork().with_actor(rng.random()).unwrap();
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
                 for _ in 0..num_updates {
@@ -1647,22 +1507,22 @@ mod tests {
             value += 1;
             value
         };
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list1 = doc1.put_object(&ROOT, "list1", ObjType::List).unwrap();
         doc1.insert(&list1, 0, ScalarValue::counter(val())).unwrap();
         doc1.insert(&list1, 1, ScalarValue::counter(val())).unwrap();
         doc1.insert(&list1, 2, ScalarValue::counter(val())).unwrap();
 
-        let mut doc1_copy = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
-        let mut doc2_copy = doc1.fork().with_actor(rng.random());
+        let mut doc1_copy = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2_copy = doc1.fork().with_actor(rng.random()).unwrap();
 
         let mut changes = vec![];
         //for _ in 0..3 {
         for _ in 0..2 {
             //for _ in 0..10 {
             for _ in 0..2 {
-                let mut tmp = doc2.fork().with_actor(rng.random());
+                let mut tmp = doc2.fork().with_actor(rng.random()).unwrap();
                 //let num_updates = rng.gen::<usize>() % 10 + 1;
                 let num_updates = 2;
                 //let num_inserts = rng.gen::<usize>() % 10 + 1;
@@ -1701,20 +1561,20 @@ mod tests {
             value += 1;
             value
         };
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let list1 = doc1.put_object(&ROOT, "list1", ObjType::List).unwrap();
         doc1.insert(&list1, 0, val()).unwrap();
         doc1.insert(&list1, 1, val()).unwrap();
         doc1.insert(&list1, 2, val()).unwrap();
 
-        let mut doc1_copy = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
-        let mut doc2_copy = doc1.fork().with_actor(rng.random());
+        let mut doc1_copy = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2_copy = doc1.fork().with_actor(rng.random()).unwrap();
 
         let mut changes = vec![];
         for _ in 0..3 {
             for _ in 0..30 {
-                let mut tmp = doc2.fork().with_actor(rng.random());
+                let mut tmp = doc2.fork().with_actor(rng.random()).unwrap();
                 let num_updates = rng.random::<u32>() % 10 + 1;
                 let num_inserts = rng.random::<u32>() % 10 + 1;
                 let num_deletes = rng.random::<u32>() % 2;
@@ -1749,18 +1609,18 @@ mod tests {
             value += 1;
             value
         };
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let text1 = doc1.put_object(&ROOT, "text1", ObjType::Text).unwrap();
         doc1.splice_text(&text1, 0, 0, "--------").unwrap();
 
-        let mut doc1_copy = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
-        let mut doc2_copy = doc1.fork().with_actor(rng.random());
+        let mut doc1_copy = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2_copy = doc1.fork().with_actor(rng.random()).unwrap();
 
         let mut changes = vec![];
         for _ in 0..10 {
             for _ in 0..5 {
-                let mut tmp = doc2.fork().with_actor(rng.random());
+                let mut tmp = doc2.fork().with_actor(rng.random()).unwrap();
                 let num_splices = rng.random::<u32>() % 10 + 1;
                 for _ in 0..num_splices {
                     let len = tmp.length(&text1) as u32;
@@ -1790,19 +1650,19 @@ mod tests {
             value += 1;
             value
         };
-        let mut doc1 = AutoCommit::new().with_actor(rng.random());
+        let mut doc1 = AutoCommit::new().with_actor(rng.random()).unwrap();
         let text1 = doc1.put_object(&ROOT, "text1", ObjType::Text).unwrap();
         doc1.splice_text(&text1, 0, 0, "---------------------")
             .unwrap();
 
-        let mut doc1_copy = doc1.fork().with_actor(rng.random());
-        let mut doc2 = doc1.fork().with_actor(rng.random());
-        let mut doc2_copy = doc1.fork().with_actor(rng.random());
+        let mut doc1_copy = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2 = doc1.fork().with_actor(rng.random()).unwrap();
+        let mut doc2_copy = doc1.fork().with_actor(rng.random()).unwrap();
 
         let mut changes = vec![];
         for _ in 0..5 {
             for _ in 0..10 {
-                let mut tmp = doc2.fork().with_actor(rng.random());
+                let mut tmp = doc2.fork().with_actor(rng.random()).unwrap();
                 let num_splices = rng.random::<u32>() % 10 + 1;
                 for _ in 0..num_splices {
                     let len = tmp.length(&text1) as u32;
@@ -1876,7 +1736,7 @@ mod tests {
     #[test]
     fn map_key_conflict() {
         let mut rng = make_rng();
-        let mut doc = AutoCommit::new().with_actor(rng.random());
+        let mut doc = AutoCommit::new().with_actor(rng.random()).unwrap();
 
         doc.put(&ROOT, "key1", "value1").unwrap();
 
@@ -1887,7 +1747,7 @@ mod tests {
         let mut docs = vec![];
 
         for _ in 0..DOCS {
-            docs.push(doc.fork().with_actor(rng.random()));
+            docs.push(doc.fork().with_actor(rng.random()).unwrap());
         }
 
         for _ in 0..CYCLES {
@@ -1916,7 +1776,7 @@ mod tests {
     #[test]
     fn list_element_conflict() {
         let mut rng = make_rng();
-        let mut doc = AutoCommit::new().with_actor(rng.random());
+        let mut doc = AutoCommit::new().with_actor(rng.random()).unwrap();
 
         let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
 
@@ -1931,7 +1791,7 @@ mod tests {
         let mut docs = vec![];
 
         for _ in 0..DOCS {
-            docs.push(doc.fork().with_actor(rng.random()));
+            docs.push(doc.fork().with_actor(rng.random()).unwrap());
         }
 
         for _ in 0..CYCLES {
@@ -1956,7 +1816,7 @@ mod tests {
     #[test]
     fn conflicts_with_isolate() {
         let mut rng = make_rng();
-        let mut doc = AutoCommit::new().with_actor(rng.random());
+        let mut doc = AutoCommit::new().with_actor(rng.random()).unwrap();
 
         let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
         let map = doc.put_object(&ROOT, "map", ObjType::Map).unwrap();
@@ -1970,7 +1830,7 @@ mod tests {
         let mut heads = vec![doc.get_heads()];
 
         for _ in 0..DOCS {
-            docs.push(doc.fork().with_actor(rng.random()));
+            docs.push(doc.fork().with_actor(rng.random()).unwrap());
         }
 
         for _ in 0..CYCLES {
@@ -2010,6 +1870,128 @@ mod tests {
             heads.push(doc.get_heads());
 
             doc.validate_top_index();
+        }
+    }
+
+    #[test]
+    fn batch_multiple_changes_same_author() {
+        let author = crate::Author::try_from("aabbccdd").unwrap();
+        let mut doc1 =
+            AutoCommit::from_config(crate::Config::default().author(Some(author.clone())));
+        doc1.put(&ROOT, "key1", "value1").unwrap();
+        doc1.commit();
+        doc1.put(&ROOT, "key2", "value2").unwrap();
+        doc1.commit();
+
+        let heads0 = [];
+        let changes = doc1.get_changes(&heads0);
+        assert_eq!(changes.len(), 2);
+
+        let mut doc2 = AutoCommit::new();
+        doc2.apply_changes_batch(changes).unwrap();
+    }
+
+    /// An edit to a list of counters, its index taken modulo the list's
+    /// length (one more for an insert).
+    #[derive(Clone, Debug)]
+    enum ListEdit {
+        Insert(usize),
+        Delete(usize),
+        Increment(usize),
+        Put(usize),
+    }
+
+    fn list_edit() -> impl proptest::strategy::Strategy<Value = ListEdit> {
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            (0usize..4).prop_map(ListEdit::Insert),
+            (0usize..4).prop_map(ListEdit::Delete),
+            (0usize..4).prop_map(ListEdit::Increment),
+            (0usize..4).prop_map(ListEdit::Put),
+        ]
+    }
+
+    /// Make `edits` to `list` in `doc` and commit them, `next` numbering
+    /// the counters inserted or put so that each is told apart.
+    fn edit_list(doc: &mut AutoCommit, list: &crate::ObjId, edits: &[ListEdit], next: &mut i64) {
+        for edit in edits {
+            let len = doc.length(list);
+            *next += 1;
+            let counter = crate::ScalarValue::counter(*next);
+            match *edit {
+                ListEdit::Insert(i) => doc.insert(list, i % (len + 1), counter).unwrap(),
+                ListEdit::Delete(i) if len > 0 => doc.delete(list, i % len).unwrap(),
+                ListEdit::Increment(i) if len > 0 => doc.increment(list, i % len, 1).unwrap(),
+                ListEdit::Put(i) if len > 0 => doc.put(list, i % len, counter).unwrap(),
+                _ => {}
+            }
+        }
+        doc.commit();
+    }
+
+    // Applying a batch, an update to a list's last element (an increment,
+    // or one the write frontier hides) that left it visible lost the
+    // element's width, so the patch of an insert after it in the same
+    // batch had the element's index rather than the next.
+
+    proptest::proptest! {
+        /// Two peers, one whose author may be masked partway, edit a list
+        /// of counters, and their changes reach the document in batches.
+        /// Each batch's patches, replayed onto the list as it was, give the
+        /// list as it now is.
+        #[test]
+        fn list_patches_replay_to_the_document(
+            initial in 0usize..3,
+            a_edits in proptest::collection::vec(list_edit(), 0..3),
+            b_edits in proptest::collection::vec(list_edit(), 0..3),
+            mask in proptest::prelude::any::<bool>(),
+            b_sees_a in proptest::prelude::any::<bool>(),
+            b_later in proptest::collection::vec(list_edit(), 0..3),
+        ) {
+            use crate::Author;
+            let bob = Author::try_from("bbbb").unwrap();
+            let mut main = AutoCommit::new()
+                .with_actor(ActorId::from(vec![0x01]))
+                .unwrap();
+            let list = main.put_object(ROOT, "list", crate::ObjType::List).unwrap();
+            for i in 0..initial {
+                main.insert(&list, i, crate::ScalarValue::counter(0)).unwrap();
+            }
+            main.commit();
+            let mut a = main.fork().with_actor(ActorId::from(vec![0xA0])).unwrap();
+            let mut b = main
+                .fork_with_author(Some(bob.clone()))
+                .unwrap()
+                .with_actor(ActorId::from(vec![0xB0]))
+                .unwrap();
+
+            let encoding = main.text_encoding();
+            let mut model = main.hydrate(&ROOT, None).unwrap();
+            main.update_diff_cursor();
+            let mut check = |main: &mut AutoCommit| -> Result<(), proptest::test_runner::TestCaseError> {
+                model.apply_patches(encoding, main.diff_incremental()).unwrap();
+                proptest::prop_assert_eq!(&model, &main.hydrate(&ROOT, None).unwrap());
+                Ok(())
+            };
+
+            let mut next = 0;
+            edit_list(&mut a, &list, &a_edits, &mut next);
+            edit_list(&mut b, &list, &b_edits, &mut next);
+            if mask {
+                // hide bob's later changes
+                main.merge(&mut b).unwrap();
+                check(&mut main)?;
+                main.mask_author(bob, &b.get_heads());
+                check(&mut main)?;
+            }
+            if b_sees_a {
+                b.merge(&mut a).unwrap();
+            }
+            edit_list(&mut b, &list, &b_later, &mut next);
+            // the rest in one batch
+            b.merge(&mut a).unwrap();
+            main.merge(&mut b).unwrap();
+            check(&mut main)?;
         }
     }
 }

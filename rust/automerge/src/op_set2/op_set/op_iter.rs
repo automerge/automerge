@@ -273,8 +273,14 @@ pub(crate) struct OpIdIter<'a> {
 impl OpIdIterState {
     fn try_resume<'a>(&self, op_set: &'a OpSet) -> Result<OpIdIter<'a>, AutomergeError> {
         Ok(OpIdIter {
-            actor: self.actor_state.try_resume(&op_set.cols.id_actor)?,
-            ctr: self.ctr_state.try_resume(&op_set.cols.id_ctr)?,
+            actor: self
+                .actor_state
+                .try_resume(&op_set.cols.id_actor)
+                .map_err(AutomergeError::encoding)?,
+            ctr: self
+                .ctr_state
+                .try_resume(&op_set.cols.id_ctr)
+                .map_err(AutomergeError::encoding)?,
         })
     }
 }
@@ -410,7 +416,10 @@ pub(crate) struct InsertIterState(hexane::column::IterState);
 impl InsertIterState {
     fn try_resume<'a>(&self, op_set: &'a OpSet) -> Result<InsertIter<'a>, AutomergeError> {
         Ok(InsertIter {
-            iter: self.0.try_resume(op_set.cols.insert.values())?,
+            iter: self
+                .0
+                .try_resume(op_set.cols.insert.values())
+                .map_err(AutomergeError::encoding)?,
         })
     }
 }
@@ -467,9 +476,18 @@ pub(crate) struct KeyIterState {
 impl KeyIterState {
     fn try_resume<'a>(&self, op_set: &'a OpSet) -> Result<KeyIter<'a>, AutomergeError> {
         Ok(KeyIter {
-            key_str: self.key_str.try_resume(&op_set.cols.key_str)?,
-            key_actor: self.key_actor.try_resume(&op_set.cols.key_actor)?,
-            key_ctr: self.key_ctr.try_resume(&op_set.cols.key_ctr)?,
+            key_str: self
+                .key_str
+                .try_resume(&op_set.cols.key_str)
+                .map_err(AutomergeError::encoding)?,
+            key_actor: self
+                .key_actor
+                .try_resume(&op_set.cols.key_actor)
+                .map_err(AutomergeError::encoding)?,
+            key_ctr: self
+                .key_ctr
+                .try_resume(&op_set.cols.key_ctr)
+                .map_err(AutomergeError::encoding)?,
         })
     }
 }
@@ -563,8 +581,14 @@ pub(crate) struct ObjIdIterState {
 impl ObjIdIterState {
     fn try_resume<'a>(&self, op_set: &'a OpSet) -> Result<ObjIdIter<'a>, AutomergeError> {
         Ok(ObjIdIter {
-            obj_actor: self.obj_actor.try_resume(&op_set.cols.obj_actor)?,
-            obj_ctr: self.obj_ctr.try_resume(&op_set.cols.obj_ctr)?,
+            obj_actor: self
+                .obj_actor
+                .try_resume(&op_set.cols.obj_actor)
+                .map_err(AutomergeError::encoding)?,
+            obj_ctr: self
+                .obj_ctr
+                .try_resume(&op_set.cols.obj_ctr)
+                .map_err(AutomergeError::encoding)?,
         })
     }
 }
@@ -664,8 +688,14 @@ pub(crate) struct MarkInfoIterState {
 impl MarkInfoIterState {
     fn try_resume<'a>(&self, op_set: &'a OpSet) -> Result<MarkInfoIter<'a>, AutomergeError> {
         Ok(MarkInfoIter {
-            name: self.name.try_resume(&op_set.cols.mark_name)?,
-            expand: self.expand.try_resume(&op_set.cols.expand)?,
+            name: self
+                .name
+                .try_resume(&op_set.cols.mark_name)
+                .map_err(AutomergeError::encoding)?,
+            expand: self
+                .expand
+                .try_resume(&op_set.cols.expand)
+                .map_err(AutomergeError::encoding)?,
         })
     }
 }
@@ -786,7 +816,10 @@ pub(crate) struct ActionIterState {
 impl ActionIterState {
     fn try_resume<'a>(&self, op_set: &'a OpSet) -> Result<ActionIter<'a>, AutomergeError> {
         Ok(ActionIter {
-            iter: self.state.try_resume(&op_set.cols.action)?,
+            iter: self
+                .state
+                .try_resume(&op_set.cols.action)
+                .map_err(AutomergeError::encoding)?,
         })
     }
 }
@@ -843,7 +876,10 @@ pub(crate) struct ValueIterState {
 impl ValueIterState {
     fn try_resume<'a>(&self, op_set: &'a OpSet) -> Result<ValueIter<'a>, AutomergeError> {
         Ok(ValueIter {
-            meta: self.meta.try_resume(&op_set.cols.value_meta)?,
+            meta: self
+                .meta
+                .try_resume(&op_set.cols.value_meta)
+                .map_err(AutomergeError::encoding)?,
             raw: op_set.cols.value.iter_at(self.raw),
         })
     }
@@ -932,10 +968,22 @@ pub(crate) struct SuccIterIterState {
 impl SuccIterIterState {
     fn try_resume<'a>(&self, op_set: &'a OpSet) -> Result<SuccIterIter<'a>, AutomergeError> {
         Ok(SuccIterIter {
-            count: self.count.try_resume(&op_set.cols.succ_count)?,
-            actor: self.actor.try_resume(&op_set.cols.succ_actor)?,
-            ctr: self.ctr.try_resume(&op_set.cols.succ_ctr)?,
-            incs: self.incs.try_resume(&op_set.cols.index.inc)?,
+            count: self
+                .count
+                .try_resume(&op_set.cols.succ_count)
+                .map_err(AutomergeError::encoding)?,
+            actor: self
+                .actor
+                .try_resume(&op_set.cols.succ_actor)
+                .map_err(AutomergeError::encoding)?,
+            ctr: self
+                .ctr
+                .try_resume(&op_set.cols.succ_ctr)
+                .map_err(AutomergeError::encoding)?,
+            incs: self
+                .incs
+                .try_resume(&op_set.cols.index.inc)
+                .map_err(AutomergeError::encoding)?,
         })
     }
 }
@@ -950,18 +998,22 @@ impl<'a> SuccIterIter<'a> {
         self.ctr.advance_to(sub_start);
         self.incs.advance_to(sub_start);
 
-        let iter = SuccCursors {
+        Some(self.take(num_succ))
+    }
+
+    /// The cursors over the next `num_succ` successors; moves past them.
+    #[inline(always)]
+    fn take(&mut self, num_succ: usize) -> SuccCursors<'a> {
+        let cursors = SuccCursors {
             len: num_succ,
             succ_actor: self.actor.clone(),
             succ_counter: self.ctr.clone(),
             inc_values: self.incs.clone(),
         };
-
         self.actor.advance_by(num_succ);
         self.ctr.advance_by(num_succ);
         self.incs.advance_by(num_succ);
-
-        Some(iter)
+        cursors
     }
 
     pub(crate) fn new(
@@ -985,19 +1037,7 @@ impl<'a> SuccIterIter<'a> {
             .next()
             .ok_or(ReadOpError::MissingValue("succ_count"))?
             .value as usize;
-
-        let result = SuccCursors {
-            len: num_succ,
-            succ_actor: self.actor.clone(),
-            succ_counter: self.ctr.clone(),
-            inc_values: self.incs.clone(),
-        };
-
-        self.actor.advance_by(num_succ);
-        self.ctr.advance_by(num_succ);
-        self.incs.advance_by(num_succ);
-
-        Ok(result)
+        Ok(self.take(num_succ))
     }
 
     pub(crate) fn try_nth(&mut self, n: usize) -> Result<SuccCursors<'a>, ReadOpError> {
@@ -1017,18 +1057,7 @@ impl<'a> SuccIterIter<'a> {
             self.ctr.advance_by(seek);
             self.incs.advance_by(seek);
 
-            let result = SuccCursors {
-                len: num_succ,
-                succ_actor: self.actor.clone(),
-                succ_counter: self.ctr.clone(),
-                inc_values: self.incs.clone(),
-            };
-
-            self.actor.advance_by(num_succ);
-            self.ctr.advance_by(num_succ);
-            self.incs.advance_by(num_succ);
-
-            Ok(result)
+            Ok(self.take(num_succ))
         }
     }
 
@@ -1046,7 +1075,8 @@ impl<'a> Iterator for SuccIterIter<'a> {
     type Item = SuccCursors<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.try_next().ok()
+        let num_succ = self.count.next()?.value as usize;
+        Some(self.take(num_succ))
     }
 
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
@@ -1055,6 +1085,7 @@ impl<'a> Iterator for SuccIterIter<'a> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::iter::tools::{SkipIter, SkipWrap};
@@ -1069,7 +1100,7 @@ mod tests {
         let actor3 = ActorId::try_from("cccccccc").unwrap();
         let actor4 = ActorId::try_from("dddddddd").unwrap();
 
-        let mut doc = Automerge::new().with_actor(actor1);
+        let mut doc = Automerge::new().with_actor(actor1).unwrap();
         let mut tx = doc.transaction();
         tx.put(&ROOT, "key1", "val1").unwrap();
         tx.put(&ROOT, "key2", "val2").unwrap();
@@ -1082,17 +1113,17 @@ mod tests {
         tx.put(&ROOT, "key9", "val9").unwrap();
         tx.commit();
 
-        let mut doc2 = doc.fork().with_actor(actor2);
+        let mut doc2 = doc.fork().with_actor(actor2).unwrap();
         let mut tx = doc2.transaction();
         tx.put(&ROOT, "key5", "val10B").unwrap(); // 10
         tx.commit();
 
-        let mut doc3 = doc.fork().with_actor(actor3);
+        let mut doc3 = doc.fork().with_actor(actor3).unwrap();
         let mut tx = doc3.transaction();
         tx.delete(&ROOT, "key5").unwrap(); // 10
         tx.commit();
 
-        let mut doc4 = doc.fork().with_actor(actor4);
+        let mut doc4 = doc.fork().with_actor(actor4).unwrap();
         let mut tx = doc4.transaction();
         tx.put(&ROOT, "key5", "val10D").unwrap(); // 10
         tx.commit();

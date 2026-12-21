@@ -6,6 +6,11 @@ import { COUNTER } from "./constants.js"
  * the value trivially converges.
  */
 export class Counter {
+  /**
+   * The current value of the counter. Inside a {@link change} callback, change
+   * it with {@link Counter.increment} or {@link Counter.decrement} rather than
+   * by assigning to this field.
+   */
   value: number
 
   constructor(value?: number) {

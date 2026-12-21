@@ -1,5 +1,7 @@
 mod decoder;
+pub mod edit;
 mod load;
+pub(crate) mod writer;
 pub use load::RleLoadIter;
 pub(crate) mod splice;
 pub(crate) mod state;
@@ -8,6 +10,7 @@ mod tests;
 
 use crate::encoder::RleEncoder;
 pub use decoder::RleDecoder;
+pub(crate) use decoder::RleDecoderState;
 pub(crate) use load::rle_validate_encoding;
 use splice::{do_merge, rle_merge, splice_slab};
 
@@ -125,6 +128,23 @@ where
     type Codec = C;
     type Value = T;
     type Tail = RleTail;
+    type State = crate::rle::RleDecoderState;
+
+    fn state_at(slab: &crate::rle::Slab, at: usize) -> Self::State {
+        let mut d = RleDecoder::<T, C>::new(&slab.data);
+        d.advance_by(at);
+        d.suspend()
+    }
+
+    fn state_peek<'s>(slab: &'s crate::rle::Slab, state: &Self::State) -> Option<T::Get<'s>> {
+        RleDecoder::<T, C>::resume(&slab.data, state).next()
+    }
+
+    fn state_advance(slab: &crate::rle::Slab, state: &mut Self::State, n: usize) {
+        let mut d = RleDecoder::<T, C>::resume(&slab.data, state);
+        d.advance_by(n);
+        *state = d.suspend();
+    }
 
     fn fill(len: usize, value: T::Get<'_>) -> Slab {
         use state::{RleCow, RleState};
@@ -155,7 +175,7 @@ where
         }
         // Decode just the last segment using the tail metadata.
         // The tail gives us the byte offset of the last segment.
-        let mut dec = Self::decoder(&slab.data);
+        let mut dec = Self::slab_decoder(&slab.data, crate::sealed::Trusted);
         let mut last_val = None;
         let mut last_count = 0;
         while let Some(run) = dec.next_run() {
@@ -189,6 +209,7 @@ where
         values: impl Iterator<Item = (V, usize)>,
         max_segments: usize,
     ) -> (Vec<Slab>, usize) {
+        assert!(index <= slab.len, "splice index beyond the slab");
         let slab_del = del.min(slab.len - index);
         let overflow_del = del - slab_del;
         (
@@ -200,6 +221,17 @@ where
     type Decoder<'a> = RleDecoder<'a, T, C>;
 
     fn decoder(slab: &[u8]) -> RleDecoder<'_, T, C> {
+        // bytes from outside a column: where decoding them unchecked could
+        // break memory safety (a `str` that isn't UTF-8), check them first
+        if T::UNPACK_TRUSTS_INPUT {
+            if let Err(e) = rle_validate_encoding::<T, C>(slab) {
+                panic!("decoder: the bytes are not a valid column: {e}");
+            }
+        }
+        RleDecoder::new(slab)
+    }
+
+    fn slab_decoder(slab: &[u8], _: crate::sealed::Trusted) -> RleDecoder<'_, T, C> {
         RleDecoder::new(slab)
     }
 

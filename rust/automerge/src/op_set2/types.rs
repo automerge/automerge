@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use crate::actor::{ActorRemoval, ActorShift, HasActorIndices, NoActorIndices};
+use crate::author::Author;
 use crate::error::AutomergeError;
 use crate::types;
 use crate::types::{ActorId, ChangeHash, ElemId, ObjType};
@@ -25,6 +27,16 @@ impl fmt::Display for ActorIdx {
 impl From<usize> for ActorIdx {
     fn from(val: usize) -> Self {
         ActorIdx(val as u32)
+    }
+}
+
+impl HasActorIndices for ActorIdx {
+    fn shifted(self, shift: &ActorShift) -> Self {
+        usize::from(self).shifted(shift).into()
+    }
+
+    fn removed(self, removal: &ActorRemoval) -> Option<Self> {
+        usize::from(self).removed(removal).map(Self::from)
     }
 }
 
@@ -58,16 +70,27 @@ pub(crate) struct MarkData<'a> {
     pub(crate) value: ScalarValue<'a>,
 }
 
+impl NoActorIndices for MarkData<'_> {}
+
+/// The description of an [`Action`] in an Automerge operation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
 pub(crate) enum Action {
+    /// Create a Map value.
     #[default]
     MakeMap,
+    /// Create a List value.
     MakeList,
+    /// Create a Text value.
     MakeText,
+    /// Target a value by setting it to a new value.
     Set,
+    /// Delete a target value.
     Delete,
+    /// Increment a [`ScalarValue::Counter`].
     Increment,
+    /// Retained for backwards compatibility, tables are identical to maps.
     MakeTable,
+    /// Mark formatting spans in rich-text contexts.
     Mark,
 }
 
@@ -738,6 +761,7 @@ impl hexane::RleValue for Action {
 #[derive(PartialEq, Debug, Clone)]
 pub struct ChangeMetadata<'a> {
     pub actor: Cow<'a, ActorId>,
+    pub author: Option<Author<'a>>,
     pub seq: u64,
     pub start_op: u64,
     pub max_op: u64,
@@ -752,6 +776,7 @@ impl ChangeMetadata<'_> {
     pub fn into_owned(self) -> ChangeMetadata<'static> {
         ChangeMetadata {
             actor: Cow::Owned(self.actor.into_owned()),
+            author: self.author.map(|a| a.into_owned()),
             seq: self.seq,
             start_op: self.start_op,
             max_op: self.max_op,

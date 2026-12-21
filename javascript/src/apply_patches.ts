@@ -1,16 +1,20 @@
 import {
+  block,
   Doc,
   isAutomerge,
   isCounter,
   mark,
   splice,
+  splitBlock,
   unmark,
+  updateBlock,
 } from "./implementation.js"
 import {
   DelPatch,
   IncPatch,
   InsertPatch,
   MarkPatch,
+  MaterializeValue,
   Patch,
   Prop,
   PutPatch,
@@ -18,8 +22,52 @@ import {
   UnmarkPatch,
 } from "./wasm_types.js"
 
+/**
+ * Apply a single {@link Patch} to `doc`, mutating it in place.
+ *
+ * @remarks
+ * `doc` may be a plain JavaScript object, such as a copy of a document's
+ * value kept by an application, or an Automerge document inside a
+ * {@link change} callback. The patch's path is resolved from `doc`, so `doc`
+ * must have the same shape as the document the patch was produced for.
+ * Patches with action `"conflict"` are ignored.
+ *
+ * A value returned by {@link block} is detached from the document: after
+ * applying a patch to it, write it back with {@link updateBlock}.
+ *
+ * @param doc - The object or document to modify
+ * @param patch - The patch to apply, as passed to a {@link PatchCallback}
+ */
 export function applyPatch(doc: unknown, patch: Patch) {
-  let path = resolvePath(doc, patch.path)
+  const embeddedBlock = resolveEmbeddedBlock(doc, patch.path)
+  if (embeddedBlock === "ignore") {
+    return
+  }
+  if (embeddedBlock) {
+    // If embeddedBlock exists then embeddedBlock.value is a plain JS object
+    // representing the value of the block marker _before_ applying the patch.
+    // Furthermore, if embeddedBlock is non-null then we assume we are inside
+    // an Automerge document.This means we need to use Automerge.updateBlock to
+    // update the block marker. (If we aren't inside a change() callback then
+    // updateBlock will throw here and that's intended, it's not valid to
+    // modify an automerge value outside of a change()). The `updateBlock`
+    // function replaces the existing value with a new value. Thus, we need to
+    // first apply the patch to the embedded block value, then pass this
+    // updated value to updateBlock.
+    applyPatch(embeddedBlock.value, {
+      ...patch,
+      path: embeddedBlock.relativePath,
+    } as Patch)
+    updateBlock(
+      doc as Doc<unknown>,
+      embeddedBlock.textPath,
+      embeddedBlock.index,
+      embeddedBlock.value,
+    )
+    return
+  }
+
+  const path = resolvePath(doc, patch.path)
   if (patch.action === "put") {
     applyPutPatch(doc, path, patch)
   } else if (patch.action === "insert") {
@@ -46,7 +94,7 @@ function applyPutPatch(
   path: ResolvedPathElem[],
   patch: PutPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  const { obj: parent, prop } = pathElemAt(path, -1)
   parent[prop] = patch.value
 }
 
@@ -55,15 +103,41 @@ function applyInsertPatch(
   path: ResolvedPathElem[],
   patch: InsertPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  const { obj: parent, prop, parentPath } = pathElemAt(path, -1)
 
-  if (!Array.isArray(parent)) {
-    throw new RangeError(`target is not an array for patch`)
-  }
   if (!(typeof prop === "number")) {
     throw new RangeError(`index is not a number for patch`)
   }
-  parent.splice(prop, 0, ...patch.values)
+  if (Array.isArray(parent)) {
+    parent.splice(prop, 0, ...patch.values)
+  } else if (typeof parent === "string") {
+    if (isAutomerge(doc)) {
+      let index = prop
+      for (const value of patch.values) {
+        if (
+          value == null ||
+          typeof value !== "object" ||
+          Array.isArray(value)
+        ) {
+          throw new RangeError(`block marker is not an object`)
+        }
+        splitBlock(
+          doc as Doc<unknown>,
+          parentPath,
+          index,
+          value as { [key: string]: MaterializeValue },
+        )
+        index += 1
+      }
+    } else {
+      const { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
+      const replacement = "\ufffc".repeat(patch.values.length)
+      grandParent[grandParentProp] =
+        parent.slice(0, prop) + replacement + parent.slice(prop)
+    }
+  } else {
+    throw new RangeError(`target is not an array or string for patch`)
+  }
 }
 
 function applyDelPatch(
@@ -71,31 +145,30 @@ function applyDelPatch(
   path: ResolvedPathElem[],
   patch: DelPatch,
 ) {
-  let { obj: parent, prop, parentPath } = pathElemAt(path, -1)
+  const { obj: parent, prop, parentPath } = pathElemAt(path, -1)
 
+  if (typeof parent === "object" && parent !== null && !Array.isArray(parent)) {
+    delete parent[prop]
+    return
+  }
+  if (typeof prop !== "number") {
+    throw new RangeError(`index is not a number for patch`)
+  }
   if (Array.isArray(parent)) {
-    if (typeof prop !== "number") {
-      throw new RangeError(`index is not a number for patch`)
-    }
     parent.splice(prop, patch.length || 1)
   } else if (typeof parent === "string") {
-    if (typeof prop !== "number") {
-      throw new RangeError(`index is not a number for patch`)
-    }
     if (isAutomerge(doc)) {
       splice(doc as Doc<unknown>, parentPath, prop, patch.length || 1)
     } else {
-      let { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
-      let target = grandParent[grandParentProp]
+      const { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
+      const target = grandParent[grandParentProp]
       if (target == null || typeof target !== "string") {
         throw new RangeError(`target is not a string for patch`)
       }
-      let newString =
+      const newString =
         target.slice(0, prop) + target.slice(prop + (patch.length || 1))
       grandParent[grandParentProp] = newString
     }
-  } else if (typeof parent === "object" && parent !== null) {
-    delete parent[prop]
   } else {
     throw new RangeError(`target is not an array, string, or object for patch`)
   }
@@ -107,22 +180,22 @@ function applySplicePatch(
   patch: SpliceTextPatch,
 ) {
   if (isAutomerge(doc)) {
-    let { obj: parent, prop, parentPath } = pathElemAt(path, -1)
+    const { prop, parentPath } = pathElemAt(path, -1)
     if (!(typeof prop === "number")) {
       throw new RangeError(`index is not a number for patch`)
     }
     splice(doc as Doc<unknown>, parentPath, prop, 0, patch.value)
   } else {
-    let { obj: parent, prop } = pathElemAt(path, -1)
-    let { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
+    const { prop } = pathElemAt(path, -1)
+    const { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
     if (typeof prop !== "number") {
       throw new RangeError(`index is not a number for patch`)
     }
-    let target = grandParent[grandParentProp]
+    const target = grandParent[grandParentProp]
     if (target == null || typeof target !== "string") {
       throw new RangeError(`target is not a string for patch`)
     }
-    let newString = target.slice(0, prop) + patch.value + target.slice(prop)
+    const newString = target.slice(0, prop) + patch.value + target.slice(prop)
     grandParent[grandParentProp] = newString
   }
 }
@@ -132,7 +205,7 @@ function applyIncPatch(
   path: ResolvedPathElem[],
   patch: IncPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  const { obj: parent, prop } = pathElemAt(path, -1)
   const counter = parent[prop]
   if (isAutomerge(doc)) {
     if (!isCounter(counter)) {
@@ -152,7 +225,8 @@ function applyMarkPatch(
   path: ResolvedPathElem[],
   patch: MarkPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  // Throws if the path does not resolve
+  pathElemAt(path, -1)
   if (!isAutomerge(doc)) {
     return
   }
@@ -185,13 +259,94 @@ function applyUnmarkPatch(
   )
 }
 
+/**
+ * Apply each of `patches` to `doc` in order, as with {@link applyPatch}.
+ *
+ * @remarks
+ * This can be used to keep a plain JavaScript copy of a document up to date
+ * from the patches passed to a {@link PatchCallback}, or to replay patches
+ * inside a {@link change} callback.
+ *
+ * @param doc - The object or document to modify
+ * @param patches - The patches to apply, in the order they were produced
+ */
 export function applyPatches(doc: unknown, patches: Patch[]) {
   for (const patch of patches) {
     applyPatch(doc, patch)
   }
 }
 
+type EmbeddedBlock = {
+  textPath: Prop[]
+  index: number
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- patches walk arbitrary objects
+  value: { [key: string]: any }
+  relativePath: Prop[]
+}
+
+/**
+ * Find a possible target for a patch which updates a block marker in text
+ *
+ * In Automerge text can contain embedded block markers, which are maps that
+ * appear at some index in the text. When we're applying patches we have to
+ * decide what to do with these patches. What we do depends on what kind of
+ * object we are applying patches _to_
+ *
+ * - A plain JS string - ignore this patch. The block marker is rendered as a
+ *   unicode object replacement character. Updating it changes nothing
+ * - An object (e.g. a marker stored in an array instead of text) - No special
+ *   handling is required, whether it is plain JS or a change proxy. Return
+ *   `null` so the caller resolves the path and mutates the object directly.
+ * - A string _but one that is inside an automerge document_ - in this scenario
+ *   we are applying the patch to a plain string in a change() callback. This
+ *   means we can use Automerge.updateBlock to update the block marker. In
+ *   this case we return a detached copy of the block and the remaining path.
+ */
+function resolveEmbeddedBlock(
+  doc: unknown,
+  path: Prop[],
+): EmbeddedBlock | "ignore" | null {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- patches walk arbitrary objects
+  let current: any = doc
+  const currentPath: Prop[] = []
+
+  for (const [pathIndex, prop] of path.entries()) {
+    if (
+      typeof current === "string" &&
+      typeof prop === "number" &&
+      pathIndex !== path.length - 1
+    ) {
+      if (!isAutomerge(doc)) {
+        // We're trying to apply an update to a block marker but the target
+        // is a plain string. Ignore the patch
+        return "ignore"
+      }
+      const value = block(doc as Doc<unknown>, currentPath, prop)
+      if (value == null) {
+        throw new Error(`Invalid block path: ${path}`)
+      }
+      return {
+        textPath: currentPath,
+        index: prop,
+        value,
+        relativePath: path.slice(pathIndex + 1),
+      }
+    }
+
+    if (pathIndex !== path.length - 1) {
+      if (current == null || typeof current !== "object") {
+        return null
+      }
+      current = current[prop]
+      currentPath.push(prop)
+    }
+  }
+
+  return null
+}
+
 type ResolvedPathElem = {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- patches walk arbitrary objects
   obj: any
   prop: Prop
   parentPath: Prop[]
@@ -231,7 +386,7 @@ type ResolvedPathElem = {
 function resolvePath(doc: unknown, path: Prop[]): ResolvedPathElem[] {
   const result: ResolvedPathElem[] = []
   let current = doc
-  let currentPath: Prop[] = []
+  const currentPath: Prop[] = []
 
   for (const [index, prop] of path.entries()) {
     result.push({ obj: current, prop, parentPath: currentPath.slice() })
@@ -261,13 +416,9 @@ function pathElemAt(
   resolved: ResolvedPathElem[],
   index: number,
 ): ResolvedPathElem {
-  let result = resolved.at(index)
+  const result = resolved.at(index)
   if (result == undefined) {
     throw new Error("invalid path")
   }
   return result
-}
-
-function reversed<T>(array: T[]): T[] {
-  return array.slice().reverse()
 }

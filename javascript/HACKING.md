@@ -26,10 +26,119 @@ npm run build
 npm test
 ```
 
+The wasm build requires the nightly Rust toolchain plus the `rust-src`
+component, since we rebuild std with the unwind panic runtime so Rust panics
+surface as JS exceptions instead of aborting the WASM module:
+
+```
+rustup toolchain install nightly --profile minimal \
+  --component rust-src --target wasm32-unknown-unknown
+```
+
+The build also passes `-C llvm-args=-wasm-use-legacy-eh`. Current nightlies
+otherwise emit modern (`exnref`) exception handling; legacy EH lets
+wasm-bindgen provide its `WebAssembly.JSTag` polyfill on runtimes such as Node
+20 that do not provide `JSTag` natively. `WASM_TOOLCHAIN` can select a specific
+nightly when a reproducible build is required. Environments without rustup can
+set `WASM_CARGO` to a Cargo executable that already selects the required
+nightly; the repository's Nix flake uses this mechanism.
+
 Any time you change the rust code in `../rust/*` you'll need to re-run the
 `npm run build` command.
 
 Read on to understand what the `build` step is doing.
+
+## Checking the public API surface
+
+The public API is the set of values and types that consumers can reach through
+the package entry point (`src/index.ts`, built to `dist/index.d.ts`). It is easy
+to change this surface by accident - for example to add a method whose return
+type is used but never re-exported, so callers can call the method but cannot
+name its type. We guard against this with [API Extractor](https://api-extractor.com/).
+
+API Extractor reads `dist/index.d.ts`, walks the entire reachable public API,
+and writes a report of it to `etc/automerge.api.md`, which is committed to git.
+CI (`scripts/ci/js_tests`, via `npm run api-check`) regenerates the report and
+fails if it differs from the committed one. So any change to the public surface
+- a new export, a changed signature, a newly re-exported type - is caught and
+has to be acknowledged in review.
+
+The relevant files are:
+
+- `config/api-extractor.json` - the configuration.
+- `etc/automerge.api.md` - the committed report. This is the source of truth
+  that CI diffs against, and should be reviewed when changes are made to it.
+- `temp/` - scratch space API Extractor writes the freshly generated report to
+  before diffing. It is git-ignored.
+
+### Everyday workflow
+
+`api-check` runs against the built `dist`, so build first:
+
+```
+npm run build
+npm run api-check     # verify the surface matches etc/automerge.api.md (what CI runs)
+```
+
+When you intentionally change the public API, regenerate the report and commit
+it alongside your change:
+
+```
+npm run api-update    # rewrites etc/automerge.api.md
+git add etc/automerge.api.md
+```
+
+If `api-check` fails in CI it means the committed report is stale: run
+`npm run api-update`, review the diff, and commit it.
+
+### Documentation comments
+
+Every public item - each export, and each member of an exported class,
+interface or object type - must have a TSDoc comment. API Extractor reports a
+missing one as `ae-undocumented`, and `api-check` fails. Comments are also
+parsed as [TSDoc](https://tsdoc.org/), and malformed ones fail the check too.
+The usual mistakes:
+
+- `@param name - description`: the hyphen is required, and dotted names such
+  as `@param opts.foo` are not supported (describe the field under `opts`).
+- A literal `{` or `}` must be escaped (`\{`) or put in backticks.
+- `{@link foo}` must name something exported from the entry point
+  (`ae-unresolved-link`).
+
+TypeDoc's own tags (`@hidden`, `@group`, ...) are declared in `tsdoc.json`,
+which extends `typedoc/tsdoc.json`.
+
+Types that come from the wasm layer (`src/wasm_types.d.ts`) are generated, so
+document them where they are written: `../rust/automerge-wasm/src/types.d.ts`.
+wasm-bindgen copies that file, comments included, into the generated output.
+
+### Forgotten exports
+
+API Extractor also flags "forgotten exports": types that are reachable through
+the public API but are not themselves exported from the entry point, so callers
+can use them but cannot name them. They are recorded in `etc/automerge.api.md`
+next to the item that leaks them, for example:
+
+```
+// Warning: (ae-forgotten-export) The symbol "API_2" needs to be exported by the entry point index.d.ts
+```
+
+A `_2` suffix means the leaked type clashes with an exported type of the same
+name, usually because the wasm layer declares its own version of it.
+
+Two are expected: `API_2` and `Automerge`, the raw wasm module that `use()`
+takes and the backend that `getBackend()` returns. Exporting either one would
+publish the whole low-level wasm API. Because of them `ae-forgotten-export`
+stays a warning instead of an error. Any new one still changes the report and
+so fails `api-check`. Fix it by exporting the type (add it to the
+`export type { ... }` block in `src/implementation.ts`), or by keeping the
+type out of the public signature. Marking the leaking item `@internal` does not
+silence the warning.
+
+Note: API Extractor bundles its own TypeScript, which may be older than the one
+this package uses. When that happens it prints a "newer than the bundled
+compiler engine" notice and analyses with the bundled version. This is expected
+and harmless.
 
 ## Packaging the WebAssembly
 
@@ -197,5 +306,6 @@ module. This prepending is achieved in the `javascript/build.mjs` script in a
 function called `prependWebcryptoPolyfill`.
 
 This unfortunately requires some slightly more complicated testing to make sure
-it continues to work. In `scripts/ci/node_18_packaging_test` there is some code
-which uses `fnm` to run the node_cjs_fullfat` test in a Node 18 environment.
+it continues to work. `scripts/ci/node_18_packaging_test` runs the
+`node_cjs_fullfat` test when Node 18 is active, or uses `fnm` to select Node 18.
+The `nix run .#ci-node18-packaging-test` entry point supplies Node 18 directly.

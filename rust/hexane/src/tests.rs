@@ -237,6 +237,44 @@ fn string_basic() {
     assert_col(&col, &["hello".to_string(), "world".to_string()]);
 }
 
+/// A literal run of one value (header -1) whose length header is `len`,
+/// followed by `payload`.
+fn one_literal(len: u64, payload: &[u8]) -> Vec<u8> {
+    use crate::codec::Codec;
+    let mut data = Vec::new();
+    data.extend_from_slice(&crate::Leb128::encode_signed(-1));
+    data.extend_from_slice(&crate::Leb128::encode_unsigned(len));
+    data.extend_from_slice(payload);
+    data
+}
+
+proptest! {
+    /// A string's or byte string's length is a `u64` on the wire. Where
+    /// `usize` is narrower (wasm32), a length past `usize::MAX` can't be
+    /// the length of anything in the data, so loading must reject it, as
+    /// it rejects any length past the data's end, rather than truncate it:
+    /// truncated, `n + k * 2^32` reads as `n`, a second encoding of the
+    /// value loads as that value, and the encoding is no longer canonical.
+    #[test]
+    fn a_length_past_usize_is_rejected(
+        s in "[a-z]{0,16}",
+        k in 1u64..=u32::MAX as u64,
+    ) {
+        let payload = s.as_bytes();
+        let canonical = one_literal(payload.len() as u64, payload);
+        let col = Column::<String>::load(&canonical).unwrap();
+        prop_assert_eq!(col.iter().collect::<Vec<_>>(), vec![s.as_str()]);
+        let col = Column::<Vec<u8>>::load(&canonical).unwrap();
+        prop_assert_eq!(col.iter().collect::<Vec<_>>(), vec![payload]);
+
+        let long = one_literal(payload.len() as u64 + (k << 32), payload);
+        prop_assert!(Column::<String>::load(&long).is_err());
+        prop_assert!(Column::<Option<String>>::load(&long).is_err());
+        prop_assert!(Column::<Vec<u8>>::load(&long).is_err());
+        prop_assert!(Column::<Option<Vec<u8>>>::load(&long).is_err());
+    }
+}
+
 // ── Multi-slab operations ───────────────────────────────────────────────────
 
 #[test]
@@ -532,22 +570,22 @@ fn scan_to_value_on_rle_columns() {
 }
 
 #[test]
-fn scan_to_pos_consumes_through() {
+fn scan_to_consumes_through() {
     use crate::Shiftable;
     let col = Column::<u64>::from_values((0..100).collect());
     let mut it = col.iter();
-    assert_eq!(it.scan_to_pos(10), Some(10));
+    assert_eq!(it.seek_to(10), Some(10));
     assert_eq!(it.next(), Some(11));
-    assert_eq!(it.scan_to_pos(50), Some(50));
+    assert_eq!(it.seek_to(50), Some(50));
 
     let col = DeltaColumn::<u64>::from_values((0..100).collect());
     let mut it = col.iter();
-    assert_eq!(it.scan_to_pos(7), Some(7));
+    assert_eq!(it.seek_to(7), Some(7));
     assert_eq!(it.next(), Some(8));
 
     let col = PrefixColumn::<u64>::from_values((0..100).collect());
     let mut it = col.iter();
-    assert_eq!(it.scan_to_pos(5).map(|pv| pv.value), Some(5));
+    assert_eq!(it.seek_to(5).map(|pv| pv.value), Some(5));
 }
 
 #[test]
@@ -1388,6 +1426,123 @@ fn copy_ranges_multi_point_strategies_agree() {
         let mut auto: Column<u64> = dest_vals.iter().copied().collect();
         auto.copy_ranges(src.clone(), splices.iter().cloned());
         assert_eq!(auto.iter().collect::<Vec<_>>(), want, "auto {splices:?}");
+    }
+}
+
+/// One splice of [`copy_ranges_matches_a_vec`], relative to the previous
+/// one: gaps in the destination and the source, rows deleted, rows copied,
+/// and how far back a reversed range ends (0 for one that isn't). Copying
+/// none (or copying past the source's end, or a reversed range) only
+/// deletes.
+fn splice_step() -> impl Strategy<Value = (usize, usize, usize, usize, usize)> {
+    (
+        0..4usize,
+        0..4usize,
+        0..8usize,
+        prop_oneof![Just(0usize), 0..8usize],
+        prop_oneof![2 => Just(0usize), 1 => 1..4usize],
+    )
+}
+
+/// Ascending, non-overlapping splices from `steps`, clamped to `dst_len`.
+/// Source ranges aren't clamped: they may run past the source's end. Each
+/// starts at or after the furthest end so far, as `normalize_splices`
+/// requires: after a reversed range, that can be before its start.
+fn build_splices(
+    dst_len: usize,
+    steps: &[(usize, usize, usize, usize, usize)],
+) -> Vec<crate::Splice> {
+    let mut dst_pos = 0;
+    let mut src_pos = 0;
+    steps
+        .iter()
+        .map(|&(dst_gap, delete, src_gap, copy, back)| {
+            let pos = (dst_pos + dst_gap).min(dst_len);
+            let delete = delete.min(dst_len - pos);
+            let start = src_pos + src_gap;
+            let end = if back > 0 {
+                start.saturating_sub(back)
+            } else {
+                start + copy
+            };
+            dst_pos = pos + delete;
+            src_pos = src_pos.max(end);
+            crate::Splice {
+                pos,
+                delete,
+                range: start..end,
+            }
+        })
+        .collect()
+}
+
+/// What `copy_ranges` must do, on a `Vec`: the splices one by one.
+fn copy_ranges_model(dst: &[u64], src: &[u64], splices: &[crate::Splice]) -> Vec<u64> {
+    let mut want = Vec::new();
+    let mut prev = 0;
+    for sp in splices {
+        want.extend_from_slice(&dst[prev..sp.pos]);
+        let end = sp.range.end.min(src.len());
+        let start = sp.range.start.min(end);
+        want.extend_from_slice(&src[start..end]);
+        prev = sp.pos + sp.delete;
+    }
+    want.extend_from_slice(&dst[prev..]);
+    want
+}
+
+proptest! {
+    /// `copy_ranges` does what applying its splices one by one to a `Vec`
+    /// does, and so does each copy strategy on the normalized splices. A
+    /// splice whose source range is empty (reversed, or clamped to empty
+    /// past the source's end) only deletes.
+    ///
+    /// Sources here have many slabs (two segments each), so the cost
+    /// estimate that picks a strategy runs: it used to take a slab for the
+    /// range's last item, which an empty range doesn't have, and panicked.
+    /// Normalizing used to take a reversed range for a non-empty one and
+    /// merge it into the splice before, losing that one's source items.
+    /// And it kept an empty range that deletes at its own start, which
+    /// after a reversed range can lie past the next range: the normalized
+    /// ranges didn't ascend, so copying them directly skipped source
+    /// items, and inverting deleted out of bounds and panicked.
+    #[test]
+    fn copy_ranges_matches_a_vec(
+        src_len in 0..80usize,
+        dst_len in 0..20usize,
+        steps in proptest::collection::vec(splice_step(), 1..6),
+    ) {
+        use crate::column::{normalize_splices, CopyStrategy};
+
+        let src_vals: Vec<u64> = (0..src_len as u64).collect();
+        let dst_vals: Vec<u64> = (100..100 + dst_len as u64).collect();
+        let splices = build_splices(dst_len, &steps);
+        let want = copy_ranges_model(&dst_vals, &src_vals, &splices);
+
+        let src = Column::<u64>::from_values_with_max_segments(src_vals.clone(), 2);
+        let dst = Column::<u64>::from_values_with_max_segments(dst_vals.clone(), 2);
+        let mut auto = dst.clone();
+        auto.copy_ranges(src.clone(), splices.iter().cloned());
+        prop_assert_eq!(auto.to_vec(), want.clone(), "column {:?}", splices);
+
+        let norm = normalize_splices(splices.iter().cloned(), src_len, dst_len);
+        prop_assert!(
+            norm.windows(2).all(|w| w[0].range.end <= w[1].range.start),
+            "normalized ranges ascend: {:?}",
+            norm
+        );
+        for strategy in [CopyStrategy::Direct, CopyStrategy::Invert] {
+            let mut pinned = dst.clone();
+            pinned.copy_splices_with(src.clone(), &norm, strategy);
+            prop_assert_eq!(pinned.to_vec(), want.clone(), "{:?} {:?}", strategy, norm);
+        }
+
+        let mut src = DeltaColumn::<u64>::with_max_segments(2);
+        src.splice(0, 0, src_vals);
+        let mut dst = DeltaColumn::<u64>::with_max_segments(2);
+        dst.splice(0, 0, dst_vals);
+        dst.copy_ranges(src, splices.iter().cloned());
+        prop_assert_eq!(dst.to_vec(), want, "delta column {:?}", splices);
     }
 }
 
@@ -2884,8 +3039,24 @@ fn fuzz_bool_splice_exhaustive() {
             let mut c = col.clone();
             let new_vals: Vec<bool> = (0..ins_count).map(|_| r.random()).collect();
             let del = del_count.min(c.len() - pos);
-            c.splice(pos, del, new_vals);
+            c.splice(pos, del, new_vals.iter().copied());
             validate_bool_column(&c);
+            // Self-consistency is not correctness: a slab that duplicated
+            // a run is entirely self-consistent. Compare to a model.
+            let mut model = initial.clone();
+            model.splice(pos..pos + del, new_vals.iter().copied());
+            assert_eq!(
+                c.len(),
+                model.len(),
+                "len after splice(pos={pos}, del={del}, ins={})",
+                new_vals.len()
+            );
+            assert_eq!(
+                c.iter().collect::<Vec<_>>(),
+                model,
+                "contents after splice(pos={pos}, del={del}, ins={})",
+                new_vals.len()
+            );
         }
     }
 }
@@ -2929,9 +3100,14 @@ fn fuzz_option_u64_splice_exhaustive() {
                 .map(|_| choices[r.random_range(0..choices.len())])
                 .collect();
             let del = del_count.min(c.len() - pos);
+            let mut model = initial.clone();
+            model.splice(pos..pos + del, new_vals.iter().copied());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 c.splice(pos, del, new_vals.clone());
                 validate_rle_column(&c);
+                // Self-consistency is not correctness — compare to a model.
+                assert_eq!(c.len(), model.len(), "len");
+                assert_eq!(c.iter().collect::<Vec<_>>(), model, "contents");
             }));
             if result.is_err() {
                 panic!(
@@ -4074,6 +4250,10 @@ fn xorshift(state: &mut u64) -> u64 {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "deep_fuzz"),
+    ignore = "deep fuzz: run with --features deep_fuzz"
+)]
 fn fuzz_delta_column() {
     let mut rng: u64 = 11111;
 
@@ -4159,6 +4339,10 @@ fn fuzz_delta_column() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "deep_fuzz"),
+    ignore = "deep fuzz: run with --features deep_fuzz"
+)]
 fn fuzz_delta_column_nullable() {
     let mut rng: u64 = 22222;
 
@@ -4190,6 +4374,10 @@ fn fuzz_delta_column_nullable() {
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "deep_fuzz"),
+    ignore = "deep fuzz: run with --features deep_fuzz"
+)]
 fn fuzz_prefix_column() {
     let mut rng: u64 = 33333;
 
@@ -5706,4 +5894,352 @@ mod codec_modules {
         let _: crate::Column<u64, crate::Bijou64> =
             crate::bijou::Column::<u64>::load(&bij).unwrap();
     }
+}
+
+/// A write must invalidate suspended iterators. `IterState::try_resume`
+/// also compares slab counts, so the case that needs the counter is a
+/// splice that leaves the slab count alone.
+#[test]
+fn splice_invalidates_a_suspended_iter() {
+    let mut col = Column::<u64>::from_values((0..100).collect());
+    let mut it = col.iter();
+    it.next();
+    let state = it.suspend();
+    assert!(
+        state.try_resume(&col).is_ok(),
+        "unmutated column should resume"
+    );
+
+    let slabs_before = col.slabs.len();
+    col.splice(50, 1, std::iter::once(999u64));
+    assert_eq!(
+        slabs_before,
+        col.slabs.len(),
+        "test needs a slab-count-preserving splice"
+    );
+
+    assert!(
+        state.try_resume(&col).is_err(),
+        "resume across a write must fail",
+    );
+}
+
+// ── Checked streaming decoders ─────────────────────────────────────────────
+//
+// `decoder` and `DeltaDecoder::new` trust their bytes: on malformed ones
+// they panic, loop forever, or yield values outside the type. `try_decoder`
+// and `DeltaDecoder::try_new` check the bytes first, as `load` does.
+
+/// The checked decoder accepts exactly what `load` accepts, and then
+/// decodes the same values.
+fn decoder_agrees_with_load<T>(bytes: &[u8]) -> Result<(), TestCaseError>
+where
+    T: ColumnValueRef + std::fmt::Debug,
+    for<'a> T::Get<'a>: PartialEq<T::Get<'a>> + std::fmt::Debug,
+{
+    let loaded = Column::<T>::load(bytes);
+    match (crate::try_decoder::<T>(bytes), &loaded) {
+        // (a changed byte can make a valid run of billions)
+        (Ok(dec), Ok(col)) => prop_assert!(
+            dec.take(1000).eq(col.iter().take(1000)),
+            "{} on {:x?}",
+            std::any::type_name::<T>(),
+            bytes
+        ),
+        (Err(_), Err(_)) => {}
+        (c, l) => prop_assert!(
+            false,
+            "{} on {:x?}: checked {:?}, load {:?}",
+            std::any::type_name::<T>(),
+            bytes,
+            c.err(),
+            l.as_ref().err()
+        ),
+    }
+    Ok(())
+}
+
+fn delta_decoder_agrees_with_load<T>(bytes: &[u8]) -> Result<(), TestCaseError>
+where
+    T: crate::DeltaValue + std::fmt::Debug + PartialEq,
+{
+    let loaded = DeltaColumn::<T>::load(bytes);
+    match (crate::DeltaDecoder::<T>::try_new(bytes), &loaded) {
+        (Ok(dec), Ok(col)) => prop_assert!(
+            dec.take(1000).eq(col.iter().take(1000)),
+            "{} on {:x?}",
+            std::any::type_name::<T>(),
+            bytes
+        ),
+        (Err(_), Err(_)) => {}
+        // `load` also rejects values spanning 2^63 or more, which a column
+        // needs for its edits and a decoder doesn't
+        (Ok(_), Err(crate::PackError::InvalidValue(msg))) if msg.contains("span 2^63") => {}
+        (c, l) => prop_assert!(
+            false,
+            "deltas of {} on {:x?}: checked {:?}, load {:?}",
+            std::any::type_name::<T>(),
+            bytes,
+            c.err(),
+            l.as_ref().err()
+        ),
+    }
+    Ok(())
+}
+
+/// One edit to a valid encoding: a byte changed, dropped or added, or the
+/// last number cut off. A changed or added byte ends a number, and the
+/// values' numbers are at most three bytes, so a number stays short
+/// enough that its counts are far from overflowing.
+#[derive(Clone, Debug)]
+enum Mutation {
+    None,
+    Change(prop::sample::Index, u8),
+    Drop(prop::sample::Index),
+    Add(prop::sample::Index, u8),
+    CutOff,
+}
+
+impl Mutation {
+    fn apply(&self, mut bytes: Vec<u8>) -> Vec<u8> {
+        match self {
+            Mutation::None => {}
+            Mutation::Change(i, b) if !bytes.is_empty() => {
+                let i = i.index(bytes.len());
+                bytes[i] = b & 0x7f;
+            }
+            Mutation::Drop(i) if !bytes.is_empty() => {
+                bytes.remove(i.index(bytes.len()));
+            }
+            Mutation::Add(i, b) => bytes.insert(i.index(bytes.len() + 1), b & 0x7f),
+            Mutation::CutOff if !bytes.is_empty() => *bytes.last_mut().unwrap() |= 0x80,
+            _ => {}
+        }
+        bytes
+    }
+}
+
+fn mutation() -> impl Strategy<Value = Mutation> {
+    prop_oneof![
+        Just(Mutation::None),
+        (any::<prop::sample::Index>(), any::<u8>()).prop_map(|(i, b)| Mutation::Change(i, b)),
+        any::<prop::sample::Index>().prop_map(Mutation::Drop),
+        (any::<prop::sample::Index>(), any::<u8>()).prop_map(|(i, b)| Mutation::Add(i, b)),
+        Just(Mutation::CutOff),
+    ]
+}
+
+proptest! {
+    /// On the encodings of plain, nullable, bool, string and delta
+    /// columns, with one edit, the checked decoders of every type accept
+    /// exactly what `Column::load` and `DeltaColumn::load` accept, and
+    /// then decode the same values.
+    #[test]
+    fn checked_decoders_agree_with_load(
+        values in prop_oneof![
+            prop::collection::vec(0u64..4, 0..12),
+            prop::collection::vec((0u32..20).prop_flat_map(|b| 0u64..(1 << b)), 0..12),
+        ],
+        kind in 0usize..6,
+        edit in mutation(),
+    ) {
+        let bytes = match kind {
+            0 => values.iter().copied().collect::<Column<u64>>().save(),
+            1 => values.iter().map(|&v| (v % 3 != 0).then_some(v)).collect::<Column<Option<u64>>>().save(),
+            2 => values.iter().map(|&v| v % 2 == 0).collect::<Column<bool>>().save(),
+            3 => values.iter().map(|v| v.to_string()).collect::<Column<String>>().save(),
+            4 => values.iter().map(|&v| v as i64).collect::<DeltaColumn<i64>>().save(),
+            _ => values
+                .iter()
+                .map(|&v| (v % 3 != 0).then_some(v as i64))
+                .collect::<DeltaColumn<Option<i64>>>()
+                .save(),
+        };
+        let bytes = edit.apply(bytes);
+        decoder_agrees_with_load::<u64>(&bytes)?;
+        decoder_agrees_with_load::<Option<u64>>(&bytes)?;
+        decoder_agrees_with_load::<i64>(&bytes)?;
+        decoder_agrees_with_load::<bool>(&bytes)?;
+        decoder_agrees_with_load::<String>(&bytes)?;
+        decoder_agrees_with_load::<Option<String>>(&bytes)?;
+        delta_decoder_agrees_with_load::<i64>(&bytes)?;
+        delta_decoder_agrees_with_load::<Option<i64>>(&bytes)?;
+        delta_decoder_agrees_with_load::<u32>(&bytes)?;
+        delta_decoder_agrees_with_load::<Option<u64>>(&bytes)?;
+        prop_assert_eq!(crate::leb128::try_decoder::<u64>(&bytes).is_ok(), crate::try_decoder::<u64>(&bytes).is_ok());
+    }
+
+    /// `DeltaDecoder::try_new` accepts whatever `DeltaColumn::load` does,
+    /// with the same values, and what it accepts decodes to running sums
+    /// in the type's domain. Values spanning 2^63 or more, which only
+    /// `load` rejects, it may accept. Deltas are runs of values near the
+    /// ends of `i64`, as an RLE column of `i64` writes them.
+    #[test]
+    fn checked_delta_decoders_keep_to_the_domain(
+        runs in prop::collection::vec(
+            (
+                prop_oneof![
+                    -3i64..3,
+                    Just(i64::MAX),
+                    Just(i64::MIN),
+                    Just(i64::MAX / 2),
+                    Just(u32::MAX as i64),
+                ],
+                1usize..4,
+            ),
+            1..5,
+        ),
+    ) {
+        let deltas: Vec<i64> = runs.iter().flat_map(|&(d, n)| std::iter::repeat_n(d, n)).collect();
+        let bytes = deltas.iter().copied().collect::<Column<i64>>().save();
+        delta_decoder_agrees_with_load::<i64>(&bytes)?;
+        delta_decoder_agrees_with_load::<Option<i64>>(&bytes)?;
+        delta_decoder_agrees_with_load::<u32>(&bytes)?;
+        delta_decoder_agrees_with_load::<u64>(&bytes)?;
+        delta_decoder_agrees_with_load::<Option<u64>>(&bytes)?;
+        // the model: every running sum in `T`'s domain
+        let sums: Option<Vec<i64>> = deltas
+            .iter()
+            .scan(Some(0i64), |s, &d| {
+                *s = s.and_then(|s| s.checked_add(d));
+                Some(*s)
+            })
+            .collect();
+        let in_u32 = sums.as_ref().is_some_and(|s| s.iter().all(|&v| (0..=u32::MAX as i64).contains(&v)));
+        // what the checked decoders accept, they decode to sums in the domain
+        if crate::DeltaDecoder::<u32>::try_new(&bytes).is_ok() {
+            prop_assert!(in_u32, "u32 deltas {:?}", deltas);
+        }
+        if let Ok(dec) = crate::DeltaDecoder::<i64>::try_new(&bytes) {
+            prop_assert_eq!(Some(dec.collect::<Vec<_>>()), sums, "i64 deltas");
+        }
+    }
+}
+
+/// The smallest malformed encodings: a run with no value, a count cut off
+/// by the end, a literal header with no values, or cut off.
+#[test]
+fn malformed_bytes_are_an_error() {
+    let malformed: &[&[u8]] = &[
+        &[0x05],
+        &[0x02, 0xff],
+        &[0x7f],
+        &[0x7e, 0x05],
+        &[0x7f, 0x80],
+    ];
+    for bytes in malformed {
+        assert!(crate::try_decoder::<u64>(bytes).is_err(), "{bytes:x?}");
+        assert!(
+            crate::try_decoder::<Option<String>>(bytes).is_err(),
+            "{bytes:x?}"
+        );
+        assert!(
+            crate::DeltaDecoder::<u32>::try_new(bytes).is_err(),
+            "{bytes:x?}"
+        );
+    }
+    for bytes in [&[0x02, 0xff][..], &[0x02, 0x80], &[0x05, 0x01, 0x80]] {
+        assert!(crate::try_decoder::<bool>(bytes).is_err(), "{bytes:x?}");
+    }
+    #[cfg(feature = "bijou64")]
+    assert!(crate::bijou::try_decoder::<u64>(&[0x05]).is_err());
+}
+
+// ── String decoders check their bytes ──────────────────────────────────────
+//
+// A string decoder hands out `&str`s built without a UTF-8 check, since a
+// column's own bytes were checked when loaded or written. Bytes from
+// outside weren't: `decoder::<String>` handed out a `&str` that wasn't
+// UTF-8.
+
+/// Run `f`, returning its panic's message as `Err`.
+fn panic_message<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> Result<R, String> {
+    std::panic::catch_unwind(f).map_err(|e| {
+        e.downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| e.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    })
+}
+
+/// A string decoder panics on exactly the bytes `load` rejects, and
+/// otherwise decodes what `load` does.
+fn string_decoder_agrees_with_load<T>(
+    bytes: &[u8],
+    decode: impl Fn(&[u8]) -> Vec<Option<String>>,
+    load: impl Fn(&[u8]) -> Result<Vec<Option<String>>, crate::PackError>,
+) -> Result<(), TestCaseError> {
+    let got = panic_message(std::panic::AssertUnwindSafe(|| decode(bytes)));
+    match (got, load(bytes)) {
+        (Ok(got), Ok(want)) => prop_assert_eq!(got, want, "{:x?}", bytes),
+        (Err(msg), Err(_)) => prop_assert!(msg.contains("not a valid column"), "{}", msg),
+        (got, want) => prop_assert!(
+            false,
+            "{} on {:x?}: decoder {:?}, load {:?}",
+            std::any::type_name::<T>(),
+            bytes,
+            got,
+            want
+        ),
+    }
+    Ok(())
+}
+
+proptest! {
+    /// On string columns with one edit (which can split a character), and
+    /// on a literal string of any bytes, `decoder::<String>`,
+    /// `decoder::<Option<String>>` and `decoder_in::<String, Leb128>` panic
+    /// exactly when `Column::load` rejects the bytes, and otherwise decode
+    /// the same strings.
+    #[test]
+    fn string_decoders_check_their_bytes(
+        bytes in prop_oneof![
+            (
+                prop::collection::vec(prop::option::of("[aé€😀]{0,3}"), 0..6),
+                mutation(),
+            )
+                .prop_map(|(values, edit)| {
+                    edit.apply(values.into_iter().collect::<Column<Option<String>>>().save())
+                }),
+            prop::collection::vec(any::<u8>(), 0..4).prop_map(|s| {
+                let mut b = vec![0x7f, s.len() as u8];
+                b.extend(s);
+                b
+            }),
+        ],
+    ) {
+        string_decoder_agrees_with_load::<String>(
+            &bytes,
+            |b| crate::decoder::<String>(b).map(|s| Some(s.to_string())).collect(),
+            |b| Column::<String>::load(b).map(|c| c.iter().map(|s| Some(s.to_string())).collect()),
+        )?;
+        string_decoder_agrees_with_load::<Option<String>>(
+            &bytes,
+            |b| crate::decoder::<Option<String>>(b).map(|s| s.map(str::to_string)).collect(),
+            |b| {
+                Column::<Option<String>>::load(b)
+                    .map(|c| c.iter().map(|s| s.map(str::to_string)).collect())
+            },
+        )?;
+        string_decoder_agrees_with_load::<String>(
+            &bytes,
+            |b| {
+                crate::decoder_in::<String, crate::Leb128>(b)
+                    .map(|s| Some(s.to_string()))
+                    .collect()
+            },
+            |b| Column::<String>::load(b).map(|c| c.iter().map(|s| Some(s.to_string())).collect()),
+        )?;
+    }
+}
+
+/// Other value types' decoders don't check their bytes, so they cost what
+/// they did: a `u64` decoder reads a run of three 0x7f values, which as a
+/// string literal header would be malformed.
+#[test]
+fn other_decoders_are_not_checked() {
+    assert_eq!(
+        crate::decoder::<u64>(&[0x03, 0x7f]).collect::<Vec<_>>(),
+        vec![0x7f; 3]
+    );
 }

@@ -95,7 +95,8 @@ describe("cursors", () => {
     let s1 = Automerge.initSyncState()
     let s2 = Automerge.initSyncState()
     let message
-    do { // sometimes sync takes more than one cycle
+    do {
+      // sometimes sync takes more than one cycle
       ;[s2, message] = Automerge.generateSyncMessage(doc1, s2)
       if (message) {
         ;[doc2, s1] = Automerge.receiveSyncMessage(doc2, s1, message)
@@ -106,7 +107,7 @@ describe("cursors", () => {
           patchCallback,
         })
       }
-    } while(message != null)
+    } while (message != null)
     assert.deepEqual(callbacks, [
       "from",
       "change",

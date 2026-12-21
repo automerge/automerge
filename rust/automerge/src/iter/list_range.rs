@@ -1,11 +1,11 @@
-use crate::clock::{Clock, ClockRange};
+use crate::automerge::view::{ClockRange, ReadAt};
 use crate::exid::ExId;
 use crate::iter::tools::{DiffIter, ExIdPromise, Shiftable, Unshift};
 use crate::iter::Diff;
 use crate::op_set2::op_set::{ActionIter, InsertAcc, OpIdIter, ValueIter};
 use crate::op_set2::types::{Action, ScalarValue, ValueRef};
 use crate::op_set2::OpSet;
-use crate::patches::PatchLog;
+use crate::patches::{winner_unchanged, Events};
 use crate::types::{ObjId, OpId, TextEncoding};
 
 use std::fmt::Debug;
@@ -27,6 +27,7 @@ impl ListRangeItem<'_> {
     pub fn id(&self) -> ExId {
         self.maybe_exid.exid()
     }
+
     pub fn into_owned(self) -> ListRangeItem<'static> {
         ListRangeItem {
             index: self.index,
@@ -37,16 +38,22 @@ impl ListRangeItem<'_> {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ListDiff<'a> {
-    op_set: Option<&'a OpSet>,
-    iter: Unshift<DiffIter<'a, ListIter<'a>>>,
-    index: usize,
-    clock: ClockRange,
+#[derive(Debug, Clone)]
+pub(crate) struct ListDiff<'a>(ListDiffInner<'a>);
+
+#[derive(Clone, Debug)]
+enum ListDiffInner<'a> {
+    Empty,
+    Reading {
+        op_set: &'a OpSet,
+        iter: Box<Unshift<DiffIter<'a, ListIter<'a>>>>,
+        index: usize,
+        clock: ClockRange<'a>,
+    },
 }
 
 impl<'a> ListDiff<'a> {
-    pub(crate) fn new(op_set: &'a OpSet, range: Range<usize>, clock: ClockRange) -> Self {
+    pub(crate) fn new(op_set: &'a OpSet, range: Range<usize>, clock: ClockRange<'a>) -> Self {
         let inserts = op_set.insert_acc_range(&range);
         let action = op_set.action_iter_range(&range);
         let value = op_set.value_iter_range(&range);
@@ -60,20 +67,38 @@ impl<'a> ListDiff<'a> {
         };
 
         let skip = DiffIter::new(op_set, list_iter, clock.clone(), range);
-        let iter = Unshift::new(skip);
+        let iter = Box::new(Unshift::new(skip));
 
-        Self {
-            op_set: Some(op_set),
+        Self(ListDiffInner::Reading {
+            op_set,
             iter,
             clock,
             index: 0,
-        }
+        })
+    }
+
+    #[inline]
+    const fn empty() -> Self {
+        Self(ListDiffInner::Empty)
     }
 
     pub(crate) fn shift_next(&mut self, range: Range<usize>) -> Option<<Self as Iterator>::Item> {
-        self.iter.shift(range);
-        self.index = 0;
+        self.shift(range);
         self.next()
+    }
+
+    fn shift(&mut self, range: Range<usize>) {
+        if let ListDiffInner::Reading { iter, index, .. } = &mut self.0 {
+            iter.shift(range);
+            *index = 0;
+        }
+    }
+
+    fn op_set(&self) -> Option<&'a OpSet> {
+        match self.0 {
+            ListDiffInner::Empty => None,
+            ListDiffInner::Reading { op_set, .. } => Some(op_set),
+        }
     }
 }
 
@@ -81,10 +106,10 @@ impl<'a> ListDiff<'a> {
 struct ListState {
     num_old: usize,
     num_new: usize,
-    conflict: bool,
     expose: bool,
     inc: i64,
 }
+
 impl ListState {
     fn diff_item<'a>(
         &self,
@@ -97,13 +122,14 @@ impl ListState {
             diff = Diff::Add;
         }
         let update = diff == Diff::Add && self.num_old > 0;
+        let conflict = winner_unchanged::Conflict::new(self.num_old > 1, self.num_new > 1);
         ListDiffItem {
             diff,
             value,
             inc: self.inc,
             index,
             update,
-            conflict: self.conflict,
+            conflict,
             expose: self.expose,
             id,
         }
@@ -114,15 +140,23 @@ impl<'a> Iterator for ListDiff<'a> {
     type Item = ListDiffItem<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let op_set = self.op_set.as_mut()?;
+        let Self(ListDiffInner::Reading {
+            op_set,
+            iter,
+            index,
+            clock,
+        }) = self
+        else {
+            return None;
+        };
         let mut last_is_same = false;
-        //let mut expose;
         let mut last_visible: Option<Self::Item> = None;
-        //let mut num_new = 0;
-        //let mut num_old = 0;
         let mut state = ListState::default();
 
-        while let Some((diff, list)) = self.iter.next() {
+        while let Some((diff, list)) = iter.next() {
+            if list.action == Action::Mark {
+                continue;
+            }
             match diff {
                 Diff::Del => {
                     state.num_old += 1;
@@ -137,12 +171,12 @@ impl<'a> Iterator for ListDiff<'a> {
                 Diff::Add => {
                     last_is_same = false;
                     state.num_new += 1;
-                    state.expose = self.clock.predates(&list.id);
+                    state.expose = clock.predates(&list.id);
                 }
             }
 
             let value = if let ScalarValue::Counter(c) = &list.value {
-                let (inc1, inc2) = op_set.get_increment_diff_at_pos(list.pos, &self.clock);
+                let (inc1, inc2) = op_set.get_increment_diff_at_pos(list.pos, clock);
                 state.inc = inc2 - inc1;
                 ValueRef::from_action_value(list.action, ScalarValue::Counter(*c + inc2))
             } else {
@@ -150,13 +184,10 @@ impl<'a> Iterator for ListDiff<'a> {
                 ValueRef::from_action_value(list.action, list.value.clone())
             };
 
-            let old_conflict = diff == Diff::Same && state.num_old > 1;
-            state.conflict = state.num_new > 1 && !old_conflict;
-
-            if let Some((next_diff, next_list)) = self.iter.peek() {
+            if let Some((next_diff, next_list)) = iter.peek() {
                 if next_list.inserts == list.inserts {
                     if diff.is_visible() && next_diff.is_del() {
-                        last_visible = Some(state.diff_item(list.id, value, self.index, diff));
+                        last_visible = Some(state.diff_item(list.id, value, *index, diff));
                     }
                     continue;
                 }
@@ -167,21 +198,15 @@ impl<'a> Iterator for ListDiff<'a> {
                 last.update(state.expose || newly_visible);
                 // Deleting the winning value exposes `last`, so its put
                 // patch must carry the remaining register's conflict state.
-                last.conflict = state.num_new > 1;
+                last.conflict = last.conflict.with_after(state.num_new > 1);
                 if last.diff.is_visible() {
-                    self.index += 1;
+                    *index += 1;
                 }
                 return Some(last);
             } else {
-                let mut item = state.diff_item(list.id, value, self.index, diff);
-                if diff == Diff::Same && state.num_old > 1 && state.num_new == 1 {
-                    // The surviving value is unchanged, but removing the other
-                    // visible values clears its conflict flag. Emit a Put and,
-                    // for objects, expose children which are unchanged too.
-                    item.update(true);
-                }
+                let item = state.diff_item(list.id, value, *index, diff);
                 if item.diff.is_visible() {
-                    self.index += 1;
+                    *index += 1;
                 }
                 return Some(item);
             }
@@ -193,13 +218,13 @@ impl<'a> Iterator for ListDiff<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ListDiffItem<'a> {
     pub(crate) diff: Diff,
-    pub(crate) value: ValueRef<'a>,
-    pub(crate) inc: i64,
     pub(crate) index: usize,
-    pub(crate) conflict: bool,
-    pub(crate) update: bool,
-    pub(crate) expose: bool,
     pub(crate) id: OpId,
+    pub(crate) value: ValueRef<'a>,
+    inc: i64,
+    conflict: winner_unchanged::Conflict,
+    update: bool,
+    expose: bool,
 }
 
 impl<'a> ListDiffItem<'a> {
@@ -208,11 +233,12 @@ impl<'a> ListDiffItem<'a> {
         ListRangeItem {
             index: self.index,
             value: self.value,
-            conflict: self.conflict,
+            conflict: self.conflict.after_conflicted(),
             maybe_exid,
         }
     }
-    pub(crate) fn log(self, obj: ObjId, log: &mut PatchLog, encoding: TextEncoding) {
+
+    pub(crate) fn log(self, obj: ObjId, log: &mut Events<'_>, encoding: TextEncoding) {
         let Self {
             diff,
             update,
@@ -226,6 +252,7 @@ impl<'a> ListDiffItem<'a> {
         match diff {
             Diff::Add => {
                 let value = value.hydrate(encoding);
+                let conflict = conflict.after_conflicted();
                 if update {
                     log.put_seq(obj, index, value, id, conflict, expose);
                 } else {
@@ -233,11 +260,14 @@ impl<'a> ListDiffItem<'a> {
                 }
             }
             Diff::Same => {
-                if inc != 0 {
-                    log.increment_seq(obj, index, inc, id);
-                } else if conflict {
-                    log.flag_conflict_seq(obj, index);
+                let elem = winner_unchanged::Seq::List {
+                    after: value.hydrate(encoding),
+                };
+                winner_unchanged::Facts {
+                    conflict,
+                    counter_delta: winner_unchanged::CounterDelta::new(inc),
                 }
+                .emit_sequence(obj, index, id, elem, log);
             }
             Diff::Del => log.delete_seq(obj, index, 1),
         }
@@ -252,10 +282,21 @@ impl<'a> ListDiffItem<'a> {
     }
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct ListRange<'a> {
     iter: ListDiff<'a>,
     range: Range<usize>,
+}
+
+impl<'a> ListRange<'a> {
+    /// A range over no document; yields nothing.
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            iter: ListDiff::empty(),
+            range: 0..0,
+        }
+    }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -324,20 +365,19 @@ impl<'a> ListRange<'a> {
     pub(crate) fn new<R: RangeBounds<usize>>(
         op_set: &'a OpSet,
         obj_range: Range<usize>,
-        clock: Option<Clock>,
+        read: ReadAt<'a>,
         range: R,
     ) -> Self {
         let (start, end) = normalize_range(range);
         let range = start..end;
 
-        let clock = ClockRange::Current(clock);
+        let clock = read.into_range();
         let iter = ListDiff::new(op_set, obj_range, clock);
         Self { range, iter }
     }
 
     pub(crate) fn shift_next(&mut self, range: Range<usize>) -> Option<<Self as Iterator>::Item> {
-        self.iter.iter.shift(range);
-        self.iter.index = 0;
+        self.iter.shift(range);
         self.next()
     }
 }
@@ -351,7 +391,7 @@ impl<'a> Iterator for ListRange<'a> {
             if !self.range.contains(&item.index) {
                 continue;
             }
-            return Some(item.export(self.iter.op_set?));
+            return Some(item.export(self.iter.op_set()?));
         }
     }
 }
@@ -372,8 +412,10 @@ fn normalize_range<R: RangeBounds<usize>>(range: R) -> (usize, usize) {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
+    use crate::marks::{ExpandMark, Mark};
     use crate::transaction::Transactable;
     use crate::types;
     use crate::{Automerge, ObjType, ReadDoc, ROOT};
@@ -408,7 +450,7 @@ mod tests {
     fn list_range_conflict() {
         let actor1 = "aaaaaaaa".try_into().unwrap();
         let actor2 = "bbbbbbbb".try_into().unwrap();
-        let mut doc1 = Automerge::new().with_actor(actor1);
+        let mut doc1 = Automerge::new().with_actor(actor1).unwrap();
         let mut tx1 = doc1.transaction();
         let list = tx1.put_object(&ROOT, "list", ObjType::List).unwrap();
         let values = [1, 2, 3, 4, 5]
@@ -418,7 +460,7 @@ mod tests {
         tx1.splice(&list, 0, 0, values.clone()).unwrap();
         tx1.commit();
 
-        let mut doc2 = doc1.fork().with_actor(actor2);
+        let mut doc2 = doc1.fork().with_actor(actor2).unwrap();
 
         let mut tx2 = doc2.transaction();
         tx2.put(&list, 3, 11).unwrap();
@@ -437,5 +479,42 @@ mod tests {
         assert_eq!(vals.len(), values.len());
         assert_eq!(vals[3], 11.into());
         assert_eq!(conflict, vec![false, false, false, true, false]);
+    }
+
+    #[test]
+    fn list_range_skips_marks() {
+        let mut doc = Automerge::new();
+        let mut tx = doc.transaction();
+        let text = tx.put_object(&ROOT, "text", ObjType::Text).unwrap();
+        tx.splice_text(&text, 0, 0, "hello world").unwrap();
+        let mark = Mark::new("highlight".into(), "pink", 2, 7);
+        tx.mark(&text, mark, ExpandMark::None).unwrap();
+        tx.commit();
+
+        let chars = |s: &str| {
+            s.chars()
+                .map(|c| crate::Value::str(&c.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let values = |r: std::ops::RangeFrom<usize>| {
+            doc.list_range(&text, r)
+                .map(|i| (i.index, i.value.to_value()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(0..),
+            chars("hello world")
+                .into_iter()
+                .enumerate()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            values(6..),
+            chars("world")
+                .into_iter()
+                .zip(6..)
+                .map(|(v, i)| (i, v))
+                .collect::<Vec<_>>()
+        );
     }
 }

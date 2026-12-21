@@ -26,6 +26,7 @@
 use am::marks::Mark;
 use am::transaction::CommitOptions;
 use am::transaction::Transactable;
+use am::Author;
 use am::CursorPosition;
 use am::OnPartialLoad;
 use am::ScalarValue;
@@ -45,390 +46,25 @@ use std::ops::{Bound, RangeBounds};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
+mod attestation;
 mod export_cache;
 mod interop;
 mod sync;
 mod value;
 
-use interop::{alloc, get_heads, import_obj, js_get, js_set, to_js_err, to_prop, AR, JS};
+use interop::{
+    alloc, get_heads, get_view_point, import_obj, js_get, js_set, to_js_err, to_prop, AR, JS,
+};
 use sync::SyncState;
 use value::Datatype;
 
 use crate::interop::SubValIter;
 
+// Hand-written TypeScript declarations for this crate's exports, which
+// wasm-bindgen copies verbatim into the generated .d.ts. They type the values
+// passed as `JsValue` and the methods marked `skip_typescript`.
 #[wasm_bindgen(typescript_custom_section)]
-const TS: &'static str = r#"
-export type Actor = string;
-export type ObjID = string;
-export type Change = Uint8Array;
-export type SyncMessage = Uint8Array;
-export type FragmentLevelRange = number | { start?: number; end?: number } | null | undefined;
-export type Prop = string | number;
-export type Hash = string;
-export type Heads = Hash[];
-export type ScalarValue = string | number | boolean | null | Date | Uint8Array;
-export type Value = ScalarValue | object;
-export type MaterializeValue =
-  | { [key: string]: MaterializeValue }
-  | Array<MaterializeValue>
-  | Value;
-export type MapObjType = { [key: string]: ObjType | Value };
-export type ObjInfo = { id: ObjID; type: ObjTypeName; path?: Prop[] };
-export type Span =
-  | { type: "text"; value: string; marks?: MarkSet }
-  | { type: "block"; value: { [key: string]: MaterializeValue } };
-export type ListObjType = Array<ObjType | Value>;
-export type ObjType = string | ListObjType | MapObjType;
-export type FullValue =
-  | ["str", string]
-  | ["int", number]
-  | ["uint", number]
-  | ["f64", number]
-  | ["boolean", boolean]
-  | ["timestamp", Date]
-  | ["counter", number]
-  | ["bytes", Uint8Array]
-  | ["null", null]
-  | ["map", ObjID]
-  | ["list", ObjID]
-  | ["text", ObjID]
-  | ["table", ObjID];
-
-export type Cursor = string;
-export type CursorPosition = number | "start" | "end";
-export type MoveCursor = "before" | "after";
-
-export type FullValueWithId =
-  | ["str", string, ObjID]
-  | ["int", number, ObjID]
-  | ["uint", number, ObjID]
-  | ["f64", number, ObjID]
-  | ["boolean", boolean, ObjID]
-  | ["timestamp", Date, ObjID]
-  | ["counter", number, ObjID]
-  | ["bytes", Uint8Array, ObjID]
-  | ["null", null, ObjID]
-  | ["map", ObjID]
-  | ["list", ObjID]
-  | ["text", ObjID]
-  | ["table", ObjID];
-
-export enum ObjTypeName {
-  list = "list",
-  map = "map",
-  table = "table",
-  text = "text",
-}
-
-export type Datatype =
-  | "boolean"
-  | "str"
-  | "int"
-  | "uint"
-  | "f64"
-  | "null"
-  | "timestamp"
-  | "counter"
-  | "bytes"
-  | "map"
-  | "text"
-  | "list";
-
-export type SyncHave = {
-  lastSync: Heads;
-  bloom: Uint8Array;
-};
-
-export type DecodedSyncMessage = {
-  heads: Heads;
-  need: Heads;
-  have: SyncHave[];
-  changes: Change[];
-};
-
-export type DecodedChange = {
-  actor: Actor;
-  seq: number;
-  startOp: number;
-  time: number;
-  message: string | null;
-  deps: Heads;
-  hash: Hash;
-  ops: Op[];
-};
-
-export type ChangeMetadata = {
-  actor: Actor;
-  seq: number;
-  startOp: number;
-  maxOp: number;
-  time: number;
-  message: string | null;
-  deps: Heads;
-  hash: Hash;
-};
-
-export type FragmentMeta = {
-  head: Hash;
-  level: number;
-  boundary: Heads;
-  checkpoints: Heads;
-  members: Heads;
-};
-
-export type Commit = {
-  head: Hash;
-  parents: Heads;
-  bytes: Uint8Array;
-};
-
-export type Fragment = FragmentMeta & {
-  bytes: Uint8Array;
-};
-
-type PartialBy<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
-export type ChangeToEncode = PartialBy<DecodedChange, "hash">;
-
-export type Op = {
-  action: string;
-  obj: ObjID;
-  key: string;
-  value?: string | number | boolean;
-  datatype?: string;
-  pred: string[];
-};
-
-export type PatchValue =
-  | string
-  | number
-  | boolean
-  | null
-  | Date
-  | Uint8Array
-  | {}
-  | [];
-export type Patch =
-  | PutPatch
-  | DelPatch
-  | SpliceTextPatch
-  | IncPatch
-  | InsertPatch
-  | MarkPatch
-  | UnmarkPatch
-  | ConflictPatch;
-
-export type PutPatch = {
-  action: "put";
-  path: Prop[];
-  value: PatchValue;
-  conflict?: boolean;
-};
-
-export interface MarkSet {
-  [name: string]: ScalarValue;
-}
-
-export type MarkPatch = {
-  action: "mark";
-  path: Prop[];
-  marks: Mark[];
-};
-
-export type MarkRange = {
-  expand?: "before" | "after" | "both" | "none";
-  start: number;
-  end: number;
-};
-
-export type UnmarkPatch = {
-  action: "unmark";
-  path: Prop[];
-  name: string;
-  start: number;
-  end: number;
-};
-
-export type IncPatch = {
-  action: "inc";
-  path: Prop[];
-  value: number;
-};
-
-export type DelPatch = {
-  action: "del";
-  path: Prop[];
-  length?: number;
-};
-
-export type SpliceTextPatch = {
-  action: "splice";
-  path: Prop[];
-  value: string;
-  marks?: MarkSet;
-};
-
-export type InsertPatch = {
-  action: "insert";
-  path: Prop[];
-  values: PatchValue[];
-  marks?: MarkSet;
-  conflicts?: boolean[];
-};
-
-export type ConflictPatch = {
-  action: "conflict";
-  path: Prop[];
-};
-
-export type Mark = {
-  name: string;
-  value: ScalarValue;
-  start: number;
-  end: number;
-};
-
-// Some definitions can't be typed using the wasm_bindgen annotations
-// (specifically optional function parameters) so we do that work here
-// and merge this definition with the `class Automerge` definition
-// which follows
-interface Automerge {
-
-    fork(actor?: string, heads?: Heads): Automerge;
-
-    put(obj: ObjID, prop: Prop, value: Value, datatype?: Datatype): void;
-    get(obj: ObjID, prop: Prop, heads?: Heads): Value | undefined;
-    getWithType(obj: ObjID, prop: Prop, heads?: Heads): FullValue | null;
-    getAll(obj: ObjID, arg: Prop, heads?: Heads): FullValueWithId[];
-
-    keys(obj: ObjID, heads?: Heads): string[];
-    text(obj: ObjID, heads?: Heads): string;
-    spans(obj: ObjID, heads?: Heads): Span[];
-    marks(obj: ObjID, heads?: Heads): Mark[];
-    marksAt(obj: ObjID, index: number, heads?: Heads): MarkSet;
-    length(obj: ObjID, heads?: Heads): number;
-
-    objInfo(obj: ObjID, heads?: Heads): ObjInfo;
-
-    materialize(obj?: ObjID, heads?: Heads, metadata?: unknown): MaterializeValue;
-
-    push(obj: ObjID, value: Value, datatype?: Datatype): void;
-
-    insert(obj: ObjID, index: number, value: Value, datatype?: Datatype): void;
-
-    splice(
-      obj: ObjID,
-      start: number,
-      delete_count: number,
-      text?: string | Array<Value>,
-    ): void;
-
-    mark(
-      obj: ObjID,
-      range: MarkRange,
-      name: string,
-      value: Value,
-      datatype?: Datatype,
-    ): void;
-
-    getCursor(
-      obj: ObjID,
-      position: CursorPosition,
-      heads?: Heads,
-      move?: MoveCursor,
-    ): Cursor;
-
-    applyPatches<Doc>(obj: Doc, meta?: unknown): Doc;
-
-    applyAndReturnPatches<Doc>(
-      obj: Doc,
-      meta?: unknown,
-    ): { value: Doc; patches: Patch[] };
-
-    getFragmentMetadata(levels?: FragmentLevelRange): FragmentMeta[];
-    getFragmentMeta(head: Hash): FragmentMeta | null;
-    bundleFragmentMetadata(fragments: FragmentMeta[]): Uint8Array[];
-    addCommits(commits: Commit[]): void;
-    addFragments(fragments: Fragment[]): void;
-
-    getBlock(obj: ObjID, index: number, heads?: Heads): { [key: string]: MaterializeValue } | null;
-
-    getMissingDeps(heads?: Heads): Heads;
-
-    getCursorPosition(obj: ObjID, cursor: Cursor, heads?: Heads): number;
-
-    diffPath(path: Prop[] | string, before: Heads, after: Heads, options?: DiffOptions): Patch[];
-}
-
-
-export type LoadOptions = {
-  actor?: Actor;
-  unchecked?: boolean;
-  allowMissingDeps?: boolean;
-  convertImmutableStringsToText?: boolean;
-};
-
-// if recursive is false do not diff child objects
-export type DiffOptions = {
-  recursive?: boolean;
-};
-
-export type InitOptions = {
-  actor?: Actor;
-};
-
-export function create(options?: InitOptions): Automerge;
-export function load(data: Uint8Array, options?: LoadOptions): Automerge;
-
-export interface JsSyncState {
-  sharedHeads: Heads;
-  lastSentHeads: Heads;
-  theirHeads: Heads | undefined;
-  theirHeed: Heads | undefined;
-  theirHave: SyncHave[] | undefined;
-  sentHashes: Heads;
-  readOnly: boolean;
-  peerReadOnly: boolean;
-}
-
-export interface DecodedBundle {
-  changes: DecodedChange[];
-  deps: Heads;
-}
-
-export interface API {
-  create(options?: InitOptions): Automerge;
-  load(data: Uint8Array, options?: LoadOptions): Automerge;
-  encodeChange(change: ChangeToEncode): Change;
-  decodeChange(change: Change): DecodedChange;
-  initSyncState(): SyncState;
-  encodeSyncMessage(message: DecodedSyncMessage): SyncMessage;
-  decodeSyncMessage(msg: SyncMessage): DecodedSyncMessage;
-  encodeSyncState(state: SyncState): Uint8Array;
-  decodeSyncState(data: Uint8Array): SyncState;
-  exportSyncState(state: SyncState): JsSyncState;
-  importSyncState(state: JsSyncState): SyncState;
-  readBundle(data: Uint8Array): DecodedBundle;
-  wasmReleaseInfo(): WasmReleaseInfo;
-}
-
-export interface Stats {
-  numChanges: number;
-  numOps: number;
-  numActors: number;
-}
-
-export interface WasmReleaseInfo {
-  gitHead: string;
-  cargoPackageName: string;
-  cargoPackageVersion: string;
-  rustcVersion: string;
-}
-
-export type UpdateSpansConfig = {
-    defaultExpand?: "before" | "after" | "both" | "none";
-    perMarkExpand?: {[key: string]: "before" | "after" | "both" | "none" }
-}
-"#;
+const TS: &'static str = include_str!("types.d.ts");
 
 #[allow(unused_macros)]
 macro_rules! log {
@@ -447,11 +83,26 @@ pub struct Automerge {
 
 #[wasm_bindgen]
 impl Automerge {
-    pub fn new(actor: Option<String>) -> Result<Automerge, error::BadActorId> {
-        let mut doc = AutoCommit::new_with_encoding(TextEncoding::Utf16CodeUnit);
+    pub fn new(actor: Option<String>) -> Result<Automerge, error::Create> {
+        Self::new_with_author(actor, DocumentAuthor::Unattested(None))
+    }
+
+    /// Create a document with the given fixed author and attestation.
+    #[allow(deprecated)]
+    fn new_with_author(
+        actor: Option<String>,
+        author: DocumentAuthor,
+    ) -> Result<Automerge, error::Create> {
+        let config = am::Config::default().text_encoding(TextEncoding::Utf16CodeUnit);
+        let config = match author {
+            DocumentAuthor::Attested(author) => config.attested(author)?,
+            DocumentAuthor::Unattested(author) => config.author(author),
+        };
+        let mut doc = AutoCommit::from_config(config);
         if let Some(a) = actor {
-            let a = automerge::ActorId::from(hex::decode(a)?.to_vec());
-            doc.set_actor(a);
+            let a =
+                automerge::ActorId::from(hex::decode(a).map_err(error::BadActorId::from)?.to_vec());
+            doc.set_actor(a)?;
         }
         Ok(Automerge {
             doc,
@@ -476,16 +127,32 @@ impl Automerge {
         Ok(())
     }
 
+    /// Return a copy of this document with its data anonymized while retaining its history and
+    /// structural shape.
+    pub fn anonymize(&mut self) -> Result<Automerge, error::Anonymize> {
+        Ok(Automerge {
+            doc: self.doc.anonymize()?,
+            freeze: self.freeze,
+            external_types: self.external_types.clone(),
+        })
+    }
+
     #[allow(clippy::should_implement_trait)]
-    pub fn clone(&mut self, actor: Option<String>) -> Result<Automerge, error::BadActorId> {
+    #[allow(deprecated)]
+    pub fn clone(&mut self, actor: Option<String>) -> Result<Automerge, error::Fork> {
+        // Parse and check the actor before cloning: in an attested document an actor
+        // bound to another author is rejected without touching the source.
+        let actor = actor
+            .map(|s| hex::decode(s).map(automerge::ActorId::from))
+            .transpose()
+            .map_err(error::BadActorId::from)?;
         let mut automerge = Automerge {
             doc: self.doc.clone(),
             freeze: self.freeze,
             external_types: self.external_types.clone(),
         };
-        if let Some(s) = actor {
-            let actor = automerge::ActorId::from(hex::decode(s)?.to_vec());
-            automerge.doc.set_actor(actor);
+        if let Some(actor) = actor {
+            automerge.doc.set_actor(actor)?;
         }
         Ok(automerge)
     }
@@ -493,28 +160,62 @@ impl Automerge {
     // We skip typescript here because the function is defined in the `interface Automerge`
     // definition at the top of this file
     #[wasm_bindgen(skip_typescript)]
-    pub fn fork(
-        &mut self,
-        actor: Option<String>,
-        heads: JsValue,
-    ) -> Result<Automerge, error::Fork> {
-        let heads: Result<Vec<am::ChangeHash>, _> = JS(heads).try_into();
-        let doc = if let Ok(heads) = heads {
-            self.doc.fork_at(&heads)?
+    #[allow(deprecated)]
+    pub fn fork(&mut self, actor: Option<String>, at: JsValue) -> Result<Automerge, error::Fork> {
+        let actor = actor
+            .map(|s| hex::decode(s).map(automerge::ActorId::from))
+            .transpose()
+            .map_err(error::BadActorId::from)?;
+        let doc = if let Some(at) = get_view_point(at)? {
+            // Historical forking retains its existing unattested-only contract.
+            if let Some(actor) = &actor {
+                self.doc.check_actor_binding(actor)?;
+            }
+            let mut doc = self.doc.fork_at(at)?;
+            if let Some(actor) = actor {
+                doc.set_actor(actor)?;
+            }
+            doc
         } else {
-            self.doc.fork()
+            let mut options = am::ForkOptions::default();
+            if let Some(actor) = actor {
+                options = options.actor(actor);
+            }
+            self.doc.fork_with_options(options)?
         };
-        let mut automerge = Automerge {
+        Ok(Automerge {
             doc,
             freeze: self.freeze,
             external_types: self.external_types.clone(),
-        };
-        if let Some(s) = actor {
-            let actor =
-                automerge::ActorId::from(hex::decode(s).map_err(error::BadActorId::from)?.to_vec());
-            automerge.doc.set_actor(actor);
+        })
+    }
+
+    // Typed in the `interface Automerge` custom section above.
+    #[wasm_bindgen(js_name = forkWithAuthor, skip_typescript)]
+    pub fn fork_with_author(
+        &mut self,
+        author: Option<String>,
+        actor: Option<String>,
+    ) -> Result<Automerge, error::Fork> {
+        // Parse both inputs before forking: the native fork commits the
+        // source's pending transaction, so a malformed actor must fail first.
+        let author = author
+            .map(Author::try_from)
+            .transpose()
+            .map_err(error::BadAuthor::from)?;
+        let actor = actor
+            .map(|s| hex::decode(s).map(automerge::ActorId::from))
+            .transpose()
+            .map_err(error::BadActorId::from)?;
+        let mut options = am::ForkOptions::default().author(author);
+        if let Some(actor) = actor {
+            options = options.actor(actor);
         }
-        Ok(automerge)
+        Ok(Automerge {
+            doc: self.doc.fork_with_options(options)?,
+            freeze: self.freeze,
+            external_types: self.external_types.clone(),
+        })
     }
 
     #[wasm_bindgen(js_name = pendingOps, unchecked_return_type="number")]
@@ -552,13 +253,14 @@ impl Automerge {
         self.doc.rollback() as f64
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
-    pub fn keys(&self, obj: JsValue, heads: JsValue) -> Result<Array, error::Get> {
-        let (obj, _) = self.import(obj)?;
-        let result = if let Some(heads) = get_heads(heads)? {
+    pub fn keys(&self, obj: JsValue, at: JsValue) -> Result<Array, error::Get> {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        let result = if let Some(at) = at {
             self.doc
-                .keys_at(&obj, &heads)
+                .keys_at(&obj, at)
                 .map(|s| JsValue::from_str(&s))
                 .collect()
         } else {
@@ -567,23 +269,21 @@ impl Automerge {
         Ok(result)
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
-    pub fn text(&self, obj: JsValue, heads: JsValue) -> Result<String, error::Get> {
-        let (obj, _) = self.import(obj)?;
-        if let Some(heads) = get_heads(heads)? {
-            Ok(self.doc.text_at(&obj, &heads)?)
-        } else {
-            Ok(self.doc.text(&obj)?)
-        }
+    pub fn text(&self, obj: JsValue, at: JsValue) -> Result<String, error::Get> {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        Ok(self.text_at(&obj, at)?)
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
-    pub fn spans(&self, obj: JsValue, heads: JsValue) -> Result<Array, error::GetSpans> {
-        let (obj, _) = self.import(obj)?;
-        let spans = if let Some(heads) = get_heads(heads)? {
-            self.doc.spans_at(&obj, &heads)?
+    pub fn spans(&self, obj: JsValue, at: JsValue) -> Result<Array, error::GetSpans> {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        let spans = if let Some(at) = at {
+            self.doc.spans_at(&obj, at)?
         } else {
             self.doc.spans(&obj)?
         };
@@ -777,25 +477,25 @@ impl Automerge {
         Ok(())
     }
 
-    // skip_typescript as the optional heads parameter can't be typed here
+    // skip_typescript as the optional view point parameter can't be typed here
     #[wasm_bindgen(js_name = getBlock, skip_typescript)]
     pub fn get_block(
         &mut self,
         text: JsValue,
         index: usize,
-        heads: JsValue,
+        at: JsValue,
     ) -> Result<JsValue, error::GetBlock> {
-        let (text, _) = self.import(text)?;
-        let Some((Value::Object(am::ObjType::Map), id)) = self.doc.get(&text, index)? else {
+        let at = get_view_point(at)?;
+        let (text, _) = self.import_at(text, at.as_ref())?;
+        let block = match &at {
+            Some(at) => self.doc.get_at(&text, index, at)?,
+            None => self.doc.get(&text, index)?,
+        };
+        let Some((Value::Object(am::ObjType::Map), id)) = block else {
             return Ok(JsValue::null());
         };
 
-        let heads = get_heads(heads)?;
-        let hydrated = if let Some(h) = heads {
-            self.doc.hydrate(&id, Some(&h))?
-        } else {
-            self.doc.hydrate(&id, None)?
-        };
+        let hydrated = self.doc.hydrate(&id, at)?;
 
         Ok(interop::export_hydrate(
             self,
@@ -971,15 +671,15 @@ impl Automerge {
         Ok(())
     }
 
-    // skip_typescript as the optional heads parameter can't be typed here
+    // skip_typescript as the optional view point parameter can't be typed here
     #[wasm_bindgen(js_name = get, skip_typescript)]
-    pub fn get(&self, obj: JsValue, prop: JsValue, heads: JsValue) -> Result<JsValue, error::Get> {
-        let (obj, _) = self.import(obj)?;
+    pub fn get(&self, obj: JsValue, prop: JsValue, at: JsValue) -> Result<JsValue, error::Get> {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
         let prop = to_prop(prop);
-        let heads = get_heads(heads)?;
         if let Ok(prop) = prop {
-            let value = if let Some(h) = heads {
-                self.doc.get_at(&obj, prop, &h)?
+            let value = if let Some(at) = at {
+                self.doc.get_at(&obj, prop, at)?
             } else {
                 self.doc.get(&obj, prop)?
             };
@@ -996,20 +696,20 @@ impl Automerge {
         }
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(js_name = getWithType, skip_typescript)]
     pub fn get_with_type(
         &self,
         obj: JsValue,
         prop: JsValue,
-        heads: JsValue,
+        at: JsValue,
     ) -> Result<JsValue, error::Get> {
-        let (obj, _) = self.import(obj)?;
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
         let prop = to_prop(prop);
-        let heads = get_heads(heads)?;
         if let Ok(prop) = prop {
-            let value = if let Some(h) = heads {
-                self.doc.get_at(&obj, prop, &h)?
+            let value = if let Some(at) = at {
+                self.doc.get_at(&obj, prop, at)?
             } else {
                 self.doc.get(&obj, prop)?
             };
@@ -1040,11 +740,12 @@ impl Automerge {
     // skip_typescript as we can't type the optional heads parameter
     #[wasm_bindgen(js_name = objInfo, skip_typescript)]
     pub fn obj_info(&self, obj: JsValue, heads: JsValue) -> Result<Object, error::Get> {
-        // fixme - import takes a path - needs heads to be accurate
-        let (obj, _) = self.import(obj)?;
+        let heads = get_heads(heads)?;
+        let at = heads.as_ref().map(am::ViewPoint::from);
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
         let typ = self.doc.object_type(&obj)?;
         let result = Object::new();
-        let parents = if let Some(heads) = get_heads(heads)? {
+        let parents = if let Some(heads) = heads {
             self.doc.parents_at(&obj, &heads)
         } else {
             self.doc.parents(&obj)
@@ -1058,15 +759,16 @@ impl Automerge {
         Ok(result)
     }
 
-    // skip_typescript as the optional heads parameter can't be typed here
+    // skip_typescript as the optional view point parameter can't be typed here
     #[wasm_bindgen(js_name = getAll, skip_typescript)]
-    pub fn get_all(&self, obj: JsValue, arg: JsValue, heads: JsValue) -> Result<Array, error::Get> {
-        let (obj, _) = self.import(obj)?;
+    pub fn get_all(&self, obj: JsValue, arg: JsValue, at: JsValue) -> Result<Array, error::Get> {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
         let result = Array::new();
         let prop = to_prop(arg);
         if let Ok(prop) = prop {
-            let values = if let Some(heads) = get_heads(heads)? {
-                self.doc.get_all_at(&obj, prop, &heads)
+            let values = if let Some(at) = at {
+                self.doc.get_all_at(&obj, prop, at)
             } else {
                 self.doc.get_all(&obj, prop)
             }?;
@@ -1158,7 +860,7 @@ impl Automerge {
             .dyn_into::<Object>()
             .map_err(|_| error::ApplyPatch::NotObjectd)?;
 
-        let shortcut = self.doc.diff_cursor().is_empty();
+        let shortcut = self.doc.diff_cursor().heads().is_empty();
         let patches = self.doc.diff_incremental();
 
         let mut cache = interop::ExportCache::new(self)?;
@@ -1210,17 +912,17 @@ impl Automerge {
     #[wasm_bindgen(unchecked_return_type = "Patch[]")]
     pub fn diff(
         &mut self,
-        #[wasm_bindgen(unchecked_param_type = "Heads")] before: JsValue,
-        #[wasm_bindgen(unchecked_param_type = "Heads")] after: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] before: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] after: JsValue,
     ) -> Result<Array, error::Diff> {
-        let before = get_heads(before)
-            .map_err(error::Diff::InvalidBeforeHeads)?
-            .ok_or_else(|| error::Diff::MissingBeforeHeads)?;
-        let after = get_heads(after)
-            .map_err(error::Diff::InvalidAfterHeads)?
-            .ok_or_else(|| error::Diff::MissingAfterHeads)?;
+        let before = get_view_point(before)
+            .map_err(error::Diff::InvalidBefore)?
+            .ok_or(error::Diff::MissingBefore)?;
+        let after = get_view_point(after)
+            .map_err(error::Diff::InvalidAfter)?
+            .ok_or(error::Diff::MissingAfter)?;
 
-        let patches = self.doc.diff(&before, &after);
+        let patches = self.doc.diff(before, after);
 
         Ok(interop::export_patches(&self.external_types, patches)?)
     }
@@ -1229,24 +931,29 @@ impl Automerge {
     pub fn diff_path(
         &mut self,
         #[wasm_bindgen(unchecked_param_type = "Prop[] | string")] path: JsValue,
-        #[wasm_bindgen(unchecked_param_type = "Heads")] before: JsValue,
-        #[wasm_bindgen(unchecked_param_type = "Heads")] after: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] before: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] after: JsValue,
         options: JsValue,
     ) -> Result<Array, error::Diff> {
-        let obj = self.import(path)?.0;
         let recursive = js_get(&options, "recursive")
             .ok()
             .and_then(|a| a.as_bool())
             .unwrap_or(true);
 
-        let before = get_heads(before)
-            .map_err(error::Diff::InvalidBeforeHeads)?
-            .ok_or_else(|| error::Diff::MissingBeforeHeads)?;
-        let after = get_heads(after)
-            .map_err(error::Diff::InvalidBeforeHeads)?
-            .ok_or_else(|| error::Diff::MissingBeforeHeads)?;
+        let before = get_view_point(before)
+            .map_err(error::Diff::InvalidBefore)?
+            .ok_or(error::Diff::MissingBefore)?;
+        let after = get_view_point(after)
+            .map_err(error::Diff::InvalidAfter)?
+            .ok_or(error::Diff::MissingAfter)?;
+        // The path names the object as it is at `after`, or at `before` if it
+        // names nothing at `after`.
+        let obj = match self.import_at(path.clone(), Some(&after)) {
+            Ok((obj, _)) => obj,
+            Err(_) => self.import_at(path, Some(&before))?.0,
+        };
 
-        let patches = self.doc.diff_obj(&obj, &before, &after, recursive)?;
+        let patches = self.doc.diff_obj(&obj, before, after, recursive)?;
 
         Ok(interop::export_patches(&self.external_types, patches)?)
     }
@@ -1267,12 +974,13 @@ impl Automerge {
         self.doc.integrate()
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(skip_typescript)]
-    pub fn length(&self, obj: JsValue, heads: JsValue) -> Result<f64, error::Get> {
-        let (obj, _) = self.import(obj)?;
-        if let Some(heads) = get_heads(heads)? {
-            Ok(self.doc.length_at(&obj, &heads) as f64)
+    pub fn length(&self, obj: JsValue, at: JsValue) -> Result<f64, error::Get> {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        if let Some(at) = at {
+            Ok(self.doc.length_at(&obj, at) as f64)
         } else {
             Ok(self.doc.length(&obj) as f64)
         }
@@ -1435,6 +1143,24 @@ impl Automerge {
             .collect())
     }
 
+    /// Published fragments covering changes since `heads` at `levels`, ordered
+    /// oldest to newest. Typed in the `interface Automerge` custom section.
+    #[wasm_bindgen(js_name = getFragmentMetadataSince, skip_typescript)]
+    pub fn get_fragment_metadata_since(
+        &mut self,
+        heads: JsValue,
+        levels: JsValue,
+    ) -> Result<Array, error::Fragments> {
+        let heads: Vec<am::ChangeHash> = JS(heads).try_into()?;
+        let levels = JsFragmentLevelRange::try_from(levels)?;
+        Ok(self
+            .doc
+            .fragments_since(&heads, levels)
+            .iter()
+            .map(fragment_to_js)
+            .collect())
+    }
+
     #[wasm_bindgen(js_name = getFragmentMeta, unchecked_return_type = "FragmentMeta | null")]
     pub fn get_fragment_meta(
         &mut self,
@@ -1462,17 +1188,62 @@ impl Automerge {
             .collect())
     }
 
+    /// Owned snapshot of the signatures the fixed local author should
+    /// produce next. Typed in the `interface Automerge` custom section.
+    ///
+    /// The attestation check runs before the pending transaction is
+    /// committed, so an unattested document keeps its open transaction.
+    #[wasm_bindgen(js_name = signingRequests, skip_typescript)]
+    pub fn signing_requests(&mut self) -> Result<Array, error::NotAttested> {
+        let requests = self.doc.signing_requests()?;
+        Ok(requests.iter().map(attestation::request_to_js).collect())
+    }
+
+    /// Verify and attach a batch of `{message, signature}` entries, then run
+    /// one completion pass. Typed in the `interface Automerge` custom section.
+    ///
+    /// The entire batch is parsed first; any malformed entry yields a
+    /// `rejected` outcome before the pending transaction is committed and
+    /// before any entry is processed. Wrong mode is likewise `rejected`
+    /// without closing the transaction.
+    #[wasm_bindgen(js_name = insertSignatures, skip_typescript)]
+    pub fn insert_signatures(&mut self, inputs: JsValue) -> JsValue {
+        let inputs = match attestation::parse_batch(&inputs) {
+            Ok(inputs) => inputs,
+            Err(error) => return attestation::rejected_to_js(&error),
+        };
+        let outcome = self
+            .doc
+            .insert_signatures(inputs.iter().map(|input| input.pair()));
+        attestation::outcome_to_js(outcome)
+    }
+
+    /// Whether any applied history is still unpublished. Read-only: never
+    /// commits a pending transaction. Always `false` when unattested.
+    #[wasm_bindgen(js_name = hasUnpublishedChanges, skip_typescript)]
+    pub fn has_unpublished_changes(&self) -> bool {
+        self.doc.has_unpublished_changes()
+    }
+
+    /// Frontier heads of the published history (same as `getHeads` when
+    /// unattested). Typed in the `interface Automerge` custom section.
+    #[wasm_bindgen(js_name = getPublishedHeads, skip_typescript)]
+    pub fn get_published_heads(&mut self) -> Array {
+        let heads = self.doc.published_heads();
+        AR::from(heads).into()
+    }
+
     #[wasm_bindgen(js_name = addCommits)]
     pub fn add_commits(
         &mut self,
         #[wasm_bindgen(unchecked_param_type = "Commit[]")] commits: JsValue,
     ) -> Result<(), error::AddCommits> {
         let commits = Vec::<Commit>::try_from(JS(commits))?;
-        let changes = commits
+        let groups = commits
             .into_iter()
-            .map(|commit| commit.into_change())
+            .map(Commit::into_loaded_group)
             .collect::<Result<Vec<_>, _>>()?;
-        self.doc.apply_changes(changes)?;
+        self.doc.apply_changes(groups)?;
         Ok(())
     }
 
@@ -1482,14 +1253,11 @@ impl Automerge {
         #[wasm_bindgen(unchecked_param_type = "Fragment[]")] fragments: JsValue,
     ) -> Result<(), error::AddFragments> {
         let fragments = Vec::<FragmentInput>::try_from(JS(fragments))?;
-        let mut bytes = Vec::new();
-        for fragment in fragments {
-            // Touch the metadata so parsing validates the whole input shape even
-            // though the bundle bytes remain the authoritative representation.
-            let _metadata = fragment.fragment;
-            bytes.extend(fragment.bytes);
-        }
-        self.doc.load_incremental(&bytes)?;
+        let groups = fragments
+            .into_iter()
+            .map(|fragment| fragment.fragment.parse_with_signatures(&fragment.bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.doc.apply_changes(groups)?;
         Ok(())
     }
 
@@ -1499,9 +1267,81 @@ impl Automerge {
         AR::from(heads).into()
     }
 
+    /// The view point of the current state of the document, with the current
+    /// write-frontier.
+    #[wasm_bindgen(js_name = getViewPoint, unchecked_return_type = "ViewPoint")]
+    pub fn get_view_point(&mut self) -> Result<JsValue, interop::error::Export> {
+        let view_point = self.doc.view_point();
+        interop::export_view_point(&view_point)
+    }
+
+    /// The view point at `at`, with the document's current write-frontier
+    /// unless it already has one.
+    #[wasm_bindgen(js_name = viewAt, unchecked_return_type = "ViewPoint")]
+    pub fn view_at(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Heads | ViewPoint")] at: JsValue,
+    ) -> Result<JsValue, error::ViewAt> {
+        let at = get_view_point(at)?.ok_or(error::ViewAt::Missing)?;
+        let view_point = self.doc.view_at(at);
+        Ok(interop::export_view_point(&view_point)?)
+    }
+
     #[wasm_bindgen(js_name = getActorId, unchecked_return_type="Actor")]
     pub fn get_actor_id(&self) -> String {
         self.doc.get_actor().to_string()
+    }
+
+    #[wasm_bindgen(js_name = getAuthor, unchecked_return_type="Author | null")]
+    pub fn get_author(&self) -> Option<String> {
+        Some(self.doc.get_author()?.to_string())
+    }
+
+    #[wasm_bindgen(js_name = maskAuthor)]
+    pub fn mask_author(&mut self, author: String, heads: JsValue) -> Result<(), JsValue> {
+        let heads = get_heads(heads)?.unwrap_or_default();
+        let author = am::Author::try_from(author).map_err(error::BadAuthor::from)?;
+        self.doc.mask_author(author, &heads);
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = revealAuthor)]
+    pub fn reveal_author(&mut self, author: String) -> Result<(), JsValue> {
+        let author = am::Author::try_from(author).map_err(error::BadAuthor::from)?;
+        self.doc.reveal_author(&author);
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = isAuthorMasked)]
+    pub fn is_author_masked(&self, author: String) -> Result<bool, JsValue> {
+        let author = am::Author::try_from(author).map_err(error::BadAuthor::from)?;
+        Ok(self.doc.is_author_masked(&author))
+    }
+
+    #[wasm_bindgen(js_name = getAuthors, unchecked_return_type="Author[]")]
+    pub fn get_authors(&self) -> Array {
+        self.doc
+            .get_authors()
+            .iter()
+            .map(|a| JsValue::from_str(&a.to_string()))
+            .collect()
+    }
+
+    #[wasm_bindgen(js_name = getAuthorForActor, unchecked_return_type="Author | null")]
+    pub fn get_author_for_actor(&self, actor: String) -> Result<Option<String>, JsValue> {
+        let actor = am::ActorId::from(hex::decode(actor).map_err(error::BadActorId::from)?);
+        Ok(self.doc.get_author_for_actor(&actor).map(|a| a.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = getActorsForAuthor, unchecked_return_type="Actor[]")]
+    pub fn get_actors_for_author(&self, author: String) -> Result<Array, JsValue> {
+        let author = am::Author::try_from(author).map_err(error::BadAuthor::from)?;
+        Ok(self
+            .doc
+            .get_actors_for_author(&author)
+            .iter()
+            .map(|a| JsValue::from(a.to_string()))
+            .collect())
     }
 
     #[wasm_bindgen(js_name = getLastLocalChange, unchecked_return_type="Change | null")]
@@ -1539,19 +1379,22 @@ impl Automerge {
         //am::log!("receive sync message: {:?}", message.as_slice());
         let message = am::sync::Message::decode(message.as_slice())?;
         self.doc
-            .sync()
+            .sync()?
             .receive_sync_message(&mut state.0, message)?;
         Ok(())
     }
 
     #[wasm_bindgen(js_name = generateSyncMessage, unchecked_return_type = "SyncMessage | null")]
-    pub fn generate_sync_message(&mut self, state: &mut SyncState) -> JsValue {
-        if let Some(message) = self.doc.sync().generate_sync_message(&mut state.0) {
+    pub fn generate_sync_message(
+        &mut self,
+        state: &mut SyncState,
+    ) -> Result<JsValue, error::GenerateSyncMessage> {
+        if let Some(message) = self.doc.sync()?.generate_sync_message(&mut state.0) {
             let message = message.encode();
             //am::log!("generate sync message: {:?}", message.as_slice());
-            Uint8Array::from(message.as_slice()).into()
+            Ok(Uint8Array::from(message.as_slice()).into())
         } else {
-            JsValue::null()
+            Ok(JsValue::null())
         }
     }
 
@@ -1570,29 +1413,28 @@ impl Automerge {
         heads: JsValue,
         meta: JsValue,
     ) -> Result<JsValue, error::Materialize> {
-        let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
-        let heads = get_heads(heads)?;
+        let at = get_view_point(heads)?;
+        let (obj, obj_type) = self.import_or_root(obj, at.as_ref())?;
         self.doc.update_diff_cursor();
         let mut cache = interop::ExportCache::new(self)?;
-        Ok(cache.materialize(obj, obj_type.into(), heads.as_deref(), &meta)?)
+        Ok(cache.materialize(obj, obj_type.into(), at, &meta)?)
     }
 
-    // skip_typescript as the heads and move_cursor arguments are optional which
-    // can only be typed in the typescript custom section
+    // skip_typescript as the view point and move_cursor arguments are optional
+    // which can only be typed in the typescript custom section
     #[wasm_bindgen(js_name = getCursor, skip_typescript)]
     pub fn get_cursor(
         &mut self,
         obj: JsValue,
         position: JsValue,
-        heads: JsValue,
+        at: JsValue,
         move_cursor: JsValue,
     ) -> Result<String, error::Cursor> {
-        let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
+        let at = get_view_point(at)?;
+        let (obj, obj_type) = self.import_or_root(obj, at.as_ref())?;
         if obj_type != am::ObjType::Text {
             return Err(error::Cursor::InvalidObjType(obj_type));
         }
-
-        let heads = get_heads(heads)?;
 
         let position: CursorPosition = JS(position)
             .try_into()
@@ -1603,8 +1445,8 @@ impl Automerge {
         // convert positions >= string.length into `CursorPosition::End`
         // note: negative indices are converted to `CursorPosition::Start` in
         // `impl TryFrom<JS> for CursorPosition`
-        let len = match heads {
-            Some(ref heads) => self.doc.length_at(&obj, heads),
+        let len = match at {
+            Some(ref at) => self.doc.length_at(&obj, at),
             None => self.doc.length(&obj),
         };
 
@@ -1614,37 +1456,34 @@ impl Automerge {
         };
 
         let cursor = if move_cursor.is_undefined() {
-            self.doc.get_cursor(obj, position, heads.as_deref())?
+            self.doc.get_cursor(obj, position, at)?
         } else {
             let move_cursor = JS(move_cursor)
                 .try_into()
                 .map_err(|_| error::Cursor::InvalidMoveCursor)?;
 
-            self.doc
-                .get_cursor_moving(obj, position, heads.as_deref(), move_cursor)?
+            self.doc.get_cursor_moving(obj, position, at, move_cursor)?
         };
 
         Ok(cursor.to_string())
     }
 
-    // skip_typescript as the optional heads parameter can't be typed
+    // skip_typescript as the optional view point parameter can't be typed
     #[wasm_bindgen(js_name = getCursorPosition, skip_typescript)]
     pub fn get_cursor_position(
         &mut self,
         obj: JsValue,
         cursor: JsValue,
-        heads: JsValue,
+        at: JsValue,
     ) -> Result<f64, error::Cursor> {
-        let (obj, obj_type) = self.import(obj).unwrap_or((ROOT, am::ObjType::Map));
+        let at = get_view_point(at)?;
+        let (obj, obj_type) = self.import_or_root(obj, at.as_ref())?;
         if obj_type != am::ObjType::Text {
             return Err(error::Cursor::InvalidObjType(obj_type));
         }
         let cursor = cursor.as_string().ok_or(error::Cursor::InvalidCursor)?;
         let cursor = am::Cursor::try_from(cursor)?;
-        let heads = get_heads(heads)?;
-        let position = self
-            .doc
-            .get_cursor_position(obj, &cursor, heads.as_deref())?;
+        let position = self.doc.get_cursor_position(obj, &cursor, at)?;
         Ok(position as f64)
     }
 
@@ -1702,13 +1541,13 @@ impl Automerge {
         self.mark(obj, range, name, JsValue::NULL, JsValue::from_str("null"))
     }
 
-    // skip_typescript as we can't type the optional heads paramater
+    // skip_typescript as we can't type the optional view point paramater
     #[wasm_bindgen(skip_typescript)]
-    pub fn marks(&mut self, obj: JsValue, heads: JsValue) -> Result<JsValue, JsValue> {
-        let (obj, _) = self.import(obj)?;
-        let heads = get_heads(heads)?;
-        let marks = if let Some(heads) = heads {
-            self.doc.marks_at(obj, &heads).map_err(to_js_err)?
+    pub fn marks(&mut self, obj: JsValue, at: JsValue) -> Result<JsValue, JsValue> {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
+        let marks = if let Some(at) = at {
+            self.doc.marks_at(obj, at).map_err(to_js_err)?
         } else {
             self.doc.marks(obj).map_err(to_js_err)?
         };
@@ -1725,19 +1564,14 @@ impl Automerge {
         Ok(result.into())
     }
 
-    // skip_typescript as we can't type the optional heads paramater
+    // skip_typescript as we can't type the optional view point paramater
     #[wasm_bindgen(js_name = marksAt, skip_typescript)]
-    pub fn marks_at(
-        &mut self,
-        obj: JsValue,
-        index: f64,
-        heads: JsValue,
-    ) -> Result<Object, JsValue> {
-        let (obj, _) = self.import(obj)?;
-        let heads = get_heads(heads)?;
+    pub fn marks_at(&mut self, obj: JsValue, index: f64, at: JsValue) -> Result<Object, JsValue> {
+        let at = get_view_point(at)?;
+        let (obj, _) = self.import_at(obj, at.as_ref())?;
         let marks = self
             .doc
-            .get_marks(obj, index as usize, heads.as_deref())
+            .get_marks(obj, index as usize, at)
             .map_err(to_js_err)?;
         let result = Object::new();
         for (mark, value) in marks.iter() {
@@ -1750,10 +1584,10 @@ impl Automerge {
     pub(crate) fn text_at(
         &self,
         obj: &am::ObjId,
-        heads: Option<&[am::ChangeHash]>,
+        at: Option<am::ViewPoint>,
     ) -> Result<String, am::AutomergeError> {
-        if let Some(heads) = heads {
-            Ok(self.doc.text_at(obj, heads)?)
+        if let Some(at) = at {
+            Ok(self.doc.text_at(obj, at)?)
         } else {
             Ok(self.doc.text(obj)?)
         }
@@ -1806,21 +1640,84 @@ impl Automerge {
     }
 }
 
+// Runs once at module instantiation (wasm-bindgen's `start` function). We
+// install a console-logging hook for hard aborts (instance termination) so
+// that even when wasm traps and the module is permanently torn down, the
+// failure is visible in the console rather than just surfacing as the
+// generic "Module terminated" error on every subsequent export call.
+//
+// Recoverable Rust panics surface as `PanicError` exceptions at the JS
+// boundary thanks to the `panic=unwind` build, so we don't install
+// `console_error_panic_hook`: the panic info already reaches the caller as
+// a thrown exception and there's no need to additionally log it.
+#[wasm_bindgen(start)]
+fn on_start() {
+    fn log_abort() {
+        web_sys::console::error_1(
+            &"automerge-wasm: WASM instance aborted; subsequent calls will throw \"Module terminated\""
+                .into(),
+        );
+    }
+    let _ = wasm_bindgen::__rt::set_on_abort(log_abort);
+}
+
+fn attested_option(options: &JsValue) -> Result<bool, error::BadAttestedOption> {
+    if options.is_null() || options.is_undefined() {
+        return Ok(false);
+    }
+    let Ok(value) = js_get(options, "attested") else {
+        return Ok(false);
+    };
+    if value.0.is_undefined() {
+        return Ok(false);
+    }
+    value.0.as_bool().ok_or(error::BadAttestedOption)
+}
+
+/// The fixed author and attestation requested by `create`/`load` options.
+enum DocumentAuthor {
+    Unattested(Option<Author<'static>>),
+    Attested(Author<'static>),
+}
+
+/// Resolve the author a document is created or loaded with.
+///
+/// Unattested documents take any `author` option, or none. An attested document
+/// requires an `author` option, and the author's bytes must form a usable
+/// Ed25519 key.
+fn document_author(options: &JsValue) -> Result<DocumentAuthor, error::AttestedAuthor> {
+    let attested = attested_option(options)?;
+    let author = js_get(options, "author")
+        .ok()
+        .and_then(|a| a.as_string())
+        .map(Author::try_from)
+        .transpose()
+        .map_err(error::BadAuthor::from)?;
+    if !attested {
+        return Ok(DocumentAuthor::Unattested(author));
+    }
+    Ok(DocumentAuthor::Attested(
+        author.ok_or(error::AttestedAuthor::Missing)?,
+    ))
+}
+
 // skip_typescript as the definition requires an optional argument so we define
 // the function in the typescript custom section at the top of the file
 #[wasm_bindgen(js_name = create, skip_typescript)]
-pub fn init(options: JsValue) -> Result<Automerge, error::BadActorId> {
-    console_error_panic_hook::set_once();
+pub fn init(options: JsValue) -> Result<Automerge, error::Create> {
     let actor = js_get(&options, "actor").ok().and_then(|a| a.as_string());
-    Automerge::new(actor)
+    let author = document_author(&options)?;
+    Automerge::new_with_author(actor, author)
 }
 
 // skip_typescript as the options argument is optional which can only be typed
 // in the typescript custom section
 #[wasm_bindgen(js_name = load, skip_typescript)]
+#[allow(deprecated)]
 pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load> {
     let data = data.to_vec();
     let actor = js_get(&options, "actor").ok().and_then(|a| a.as_string());
+    let author = document_author(&options)?;
     let unchecked = js_get(&options, "unchecked")
         .ok()
         .and_then(|v1| v1.as_bool())
@@ -1848,18 +1745,23 @@ pub fn load(data: Uint8Array, options: JsValue) -> Result<Automerge, error::Load
     } else {
         StringMigration::NoMigration
     };
-    let mut doc = am::AutoCommit::load_with_options(
-        &data,
-        am::LoadOptions::new()
-            .on_partial_load(on_partial_load)
-            .verification_mode(verification_mode)
-            .migrate_strings(string_migration)
-            .text_encoding(TextEncoding::Utf16CodeUnit),
-    )?;
+    let mut load_options = am::LoadOptions::new()
+        .on_partial_load(on_partial_load)
+        .verification_mode(verification_mode)
+        .migrate_strings(string_migration)
+        .text_encoding(TextEncoding::Utf16CodeUnit);
+    load_options = match author {
+        DocumentAuthor::Attested(author) => load_options
+            .attested(author)
+            .map_err(error::AttestedAuthor::from)?,
+        DocumentAuthor::Unattested(Some(author)) => load_options.author(author),
+        DocumentAuthor::Unattested(None) => load_options,
+    };
+    let mut doc = am::AutoCommit::load_with_options(&data, load_options)?;
     if let Some(s) = actor {
         let actor =
             automerge::ActorId::from(hex::decode(s).map_err(error::BadActorId::from)?.to_vec());
-        doc.set_actor(actor);
+        doc.set_actor(actor)?;
     }
     Ok(Automerge {
         doc,
@@ -2062,8 +1964,9 @@ struct Commit {
 }
 
 impl Commit {
-    fn into_change(self) -> Result<Change, error::BadCommitBytes> {
-        let change = Change::try_from(self.bytes.as_slice())?;
+    fn into_loaded_group(self) -> Result<am::LoadedGroup, error::BadCommitBytes> {
+        let parsed = Change::parse_with_signatures(&self.bytes)?;
+        let change = parsed.change();
         // Validate that JS metadata lines up with the supplied bytes. This keeps
         // Automerge's API shaped like Subduction's addCommits input while still
         // treating the encoded change as authoritative.
@@ -2076,7 +1979,7 @@ impl Commit {
         if change.deps() != self.parents.as_slice() {
             return Err(error::BadCommitBytes::ParentsMismatch);
         }
-        Ok(change)
+        Ok(am::LoadedGroup::from(parsed))
     }
 }
 
@@ -2233,7 +2136,7 @@ pub fn read_bundle(bundle: Uint8Array) -> Result<JsValue, error::ReadBundle> {
 }
 
 pub mod error {
-    use automerge::{AutomergeError, ObjType};
+    use automerge::{AnonymizeError, AutomergeError, ObjType};
     use js_sys::RangeError;
     use wasm_bindgen::JsValue;
 
@@ -2243,11 +2146,31 @@ pub mod error {
     };
 
     #[derive(Debug, thiserror::Error)]
+    #[error(transparent)]
+    pub struct Anonymize(#[from] AnonymizeError);
+
+    impl From<Anonymize> for JsValue {
+        fn from(error: Anonymize) -> Self {
+            RangeError::new(&error.to_string()).into()
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
     #[error("could not parse Actor ID as a hex string: {0}")]
     pub struct BadActorId(#[from] hex::FromHexError);
 
     impl From<BadActorId> for JsValue {
         fn from(s: BadActorId) -> Self {
+            RangeError::new(&s.to_string()).into()
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("could not parse Actor ID as a hex string: {0}")]
+    pub struct BadAuthor(#[from] automerge::error::InvalidAuthor);
+
+    impl From<BadAuthor> for JsValue {
+        fn from(s: BadAuthor) -> Self {
             RangeError::new(&s.to_string()).into()
         }
     }
@@ -2288,6 +2211,8 @@ pub mod error {
     pub enum Fragments {
         #[error(transparent)]
         BadLevelRange(#[from] BadFragmentLevelRange),
+        #[error(transparent)]
+        BadHeads(#[from] BadChangeHashes),
     }
 
     impl From<Fragments> for JsValue {
@@ -2314,6 +2239,68 @@ pub mod error {
         NotArray,
         #[error("bad commit input at index {0}: {1}")]
         BadElem(usize, BadJSCommit),
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("attested option must be a boolean")]
+    pub struct BadAttestedOption;
+
+    /// An attested document was created, loaded, or updated without a usable author.
+    #[derive(Debug, thiserror::Error)]
+    pub enum AttestedAuthor {
+        #[error(transparent)]
+        BadAttested(#[from] BadAttestedOption),
+        #[error(transparent)]
+        BadAuthor(#[from] BadAuthor),
+        #[error("attested documents require an author option")]
+        Missing,
+        #[error(transparent)]
+        Invalid(#[from] automerge::AttestationAuthorError),
+    }
+
+    impl From<AttestedAuthor> for JsValue {
+        fn from(e: AttestedAuthor) -> Self {
+            RangeError::new(&e.to_string()).into()
+        }
+    }
+
+    impl From<BadAttestedOption> for JsValue {
+        fn from(e: BadAttestedOption) -> Self {
+            RangeError::new(&e.to_string()).into()
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    pub enum Create {
+        #[error(transparent)]
+        BadActor(#[from] BadActorId),
+        #[error(transparent)]
+        AttestedAuthor(#[from] AttestedAuthor),
+        /// The configured actor is bound to another author in an attested document.
+        #[error(transparent)]
+        Actor(#[from] AutomergeError),
+    }
+
+    impl From<automerge::AttestationAuthorError> for Create {
+        fn from(e: automerge::AttestationAuthorError) -> Self {
+            Self::AttestedAuthor(AttestedAuthor::Invalid(e))
+        }
+    }
+
+    impl From<Create> for JsValue {
+        fn from(e: Create) -> Self {
+            RangeError::new(&e.to_string()).into()
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error(transparent)]
+    pub struct NotAttested(#[from] automerge::attestation::error::NotAttested);
+
+    impl From<NotAttested> for JsValue {
+        fn from(e: NotAttested) -> Self {
+            RangeError::new(&e.to_string()).into()
+        }
     }
 
     #[derive(Debug, thiserror::Error)]
@@ -2386,6 +2373,8 @@ pub mod error {
     pub enum AddFragments {
         #[error(transparent)]
         BadInputs(#[from] BadJSFragmentInputs),
+        #[error(transparent)]
+        BadBytes(#[from] automerge::InvalidFragmentBytes),
         #[error("error loading fragment bundles: {0}")]
         Load(#[from] AutomergeError),
     }
@@ -2401,9 +2390,13 @@ pub mod error {
         #[error(transparent)]
         BadActor(#[from] BadActorId),
         #[error(transparent)]
+        BadAuthor(#[from] BadAuthor),
+        #[error(transparent)]
         Automerge(#[from] AutomergeError),
         #[error(transparent)]
         BadChangeHashes(#[from] BadChangeHashes),
+        #[error(transparent)]
+        BadViewPoint(#[from] interop::error::BadViewPoint),
     }
 
     impl From<Fork> for JsValue {
@@ -2432,6 +2425,8 @@ pub mod error {
         Automerge(#[from] AutomergeError),
         #[error("bad heads: {0}")]
         BadHeads(#[from] interop::error::BadChangeHashes),
+        #[error(transparent)]
+        BadViewPoint(#[from] interop::error::BadViewPoint),
         #[error(transparent)]
         InvalidProp(#[from] interop::error::InvalidProp),
         #[error(transparent)]
@@ -2686,14 +2681,14 @@ pub mod error {
         Export(#[from] interop::error::Export),
         #[error(transparent)]
         Automerge(#[from] AutomergeError),
-        #[error("invalid before heads: {0}")]
-        InvalidBeforeHeads(interop::error::BadChangeHashes),
-        #[error("before heads were null or undefined")]
-        MissingBeforeHeads,
-        #[error("invalid after heads: {0}")]
-        InvalidAfterHeads(interop::error::BadChangeHashes),
-        #[error("after heads were null or undefined")]
-        MissingAfterHeads,
+        #[error("invalid before view point: {0}")]
+        InvalidBefore(interop::error::BadViewPoint),
+        #[error("before view point was null or undefined")]
+        MissingBefore,
+        #[error("invalid after view point: {0}")]
+        InvalidAfter(interop::error::BadViewPoint),
+        #[error("after view point was null or undefined")]
+        MissingAfter,
     }
 
     impl From<Diff> for JsValue {
@@ -2717,11 +2712,29 @@ pub mod error {
     }
 
     #[derive(Debug, thiserror::Error)]
+    pub enum ViewAt {
+        #[error(transparent)]
+        Export(#[from] interop::error::Export),
+        #[error(transparent)]
+        Invalid(#[from] interop::error::BadViewPoint),
+        #[error("view point was null or undefined")]
+        Missing,
+    }
+
+    impl From<ViewAt> for JsValue {
+        fn from(e: ViewAt) -> Self {
+            JsValue::from(e.to_string())
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
     pub enum Materialize {
         #[error(transparent)]
         Export(#[from] interop::error::Export),
-        #[error("bad heads: {0}")]
-        Heads(#[from] interop::error::BadChangeHashes),
+        #[error("invalid object ID: {0}")]
+        ImportObj(#[from] interop::error::ImportObj),
+        #[error("bad view point: {0}")]
+        ViewPoint(#[from] interop::error::BadViewPoint),
     }
 
     impl From<Materialize> for JsValue {
@@ -2742,14 +2755,26 @@ pub mod error {
         InvalidMoveCursor,
         #[error("cursors only valid on text - obj type: {0}")]
         InvalidObjType(ObjType),
-        #[error("bad heads: {0}")]
-        Heads(#[from] interop::error::BadChangeHashes),
+        #[error("invalid object ID: {0}")]
+        ImportObj(#[from] interop::error::ImportObj),
+        #[error("bad view point: {0}")]
+        ViewPoint(#[from] interop::error::BadViewPoint),
         #[error(transparent)]
         Automerge(#[from] AutomergeError),
     }
 
     impl From<Cursor> for JsValue {
         fn from(e: Cursor) -> Self {
+            RangeError::new(&e.to_string()).into()
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error(transparent)]
+    pub struct GenerateSyncMessage(#[from] AutomergeError);
+
+    impl From<GenerateSyncMessage> for JsValue {
+        fn from(e: GenerateSyncMessage) -> Self {
             RangeError::new(&e.to_string()).into()
         }
     }
@@ -2774,6 +2799,8 @@ pub mod error {
         Automerge(#[from] AutomergeError),
         #[error(transparent)]
         BadActor(#[from] BadActorId),
+        #[error(transparent)]
+        AttestedAuthor(#[from] AttestedAuthor),
     }
 
     impl From<Load> for JsValue {
@@ -2883,7 +2910,7 @@ pub mod error {
         #[error(transparent)]
         Export(#[from] interop::error::Export),
         #[error(transparent)]
-        BadHeads(#[from] interop::error::BadChangeHashes),
+        BadViewPoint(#[from] interop::error::BadViewPoint),
     }
 
     impl From<GetBlock> for JsValue {
@@ -2897,7 +2924,7 @@ pub mod error {
         #[error("invalid object id: {0}")]
         ImportObj(#[from] interop::error::ImportObj),
         #[error(transparent)]
-        BadHeads(#[from] interop::error::BadChangeHashes),
+        BadViewPoint(#[from] interop::error::BadViewPoint),
         #[error(transparent)]
         Export(#[from] interop::error::Export),
         #[error(transparent)]

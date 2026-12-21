@@ -1,18 +1,22 @@
 use hexane::PackError;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::{borrow::Cow, ops::Range};
 
 use super::{parse, shift_range, ChunkType, Header, RawColumns};
 
+use crate::actor::ActorList;
+use crate::author::Authors;
 use crate::change_graph::{ChangeGraph, ChangeGraphCols};
 use crate::op_set2::change::{ChangeCollector, CollectedChanges, OutOfMemory};
 use crate::op_set2::op_set::MarkOrderValidator;
 use crate::op_set2::{OpSet, ReadOpError};
 use crate::storage::columns::compression::Uncompressed;
 use crate::storage::ColumnSpec;
-use crate::{ActorId, Automerge, Change, ChangeHash, TextEncoding};
+use crate::{ActorId, Author, Automerge, Change, ChangeHash, TextEncoding};
 
 mod compression;
+#[cfg(test)]
+mod projection_tests;
 
 #[allow(dead_code)]
 pub(crate) enum CompressConfig {
@@ -26,7 +30,7 @@ pub(crate) struct Document<'a> {
     #[allow(dead_code)]
     compressed_bytes: Option<Cow<'a, [u8]>>,
     header: Header,
-    actors: Vec<ActorId>,
+    actors: ActorList,
     heads: Vec<ChangeHash>,
     pub(crate) op_metadata: RawColumns<Uncompressed>,
     op_bytes: Range<usize>,
@@ -112,7 +116,10 @@ impl<'a> Document<'a> {
                 let (i, heads) = parse::length_prefixed(parse::change_hash)(i)?;
                 let (i, change_meta) = RawColumns::parse::<ParseError>(i)?;
                 let (i, ops_meta) = RawColumns::parse::<ParseError>(i)?;
-                Ok((i, (actors, heads, change_meta, ops_meta)))
+                Ok((
+                    i,
+                    (ActorList::from_stored(actors), heads, change_meta, ops_meta),
+                ))
             },
             i,
         )?;
@@ -200,18 +207,57 @@ impl<'a> Document<'a> {
         let mut change_out = Vec::new();
         let change_metadata = change_graph.encode(&mut change_out);
 
-        // actors already sorted
-        let actors = op_set.actors.clone();
+        Self::from_encoded(
+            ActorList::from_stored(op_set.actors.to_vec()),
+            change_graph.heads().collect(),
+            change_graph.head_indexes().collect(),
+            (op_metadata, ops_out_b),
+            (change_metadata, change_out),
+            compress,
+        )
+    }
 
+    /// Encode a causal historical projection directly from the stored columns.
+    ///
+    /// The clock must be dependency-closed and aligned with the current actor
+    /// table. Visibility masks do not restrict the encoded historical operations.
+    pub(crate) fn at_clock(
+        op_set: &OpSet,
+        change_graph: &ChangeGraph,
+        clock: &crate::clock::SeqClock,
+        compress: CompressConfig,
+    ) -> Document<'static> {
+        let (op_metadata, ops_out_b) =
+            op_set.export_at_clock(&change_graph.clock_from_seq_clock(clock));
+        let mut change_out = Vec::new();
+        let (change_metadata, heads, head_indexes) =
+            change_graph.encode_at_clock(clock, &mut change_out);
+        Self::from_encoded(
+            ActorList::from_stored(op_set.actors.to_vec()),
+            heads,
+            head_indexes,
+            (op_metadata, ops_out_b),
+            (change_metadata, change_out),
+            compress,
+        )
+    }
+
+    fn from_encoded(
+        actors: ActorList,
+        heads: Vec<ChangeHash>,
+        head_indices: Vec<u64>,
+        ops: (RawColumns<Uncompressed>, Vec<u8>),
+        changes: (RawColumns<Uncompressed>, Vec<u8>),
+        compress: CompressConfig,
+    ) -> Document<'static> {
+        let (op_metadata, ops_out_b) = ops;
+        let (change_metadata, change_out) = changes;
         let mut data = Vec::with_capacity(ops_out_b.len() + change_out.len());
         leb128::write::unsigned(&mut data, actors.len() as u64).unwrap();
-        for actor in &actors {
+        for actor in actors.iter() {
             leb128::write::unsigned(&mut data, actor.to_bytes().len() as u64).unwrap();
             data.extend(actor.to_bytes());
         }
-
-        let heads = change_graph.heads().collect::<Vec<_>>();
-        let head_indices = change_graph.head_indexes().collect::<Vec<_>>();
 
         leb128::write::unsigned(&mut data, heads.len() as u64).unwrap();
         for head in &heads {
@@ -294,7 +340,23 @@ impl<'a> Document<'a> {
         self.header.checksum_valid()
     }
 
-    pub(crate) fn actors(&self) -> &[ActorId] {
+    /// Detach the parsed snapshot from its input buffer.
+    pub(crate) fn into_owned(self) -> Document<'static> {
+        Document {
+            bytes: Cow::Owned(self.bytes.into_owned()),
+            compressed_bytes: self.compressed_bytes.map(|c| Cow::Owned(c.into_owned())),
+            header: self.header,
+            actors: self.actors,
+            heads: self.heads,
+            op_metadata: self.op_metadata,
+            op_bytes: self.op_bytes,
+            change_metadata: self.change_metadata,
+            change_bytes: self.change_bytes,
+        }
+    }
+
+    /// The document's actor list, in the order it was stored.
+    pub(crate) fn actors(&self) -> &ActorList {
         &self.actors
     }
 
@@ -324,9 +386,10 @@ impl<'a> Document<'a> {
         &self,
         mode: VerificationMode,
         text_encoding: TextEncoding,
+        write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
     ) -> Result<Automerge, ReconstructError> {
         let mut op_set = OpSet::load(self, text_encoding)?;
-        let change_cols = ChangeGraphCols::load(self)?;
+        let change_cols = ChangeGraphCols::load(self, &op_set.actors)?;
 
         let mut index = op_set.index_builder();
 
@@ -342,13 +405,14 @@ impl<'a> Document<'a> {
         let (indexes, mut mark_order_validator) = index.finish();
         op_set.set_indexes(indexes);
 
-        let change_graph = change_cols.finalize(&changes.changes);
+        let mut authors = Authors::new(&op_set.actors);
+        let change_graph = change_cols.finalize(&changes.changes, &mut authors)?;
 
         debug_assert_eq!(changes.changes.len(), change_graph.len());
 
         debug_assert!(op_set.validate_top_index());
 
-        let doc = Automerge::from_parts(op_set, change_graph);
+        let doc = Automerge::from_parts(op_set, change_graph, authors, write_frontier);
 
         if let Some(err) = mark_order_validator.take_error() {
             Err(ReconstructError::InvalidMarkOrderDoc {
@@ -365,7 +429,7 @@ impl<'a> Document<'a> {
         text_encoding: TextEncoding,
     ) -> Result<Vec<Change>, ReconstructError> {
         let op_set = OpSet::load(self, text_encoding)?;
-        let change_cols = ChangeGraphCols::load(self)?;
+        let change_cols = ChangeGraphCols::load(self, &op_set.actors)?;
 
         let mut mark_order = MarkOrderValidator::default();
         let mut change_collector = ChangeCollector::try_new(&change_cols, &op_set)?;
@@ -398,6 +462,8 @@ pub(crate) enum ReconstructError {
     #[error(transparent)]
     PackErr(#[from] PackError),
     #[error(transparent)]
+    UnsortedActors(#[from] crate::actor::UnsortedActors),
+    #[error(transparent)]
     ReadOpErr(#[from] ReadOpError),
     #[error("invalid actor id {0}")]
     InvalidActorId(usize),
@@ -405,6 +471,10 @@ pub(crate) enum ReconstructError {
     InvalidColumnLength(ColumnSpec),
     #[error("max_op is lower than start_op")]
     InvalidMaxOp,
+    #[error("author provided for change with non-initial sequence number: {0}")]
+    AuthorOnNonInitialSeq(u64, ActorId),
+    #[error(transparent)]
+    AuthorConflict(#[from] crate::author::AuthorConflict),
     #[error("invalid mark operation order: {error_message}")]
     InvalidMarkOrderDoc {
         doc: Box<Automerge>,

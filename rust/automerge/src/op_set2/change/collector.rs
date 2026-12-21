@@ -11,6 +11,8 @@ use super::super::ValueMeta;
 use super::{length_prefixed_bytes, shift_range};
 use super::{ActorMapper, ChangeOpsColumns};
 
+use crate::actor::ActorTable;
+use crate::author::Authors;
 use crate::change_graph::{ChangeGraph, ChangeGraphCols};
 use crate::error::AutomergeError;
 use crate::op_set2::change::{write_change_ops, GetHash};
@@ -40,13 +42,11 @@ impl<'a> IndexedChangeCollector<'a> {
 
         while let Some(op) = iter.try_next()? {
             let op_id = op.id;
-            let op_is_counter = op.is_counter();
             let op_succ = op.succ();
 
             self.process_op(op);
 
             for id in op_succ {
-                self.index.process_succ(op_is_counter, id);
                 self.collector.process_succ(op_id, id);
             }
         }
@@ -63,7 +63,7 @@ impl<'a> IndexedChangeCollector<'a> {
         if flush {
             self.index.flush();
         }
-        self.index.process_op(&op);
+        self.index.process_op(&op, None);
         self.collector.process_op_internal(op, flush);
         if flush {
             self.collector.last = next;
@@ -603,7 +603,7 @@ impl<'a> ChangeCollector<'a> {
 
     pub(crate) fn from_bundle_changes(
         changes: Vec<BundleChange<'a>>,
-        actors: &'a [ActorId],
+        actors: &'a ActorTable,
     ) -> ChangeCollector<'a> {
         let changes = changes.into_iter().map(|c| c.into()).collect();
         Self::from_change_meta(changes, actors)
@@ -611,7 +611,7 @@ impl<'a> ChangeCollector<'a> {
 
     pub(crate) fn try_from_change_meta(
         mut changes: Vec<BuildChangeMetadata<'a>>,
-        actors: &'a [ActorId],
+        actors: &'a ActorTable,
     ) -> Result<ChangeCollector<'a>, OutOfMemory> {
         let mut builders = Vec::new();
         builders
@@ -647,7 +647,7 @@ impl<'a> ChangeCollector<'a> {
 
     pub(crate) fn from_change_meta(
         changes: Vec<BuildChangeMetadata<'a>>,
-        actors: &'a [ActorId],
+        actors: &'a ActorTable,
     ) -> ChangeCollector<'a> {
         Self::try_from_change_meta(changes, actors).unwrap()
     }
@@ -664,6 +664,7 @@ impl<'a> ChangeCollector<'a> {
     pub(crate) fn exclude_hashes_meta(
         op_set: &'a OpSet,
         change_graph: &'a ChangeGraph,
+        authors: &'a Authors,
         have_deps: &[ChangeHash],
     ) -> Vec<ChangeMetadata<'a>> {
         let changes = change_graph.get_build_metadata_clock(have_deps);
@@ -671,6 +672,7 @@ impl<'a> ChangeCollector<'a> {
             .into_iter()
             .map(|c| ChangeMetadata {
                 actor: Cow::Borrowed(&op_set.actors[c.actor]),
+                author: authors.get_author_for_actor(c.actor),
                 seq: c.seq,
                 start_op: c.start_op,
                 max_op: c.max_op,
@@ -690,6 +692,7 @@ impl<'a> ChangeCollector<'a> {
     pub(crate) fn meta_for_hashes<I>(
         op_set: &'a OpSet,
         change_graph: &'a ChangeGraph,
+        authors: &'a Authors,
         hashes: I,
     ) -> Result<Vec<ChangeMetadata<'a>>, AutomergeError>
     where
@@ -700,6 +703,7 @@ impl<'a> ChangeCollector<'a> {
             .into_iter()
             .map(|c| ChangeMetadata {
                 actor: Cow::Borrowed(&op_set.actors[c.actor]),
+                author: authors.get_author_for_actor(c.actor),
                 seq: c.seq,
                 start_op: c.start_op,
                 max_op: c.max_op,
@@ -878,7 +882,7 @@ impl<'a> ChangeCollector<'a> {
 
     pub(crate) fn unbundle(
         mut self,
-        actors: &[ActorId],
+        actors: &ActorTable,
         deps: &[ChangeHash],
     ) -> Result<Vec<Change>, Error> {
         let num_actors = actors.len();

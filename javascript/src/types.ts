@@ -13,11 +13,10 @@ export type {
   Mark,
   MarkRange,
   MarkPatch,
+  MarkValue,
   Patch,
   UnmarkPatch,
 } from "./wasm_types.js"
-
-export type MarkValue = string | number | null | boolean | Date | Uint8Array
 
 /**
  * An automerge document.
@@ -28,6 +27,12 @@ export type MarkValue = string | number | null | boolean | Date | Uint8Array
  */
 export type Doc<T> = { readonly [P in keyof T]: T[P] }
 
+/**
+ * The name of the operation which produced a set of patches, passed to a
+ * {@link PatchCallback} as {@link PatchInfo}'s `source`. Each value is the name
+ * of the library function that was called, such as `"change"` for
+ * {@link change} or `"receiveSyncMessage"` for {@link receiveSyncMessage}.
+ */
 export type PatchSource =
   | "from"
   | "emptyChange"
@@ -36,9 +41,22 @@ export type PatchSource =
   | "merge"
   | "loadIncremental"
   | "applyChanges"
+  | "maskAuthor"
+  | "revealAuthor"
   | "addCommits"
   | "addFragments"
+  | "insertSignatures"
   | "receiveSyncMessage"
+/**
+ * Information passed to a {@link PatchCallback} alongside the patches.
+ *
+ * @remarks
+ * `before` is the document before the operation and `after` the document
+ * after it. The patches describe how to get from one to the other. `source`
+ * names the operation that produced them.
+ *
+ * @typeParam T - The type of the value contained in the document
+ */
 export type PatchInfo<T> = {
   before: Doc<T>
   after: Doc<T>
@@ -59,12 +77,23 @@ export type PatchCallback<T> = (
 import { ImmutableString } from "./immutable_string.js"
 export { ImmutableString } from "./immutable_string.js"
 
+/**
+ * Any value that can be stored in a document: a {@link ScalarValue}, or a map
+ * or list of such values.
+ */
 export type AutomergeValue =
-  | ScalarValue
-  | { [key: string]: AutomergeValue }
-  | Array<AutomergeValue>
+  ScalarValue | { [key: string]: AutomergeValue } | Array<AutomergeValue>
 export type MapValue = { [key: string]: AutomergeValue }
 export type ListValue = Array<AutomergeValue>
+/**
+ * A value that can be stored in a document and is not a map or list.
+ *
+ * @remarks
+ * A `string` is stored as collaborative text. Wrap it in an
+ * {@link ImmutableString} to store it as a single value instead. Numbers can
+ * be wrapped in {@link Int}, {@link Uint} or {@link Float64} to choose how they
+ * are stored.
+ */
 export type ScalarValue =
   | string
   | number

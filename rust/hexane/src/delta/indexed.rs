@@ -44,9 +44,18 @@ impl<I: DeltaInner, C: Codec> WeightFn<I, C> for IndexedDeltaWeightFn {
     // weights as the runs go past instead.
     const ACCUMULATES: bool = true;
 
-    /// Incremental twin of [`compute_slab_agg`] to allow agg to be built
-    /// on slab load instead of on a second pass.
+    /// Incremental twin of [`compute_slab_agg`] — same endpoint math, with
+    /// `len == 0` standing in for the "no runs yet" min/max sentinels (an
+    /// empty weight stays `SlabAgg::default()`, matching `compute`).
     ///
+    /// Checked arithmetic: this runs on untrusted bytes during load, and
+    /// a within-slab partial overflowing `i64` is provably invalid — the
+    /// [`DeltaValue`](crate::delta::DeltaValue) domain contract bounds
+    /// all realized values to a 2^63-wide window, so offsets between
+    /// values in one slab always fit. Erroring here (instead of wrapping,
+    /// which hostile bytes can steer back into plausible-looking ranges)
+    /// is what lets [`DeltaColumn`] validate the finished aggregates per
+    /// *slab* rather than per run.
     #[inline]
     fn accumulate_run(w: &mut SlabAgg, count: usize, value: I::Get<'_>) -> Result<(), PackError> {
         let Some(v) = I::to_opt(value) else {
@@ -89,7 +98,8 @@ impl<I: DeltaInner, C: Codec> WeightFn<I, C> for IndexedDeltaWeightFn {
 /// `partial + count·v`.  Min/max are at the endpoints — no need to
 /// visit each intermediate item.
 fn compute_slab_agg<I: DeltaInner, C: Codec>(data: &[u8]) -> SlabAgg {
-    let mut decoder = <I as ColumnValueRef>::Encoding::<C>::decoder(data);
+    let mut decoder =
+        <I as ColumnValueRef>::Encoding::<C>::slab_decoder(data, crate::sealed::Trusted);
     let mut partial = 0i64;
     let mut min_off = i64::MAX;
     let mut max_off = i64::MIN;
@@ -103,11 +113,20 @@ fn compute_slab_agg<I: DeltaInner, C: Codec>(data: &[u8]) -> SlabAgg {
                 max_off = max_off.max(partial);
             }
             Some(v) => {
-                let first = partial + v;
-                let last = partial + v * run.count as i64;
+                // Wrapping, as the index's merges are: exact wherever the
+                // sums fit `i64`, as a column's values keep them. An edit
+                // can weigh a slab whose sums don't, for a moment: a
+                // delete that empties a slab's tail can merge it with the
+                // next slab before the delta that bridges them is
+                // written. The slab is weighed again once it is, and an
+                // edit that leaves values out of the domain panics
+                // (`check_span`); the loader rejects such data.
+                let span = v.wrapping_mul(run.count as i64);
+                let first = partial.wrapping_add(v);
+                let last = partial.wrapping_add(span);
                 min_off = min_off.min(first.min(last));
                 max_off = max_off.max(first.max(last));
-                partial += v * run.count as i64;
+                partial = last;
             }
         }
     }
@@ -135,8 +154,9 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
     /// behaviour for unrepresentable bounds.
     pub fn find_by_value(&self, target: T) -> FindByRange<'_, T, C> {
         match target.try_to_i64() {
-            Some(v) => self.find_by_range(v..v + 1),
-            None => self.find_by_range(0i64..0i64),
+            // inclusive: `v..v + 1` would overflow at `i64::MAX`
+            Some(v) => FindByRange::between(v, v, self),
+            None => FindByRange::default(),
         }
     }
 
@@ -146,17 +166,31 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
 
     /// Iterator over indices whose realized value lies in the half-open
     /// range `[range.start, range.end)` — matching Rust's `Range<T>`
-    /// and v0's `find_by_range` semantics.  Generic over any `X` that
-    /// can be converted to `i64` so callers can pass `u32`, `i64`, or the
-    /// delta's native `T` interchangeably.
+    /// and v0's `find_by_range` semantics.  Generic over any integer
+    /// type `X` so callers can pass `u32`, `i64`, or the delta's native
+    /// `T` interchangeably. Bounds needn't fit an `i64`:
+    /// `5u64..u64::MAX` finds every value from 5 up.
     pub fn find_by_range<X>(&self, range: Range<X>) -> FindByRange<'_, T, C>
     where
-        X: TryInto<i64>,
+        X: TryInto<i64> + PartialOrd + Default,
     {
-        match (range.start.try_into(), range.end.try_into()) {
-            (Ok(lo), Ok(hi)) => FindByRange::new(lo, hi, self),
-            _ => FindByRange::default(),
-        }
+        // a bound that doesn't fit an `i64` lies above every value if it
+        // is positive, below every value if negative
+        let start_above = range.start > X::default();
+        let end_above = range.end > X::default();
+        let lo = match range.start.try_into() {
+            Ok(lo) => lo,
+            Err(_) if start_above => return FindByRange::default(),
+            Err(_) => i64::MIN,
+        };
+        let hi = match range.end.try_into() {
+            // the last value in the range is `hi - 1`
+            Ok(hi) if hi > lo => hi - 1,
+            Ok(_) => return FindByRange::default(),
+            Err(_) if end_above => i64::MAX,
+            Err(_) => return FindByRange::default(),
+        };
+        FindByRange::between(lo, hi, self)
     }
 }
 
@@ -166,6 +200,7 @@ impl<T: DeltaValue, C: Codec> DeltaColumn<T, C> {
 /// RLE-encoded data.
 pub struct FindByRange<'a, T: DeltaValue, C: Codec = Leb128> {
     lo: i64,
+    /// inclusive
     hi: i64,
     slabs: &'a [Slab<TailOf<T::Inner, C>>],
     outer: Option<FindByValueRange<'a>>,
@@ -189,15 +224,20 @@ impl<'a, T: DeltaValue, C: Codec> FindByRange<'a, T, C> {
     /// If `hi <= lo` the returned iterator is empty.
     pub fn new(lo: i64, hi: i64, col: &'a DeltaColumn<T, C>) -> Self {
         if hi > lo {
-            Self {
-                lo,
-                hi,
-                slabs: &col.col.slabs,
-                outer: Some(col.col.find_by_value_range(lo, hi - 1)),
-                current: None,
-            }
+            Self::between(lo, hi - 1, col)
         } else {
             Self::default()
+        }
+    }
+
+    /// The values in `[lo, hi]`, inclusive; `lo <= hi`.
+    fn between(lo: i64, hi: i64, col: &'a DeltaColumn<T, C>) -> Self {
+        Self {
+            lo,
+            hi,
+            slabs: &col.col.slabs,
+            outer: Some(col.col.find_by_value_range(lo, hi)),
+            current: None,
         }
     }
 }
@@ -225,11 +265,12 @@ impl<T: DeltaValue, C: Codec> Iterator for FindByRange<'_, T, C> {
 }
 
 /// Scan of a single slab's RLE-encoded data for items whose realized
-/// value lies in `[lo, hi)`.  Uses the encoding's run decoder + O(1)
+/// value lies in `[lo, hi]`.  Uses the encoding's run decoder + O(1)
 /// arithmetic per repeat run (no per-item iteration).
 struct SlabScan<'a, C: Codec> {
     decoder: OptI64Decoder<'a, C>,
     lo: i64,
+    /// inclusive
     hi: i64,
     items_before: usize,
     prefix_before: i64,
@@ -243,7 +284,7 @@ struct SlabScan<'a, C: Codec> {
 impl<'a, C: Codec> SlabScan<'a, C> {
     fn new(data: &'a [u8], lo: i64, hi: i64, items_before: usize, prefix_before: i64) -> Self {
         Self {
-            decoder: OptI64Encoding::<C>::decoder(data),
+            decoder: OptI64Encoding::<C>::slab_decoder(data, crate::sealed::Trusted),
             lo,
             hi,
             items_before,
@@ -266,31 +307,39 @@ impl<C: Codec> Iterator for SlabScan<'_, C> {
             let count = run.count;
             if let Some(v) = run.value {
                 let a = self.prefix_before + self.partial; // f(k) = a + v*k for k in [1, count]
+                let step = v * count as i64;
                 if v == 0 {
-                    if a >= self.lo && a < self.hi {
+                    if a >= self.lo && a <= self.hi {
                         let start = self.items_before + self.item_idx;
                         self.pending = start..start + count;
                     }
                 } else {
-                    // Half-open constraint: lo ≤ a + v·k < hi.  Translate
-                    // to bounds on k (handling v sign).  i64 throughout —
-                    // realized values fit by construction.
-                    let lo_diff = self.lo - a;
-                    let hi_diff = self.hi - a;
-                    let (k_min, k_max) = if v > 0 {
-                        (div_ceil_i64(lo_diff, v), div_ceil_i64(hi_diff, v) - 1)
-                    } else {
-                        (div_floor_i64(hi_diff, v) + 1, div_floor_i64(lo_diff, v))
-                    };
-                    let k_start = k_min.max(1);
-                    let k_end = k_max.min(count as i64);
-                    if k_start <= k_end {
-                        let start = self.items_before + self.item_idx + (k_start as usize - 1);
-                        let len = (k_end - k_start + 1) as usize;
-                        self.pending = start..start + len;
+                    // Constraint: lo ≤ a + v·k ≤ hi, for bounds on k
+                    // (handling v's sign). The run's values `a + v` and
+                    // `a + v·count` are realized values, so they fit, and
+                    // so does the difference of `a` and any value between
+                    // them; `lo - a` itself can overflow. So clamp the
+                    // bounds to the run's values first.
+                    let (first, last) = (a + v, a + step);
+                    let (run_lo, run_hi) = if v > 0 { (first, last) } else { (last, first) };
+                    if run_lo <= self.hi && self.lo <= run_hi {
+                        let lo_diff = self.lo.max(run_lo) - a;
+                        let hi_diff = self.hi.min(run_hi) - a;
+                        let (k_min, k_max) = if v > 0 {
+                            (div_ceil_i64(lo_diff, v), div_floor_i64(hi_diff, v))
+                        } else {
+                            (div_ceil_i64(hi_diff, v), div_floor_i64(lo_diff, v))
+                        };
+                        let k_start = k_min.max(1);
+                        let k_end = k_max.min(count as i64);
+                        if k_start <= k_end {
+                            let start = self.items_before + self.item_idx + (k_start as usize - 1);
+                            let len = (k_end - k_start + 1) as usize;
+                            self.pending = start..start + len;
+                        }
                     }
                 }
-                self.partial += v * count as i64;
+                self.partial += step;
             }
             self.item_idx += count;
         }
@@ -470,6 +519,124 @@ mod tests {
             let got: Vec<usize> = col.find_by_value(v).collect();
             let want = reference_find(&values, v);
             assert_eq!(got, want, "find_by_value({v})");
+        }
+    }
+
+    // `find_by_value(v)` searched `v..v + 1`, which overflows for
+    // `i64::MAX` (and a `u64` column's largest value), and the scan of a
+    // run subtracted the run's starting value from the range's bounds,
+    // which overflows for a bound far from the column's values. Debug
+    // builds panicked, and release builds missed matches. And a bound
+    // that doesn't fit an `i64` found nothing: `5u64..u64::MAX` missed
+    // every value from 5 up. Such a bound lies above every value if
+    // positive, below every value if negative.
+
+    proptest::proptest! {
+        /// Over columns of rising and falling runs of small and large
+        /// deltas, reaching the ends of `i64`, `find_by_range` over every
+        /// pair of bounds near the values and at and past the ends of
+        /// `i64`, and `find_by_value` of each value, match a linear scan.
+        /// So do they on a `u64` column of the same values, where those
+        /// fit, with bounds up to `u64::MAX`, and `find_by_range` on a
+        /// `u32` column, with `usize` bounds up to `usize::MAX`.
+        #[test]
+        fn find_matches_a_scan_at_the_ends_of_i64(
+            start in proptest::sample::select(vec![i64::MIN, -(1i64 << 62), 0, 1 << 62, i64::MAX]),
+            runs in proptest::collection::vec(
+                (
+                    proptest::sample::select(vec![
+                        0i64,
+                        1,
+                        5,
+                        -7,
+                        1 << 61,
+                        -(1 << 61),
+                        (1 << 62) - 1,
+                        -(1 << 62),
+                    ]),
+                    1..4usize,
+                ),
+                0..4,
+            ),
+            max_seg in proptest::sample::select(vec![2usize, 64]),
+        ) {
+            use proptest::prop_assert_eq;
+            let values = crate::delta::tests::delta_runs(start, &runs);
+            let mut col = DeltaColumn::<i64>::with_max_segments(max_seg);
+            col.splice(0, 0, values.iter().copied());
+
+            // bounds needn't fit an `i64`: one past it is above or below
+            // every value
+            let (min, max, far) = (i64::MIN as i128, i64::MAX as i128, 1i128 << 70);
+            let mut bounds = vec![-far, min - 1, min, min + 1, -1, 0, 1, max - 1, max, max + 1, far];
+            for &v in &values {
+                let v = v as i128;
+                bounds.extend([v - 1, v, v + 1]);
+            }
+            let scan = |lo: i128, hi: i128| -> Vec<usize> {
+                (0..values.len())
+                    .filter(|&i| lo <= values[i] as i128 && (values[i] as i128) < hi)
+                    .collect()
+            };
+            for &lo in &bounds {
+                for &hi in &bounds {
+                    let got: Vec<usize> = col.find_by_range(lo..hi).collect();
+                    prop_assert_eq!(got, scan(lo, hi), "{}..{} in {:?}", lo, hi, values);
+                }
+            }
+            for &v in &values {
+                let got: Vec<usize> = col.find_by_value(v).collect();
+                let want: Vec<usize> = (0..values.len()).filter(|&i| values[i] == v).collect();
+                prop_assert_eq!(got, want, "find_by_value({}) in {:?}", v, values);
+            }
+
+            if values.iter().all(|&v| v >= 0) {
+                let unsigned: Vec<u64> = values.iter().map(|&v| v as u64).collect();
+                let mut col = DeltaColumn::<u64>::with_max_segments(max_seg);
+                col.splice(0, 0, unsigned.iter().copied());
+                for &v in &unsigned {
+                    let got: Vec<usize> = col.find_by_value(v).collect();
+                    let want: Vec<usize> = (0..unsigned.len()).filter(|&i| unsigned[i] == v).collect();
+                    prop_assert_eq!(got, want, "find_by_value({}) in {:?}", v, unsigned);
+                }
+                let top = i64::MAX as u64;
+                let mut bounds = vec![0, 1, top - 1, top, top + 1, u64::MAX - 1, u64::MAX];
+                for &v in &unsigned {
+                    bounds.extend([v.saturating_sub(1), v, v + 1]);
+                }
+                for &lo in &bounds {
+                    for &hi in &bounds {
+                        let got: Vec<usize> = col.find_by_range(lo..hi).collect();
+                        let want: Vec<usize> = (0..unsigned.len())
+                            .filter(|&i| lo <= unsigned[i] && unsigned[i] < hi)
+                            .collect();
+                        prop_assert_eq!(got, want, "{}..{} in {:?}", lo, hi, unsigned);
+                    }
+                }
+            }
+
+            // a bound of another type than the column's, here `usize` on
+            // a `u32` column, where `usize::MAX` doesn't fit an `i64` on
+            // 64-bit targets
+            if values.iter().all(|&v| u32::try_from(v).is_ok()) {
+                let small: Vec<u32> = values.iter().map(|&v| v as u32).collect();
+                let mut col = DeltaColumn::<u32>::with_max_segments(max_seg);
+                col.splice(0, 0, small.iter().copied());
+                let mut bounds = vec![0usize, 1, u32::MAX as usize, i64::MAX as usize, usize::MAX];
+                for &v in &small {
+                    let v = v as usize;
+                    bounds.extend([v.saturating_sub(1), v, v + 1]);
+                }
+                for &lo in &bounds {
+                    for &hi in &bounds {
+                        let got: Vec<usize> = col.find_by_range(lo..hi).collect();
+                        let want: Vec<usize> = (0..small.len())
+                            .filter(|&i| lo <= small[i] as usize && (small[i] as usize) < hi)
+                            .collect();
+                        prop_assert_eq!(got, want, "{}..{} in {:?}", lo, hi, small);
+                    }
+                }
+            }
         }
     }
 }

@@ -7,8 +7,9 @@ use automerge::{
     ScalarValue, ROOT,
 };
 
+#[allow(deprecated)]
 fn commit_as(doc: &mut AutoCommit, actor: &[u8]) {
-    doc.set_actor(ActorId::from(actor.to_vec()));
+    doc.set_actor(ActorId::from(actor.to_vec())).unwrap();
     doc.commit();
 }
 
@@ -77,16 +78,23 @@ fn zero_width_unmark_on_empty_text_sync_from_fuzz_trace() {
 
     let mut left_state = sync::State::new();
     let mut right_state = sync::State::new();
-    let message = left.sync().generate_sync_message(&mut left_state).unwrap();
+    let message = left
+        .sync()
+        .unwrap()
+        .generate_sync_message(&mut left_state)
+        .unwrap();
     right
         .sync()
+        .unwrap()
         .receive_sync_message(&mut right_state, message)
         .unwrap();
     let message = right
         .sync()
+        .unwrap()
         .generate_sync_message(&mut right_state)
         .unwrap();
     left.sync()
+        .unwrap()
         .receive_sync_message(&mut left_state, message)
         .unwrap();
 }

@@ -57,6 +57,20 @@ describe("Automerge", () => {
       doc.commit();
     });
 
+    it("should anonymize a document without modifying the source", () => {
+      const doc = create({ actor: "01020304" });
+      doc.put("_root", "private-key", "secret value");
+      doc.commit("private commit message", 1_700_000_000);
+
+      const anonymized = doc.anonymize();
+
+      assert.deepEqual(doc.get("_root", "private-key"), "secret value");
+      assert.deepEqual(anonymized.get("_root", "private-key"), undefined);
+      assert.equal(anonymized.keys("_root").length, 1);
+      assert.equal(anonymized.getChanges([]).length, doc.getChanges([]).length);
+      assert.doesNotThrow(() => load(anonymized.save()));
+    });
+
     it("getting a nonexistent prop does not throw an error", () => {
       const doc = create();
       const root = "_root";
@@ -526,6 +540,18 @@ describe("Automerge", () => {
 
       assert.deepEqual(C.getWithType("_root", "text"), ["text", "1@aabbcc"]);
       assert.deepEqual(C.text(At), "hell! world");
+    });
+
+    it("should round floats to an int if they're exactly that integer", () => {
+      const doc: Automerge = create({ actor: "aabbcc" });
+      // Highest double that isn't 1.0
+      doc.put("_root", "almostOne", 0.9999999999999999);
+      doc.put("_root", "one", 1.0);
+      doc.put("_root", "twentysix", 26.0);
+
+      assert.deepEqual(doc.getWithType("_root", "almostOne"), ["f64", 0.9999999999999999]);
+      assert.deepEqual(doc.getWithType("_root", "one"), ["int", 1]);
+      assert.deepEqual(doc.getWithType("_root", "twentysix"), ["int", 26]);
     });
   });
 
@@ -2692,5 +2718,109 @@ describe("Automerge", () => {
         assert.deepEqual(changes[i].startOp, meta[i].startOp);
       }
     });
+  });
+  describe("author", () => {
+    it("author is fixed at creation and changed by forking", () => {
+      const source = create();
+      source.put("/", "key", "val1");
+      source.commit();
+      const actor1 = source.getActorId();
+      const doc = source.forkWithAuthor("ffff");
+      assert.equal(source.getAuthor(), null);
+      assert.equal(doc.getAuthor(), "ffff");
+      const actor2 = doc.getActorId();
+      assert.notEqual(actor1, actor2)
+      doc.put("/", "key", "val2");
+      doc.commit();
+      let change1 = decodeChange(doc.getLastLocalChange() as Uint8Array)
+      assert.equal(change1.author, "ffff");
+      doc.put("/", "key", "val3");
+      doc.commit();
+      let change2 = decodeChange(doc.getLastLocalChange() as Uint8Array)
+      assert.equal(change2.author, undefined);
+      assert.deepEqual(doc.getAuthors(),["ffff"]);
+      assert.equal(doc.getAuthorForActor(actor2),"ffff");
+      assert.deepEqual(doc.getActorsForAuthor("ffff"),[actor2]);
+    });
+
+    it("authors can be masked", () => {
+      let doc = create({ author: "ffff" });
+      doc.put("/", "key1", "val1");
+
+      doc = doc.forkWithAuthor("aaaa");
+      doc.put("/", "key2", "val2");
+      let heads1 = doc.getHeads();
+      doc.put("/", "key3", "val3");
+
+      doc.updateDiffCursor();
+      assert.equal(doc.isAuthorMasked("aaaa"), false);
+      assert.equal(doc.maskAuthor("aaaa", heads1), undefined);
+      assert.equal(doc.isAuthorMasked("aaaa"), true);
+      let patches1 = doc.diffIncremental();
+      assert.deepEqual(patches1, [{action:'del',path:['key3']}]);
+      assert.deepEqual(doc.diffIncremental(), []);
+
+      assert.equal(doc.revealAuthor("aaaa"), undefined);
+      assert.equal(doc.isAuthorMasked("aaaa"), false);
+      let patches2 = doc.diffIncremental();
+      assert.deepEqual(patches2, [{action:'put',path:['key3'],value:'val3'}])
+
+      let heads2 = doc.getHeads();
+      doc = doc.forkWithAuthor("bbbb");
+      doc.put("/", "key2", "val2a");
+      doc.put("/", "key3", "val3a");
+
+      doc.updateDiffCursor();
+      doc.maskAuthor("aaaa", heads1);
+      let patches3 = doc.diffIncremental();
+      assert.deepEqual(patches3, []);
+
+      doc.revealAuthor("aaaa");
+      let patches4 = doc.diffIncremental();
+      assert.deepEqual(patches4, [])
+
+      doc.maskAuthor("bbbb", heads2);
+      let patches5 = doc.diffIncremental();
+      assert.deepEqual(patches5, [{action:'put',path:['key2'],value:'val2'},
+                                  {action:'put',path:['key3'],value:'val3'}]);
+
+      doc.revealAuthor("bbbb");
+      let patches6 = doc.diffIncremental();
+      assert.deepEqual(patches6, [{action:'put',path:['key2'],value:'val2a'},
+                                  {action:'put',path:['key3'],value:'val3a'}]);
+    })
+
+    it("masked values are reflected in materialize", () => {
+      let d1 = {
+        counter: 11, key1: 'val1', list: [ 1, 2, 3, 4 ], text: 'hello world'
+      }
+      let d2 = {
+        counter: 13, key1: 'val2', list: [ 1, 2, 3, 'cat', 4 ], text: 'hello big world'
+      }
+
+      let doc = create({ author: "ffff" });
+      doc.put("/", "key1", "val1");
+      doc.put("/", "counter", 10, "counter");
+      doc.increment("/", "counter", 1);
+      let list = doc.putObject("/", "list", [1,2,3,4]);
+      let text = doc.putObject("/", "text", "hello world");
+      let heads1 = doc.getHeads();
+
+      assert.deepEqual(doc.materialize(), d1);
+
+      doc = doc.forkWithAuthor("aaaa");
+      doc.put("/", "key1", "val2");
+      doc.increment("/", "counter", 2);
+      doc.insert(list, 3, "cat");
+      doc.splice(text, 6, 0, "big ");
+
+      assert.deepEqual(doc.materialize(), d2);
+
+      doc.maskAuthor("aaaa", heads1);
+      assert.deepEqual(doc.materialize(), d1);
+
+      doc.revealAuthor("aaaa");
+      assert.deepEqual(doc.materialize(), d2);
+    })
   });
 });
