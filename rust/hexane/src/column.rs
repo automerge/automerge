@@ -734,11 +734,16 @@ impl<'a, T: ColumnValueRef, C: Codec> Iter<'a, T, C> {
 
 // ── copy_ranges support ─────────────────────────────────────────────────────
 
+/// Below this many source slabs, inverting never pays.
+const INVERT_MIN_SLABS: usize = 8;
+
 /// Execution strategy for `copy_ranges`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CopyStrategy {
     Direct,
     Invert,
+    /// All of a small source into an empty destination: move it in.
+    Take,
 }
 
 /// Safety factor favouring Direct in [`Column::copy_strategy`].  The
@@ -1277,6 +1282,33 @@ where
         Self::load_iter(data, opts).finalize()
     }
 
+    /// Load the column of exactly `n` items at the front of `data`, and
+    /// return it with the number of bytes it took.
+    ///
+    /// For columns written back to back with no lengths between them.
+    /// Errors if a run crosses the `n`th item, the data ends first, or
+    /// the column's bytes do not load.
+    pub fn load_exactly_n(n: usize, data: &[u8]) -> Result<(Self, usize), PackError> {
+        Self::load_iter_exactly_n(n, data).finalize_counted()
+    }
+
+    /// The streaming form of [`load_exactly_n`](Self::load_exactly_n): see
+    /// [`load_iter`](Self::load_iter).
+    pub fn load_iter_exactly_n(n: usize, data: &[u8]) -> ColumnLoadIter<'_, T, C, WF, Idx> {
+        ColumnLoadIter {
+            iter: T::Encoding::<C>::load_iter_exactly_n(data, n, DEFAULT_MAX_SEG),
+            fill: None,
+            fill_emitted: false,
+            length: Some(n),
+            max_segments: DEFAULT_MAX_SEG,
+            weights: Vec::new(),
+            cur_weight: WF::Weight::default(),
+            cur_emitted: 0,
+            failed: false,
+            _phantom: PhantomData,
+        }
+    }
+
     /// Streaming load: decode + validate the saved bytes run by run while
     /// the column's slabs build underneath (the loader's byte-copy
     /// mechanics), then [`finalize`](ColumnLoadIter::finalize) into the
@@ -1724,8 +1756,7 @@ where
         if splices.is_empty() {
             return;
         }
-        let ranges: Vec<Range<usize>> = splices.iter().map(|sp| sp.range.clone()).collect();
-        let strategy = self.copy_strategy(&src, &ranges, splices.len());
+        let strategy = self.copy_strategy_for(&src, &splices);
         self.copy_splices_with(src, &splices, strategy);
     }
 
@@ -1755,6 +1786,7 @@ where
                 }
                 e.finish();
             }
+            CopyStrategy::Take => self.swap_contents(&mut src),
             CopyStrategy::Invert => {
                 // keep src's slabs: swap, drop the gaps (interior slabs
                 // undecoded), then splice the old column's kept
@@ -1775,6 +1807,22 @@ where
         }
     }
 
+    /// Strategy for copying normalized `splices` out of `src`.
+    pub(crate) fn copy_strategy_for(&self, src: &Self, splices: &[Splice]) -> CopyStrategy {
+        if src.slabs.len() >= INVERT_MIN_SLABS {
+            let ranges: Vec<Range<usize>> = splices.iter().map(|sp| sp.range.clone()).collect();
+            return self.copy_strategy(src, &ranges, splices.len());
+        }
+        // Moving a large source in keeps its slab layout, which made later
+        // edits slower than re-encoding it; only small sources are moved.
+        let takes_all = self.is_empty() && matches!(splices, [sp] if sp.range == (0..src.len()));
+        if takes_all && self.max_segments == src.max_segments {
+            CopyStrategy::Take
+        } else {
+            CopyStrategy::Direct
+        }
+    }
+
     /// Decide direct vs inverted for [`copy_ranges`](Self::copy_ranges)
     /// from stored per-slab item/segment counts — O(slabs), no data
     /// decoded.
@@ -1786,7 +1834,7 @@ where
     ) -> CopyStrategy {
         // Inverting keeps src's slabs, built under src's segment
         // budget — only sound when the budgets match.
-        if self.max_segments != src.max_segments || src.slabs.len() < 8 {
+        if self.max_segments != src.max_segments || src.slabs.len() < INVERT_MIN_SLABS {
             return CopyStrategy::Direct;
         }
 
@@ -1859,7 +1907,7 @@ where
                 use crate::shift::Shiftable;
                 self.splice_runs(index, del, src.iter().runs().ranges(ranges));
             }
-            CopyStrategy::Invert => {
+            CopyStrategy::Invert | CopyStrategy::Take => {
                 let old_len = self.len();
                 self.swap_contents(&mut src);
                 self.retain_ranges(&ranges);
@@ -1973,6 +2021,9 @@ where
 
 // ── ColumnLoadIter ──────────────────────────────────────────────────────────
 
+/// A loaded column and the number of bytes it was read from.
+pub type Counted<T> = (T, usize);
+
 /// Streaming column load — see [`Column::load_iter`].
 ///
 /// Yields the input's runs while the slabs build underneath. The input
@@ -2070,17 +2121,24 @@ where
     /// Drain and validate whatever was not pulled, apply the length check
     /// from the load options, and return the finished column.
     pub fn finalize(self) -> Result<Column<T, C, WF, Idx>, PackError> {
+        Ok(self.finalize_counted()?.0)
+    }
+
+    /// [`finalize`](Self::finalize), also returning the number of bytes
+    /// read.
+    pub fn finalize_counted(self) -> Result<Counted<Column<T, C, WF, Idx>>, PackError> {
         self.finalize_with(|_| Ok(()))
     }
 
-    /// Like [`finalize`](Self::finalize), but runs `check` over every
-    /// slab's weight (in column order) *before* any weight enters the
-    /// index — so callers can validate aggregates (e.g. delta domain
-    /// bounds) before they reach the index's merge arithmetic.
+    /// Like [`finalize_counted`](Self::finalize_counted), but runs
+    /// `check` over every slab's weight (in column order) *before* any
+    /// weight enters the index — so callers can validate aggregates (e.g.
+    /// delta domain bounds) before they reach the index's merge
+    /// arithmetic.
     pub(crate) fn finalize_with(
         mut self,
         mut check: impl FnMut(&WF::Weight) -> Result<(), PackError>,
-    ) -> Result<Column<T, C, WF, Idx>, PackError> {
+    ) -> Result<Counted<Column<T, C, WF, Idx>>, PackError> {
         use crate::encoding::LoadIterApi;
         if self.failed {
             return Err(PackError::BadFormat);
@@ -2094,13 +2152,13 @@ where
                 check(&w)?;
             }
             if len == 0 {
-                return Ok(Column::with_max_segments(self.max_segments));
+                return Ok((Column::with_max_segments(self.max_segments), 0));
             }
             let mut col = Column::fill(len, value);
             // `fill` makes one slab of at most two segments, within any
             // budget `load_iter` accepts
             col.max_segments = self.max_segments;
-            return Ok(col);
+            return Ok((col, 0));
         }
         if WF::ACCUMULATES {
             // `iter.finalize()` below drains and validates whatever is
@@ -2108,9 +2166,9 @@ where
             // accumulating weights need every run to pass through
             // `attribute`, so eat the tail here first (the finalize
             // below then only flushes the last slab)
-            while self.try_next_run()?.is_some() {}
+            while self.next_run_inner()?.is_some() {}
         }
-        let slabs = self.iter.finalize()?;
+        let (slabs, read) = self.iter.finalize_counted()?;
         let total_len: usize = slabs.iter().map(|s| s.len).sum();
         if let Some(expected) = self.length {
             if total_len != expected {
@@ -2136,14 +2194,17 @@ where
             WF::check_total(&weights, total_len)?;
         }
         let index = Idx::from_weights(weights);
-        Ok(Column {
-            slabs,
-            index,
-            total_len,
-            max_segments: self.max_segments,
-            counter: 0,
-            _phantom: PhantomData,
-        })
+        Ok((
+            Column {
+                slabs,
+                index,
+                total_len,
+                max_segments: self.max_segments,
+                counter: 0,
+                _phantom: PhantomData,
+            },
+            read,
+        ))
     }
 }
 

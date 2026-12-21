@@ -329,6 +329,7 @@ impl<T: ItemPerValue> Unshift<T> {
 impl<T: Iterator> Iterator for Unshift<T> {
     type Item = T::Item;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.hidden {
             return None;

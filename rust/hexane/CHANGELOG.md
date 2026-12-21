@@ -1,3 +1,45 @@
+## 1.0.0-alpha.7
+
+### Breaking
+
+* `ColumnEncoding` has a required `load_iter_exactly_n`, and `LoadIterApi`
+  a required `finalize_counted` (`finalize` is now provided). Only custom
+  encodings are affected.
+
+### Added
+
+* `load_exactly_n` and `load_iter_exactly_n` on `Column`, `PrefixColumn`
+  and `DeltaColumn` (and `load_exactly_n` on `RawColumn`) load the column of
+  exactly `n` items at the front of a buffer and return the bytes it took,
+  for columns written back to back with no lengths between them.
+  `finalize_counted` on the load iterators returns the same count.
+
+* `DeltaEncoder::append_run` and `DeltaEncoderState::append_run` append a
+  whole `DeltaRun` in two appends, however long it is.
+* `RawColumn::extend_range_to` appends a byte range of the column to a buffer.
+* `RawColumnIter::try_take` and `try_skip`, which fail rather than panic when
+  a read would run past the end of the column.
+* `FindByRange::next_range` yields matching rows a run at a time.
+* A `debug` feature: `debug_slabs()` and `debug_index()` on `Column`,
+  `PrefixColumn` and `DeltaColumn`.
+
+### Changed
+
+* The slab index B-tree branches 32 ways instead of 64.
+* Splices allocate less: an empty column allocates no B-tree, and
+  `copy_ranges` into an empty column moves a small source in whole.
+* `seek_to_value` on a sorted window of a delta column binary-searches the
+  window's slabs when the column-wide descent misses.
+* `DeltaDecoder` wraps its running sum, so malformed bytes give wrong values
+  rather than an overflow panic. Check untrusted bytes with
+  `DeltaDecoder::try_new`.
+
+### Fixed
+
+* The `log!` macro no longer needs `__log` in scope at the call site.
+* A splice adding more than B³ slabs at once no longer leaves a root with more
+  than B children.
+
 ## 1.0.0-alpha.6
 
 ### Breaking
