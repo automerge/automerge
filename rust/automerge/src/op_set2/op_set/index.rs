@@ -651,9 +651,11 @@ impl IndexBuilder {
             self.text.append_n(None, run.count);
         } else if run.meta.type_code() != ValueType::String {
             self.text.append_n(Some(objrep), run.count);
-        } else if run.meta.length() == 1 {
-            // a 1-byte utf8 string is ascii: width 1 in every encoding
-            self.text.append_n(Some(1), run.count);
+        } else if run.meta.length() <= 1 {
+            // a string of at most one utf8 byte is that many ascii characters
+            // wide in every encoding
+            self.text
+                .append_n(Some(run.meta.length() as u32), run.count);
         } else {
             for i in 0..run.count {
                 let w = self.str_width(run, i, objrep, rare)?;
@@ -679,7 +681,7 @@ impl IndexBuilder {
             }
         } else {
             let width = if run.meta.type_code() == ValueType::String {
-                1 // ascii, see above
+                run.meta.length() as u32 // ascii, see above
             } else {
                 objrep
             };
@@ -1247,6 +1249,18 @@ mod tests {
         tx.commit();
         doc1.merge(&mut doc2).unwrap();
         assert_builders_match(&doc1);
+
+        let mut doc = Automerge::new();
+        let mut tx = doc.transaction();
+        tx.put(ROOT, "a", "").unwrap();
+        tx.put(ROOT, "b", "").unwrap();
+        let text = tx.put_object(ROOT, "t", ObjType::Text).unwrap();
+        tx.splice_text(&text, 0, 0, "ab").unwrap();
+        tx.put(&text, 1, "").unwrap();
+        tx.insert(&text, 0, "").unwrap();
+        tx.insert(&text, 0, "").unwrap();
+        tx.commit();
+        assert_builders_match(&doc);
 
         let mut doc = Automerge::new();
         let mut tx = doc.transaction();
