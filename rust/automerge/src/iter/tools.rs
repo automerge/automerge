@@ -646,6 +646,14 @@ impl<'a, I: Iterator + Debug + Clone> DiffIter<'a, I, TopIter<'a>> {
     }
 }
 
+// one item per op position, so an `Unshift` over it keeps its lookahead
+impl<I, S> hexane::ItemPerValue for DiffIter<'_, I, S>
+where
+    I: Iterator + Debug + Clone + Shiftable,
+    S: Skipper + Shiftable + Debug,
+{
+}
+
 impl<I, S> Shiftable for DiffIter<'_, I, S>
 where
     I: Iterator + Debug + Clone + Shiftable,

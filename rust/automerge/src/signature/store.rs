@@ -241,4 +241,5 @@ impl SignatureStore {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests;

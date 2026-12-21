@@ -2,6 +2,8 @@
 //! A missing hash silently drops a loose commit from `fragments` rather
 //! than erroring, so these tests pin the counts.
 
+#![allow(deprecated)]
+
 use automerge::ROOT;
 
 use automerge::next::transaction::CommitOptions;

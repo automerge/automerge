@@ -943,6 +943,7 @@ fn advance_heads(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::parse::Input;

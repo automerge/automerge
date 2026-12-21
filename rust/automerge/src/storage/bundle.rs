@@ -1134,7 +1134,68 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// `chunk`, one bundle, with column `at` of its change section (`ops ==
+/// false`) or op section replaced by `new` of it, and the layout entry of
+/// that column. Both sections are written uncompressed and the checksum is
+/// fixed up. `None` if the section does not hold column `at`.
 #[cfg(test)]
+pub(crate) fn replace_bundle_column(
+    chunk: &[u8],
+    ops: bool,
+    at: usize,
+    new: &dyn Fn(&[u8]) -> Vec<u8>,
+) -> Option<(Vec<u8>, &'static wire::Col)> {
+    use crate::op_set2::columns::BundleOpColumns;
+    let (_, header) =
+        Header::parse::<crate::storage::chunk::error::Header>(parse::Input::new(chunk)).ok()?;
+    let body = &chunk[header.data_bytes()];
+    let mut c = Cursor(body);
+    c.actors().ok()?;
+    c.named().ok()?;
+    let prefix = &body[..body.len() - c.0.len()];
+    let (change_rows, change_bytes, _) = c.section().ok()?;
+    let (op_rows, op_bytes, _) = c.section().ok()?;
+    let rest = c.0;
+    let (layout, rows, bytes): (&'static [wire::Col], usize, &[u8]) = if ops {
+        (&wire::OP_COLS, op_rows, &op_bytes)
+    } else {
+        (&wire::CHANGE_COLS, change_rows, &change_bytes)
+    };
+    let ranges = if ops {
+        wire::load_section(layout, rows, bytes, &mut BundleOpColumns::default())
+    } else {
+        wire::load_section(layout, rows, bytes, &mut builder::ChangeColumns::default())
+    }
+    .ok()?;
+    let range = ranges.get(at)?.clone();
+    let replaced = [
+        &bytes[..range.start],
+        &new(&bytes[range.clone()]),
+        &bytes[range.end..],
+    ]
+    .concat();
+    let section = |out: &mut Vec<u8>, rows: usize, bytes: &[u8]| {
+        leb128::write::unsigned(out, rows as u64).unwrap();
+        leb128::write::unsigned(out, (bytes.len() as u64) << 1).unwrap();
+        out.extend_from_slice(bytes);
+    };
+    let mut data = prefix.to_vec();
+    if ops {
+        section(&mut data, change_rows, &change_bytes);
+        section(&mut data, op_rows, &replaced);
+    } else {
+        section(&mut data, change_rows, &replaced);
+        section(&mut data, op_rows, &op_bytes);
+    }
+    data.extend_from_slice(rest);
+    let mut out = Vec::new();
+    Header::new(ChunkType::Bundle, &data).write(&mut out);
+    out.extend(data);
+    Some((out, &layout[at]))
+}
+
+#[cfg(test)]
+#[allow(deprecated)]
 mod tests {
 
     use super::*;

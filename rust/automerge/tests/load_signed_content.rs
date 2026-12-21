@@ -2,6 +2,8 @@
 //! behaviour is observable through the public API. Error variants are matched
 //! by message since the storage error type is crate-private on hashless.
 
+#![allow(deprecated)]
+
 use automerge::{
     transaction::Transactable, ActorId, Automerge, AutomergeError, Change, LoadOptions,
     LoadedGroup, OnPartialLoad, ReadDoc, ROOT,

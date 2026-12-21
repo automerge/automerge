@@ -1,4 +1,5 @@
 //! Counter deltas and conflict metadata must both survive a view transition.
+#![allow(deprecated)]
 
 use automerge::transaction::Transactable;
 use automerge::{

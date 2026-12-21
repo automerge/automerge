@@ -402,6 +402,10 @@ impl Automerge {
     /// # Errors
     ///
     /// Fails if the actor's established identity differs from the local author.
+    #[deprecated(
+        since = "0.13.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
     pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
         self.0.select_actor(actor)?;
         Ok(self)
@@ -981,6 +985,51 @@ impl Automerge {
     ) -> Result<Vec<Fragment>, AutomergeError> {
         let ids = super::known_ids(&self.0, heads);
         Ok(self.audited_fragments(self.0.fragments_after(&ids, partial)?))
+    }
+
+    /// EXPERIMENTAL: The fragments covering changes published since `heads`
+    /// at `levels`, in apply order. A fragment holding any change outside
+    /// the causal past of `heads` is included whole; hashes this document
+    /// does not know are ignored. Give an attested document heads from
+    /// [`Self::published_heads`].
+    ///
+    /// This is an experimental API, it may change or be removed without
+    /// warning.
+    #[doc(hidden)]
+    pub fn fragments_since<R: RangeBounds<usize>>(
+        &self,
+        heads: &[ChangeHash],
+        levels: R,
+    ) -> Vec<Fragment> {
+        let ids = super::known_ids(&self.0, heads);
+        self.audited_fragments(self.0.fragments_since(&ids, levels))
+    }
+
+    /// EXPERIMENTAL: [`Self::fragments_since`] without encoding them.
+    ///
+    /// This is an experimental API, it may change or be removed without
+    /// warning.
+    #[doc(hidden)]
+    pub fn fragments_since_meta<R: RangeBounds<usize>>(
+        &self,
+        heads: &[ChangeHash],
+        levels: R,
+    ) -> Vec<FragmentMeta> {
+        let ids = super::known_ids(&self.0, heads);
+        self.0
+            .fragments_since_meta(&ids, levels)
+            .into_iter()
+            .map(|f| FragmentMeta::from_next(&self.0, f))
+            .collect()
+    }
+
+    /// The heads of the published history of this document.
+    ///
+    /// In an attested document these exclude unpublished local drafts and
+    /// unapplied pending groups. In an unattested document this returns the
+    /// document's applied heads.
+    pub fn published_heads(&self) -> Vec<ChangeHash> {
+        self.0.published_head_hashes()
     }
 
     /// EXPERIMENTAL: [`Self::fragments_after`] without encoding them.

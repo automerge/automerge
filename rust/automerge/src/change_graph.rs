@@ -2981,10 +2981,10 @@ impl ChangeGraphCols {
         }
 
         let actors: ActorRefs<Vec<ActorIdx>> =
-            ActorRefs(hexane::decoder::<ActorIdx>(actor_bytes).collect());
-        let max_ops: Vec<u32> = hexane::DeltaDecoder::<u32>::new(max_op_bytes).collect();
+            ActorRefs(hexane::try_decoder::<ActorIdx>(actor_bytes)?.collect());
+        let max_ops: Vec<u32> = hexane::DeltaDecoder::<u32>::try_new(max_op_bytes)?.collect();
         let max_op = max_ops.iter().copied().max().unwrap_or(0);
-        let seq: Vec<u32> = hexane::DeltaDecoder::<u32>::new(seq_bytes).collect();
+        let seq: Vec<u32> = hexane::DeltaDecoder::<u32>::try_new(seq_bytes)?.collect();
 
         if let Some(a) = actors.iter().copied().map(usize::from).max() {
             if a >= num_actors {
@@ -3024,8 +3024,8 @@ impl ChangeGraphCols {
         let mut dep_range: Vec<(u32, u32)> = Vec::with_capacity(len);
         let mut dep_target: Vec<NodeIdx> = Vec::new();
 
-        let deps_count: Vec<u32> = hexane::decoder::<u32>(deps_count_bytes).collect();
-        let mut deps_val_iter = hexane::DeltaDecoder::<u32>::new(deps_val_bytes);
+        let deps_count: Vec<u32> = hexane::try_decoder::<u32>(deps_count_bytes)?.collect();
+        let mut deps_val_iter = hexane::DeltaDecoder::<u32>::try_new(deps_val_bytes)?;
 
         let mut num_ops_vec = Vec::with_capacity(len);
         for (i, d) in deps_count.iter().enumerate() {
@@ -3106,6 +3106,7 @@ pub(crate) enum AddChangeError {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use std::collections::BTreeMap;
 

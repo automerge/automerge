@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0612272d464a6b3a0126ecdb2cf826e7eb5ecf105243f7bb172340efaa506686 # shrinks to commits = [[(0, Int(0))], [(0, Int(0))]], bad = [5], which = Index(0)
+cc 2259262986561c3ce629c9b904f8990f9e0897e7388448a83a71cb56fae85f43 # shrinks to commits = [[(0, Int(0))], [(0, Int(-1)), (0, Int(0))]], bad = [2, 255], which = Index(5270498306774157605)

@@ -4,21 +4,21 @@
 
 ### Changed
 
-* New changes no longer add a dependency on the previous change by the same
-  actor if it is already reachable through the transaction heads. Attested
-  documents accept either history shape; existing hashes are unchanged.
-* The local author is fixed at creation or load. Use an authored `clone` to
-  write with another identity; historical author metadata is preserved.
 * Patches describe the net change between two states of the document. Their
   order and grouping can differ from before (for example several splices
   arrive in final-position order, and a conflict may arrive as a put marked
   `conflict: true`), but applying them still takes the old state to the new.
 * The experimental fragment getters are now `getFragments(doc, query)` and
-  `getFragment(doc, head, opts)`. `query` takes `levels`, or `after` and
-  `partial`, and `bytes: false` returns metadata only. They replace
+  `getFragment(doc, head, opts)`. `query` takes `levels`, `after` or both, or
+  `after` and `partial`, and `bytes: false` returns metadata only. They replace
   `getFragmentMetadata`, `getFragmentMeta`, `getFragmentMetadataAfter`,
   `getFragmentsAfter` and `getCommits`: loose commits are level-0
   fragments, and `getFragments` lists every level unless `levels` is given.
+* The experimental `getFragmentMetadataSince`, `getFragmentsSince` and
+  `getCommitsSince` added in 3.6.0 are replaced by
+  `getFragments(doc, { after: heads, levels })`, since `levels` may now be
+  combined with `after` (but not with `partial`). `getPublishedHeads` is
+  unchanged.
 * `addFragments` is renamed `applyFragments`, and the experimental
   `syncFragments(doc, fragments)` exchanges fragments with a peer, returning
   the new document and the fragments to send back.
@@ -33,22 +33,58 @@
   `RangeError`.
 * In `@automerge/automerge-wasm`, `npm run build` builds only the Node target;
   `npm run build-all-targets` builds the rest.
+
+### Added
+
+* Experimental attestation (`init`/`load` with `{ attested: true, author }`)
+  works with `auditMode: false` too. Fragment exports of an attested document
+  list only proved fragments.
+* The `auditMode` option to `init`, `from`, `load` and `clone`, and
+  `isAuditMode(doc)`. It defaults to `true`, which behaves as before. With
+  `false` a document does not keep change hashes: its heads are change IDs
+  (`"seq@actor"`, the new `ChangeId` type), `save` and `saveIncremental` write
+  the bundle format, and the sync functions throw. `Heads` is now
+  `(Hash | ChangeId)[]`, and `inspectChange` also takes a change ID.
+
+### Removed
+
+* The experimental `addCommits` function and `Commit` type: loose commits
+  are level-0 fragments, which `applyFragments` takes.
+
+* The experimental `saveBundle` function. `readBundle` remains but reads only
+  the bundles `bundleFragmentMetadata` produces, not the BundleV0 format
+  `saveBundle` wrote in 3.2 to 3.5; `load` and `loadIncremental` still load
+  those.
+
+## 3.6.0
+
+Changes since 3.5.0.
+
+### Changed
+
+* New changes no longer add a dependency on the previous change by the same
+  actor if it is already reachable through the transaction heads. Attested
+  documents accept either history shape; existing hashes are unchanged.
+* Experimental fragment APIs (`getFragments`, `getFragmentMetadata`, etc.) are
+  now deterministic regardless of the order in which changes arrive, and a
+  fragment's boundary holds only its causally maximal ancestors. Fragments can
+  differ from those 3.5.0 produced.
+* The local author is fixed at creation or load. Use an authored `clone` to
+  write with another identity; historical author metadata is preserved.
 * `view` throws a `RangeError` when given neither heads nor a view point,
   rather than returning a view of the latest document.
 
 ### Added
 
 * Experimental attestation (`init`/`load` with
-  `{ attested: true, author }`; it needs audit mode, the default):
-  `signingRequests` returns owned
+  `{ attested: true, author }`): `signingRequests` returns owned
   `{ hash, message }` entries for every unsigned local draft, even while causal
   publication is blocked. The application routes messages to the fixed author’s
   signer. `insertSignatures(doc, inputOrArray, opts?)`
   returns `{ doc, outcome }` where `outcome` is a `rejected` /
   `completed` / `publicationFailed` union with an owned result per entry, and
   `hasUnpublishedChanges` reports publication status. `save` writes only
-  published history with its proofs, and fragment exports list only proved
-  fragments; `merge` between attested documents moves
+  published history with its proofs; `merge` between attested documents moves
   published history only and merging an attested document with an unattested
   one throws. Attested documents reject
   `generateSyncMessage`/`receiveSyncMessage` and historical clones. A document
@@ -62,17 +98,10 @@
   publication state.
   Malformed `insertSignatures` entries are rejected by length before their
   bytes are copied.
-
-* `Automerge.maskAuthor(doc, author, heads)`, `Automerge.revealAuthor(doc,
-  author)` and `Automerge.isAuthorMasked(doc, author)` hide and restore an
-  author's changes beyond a set of heads; the patch callback receives the
-  resulting patches.
-* The `auditMode` option to `init`, `from`, `load` and `clone`, and
-  `isAuditMode(doc)`. It defaults to `true`, which behaves as before. With
-  `false` a document does not keep change hashes: its heads are change IDs
-  (`"seq@actor"`, the new `ChangeId` type), `save` and `saveIncremental` write
-  the bundle format, and the sync functions throw. `Heads` is now
-  `(Hash | ChangeId)[]`, and `inspectChange` also takes a change ID.
+* Author masking: `maskAuthor(doc, author, heads, opts?)` hides an author's
+  changes after the given heads in the local view, `revealAuthor(doc, author,
+  opts?)` restores them, and `isAuthorMasked(doc, author)` reports whether an
+  author is currently masked. Masked changes are still stored and synced.
 * `ViewPoint`, `{ heads, writeFrontier? }`, identifies the view from which a
   document is read. `view`, `diff` and `diffPath` accept `Heads | ViewPoint`.
   Bare heads, or a view point without a write-frontier, read under the
@@ -100,16 +129,13 @@
 * `equalsViewPoint(a, b)` compares two view points. A view point without a
   write-frontier never equals one with a write-frontier, so pass both through
   `viewAt` to compare them with respect to a document.
-
-### Removed
-
-* The experimental `addCommits` function and `Commit` type: loose commits
-  are level-0 fragments, which `applyFragments` takes.
-
-* The experimental `saveBundle` function. `readBundle` remains but reads only
-  the bundles `bundleFragmentMetadata` produces, not the BundleV0 format
-  `saveBundle` wrote in 3.2 to 3.5; `load` and `loadIncremental` still load
-  those.
+* Experimental incremental fragment export helpers: `getPublishedHeads(doc)`
+  returns the frontier heads of published history (excluding unpublished local
+  drafts in attested documents), and `getFragmentMetadataSince`,
+  `getCommitsSince`, and `getFragmentsSince` return published fragments or
+  commits covering changes since a given set of heads.
+* Public TypeScript types from the WASM layer are now re-exported from the
+  package entry point and documented with TSDoc comments.
 
 ### Fixed
 
@@ -157,6 +183,22 @@
   follow their path there, and throw if it names nothing. `materialize`,
   `getCursor` and `getCursorPosition` used to read the root in that case,
   and still do without a view point.
+* Applying a batch of changes that updates the last element of a list (such as
+  a counter increment or a masked author's delete) alongside a subsequent
+  insert now computes the insert's patch index correctly instead of dropping
+  the last element from the count.
+* Loading a document or parsing a bundle now validates change and operation
+  columns before decoding them, returning an error on malformed bytes rather
+  than panicking.
+* Assigning the floating-point value `0.9999999999999999` is no longer
+  truncated to the integer `0`.
+* `updateSpans` now removes trailing elements when shortening a list,
+  preserving the updated prefix.
+* `clone` followed by `changeAt` with a splice no longer duplicates text.
+* `getCursorPosition` now throws an error instead of panicking when passed a
+  cursor belonging to a different object.
+* `marks` / `marksAt` and counters with many increments are significantly
+  faster.
 
 ## 3.5.0
 

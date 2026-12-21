@@ -1,6 +1,8 @@
 //! Correctness audit tests for the `hashless` branch. Each test's name
 //! states the expected behaviour; a failing test is a finding.
 
+#![allow(deprecated)]
+
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use automerge::next::transaction::Transactable;

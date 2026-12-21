@@ -123,6 +123,7 @@ pub unsafe extern "C" fn AMclone(doc: *const AMdoc) -> *mut AMresult {
 /// # Safety
 /// actor_id must be a valid pointer to an AMactorId or std::ptr::null()
 #[no_mangle]
+#[allow(deprecated)]
 pub unsafe extern "C" fn AMcreate(actor_id: *const AMactorId) -> *mut AMresult {
     to_result(match actor_id.as_ref() {
         Some(actor_id) => am::AutoCommit::new().with_actor(actor_id.as_ref().clone()),

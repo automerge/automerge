@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use automerge::next::transaction::CommitOptions;
 use automerge::next::{
     transaction::Transactable, AuditMode, AuditedAutoCommit, AutoCommit, Automerge, ReadDoc,

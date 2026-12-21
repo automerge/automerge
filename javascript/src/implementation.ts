@@ -2516,11 +2516,21 @@ export const isRawString = isImmutableString
 export const RawString = ImmutableString
 
 /**
- * Which fragments {@link (getFragments:1)} lists: those at `levels`, or those
- * holding a change `after` does not cover. The two cannot be combined.
+ * Which fragments {@link (getFragments:1)} lists: those at `levels`, those
+ * holding a change `after` does not cover, or both. `partial` cannot be
+ * combined with `levels`.
  */
 export type FragmentQuery =
   | { levels?: FragmentLevelRange; after?: undefined; partial?: undefined }
+  | {
+      levels?: FragmentLevelRange
+      /**
+       * Heads the document does not know are ignored. Give an attested
+       * document heads from {@link getPublishedHeads}.
+       */
+      after: Heads
+      partial?: false
+    }
   | {
       levels?: undefined
       /** Heads the document does not know are ignored. */
@@ -2529,7 +2539,7 @@ export type FragmentQuery =
        * List a fragment `after` partly covers as the smaller fragments it
        * superseded, down to loose commits, so each change is listed once.
        */
-      partial?: boolean
+      partial: boolean
     }
 
 /**
@@ -2541,7 +2551,7 @@ export type FragmentQuery =
  * those holding a change `after` does not cover, in the order
  * {@link applyFragments} applies them to bring a document at `after` up to date.
  *
- * @throws RangeError if `levels` is given with `after` or `partial`.
+ * @throws RangeError if `levels` is given with `partial`.
  *
  * @experimental
  * @hidden
@@ -2575,10 +2585,14 @@ export function getFragments(
   query: FragmentQuery & { bytes?: boolean } = {},
 ): Fragment[] | FragmentMeta[] {
   const { levels, after, partial, bytes = true } = query
-  if (levels != null && (after !== undefined || partial !== undefined)) {
-    throw new RangeError("levels cannot be combined with after or partial")
+  if (levels != null && partial) {
+    throw new RangeError("levels cannot be combined with partial")
   }
   const { handle } = _state(doc, false)
+  if (after !== undefined && levels != null) {
+    const metas = handle.getFragmentMetadataSince(after, levels)
+    return bytes ? withBytes(handle, metas) : metas
+  }
   if (after !== undefined) {
     return bytes
       ? handle.getFragmentsAfter(after, partial)
@@ -2873,4 +2887,16 @@ export function insertSignatures<T>(
  */
 export function hasUnpublishedChanges<T>(doc: Doc<T>): boolean {
   return _state(doc, false).handle.hasUnpublishedChanges()
+}
+
+/**
+ * EXPERIMENTAL: The heads of the document's published history: its heads,
+ * unless it is attested, when unpublished local drafts and incoming groups
+ * still pending are left out. Pass them as `after` to
+ * {@link (getFragments:1)} to list what is published since.
+ *
+ * @experimental
+ */
+export function getPublishedHeads<T>(doc: Doc<T>): Heads {
+  return _state(doc, false).handle.getPublishedHeads()
 }

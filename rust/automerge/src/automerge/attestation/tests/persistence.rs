@@ -1198,7 +1198,7 @@ mod properties {
                 doc.get_change_by_hash(hash).unwrap().raw_bytes()
             );
         }
-        assert_eq!(loaded.get_heads(), doc.0.published_heads());
+        assert_eq!(loaded.get_heads(), doc.0.published_head_hashes());
         // An empty third peer accepts the re-export, and it equals a direct save.
         let again = loaded.save();
         let third = Automerge::load_with_options(&again, load_opts(201)).unwrap();
@@ -1254,7 +1254,7 @@ mod properties {
                     Step::Save => {
                         let bytes = doc.save();
                         let loaded = check_reload(&mut doc, &bytes);
-                        stale = Some((loaded, doc.0.published_heads()));
+                        stale = Some((loaded, doc.0.published_head_hashes()));
                     }
                     Step::Increment => {
                         if let Some((copy, cursor)) = stale.as_mut() {
@@ -1264,7 +1264,7 @@ mod properties {
                             prop_assert_eq!(all_set(copy), published.clone());
                             prop_assert_eq!(published_set(copy), published);
                             prop_assert!(!copy.has_unpublished_changes());
-                            *cursor = doc.0.published_heads();
+                            *cursor = doc.0.published_head_hashes();
                             // Replay is idempotent.
                             prop_assert_eq!(copy.load_incremental(&inc).unwrap(), 0);
                         }

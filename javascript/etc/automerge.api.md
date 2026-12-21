@@ -230,9 +230,13 @@ export type FragmentQuery = {
     after?: undefined;
     partial?: undefined;
 } | {
+    levels?: FragmentLevelRange;
+    after: Heads;
+    partial?: false;
+} | {
     levels?: undefined;
     after: Heads;
-    partial?: boolean;
+    partial: boolean;
 };
 
 // @public
@@ -329,6 +333,9 @@ export function getMissingDeps<T>(doc: Doc<T>, heads: Heads): Heads;
 
 // @public
 export function getObjectId(doc: any, prop?: Prop): ObjID | null;
+
+// @public
+export function getPublishedHeads<T>(doc: Doc<T>): Heads;
 
 // @public
 export function getViewPoint<T>(doc: Doc<T>): ViewPoint;
@@ -616,6 +623,7 @@ declare namespace next {
         signingRequests,
         insertSignatures,
         hasUnpublishedChanges,
+        getPublishedHeads,
         isImmutableString,
         isCounter,
         AutomergeValue,

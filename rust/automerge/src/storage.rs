@@ -13,6 +13,9 @@ pub(crate) mod signatures;
 #[cfg(test)]
 mod signatures_tests;
 
+#[cfg(test)]
+mod malformed_columns_tests;
+
 pub use bundle::{AuditedMember, Bundle, BundleChange, InvalidBundle, MalformedBundle};
 pub use load::VerificationMode;
 

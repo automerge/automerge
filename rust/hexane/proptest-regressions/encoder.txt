@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8a3f7b04a328d66c7d591ac36376c527863fe77d93e0dcbf54458f5a896931a5 # shrinks to vals = [false, false, false, false, false, false, true, true, false, false, false, false], cut = Index(1418980313362273202)
+cc 0f08675e4df686b899596fc5f5cf5bf49503f91731ca2d5178c0287d23236251 # shrinks to max = 0, vals = []
+cc 4fc8aa6be32585737fc0f2aad7195dcb4ae7d22772b33601f5cb382175dce8cb # shrinks to appends = [(N(5001195192037513397), false), (N(8763907846525692259), false), (N(4681641035146345960), false)]

@@ -115,6 +115,7 @@ use requests::LocalDrafts;
 pub use requests::{SigningRequest, SigningRequests};
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests;
 
 /// Contiguous published change sequences, maintained as a dependency-closed prefix.
@@ -1079,8 +1080,10 @@ impl<H: crate::hash_retention::Supports<S>, S: Signing> Automerge<H, S> {
         applied
     }
 
-    /// The published projection's own heads.
-    pub(crate) fn published_head_ids(&self) -> Vec<ChangeId> {
+    /// The heads of the published history: the document's heads unless
+    /// it is attested, when unpublished local drafts and incoming groups
+    /// still pending are left out.
+    pub fn published_heads(&self) -> Vec<ChangeId> {
         let graph = &self.change_graph;
         let nodes = match self.attestation.attested() {
             Some(signing) => graph.head_nodes_at_clock(&signing.published.clock),
@@ -1092,8 +1095,7 @@ impl<H: crate::hash_retention::Supports<S>, S: Signing> Automerge<H, S> {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn published_heads(&self) -> Vec<ChangeHash> {
+    pub(crate) fn published_head_hashes(&self) -> Vec<ChangeHash> {
         let Some(signing) = self.attestation.attested() else {
             return self.change_graph.heads().collect();
         };

@@ -785,6 +785,7 @@ impl SuccCache {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use crate::autocommit::AutoCommit;
     use crate::read::ReadDoc;

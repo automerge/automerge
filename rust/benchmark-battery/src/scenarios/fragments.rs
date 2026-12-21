@@ -320,6 +320,7 @@ fn insert_all(
     }
 }
 
+#[allow(deprecated)]
 fn deep_history(doc: Automerge, commits: u64) -> Automerge {
     let mut doc = doc.with_actor(actor_id(0)).unwrap();
     for step in 0..commits {
@@ -331,6 +332,7 @@ fn deep_history(doc: Automerge, commits: u64) -> Automerge {
     doc
 }
 
+#[allow(deprecated)]
 fn multi_actor_history(mut doc: Automerge, actor_count: usize, commits: usize) -> Automerge {
     for step in 0..commits {
         doc = doc.with_actor(actor_id(step % actor_count)).unwrap();
@@ -370,6 +372,7 @@ impl TextEdits {
         Self { base, steps }
     }
 
+    #[allow(deprecated)]
     fn write_base(&self, doc: Automerge) -> (Automerge, ObjId) {
         let mut doc = doc.with_actor(actor_id(0)).unwrap();
         let mut tx = doc.transaction();

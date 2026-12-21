@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use automerge::ViewPoint;
 use automerge::{
     marks::{ExpandMark, Mark},

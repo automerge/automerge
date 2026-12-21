@@ -36,6 +36,7 @@ use std::sync::Arc;
 mod bundle_copy;
 pub(crate) use bundle_copy::{RowCopier, RowRun, RowRuns, Steps, SuccRuns};
 #[cfg(test)]
+#[allow(deprecated)]
 mod counter_index_tests;
 mod found_op;
 pub(crate) mod index;

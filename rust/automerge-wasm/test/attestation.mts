@@ -869,4 +869,78 @@ describe("attested documents outside audit mode", () => {
     assert.deepEqual(loaded.getHeads(), doc.getHeads());
     assert.deepEqual(loaded.materialize("/"), { k1: 1, k2: 2 });
   });
+
+  it("getPublishedHeads and getFragmentMetadataSince support an incremental sync loop", async () => {
+    const signer = await seededSigner(7);
+    const doc = create({ attested: true, author: signer.author, actor: "01" });
+    const target = await receiverDoc();
+
+    assert.deepEqual(doc.getPublishedHeads(), []);
+    assert.deepEqual(doc.getFragmentMetadataSince([]), []);
+
+    // Draft before signing does not advance published heads.
+    const before1 = doc.getPublishedHeads();
+    doc.put("/", "k", 1);
+    const h1 = doc.commit("c1", 1);
+    assert.ok(h1);
+    assert.deepEqual(doc.getHeads(), [h1]);
+    assert.deepEqual(doc.getPublishedHeads(), before1);
+    assert.deepEqual(doc.getFragmentMetadataSince(before1), []);
+
+    // Sign and publish: published heads advance and new metadata is returned.
+    await publish(doc, signer);
+    const after1 = doc.getPublishedHeads();
+    assert.deepEqual(after1, [h1]);
+    const meta1 = doc.getFragmentMetadataSince(before1);
+    assert.equal(meta1.length, 1);
+    assert.equal(meta1[0].head, h1);
+    assert.deepEqual(doc.getFragmentMetadataSince(after1), []);
+
+    const bytes1 = doc.bundleFragmentMetadata(meta1);
+    target.applyFragments(meta1.map((m, i) => ({ ...m, bytes: bytes1[i] })));
+    assert.deepEqual(target.getPublishedHeads(), after1);
+
+    // Second round: only newly published fragments are returned.
+    doc.put("/", "k", 2);
+    const h2 = doc.commit("c2", 2);
+    assert.ok(h2);
+    assert.deepEqual(doc.getPublishedHeads(), after1);
+    assert.deepEqual(doc.getFragmentMetadataSince(after1), []);
+
+    await publish(doc, signer);
+    const after2 = doc.getPublishedHeads();
+    assert.deepEqual(after2, [h2]);
+    const meta2 = doc.getFragmentMetadataSince(after1);
+    assert.ok(meta2.length >= 1);
+    assert.ok(meta2.every((m) => m.head !== h1));
+    assert.deepEqual(doc.getFragmentMetadataSince(after2), []);
+
+    const bytes2 = doc.bundleFragmentMetadata(meta2);
+    target.applyFragments(meta2.map((m, i) => ({ ...m, bytes: bytes2[i] })));
+    assert.deepEqual(target.getPublishedHeads(), after2);
+    assert.deepEqual(target.materialize("/"), { k: 2 });
+
+    // Rejects invalid heads or levels with RangeError.
+    assert.throws(
+      () => doc.getFragmentMetadataSince("not-an-array" as unknown as string[]),
+      RangeError,
+    );
+    assert.throws(
+      () => doc.getFragmentMetadataSince(["not-a-hash"]),
+      RangeError,
+    );
+    assert.throws(
+      () => doc.getFragmentMetadataSince([], -1),
+      RangeError,
+    );
+
+    // Unattested documents report applied heads as published heads.
+    const unsigned = create({ actor: "09" });
+    unsigned.put("/", "x", 42);
+    const uHead = unsigned.commit();
+    assert.ok(uHead);
+    assert.deepEqual(unsigned.getPublishedHeads(), [uHead]);
+    assert.equal(unsigned.getFragmentMetadataSince([]).length, 1);
+    assert.deepEqual(unsigned.getFragmentMetadataSince([uHead]), []);
+  });
 });

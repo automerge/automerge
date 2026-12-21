@@ -202,7 +202,10 @@ fn loading_the_sources_save_matches_what_a_merge_transfers() {
     .unwrap();
 
     assert_eq!(loaded.get_heads(), receiver.get_heads());
-    assert_eq!(loaded.0.published_heads(), receiver.0.published_heads());
+    assert_eq!(
+        loaded.0.published_head_hashes(),
+        receiver.0.published_head_hashes()
+    );
     assert!(requests(&mut loaded).is_empty());
 }
 

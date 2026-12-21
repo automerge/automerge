@@ -445,6 +445,7 @@ interface Automerge {
     ): { value: Doc; patches: Patch[] };
 
     getFragmentMetadata(levels?: FragmentLevelRange): FragmentMeta[];
+    getFragmentMetadataSince(heads: Heads, levels?: FragmentLevelRange): FragmentMeta[];
     getFragmentMeta(head: Hash): FragmentMeta | null;
     getFragmentMetadataAfter(heads: Heads, partial?: boolean): FragmentMeta[];
     getFragmentsAfter(heads: Heads, partial?: boolean): Fragment[];
@@ -461,6 +462,9 @@ interface Automerge {
     // Whether any local history is still unpublished (always false when
     // unattested). Read-only: never commits a pending transaction.
     hasUnpublishedChanges(): boolean;
+    // Frontier heads of the published history (same as `getHeads` when
+    // unattested). Commits any pending transaction first.
+    getPublishedHeads(): Heads;
 
     getBlock(obj: ObjID, index: number, at?: Heads | ViewPoint): { [key: string]: MaterializeValue } | null;
 

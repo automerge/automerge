@@ -214,7 +214,10 @@ impl Twins {
             crate::LoadOptions::new().attested(reader.clone()).unwrap(),
         )
         .unwrap();
-        assert_eq!(from_retained.get_heads(), self.audit.0.published_heads());
+        assert_eq!(
+            from_retained.get_heads(),
+            self.audit.0.published_head_hashes()
+        );
         let from_audit = SignedNext::load_signed(
             &self.audit.save(),
             crate::automerge::LoadOptions::new()
@@ -222,7 +225,10 @@ impl Twins {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(from_audit.get_head_hashes(), self.audit.0.published_heads());
+        assert_eq!(
+            from_audit.get_head_hashes(),
+            self.audit.0.published_head_hashes()
+        );
 
         let audit = self.audit.sync_fragments(&[], &[]).unwrap();
         let retained = self.retained.sync_fragments(&[], &[]).unwrap();

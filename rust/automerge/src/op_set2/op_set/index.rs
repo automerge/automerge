@@ -1159,6 +1159,7 @@ fn vis_num(op: &Op<'_>, clock: Option<&Clock>) -> u32 {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use crate::automerge::Automerge;
     use crate::tx::Transactable;

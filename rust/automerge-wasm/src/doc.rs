@@ -690,6 +690,32 @@ impl Doc {
         })
     }
 
+    pub(crate) fn fragments_since_meta<R: std::ops::RangeBounds<usize>>(
+        &self,
+        heads: Option<&Heads>,
+        levels: R,
+    ) -> Array {
+        match self {
+            Doc::Audit(d) => d
+                .fragments_since_meta(heads.map_or(&[], Heads::hashes), levels)
+                .iter()
+                .map(crate::fragment_to_js)
+                .collect(),
+            Doc::Next(d) => d
+                .fragments_since_meta(heads.map_or(&[], Heads::ids), levels)
+                .iter()
+                .map(crate::next_fragment_to_js)
+                .collect(),
+        }
+    }
+
+    pub(crate) fn published_heads(&mut self) -> Array {
+        match self {
+            Doc::Audit(d) => hashes_to_js(&d.published_heads()),
+            Doc::Next(d) => ids_to_js(&d.published_heads()),
+        }
+    }
+
     pub(crate) fn fragments_after(
         &self,
         heads: Option<&Heads>,

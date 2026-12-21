@@ -3,6 +3,7 @@
 //! Histories, checkpoint locations and delivery schedules are generated, not
 //! seeded with the regression fixture. Hash nonces bias selected commits to
 //! levels 1 and 2 so small CI runs exercise fragmentation and coalescing.
+#![allow(deprecated)]
 use std::collections::{BTreeMap, BTreeSet};
 
 use automerge::transaction::{CommitOptions, Transactable};
@@ -403,4 +404,90 @@ proptest! {
         assert_eq!(loaded.hydrate(None), source.hydrate(None));
         assert_snapshot(&loaded, &expected);
     }
+}
+
+#[test]
+fn unattested_published_heads_and_fragments_since_sync_incrementally() {
+    let mut sender = AutoCommit::new().with_actor(ActorId::from([1])).unwrap();
+    let mut receiver = AutoCommit::new();
+
+    assert!(sender.published_heads().is_empty());
+    assert!(sender.fragments_since(&[], ..).is_empty());
+
+    let mut step = 0_i64;
+    let mut saw_higher_level = false;
+
+    for round in 0..400 {
+        let before = sender.published_heads();
+        assert_eq!(before, sender.get_heads());
+
+        for _ in 0..=(round % 3) {
+            step += 1;
+            sender.put(ROOT, "step", step).unwrap();
+            sender
+                .commit_with(CommitOptions::default().with_time(step))
+                .unwrap();
+        }
+
+        let after = sender.published_heads();
+        assert_eq!(after, sender.get_heads());
+
+        let new_fragments = sender.fragments_since(&before, ..);
+        assert!(!new_fragments.is_empty());
+        assert!(sender.fragments_since(&after, ..).is_empty());
+
+        let new_commits = sender.fragments_since(&before, 0..=0);
+        let new_bundles = sender.fragments_since(&before, 1..);
+        assert_eq!(new_commits.len() + new_bundles.len(), new_fragments.len());
+        if !new_bundles.is_empty() {
+            saw_higher_level = true;
+        }
+
+        // Empty heads returns the full cover.
+        assert_eq!(sender.fragments_since(&[], ..), sender.fragments(..));
+
+        // Unknown heads are ignored rather than panicking or hiding changes.
+        let mut with_unknown = before.clone();
+        with_unknown.push(ChangeHash([0xff; 32]));
+        assert_eq!(sender.fragments_since(&with_unknown, ..), new_fragments);
+
+        let wire: Vec<u8> = new_fragments.iter().flat_map(|f| f.bytes.clone()).collect();
+        receiver.load_incremental(&wire).unwrap();
+        assert_eq!(receiver.get_heads(), after);
+        assert_eq!(
+            receiver.get(ROOT, "step").unwrap().unwrap().0.as_i64(),
+            Some(step)
+        );
+
+        if saw_higher_level && round >= 5 {
+            break;
+        }
+    }
+    assert!(
+        saw_higher_level,
+        "expected at least one level >= 1 fragment"
+    );
+
+    // AutoCommit closes an open transaction when calling fragments_since.
+    let before = sender.published_heads();
+    sender.put(ROOT, "uncommitted", true).unwrap();
+    let new_fragments = sender.fragments_since(&before, ..);
+    assert!(!new_fragments.is_empty());
+    receiver
+        .load_incremental(
+            &new_fragments
+                .iter()
+                .flat_map(|f| f.bytes.clone())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+    assert_eq!(
+        receiver
+            .get(ROOT, "uncommitted")
+            .unwrap()
+            .unwrap()
+            .0
+            .as_bool(),
+        Some(true)
+    );
 }

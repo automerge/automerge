@@ -57,6 +57,18 @@ pub(crate) struct Col {
     always: bool,
 }
 
+#[cfg(test)]
+impl Col {
+    pub(crate) fn is_bool(&self) -> bool {
+        matches!(self.kind, Kind::Bool)
+    }
+
+    /// Sliced by the value metadata's lengths rather than decoded.
+    pub(crate) fn is_raw(&self) -> bool {
+        matches!(self.kind, Kind::Raw)
+    }
+}
+
 const fn col(spec: ColumnSpec, kind: Kind, items: Items, fill: Fill, always: bool) -> Col {
     Col {
         spec,

@@ -1,3 +1,107 @@
+## 1.0.0-alpha.6
+
+### Breaking
+
+* Columns of nested options, such as `Column<Option<Option<u64>>>`, no longer
+  compile. A column has one null, so it cannot tell `None` from `Some(None)`.
+* `UnsignedPrefix` has a required `checked_add` method.
+* `DeltaEdit::finish` takes `self`, so the cursor can't be used after it.
+  Edits made after `finish` used to land past the next value.
+* Encoders' `with_max_segments` panics on a budget below two, as
+  `Column::with_max_segments` does, instead of failing later in `into_column`.
+* `Unshift::shift` requires the new `ItemPerValue` trait, for iterators that
+  give one item per value: `Iter`, `PrefixIter` and `DeltaIter`. Shifting an
+  `Unshift` over `Runs` or `DeltaRuns` gave wrong results and no longer
+  compiles. An outside `Shiftable` that gives an item per value can implement
+  `ItemPerValue`.
+
+### Changed
+
+* Edits and builds that would overflow a column now panic, in debug and release
+  builds, rather than saving bytes that `load` rejects. This covers prefix sums
+  that overflow their type, delta values spanning 2^63 or more, runs longer
+  than `i64::MAX` or of 4 GiB, and encoders given `usize::MAX` values.
+
+### Added
+
+* `try_decoder`, `try_decoder_in` and `DeltaDecoder::try_new` check column
+  bytes before decoding them, and return an error for malformed bytes. Use them
+  for bytes from outside the program. `decoder`, `decoder_in` and
+  `DeltaDecoder::new` trust their bytes, and may panic or never finish on
+  malformed ones.
+
+### Fixed
+
+* `PrefixColumn::load_iter` loads with the column's own codec rather than
+  always `Leb128`. Its iterator, `PrefixColumnLoadIter`, now takes the codec as
+  a type parameter.
+* `DeltaIter::shift` and `advance_to` move only forwards, as documented, rather
+  than panicking on a target behind the iterator.
+* Loading malformed data returns an error rather than panicking or building a
+  column that doesn't match its bytes. This covers lengths and run counts that
+  don't fit a `usize`, string runs of 4 GiB or more, delta values spanning
+  2^63, prefix sums that overflow, and filled loads too long for one run.
+  `load_iter` now stops at its first error.
+* Searching delta and prefix columns near the ends of their types no longer
+  overflows. This covers `seek_to_value`, `scan_to_range`, `find_by_value` and
+  `find_by_range` on delta columns, and `get_total`, `advance_prefix` and
+  prefix lookups on prefix columns.
+* Iterators handle their edge cases: `nth` past the end stops there,
+  `size_hint` counts only the items left, `seek_to_value` past the end doesn't
+  panic, and a suspended iterator checks that its column hasn't changed
+  (including by `remap`) before resuming. Reversed `iter_range`, excluded start
+  bounds, and `Unshift::shift` over its lookahead also return the right items.
+* `copy_ranges` handles delete-only splices and reversed or empty ranges.
+  `DeltaEncoder::encode_to` writes in the encoder's codec. Appending after
+  `BoolEncoderState::finish` keeps the earlier values.
+
+
+## 1.0.0-alpha.5 - 12th August 2026
+
+### Added
+
+* Edit cursors: `edit` and `edit_at` return an `Edit` (or `DeltaEdit`) that can
+  `seek`, `insert`, `insert_run`, `delete` and `replace` several values in one
+  pass. Every write to a column now goes through this cursor.
+* `copy_ranges` on every column type.
+* `Bijou64` supports `i64` values.
+
+### Fixed
+
+* Bool columns could be corrupted by some edits.
+* Loading rejects data it could not have written: wrapped bool lengths and
+  counts, fill lengths that cannot be encoded, delta runs that overflow, and
+  segment budgets below two.
+* `Unshift::nth` returns item n rather than the item it holds.
+  `Iter::advance_by` saturates rather than overflowing. `get_index_for_prefix`
+  on an empty column returns the past-the-end index.
+
+
+## 1.0.0-alpha.4 - 23rd July 2026
+
+### Breaking
+
+* Columns, iterators and encoders take a `Codec` type parameter, which
+  defaults to `Leb128`. The `bijou64` feature adds the `Bijou64` codec.
+* `load_with` takes `LoadOpts` in place of `TypedLoadOpts`.
+* The minimum supported Rust version is 1.90.
+
+### Added
+
+* `load_iter` loads a column run by run, through `try_next_run` and `finalize`.
+* `decoder` and `decoder_in` decode column bytes without building a column.
+* `copy_ranges` builds a column from ranges of another.
+* The `Shiftable` trait and `Unshift` adapter, and `scan_to_value`,
+  `scan_to_range` and `scope_to_value` for searching by value.
+
+### Fixed
+
+* A delta column scan returned wrong results.
+* Deleting from a raw column could leave an empty slab behind, so later reads
+  panicked.
+* `text()` is faster.
+
+
 ## 1.0.0-alpha.2 - 7th July 2026
 
 ### Breaking

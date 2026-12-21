@@ -1,6 +1,8 @@
 //! A staged change whose `(actor, seq)` a bundle fills differently can never
 //! apply, so the document ends the same whichever arrives first.
 
+#![allow(deprecated)]
+
 use automerge::transaction::Transactable;
 use automerge::{
     ActorId, Author, AutoCommit, Automerge, Change, ForkOptions, Fragment, ReadDoc, ROOT,

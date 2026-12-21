@@ -6,13 +6,15 @@ type CounterDoc = { counter: number }
 // Fixed timestamps keep the change hashes, and so the fragment levels, the
 // same on every run. With 1,500 updates this one gives a level-0 head,
 // nonempty boundaries and actual checkpoints, which these tests need.
+const FIXED_TIME = 1700000013
+
 function makeDoc(
   numChanges = 1500,
   auditMode = true,
 ): Automerge.Doc<CounterDoc> {
   let doc = Automerge.init<CounterDoc>({ actor: "0123456789abcdef", auditMode })
   for (let i = 0; i <= numChanges; i++) {
-    doc = Automerge.change(doc, { time: 1700000013 }, d => {
+    doc = Automerge.change(doc, { time: FIXED_TIME }, d => {
       d.counter = i
     })
   }
@@ -274,7 +276,7 @@ describe("the fragments API", () => {
       const heads = Automerge.getHeads(doc)
       const behind = Automerge.clone(doc)
       for (let i = 0; i < 800; i++) {
-        doc = Automerge.change(doc, { time: 1700000013 }, d => {
+        doc = Automerge.change(doc, { time: FIXED_TIME }, d => {
           d.counter = 1000 + i
         })
       }
@@ -302,12 +304,12 @@ describe("the fragments API", () => {
     })
   }
 
-  it("rejects levels combined with after or partial", () => {
+  it("rejects levels combined with partial", () => {
     const doc = makeDoc(10)
     assert.throws(
       () =>
-        // @ts-expect-error levels and after are exclusive
-        Automerge.getFragments(doc, { levels: 0, after: [] }),
+        // @ts-expect-error levels and partial are exclusive
+        Automerge.getFragments(doc, { levels: 0, after: [], partial: true }),
       /levels cannot be combined/,
     )
   })
@@ -358,6 +360,60 @@ describe("the fragments API", () => {
 
     assert.deepEqual(sources, ["applyFragments"])
     assert.equal(loaded.counter, 1500)
+  })
+
+  it("syncs unattested documents incrementally with getPublishedHeads and getFragments since heads", () => {
+    let sender = Automerge.init<CounterDoc>({ actor: "0123456789abcdef" })
+    let receiver = Automerge.init<CounterDoc>()
+
+    assert.deepEqual(Automerge.getPublishedHeads(sender), [])
+    assert.deepEqual(Automerge.getFragments(sender, { after: [], bytes: false }), [])
+
+    let step = 0
+    const syncRound = (before: Automerge.Heads) => {
+      const after = Automerge.getPublishedHeads(sender)
+      assert.deepEqual(after, Automerge.getHeads(sender))
+      const newMeta = Automerge.getFragments(sender, { after: before, bytes: false })
+      const newCommits = Automerge.getFragments(sender, { after: before, levels: 0 })
+      const newFragments = Automerge.getFragments(sender, { after: before, levels: { start: 1 } })
+      assert.equal(newCommits.length + newFragments.length, newMeta.length)
+      assert.deepEqual(Automerge.getFragments(sender, { after: after, bytes: false }), [])
+
+      if (newFragments.length > 0) {
+        receiver = Automerge.applyFragments(receiver, newFragments)
+      }
+      if (newCommits.length > 0) {
+        receiver = Automerge.applyFragments(receiver, newCommits)
+      }
+      assert.deepEqual(Automerge.getHeads(receiver), after)
+      assert.equal(receiver.counter, step)
+      return { after, newFragments }
+    }
+
+    const before1 = Automerge.getPublishedHeads(sender)
+    step += 1
+    sender = Automerge.change(sender, { time: FIXED_TIME }, d => {
+      d.counter = step
+    })
+    const { after: before2 } = syncRound(before1)
+
+    for (;;) {
+      step += 1
+      sender = Automerge.change(sender, { time: FIXED_TIME }, d => {
+        d.counter = step
+      })
+      if (Automerge.getHeads(sender)[0].startsWith("00")) {
+        break
+      }
+    }
+    const { after: before3, newFragments } = syncRound(before2)
+    assert.ok(newFragments.length > 0)
+
+    step += 1
+    sender = Automerge.change(sender, { time: FIXED_TIME }, d => {
+      d.counter = step
+    })
+    syncRound(before3)
   })
 })
 

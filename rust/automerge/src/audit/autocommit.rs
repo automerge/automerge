@@ -338,6 +338,11 @@ impl AutoCommit {
     }
 
     /// Choose an actor, consuming this document. See [`Self::set_actor`].
+    #[deprecated(
+        since = "0.13.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
+    #[allow(deprecated)]
     pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
         self.0 = self.0.with_actor(actor)?;
         Ok(self)
@@ -722,6 +727,41 @@ impl AutoCommit {
         partial: bool,
     ) -> Result<Vec<Fragment>, AutomergeError> {
         self.__document().fragments_after(heads, partial)
+    }
+
+    /// EXPERIMENTAL: See [`crate::Automerge::fragments_since`].
+    ///
+    /// This closes the transaction first, if one is in progress.
+    ///
+    /// This is an experimental API, it may change or be removed without
+    /// warning.
+    #[doc(hidden)]
+    pub fn fragments_since<R: RangeBounds<usize>>(
+        &mut self,
+        heads: &[ChangeHash],
+        levels: R,
+    ) -> Vec<Fragment> {
+        self.document().fragments_since(heads, levels)
+    }
+
+    /// EXPERIMENTAL: See [`crate::Automerge::fragments_since_meta`].
+    ///
+    /// This is an experimental API, it may change or be removed without
+    /// warning.
+    #[doc(hidden)]
+    pub fn fragments_since_meta<R: RangeBounds<usize>>(
+        &self,
+        heads: &[ChangeHash],
+        levels: R,
+    ) -> Vec<FragmentMeta> {
+        self.__document().fragments_since_meta(heads, levels)
+    }
+
+    /// See [`crate::Automerge::published_heads`].
+    ///
+    /// This closes the transaction first, if one is in progress.
+    pub fn published_heads(&mut self) -> Vec<ChangeHash> {
+        self.document().published_heads()
     }
 
     /// EXPERIMENTAL: See [`crate::Automerge::fragments_after_meta`].

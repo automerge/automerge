@@ -288,4 +288,5 @@ impl<'staged> Preparation<'staged> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests;

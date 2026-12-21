@@ -1,5 +1,7 @@
 //! Merge must preserve ordinary import order, patches and retry behavior.
 
+#![allow(deprecated)]
+
 use std::collections::HashSet;
 
 use automerge::transaction::{CommitOptions, Transactable};

@@ -23,9 +23,8 @@
   `BundleChangeIter` and `AutomergeError::Unbundle`) is gone, and `Bundle` and
   `BundleChange` now name the new bundle format (see Added). Bundles that API
   saved in 0.8 to 0.12 (chunk type 3, now called BundleV0) still load.
-* `AutomergeError` has new variants (`ActorAuthorMismatch`,
-  `AuditModeRequired`, `InvalidChangeId`, `DecodeBundle`, `InvalidFragment`,
-  `MalformedBundle`, `Signing`, `SigningAuthor`, `UnretainedHashes`).
+* `AutomergeError` has new variants (`AuditModeRequired`, `InvalidChangeId`,
+  `DecodeBundle`, `InvalidFragment`, `MalformedBundle`, `UnretainedHashes`).
   The payloads `automerge::error::MissingDep` and
   `automerge::error::UnretainedHashes` can now be named.
 * `Automerge::load_with` (deprecated since 0.5.2) is removed; use
@@ -36,43 +35,17 @@
   of `Automerge`, so implementors of `SyncDoc` must provide it.
 * `automerge-c` is 0.3.0, needs Rust 1.90 and links against `automerge-sync`.
   Its C API is unchanged.
-* `set_author` and `with_author` are removed. A document's author is fixed at
-  construction with `Config` and `from_config`, or chosen for a copy with
-  `fork_with_options` or `fork_with_author`. In wasm and JS, `create` and
-  `load` take an `author` option and `forkWithAuthor` replaces `setAuthor`.
 * An actor's first author association is permanent, including an anonymous
   one: a change, bundle or document naming a different author for a bound
   actor is rejected.
-* `set_actor` and `with_actor` return `Result` and are deprecated, so that
-  callers stop managing `ActorId`s themselves. They fail, leaving the selected
-  actor unchanged, when the actor is bound to a different author than the
-  document's (`AutomergeError::ActorAuthorMismatch`).
-* `apply_changes` and `apply_changes_batch` on the default types take anything
-  convertible into a `LoadedGroup`, so a `Change` still works but inference
-  over `.into()` may need a type annotation.
-* `automerge::Automerge` no longer implements `automerge_sync::SyncDoc`:
-  acquire sync access with `AutomergeSync::sync()`, and `AutoCommitSync::sync()`
-  now returns a `Result`. Both fail with `AttestationError::SyncNotSupported`
-  for attested documents.
+* Sync access is acquired with `automerge_sync::AutomergeSync::sync()` and
+  `automerge_sync::AutoCommitSync::sync()`.
 * Loading an unattested document rejects signed input rather than discarding its
   signatures: a change, bundle or document followed by a signatures chunk
   fails with `SignedContent`, and nothing of it is applied. A damaged or
   repeated signatures chunk fails the content it follows, and `rescue` refuses
   signed data with `AttestationError::RescueNotSupported`. An unknown chunk type is
   reported as `UnknownChunkType`.
-* `ReadDoc::hydrate`, `ReadDoc::iter_at`, `ReadDoc::get_marks`,
-  `ReadDoc::get_cursor`, `ReadDoc::get_cursor_moving`,
-  `ReadDoc::get_cursor_position` and `Automerge::hydrate` now take
-  `Option<ViewPoint>` instead of `Option<&[ChangeHash]>`. `None` still reads
-  the current document. Callers passing `Some(&heads)` should pass
-  `Some(heads.into())`. `AutoCommit::diff_cursor` now returns a `ViewPoint`.
-
-### Deprecated
-
-* `LoadOptions::migrate_strings` is deprecated. Applications should migrate
-  legacy scalar strings explicitly. The option still performs the same
-  conversion; in an attested document that local migration remains an
-  unpublished draft until proved and published.
 
 ### Added
 
@@ -86,31 +59,100 @@
   documents back with `into_audit()`, which recomputes every hash.
 * `ChangeId`, `Bundle` and the bundle loader: every type loads bundles
   (chunk type 5) as well as everything earlier versions saved.
-* `Config` and `from_config` construct documents with a text encoding and an
-  author. `ForkOptions` and `fork_with_options` choose a fork's author and
-  actor, and are checked before the source's pending edits commit.
-* `automerge::signature`: signature domain types (`Signature`, `SignatureTag`,
-  `SignatureBytes`, `signing_message`, `verify_signature`) and the signatures
-  chunk (type 4).
-* Attested documents (see Automerge Attestation below) are the default
-  document types only: the `next` types keep too few hashes to sign, so their
-  `from_config` returns `AttestationError::AuditModeRequired` for an attested
-  configuration, and `into_next` of an attested document returns it unchanged
-  inside a `DisableAuditModeError`. Local commits are unpublished drafts until
-  signed: `insert_signatures` verifies and stores signatures and publishes
-  the history they prove (`SignatureBatchOutcome`), and
-  `has_unpublished_changes` reports drafts still waiting. An attested document
-  saves, exports and merges only published history, each canonical fragment
-  followed by its proof, and admits only signed groups with complete proof
-  (`apply_changes` takes `LoadedGroup`s, including the bytes of one encoded
-  group). It refuses bare changes and bundles, and changing author while
-  drafts are unpublished.
-* Write-frontiers: `mask_author(author, heads)` hides an author's changes
-  outside the history of `heads` from every read, diff and patch, without
-  removing them from the history; `reveal_author`, `set_write_frontier`,
-  `get_write_frontier`, `is_author_masked` and `LoadOptions::write_frontier`
-  manage the policy, which is local to the document instance. The `next` types
-  name the heads by `ChangeId`.
+* `next::SignedAutomerge` and `next::SignedAutoCommit` are `next` documents
+  that sign: they keep only the hashes signing needs, are made with
+  `signed(config)` and `load_signed(data, options)`, and save their published
+  history as one bundle carrying its signatures. The plain `next` types
+  refuse an attested configuration with `AttestationError::SignedTypeRequired`.
+* The `next` types have the write-frontier methods (`mask_author` and the
+  rest, and `write_frontier`), and name the heads by `ChangeId`.
+* `ViewPoint` and `WriteFrontier` are generic over how changes are named,
+  defaulting to `ChangeHash`. The `next` types use `ViewPoint<ChangeId>` and
+  `WriteFrontier<ChangeId>` (`next::ViewPoint`, `next::WriteFrontier`), built
+  with `From`, and have the same `view_point` and `view_at` methods; their
+  `*_at`, `diff`, `diff_obj` and `fork_at` take `impl Into<ViewPoint<ChangeId>>`.
+* The `next` types have `published_heads`, `fragments_since` and
+  `fragments_since_meta`, which take and return `ChangeId`s. The default types
+  keep the `ChangeHash` signatures of 0.13.0.
+
+### Changed
+
+* A change that fails to apply (a malformed actor or op data) returns an
+  error rather than panicking. The batch of ready changes it arrived in, or
+  the queued bundle, is dropped, so later applies and saves are unaffected.
+* Bundles whose dependencies are missing are queued by `load`,
+  `load_incremental` and `apply_fragments` until the dependencies arrive,
+  rather than failing; `save` keeps them, and `get_missing_deps` reports
+  what they lack. `load` tolerates missing dependencies whenever the data
+  holds a document chunk or a bundle, not only when it starts with a document.
+* A legacy-format save writes queued bundles as their changes, so versions
+  which predate bundles can read it.
+* `load_incremental` skips a bundle whose heads the document already has
+  without decoding it.
+* `transaction_at` reuses the document's actor only when the heads cover all
+  of that actor's changes, and otherwise commits under a derived actor.
+* `VerificationMode::DontCheck`, and so `load_unverified_heads` and `rescue`,
+  loads documents with misordered marks. `rescue` no longer verifies heads.
+* `save` no longer panics on unused actors in release builds.
+
+## 0.13.0
+
+### Changed
+
+* New changes depend on the transaction heads without adding a redundant edge
+  to the previous change by the same actor. Signed fragments and snapshots
+  now accept that predecessor anywhere in the dependency ancestry. Existing
+  changes keep their original dependencies and hashes.
+* `fragments` is deterministic: the same history gives the same fragments,
+  whatever order its changes arrived in. A fragment's boundary now holds only
+  its causally maximal ancestors, so it is smaller in concurrent histories.
+  Fragments can differ from those 0.12.0 produced.
+
+### Breaking Changes
+
+* The `set_author` and `with_author` methods have been removed. Being able to
+  mutate author's created complexity for introducing change attestation. Authors
+  are now set via `Config` and `Automerge::from_config`, or when using
+  `Automerge::fork_with_options` and `Automerge::fork_with_author`.
+* `Automerge` no longer implements `SyncDoc`. Documents that do not require
+  attestation can still use the sync protocol by first calling
+  `Automerge::sync()?`. `Automerge::sync` and `AutoCommit::sync` now return
+  `Result`, failing for an attested document.
+* `set_actor` and `with_actor` on `Automerge` and `AutoCommit` now return
+  `Result`, and are deprecated. Rather than choosing an `ActorId`, give the
+  document an `Author` with `Automerge::from_config(Config::default().author(..))`,
+  or `fork_with_author` for a fork, and let Automerge choose the actor. Both
+  methods fail when an `ActorId` would become associated with more than one
+  author.
+* The `apply_changes` methods are generic over `TryInto<LoadedGroup>`, so a
+  call that relied on the old signature to infer its item type may need an
+  annotation.
+* `ReadDoc::hydrate`, `ReadDoc::iter_at`, `ReadDoc::get_marks`,
+  `ReadDoc::get_cursor`, `ReadDoc::get_cursor_moving`,
+  `ReadDoc::get_cursor_position` and `Automerge::hydrate` now take
+  `Option<ViewPoint>` instead of `Option<&[ChangeHash]>`. `None` still reads
+  the current document. Callers passing `Some(&heads)` should pass
+  `Some(heads.into())`. `AutoCommit::diff_cursor` now returns a `ViewPoint`.
+
+### Deprecated
+
+* `LoadOptions::migrate_strings` is deprecated. The majority of documents should
+  have migrated and so this option will be removed in another major version.
+
+### Added
+
+* Authors can be masked to hide their changes from the document.
+  `Automerge::mask_author` hides an author's changes after the given heads, and
+  `reveal_author` restores them. Masked changes are still stored and synced.
+  Positions in list and text operations refer to the visible document.
+  `set_write_frontier` sets the heads for every author at once,
+  `get_write_frontier` returns them, and `LoadOptions::write_frontier` applies
+  them on load. `AutoCommit` has the same methods, plus `is_author_masked`.
+* A write-frontier may name heads the document has not received yet. That
+  author is hidden until a merge delivers the heads, after which their changes
+  up to those heads are shown. If only some of an author's heads are known, the
+  changes that reach them are shown. This holds for a view point's
+  write-frontier too.
 * `ViewPoint` is introduced to identify the view from which a document is read:
   the heads of the document, and optionally a `WriteFrontier`. Every `ReadDoc`
   `*_at` method, and `diff` and `diff_obj` on `Automerge` and `AutoCommit`, now
@@ -124,17 +166,9 @@
   view point any write-frontier, and `diff` between view points with different
   write-frontiers reports what the difference hides or reveals, even at the same
   heads.
-* A view point's write-frontier may name a boundary the document has not
-  received yet. That author is hidden entirely until a merge delivers the
-  boundary, after which the view shows their changes up to it.
 * `ViewPoint` equality is structural, so a view point without a write-frontier
   never equals one with a write-frontier. Pass both through `view_at` to compare
   them with respect to a document.
-* `ViewPoint` and `WriteFrontier` are generic over how changes are named,
-  defaulting to `ChangeHash`. The `next` types use `ViewPoint<ChangeId>` and
-  `WriteFrontier<ChangeId>` (`next::ViewPoint`, `next::WriteFrontier`), built
-  with `From`, and have the same `view_point` and `view_at` methods; their
-  `*_at`, `diff`, `diff_obj` and `fork_at` take `impl Into<ViewPoint<ChangeId>>`.
 * `WriteFrontier` is now public, and implements `PartialEq` and `Eq`.
 * `Automerge::fork_at` and `AutoCommit::fork_at` take `impl Into<ViewPoint>`.
   The fork reads under the view point's write-frontier; heads, or a view point
@@ -143,6 +177,14 @@
   the construction of new documents with the given options. Currently the
   options consist of an opaque `Author` or an ED25519 public key `Author`, and
   the `TextEncoding`.
+* `published_heads` and the experimental `fragments_since` let a caller export
+  only the fragments published since the heads it last saw. Unattested
+  documents treat every change as published.
+* `check_actor_binding` reports whether an `ActorId` can be used by the
+  document's author, without changing the document.
+* `apply_changes`, `apply_changes_batch` and `apply_changes_log_patches` also
+  accept encoded chunk groups and `LoadedGroup`s, so signed history can be
+  applied with its signatures.
 
 #### Automerge Attestation
 
@@ -180,30 +222,13 @@ Certain methods are affected by a document that is being attested:
   what to sign, use `Automerge::signing_requests`. Once signatures have been
   created, use `Automerge::insert_signatures` which produces a report of the
   outcome.
-
-### Changed
-
-* New changes depend on the transaction heads without adding a redundant edge
-  to the previous change by the same actor. Signed fragments and snapshots
-  now accept that predecessor anywhere in the dependency ancestry. Existing
-  changes keep their original dependencies and hashes.
-* A change that fails to apply (a malformed actor or op data) returns an
-  error rather than panicking. The batch of ready changes it arrived in, or
-  the queued bundle, is dropped, so later applies and saves are unaffected.
-* Bundles whose dependencies are missing are queued by `load`,
-  `load_incremental` and `apply_fragments` until the dependencies arrive,
-  rather than failing; `save` keeps them, and `get_missing_deps` reports
-  what they lack. `load` tolerates missing dependencies whenever the data
-  holds a document chunk or a bundle, not only when it starts with a document.
-* A legacy-format save writes queued bundles as their changes, so versions
-  which predate bundles can read it.
-* `load_incremental` skips a bundle whose heads the document already has
-  without decoding it.
-* `transaction_at` reuses the document's actor only when the heads cover all
-  of that actor's changes, and otherwise commits under a derived actor.
-* `VerificationMode::DontCheck`, and so `load_unverified_heads` and `rescue`,
-  loads documents with misordered marks. `rescue` no longer verifies heads.
-* `save` no longer panics on unused actors in release builds.
+* `Fragment::parse_with_signatures` (experimental) parses bytes with their
+  attached signatures into a `LoadedGroup` that `apply_changes` accepts.
+  Fragment bytes are checked against the fragment's metadata, with failures
+  reported as `InvalidFragmentBytes`.
+* The types for signing live in the new `automerge::attestation` and
+  `automerge::signature` modules. `signing_message` and `verify_signature` let
+  an application produce and check signatures itself.
 
 ### Fixed
 
@@ -211,6 +236,11 @@ Certain methods are affected by a document that is being attested:
   shortening a list, preserving the updated prefix.
 * `ReadDoc::get_marks` is now much faster (a benchmark on a 100,000 character
   text went from 9ms to 1.6us).
+* Counters with many increments are much faster. Applying a batch of
+  increments to one counter is no longer quadratic, and reading a counter's
+  current value no longer sums every increment.
+* Loading a document or parsing a bundle with malformed column data returns an
+  error, rather than panicking or never finishing.
 * `ReadDoc::get_marks` uses the same units as `length`, `marks`, and `get`
   rather than disagreeing under some text encodings.
 * `ReadDoc::list_range` on a text no longer yields marks as elements.

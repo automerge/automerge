@@ -501,6 +501,10 @@ impl<H: Supports<S>, S: Signing> AutoCommit<H, S> {
     }
 
     /// Choose an actor, consuming this document. See [`Self::set_actor`].
+    #[deprecated(
+        since = "0.13.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
     pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
         self.select_actor(actor)?;
         Ok(self)
@@ -956,6 +960,31 @@ impl<H: Supports<S>, S: Signing> AutoCommit<H, S> {
         partial: bool,
     ) -> Result<Vec<Fragment>, AutomergeError> {
         self.doc.fragments_after(heads, partial)
+    }
+
+    /// See [`Automerge::fragments_since`].
+    pub fn fragments_since<R: RangeBounds<usize>>(
+        &self,
+        heads: &[ChangeId],
+        levels: R,
+    ) -> Vec<Fragment> {
+        self.doc.fragments_since(heads, levels)
+    }
+
+    /// See [`Automerge::fragments_since_meta`].
+    pub fn fragments_since_meta<R: RangeBounds<usize>>(
+        &self,
+        heads: &[ChangeId],
+        levels: R,
+    ) -> Vec<FragmentMeta> {
+        self.doc.fragments_since_meta(heads, levels)
+    }
+
+    /// See [`Automerge::published_heads`]. Closes the transaction first, if
+    /// one is in progress.
+    pub fn published_heads(&mut self) -> Vec<ChangeId> {
+        self.ensure_transaction_closed();
+        self.doc.published_heads()
     }
 
     /// See [`Automerge::fragments_after_meta`].

@@ -1039,6 +1039,8 @@ impl<'a> Iterator for ActionValueIter<'a> {
     }
 }
 
+impl hexane::ItemPerValue for ActionValueIter<'_> {}
+
 impl Shiftable for ActionValueIter<'_> {
     fn get_pos(&self) -> usize {
         self.action.get_pos()
@@ -1492,6 +1494,7 @@ impl<'a> Iterator for SuccIterIter<'a> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::automerge::Automerge;

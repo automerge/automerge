@@ -1,0 +1,16 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6ab583808af59dfe01ebab6551a8a2cbece370ec5deba1c75016fa786ee09ba7 # shrinks to vals = [Some(1), Some(-9223372036854775808)]
+cc 7a87139cbf17115e77dfbae3376d16ad0502b3ad6f518301218c1715100ef987 # shrinks to mut values = [], max_seg = 2, a = 0, b = 1, target = 0
+cc 80bd1a3478cb97a8a13f1825d351bf951983079e24702befcb03e018c9daade0 # shrinks to start = -9223372036854775808, runs = [(4611686018427387903, 2)], max_seg = 64, a = Index(0), b = Index(0)
+cc de486aa342290bc725591ac39882d1214971c9af13fe5f9bda9b088c64e0a789 # shrinks to unsigned = [], nullable = [None, Some(0)], max_seg = 2, a = Index(0), b = Index(12297829382473034411), u_lo = Unbounded, u_hi = Unbounded, n_lo = Included(None), n_hi = Unbounded
+cc 8c4669ac3a674b928638890de0a9d2e5f5ba3c866af0b878395be434be87dd16 # shrinks to mut values = [], max_seg = 2, range = (Unbounded, Included(18446744073709551615)), target = 0
+cc 47839ef14e1f0317cdb0a224b77e908be99052aa8ab1ad7e06487e7398d75d0f # shrinks to mut values = [], max_seg = 2, window = (Unbounded, Included(18446744073709551615)), target = 0
+cc 8785e289435de2b467459cfe56b4a9f33a63f864bea96425cc7d8cd3aea81fe7 # shrinks to mut values = [0, 0, 9, 9], max_seg = 2, range = (Excluded(2), Unbounded), target = 0
+cc 3a6435b93e411be8d2b705eab0c638a9ef3159a4b978675ded814fbc6ea4f505 # shrinks to mut values = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0], max_seg = 2, window = (Excluded(20), Unbounded), target = 0
+cc c18077763fb52b1d7d7818b79ac9ae78334a8050b66a7d9e2839262858e90f18 # shrinks to a = [0, -1, 0, 0, -1, 0, 2, 5, 0, 0, -1, -3, 0, 0, 1, 0, 0, 0], b = [0, 1, 3, -6, 0, 0, 1, 0, -2, -2, 0, 0, -1, 0, 0, -1, 0], max_seg = 2, n = 2
+cc 25cf7796a6bfa58c73d40a4bb2f6402126584ae4e325c83518bcc382d7a0974d # shrinks to a = [0, 1, 3, -2, 0, 3, 0, -4, 0, 0, 1, 0, -2, 0, 3, 0, 0, -1, 0, 2, 0, -3, 0, 0, 1, 0, -2, 0, 3, 0, 0, -1, 0, 2], b = [0, -1, 0, 0, -1, 0, 2, 0, -3, 0, 2, 0, 0, 4, 0, 0, 1, 0, 0, 1, 20, 0, 0, -1, -3, 0, 0, -1, 0, 2, 0, 0, 1, 0], max_seg = 2, n = 2

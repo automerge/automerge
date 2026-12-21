@@ -1149,6 +1149,26 @@ impl Automerge {
     /// ignored. A fragment `heads` partly covers is listed whole unless
     /// `partial`: then it is listed as the smaller fragments it superseded,
     /// down to loose commits, so each change is listed exactly once.
+    /// Published fragments covering changes since `heads` at `levels`, in
+    /// apply order. Typed in the `interface Automerge` custom section.
+    #[wasm_bindgen(js_name = getFragmentMetadataSince, skip_typescript)]
+    pub fn get_fragment_metadata_since(
+        &mut self,
+        heads: JsValue,
+        levels: JsValue,
+    ) -> Result<Array, error::Fragments> {
+        let heads = self.doc.parse_heads(heads)?;
+        let levels = JsFragmentLevelRange::try_from(levels)?;
+        Ok(self.doc.fragments_since_meta(heads.as_ref(), levels))
+    }
+
+    /// Frontier heads of the published history (same as `getHeads` when
+    /// unattested). Typed in the `interface Automerge` custom section.
+    #[wasm_bindgen(js_name = getPublishedHeads, skip_typescript)]
+    pub fn get_published_heads(&mut self) -> Array {
+        self.doc.published_heads()
+    }
+
     #[wasm_bindgen(js_name = getFragmentMetadataAfter, unchecked_return_type = "FragmentMeta[]")]
     pub fn get_fragment_metadata_after(
         &mut self,
@@ -2330,6 +2350,8 @@ pub mod error {
     pub enum Fragments {
         #[error(transparent)]
         BadLevelRange(#[from] BadFragmentLevelRange),
+        #[error(transparent)]
+        BadHeads(#[from] BadChangeHashes),
     }
 
     impl From<Fragments> for JsValue {

@@ -54,7 +54,6 @@ impl<H: HashRetention> ChangeGraph<H> {
     }
 
     /// Hashes of the changes in `clock` that no other change in it depends on.
-    #[cfg(test)]
     pub(crate) fn heads_at_clock(&self, clock: &SeqClock) -> Vec<ChangeHash> {
         let mut heads: Vec<ChangeHash> = self
             .head_nodes_at_clock(clock)

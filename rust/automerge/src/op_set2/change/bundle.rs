@@ -157,6 +157,7 @@ impl<'a> BundleApply<'a> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use crate::autocommit::AutoCommit;
     use crate::automerge::AuditMode;

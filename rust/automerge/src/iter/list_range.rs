@@ -386,6 +386,7 @@ fn normalize_range<R: RangeBounds<usize>>(range: R) -> (usize, usize) {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::marks::{ExpandMark, Mark};

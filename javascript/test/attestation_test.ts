@@ -847,5 +847,154 @@ describe("fragment signing API", () => {
       assert.equal(b.title, "alice")
       assert.deepEqual(sources, ["syncFragments", "syncFragments"])
     })
+
+    it("supports an incremental sync loop with getPublishedHeads and getFragments since heads", async () => {
+      const alice = await makeSigner()
+      let doc = Automerge.init<CounterDoc>({
+        author: alice.author,
+        attested: true,
+        actor: "01",
+      })
+      let receiver = Automerge.init<CounterDoc>(RECEIVER)
+
+      assert.deepEqual(Automerge.getPublishedHeads(doc), [])
+      assert.deepEqual(Automerge.getFragments(doc, { after: [], bytes: false }), [])
+      assert.deepEqual(Automerge.getFragments(doc, { after: [], levels: 0 }), [])
+      assert.deepEqual(Automerge.getFragments(doc, { after: [], levels: { start: 1 } }), [])
+
+      let step = 0
+      const syncOnce = async (before: Automerge.Heads) => {
+        // Unpublished drafts do not move published heads or emit fragments.
+        assert.deepEqual(Automerge.getPublishedHeads(doc), before)
+        assert.deepEqual(Automerge.getFragments(doc, { after: before, bytes: false }), [])
+
+        doc = await publishAll(doc, alice.sign)
+        const after = Automerge.getPublishedHeads(doc)
+        assert.deepEqual(after, Automerge.getHeads(doc))
+        assert.notDeepEqual(after, before)
+
+        const newCommits = Automerge.getFragments(doc, { after: before, levels: 0 })
+        const newFragments = Automerge.getFragments(doc, { after: before, levels: { start: 1 } })
+        const allNewMeta = Automerge.getFragments(doc, { after: before, bytes: false })
+        assert.equal(newCommits.length + newFragments.length, allNewMeta.length)
+        assert.deepEqual(Automerge.getFragments(doc, { after: after, bytes: false }), [])
+
+        if (newFragments.length > 0) {
+          receiver = Automerge.applyFragments(receiver, newFragments)
+        }
+        if (newCommits.length > 0) {
+          receiver = Automerge.applyFragments(receiver, newCommits)
+        }
+        assert.deepEqual(Automerge.getPublishedHeads(receiver), after)
+        assert.equal(receiver.counter, step)
+        return { after, newCommits, newFragments }
+      }
+
+      // Round 1: initial local commits.
+      const before1 = Automerge.getPublishedHeads(doc)
+      step += 1
+      doc = Automerge.change(doc, { time: step }, d => {
+        d.counter = step
+      })
+      const r1 = await syncOnce(before1)
+
+      // Round 2: commit until we produce a level >= 1 fragment covering earlier history.
+      const before2 = r1.after
+      for (;;) {
+        step += 1
+        doc = Automerge.change(doc, { time: step }, d => {
+          d.counter = step
+        })
+        if (Automerge.getHeads(doc)[0].startsWith("00")) {
+          break
+        }
+      }
+      const r2 = await syncOnce(before2)
+      assert.ok(r2.newFragments.length > 0)
+
+      // Round 3: a further edit on top of the cover.
+      const before3 = r2.after
+      step += 1
+      doc = Automerge.change(doc, { time: step }, d => {
+        d.counter = step
+      })
+      await syncOnce(before3)
+    })
+
+    it("withholds ready-but-unpublished fragments from getFragments since heads", async () => {
+      const alice = await makeSigner()
+      let doc = Automerge.init<CounterDoc>({
+        author: alice.author,
+        attested: true,
+        actor: "01",
+      })
+      doc = Automerge.change(doc, { time: 1 }, d => {
+        d.counter = 1
+      })
+      const [a] = Automerge.getHeads(doc)
+      doc = Automerge.change(doc, { time: 2 }, d => {
+        d.counter = 2
+      })
+      const [b] = Automerge.getHeads(doc)
+
+      const requests = Automerge.signingRequests(doc)
+      const reqA = requests.find(r => r.hash === a)!
+      const reqB = requests.find(r => r.hash === b)!
+
+      // Sign only `b` (whose parent `a` is unsigned).
+      const before = Automerge.getPublishedHeads(doc)
+      ;({ doc } = Automerge.insertSignatures(doc, {
+        message: reqB.message,
+        signature: await alice.sign(reqB.message),
+      }))
+      assert.deepEqual(Automerge.getPublishedHeads(doc), before)
+      assert.deepEqual(Automerge.getFragments(doc, { after: before, bytes: false }), [])
+
+      // Now sign `a`: both publish and appear since `before`.
+      ;({ doc } = Automerge.insertSignatures(doc, {
+        message: reqA.message,
+        signature: await alice.sign(reqA.message),
+      }))
+      assert.deepEqual(Automerge.getPublishedHeads(doc), [b])
+      const allNew = Automerge.getFragments(doc, { after: before, levels: { start: 0 } })
+      assert.ok(allNew.length > 0)
+      assert.deepEqual(Automerge.getFragments(doc, { after: [b], bytes: false }), [])
+
+      const receiver = Automerge.applyFragments(
+        Automerge.init<CounterDoc>(RECEIVER),
+        allNew,
+      )
+      assert.deepEqual(Automerge.getPublishedHeads(receiver), [b])
+      assert.equal(receiver.counter, 2)
+    })
+
+    it("surfaces unblocked pending peer commits through getPublishedHeads and getFragments", async () => {
+      const { doc: initial, inputs } = await pendingDependent()
+      const before = Automerge.getPublishedHeads(initial)
+      assert.deepEqual(before, [])
+      assert.deepEqual(Automerge.getFragments(initial, { after: before, bytes: false }), [])
+
+      const { doc: published, outcome } = Automerge.insertSignatures(
+        initial,
+        inputs,
+      )
+      completed(outcome)
+
+      const after = Automerge.getPublishedHeads(published)
+      assert.deepEqual(after, Automerge.getHeads(published))
+      const newFragments = Automerge.getFragments(published, {
+        after: before,
+        levels: { start: 0 },
+      })
+      assert.ok(newFragments.length > 0)
+
+      const observer = Automerge.applyFragments(
+        Automerge.init<CounterDoc>(RECEIVER),
+        newFragments,
+      )
+      assert.deepEqual(Automerge.getPublishedHeads(observer), after)
+      assert.equal(observer.counter, 1)
+      assert.equal(observer.bob, "dependent")
+    })
   })
 })

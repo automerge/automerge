@@ -1,4 +1,5 @@
 //! Existing apply_changes entry points accept both wire groups and decoded inputs.
+#![allow(deprecated)]
 use automerge::signature::{ed25519, signing_message};
 use automerge::transaction::{CommitOptions, Transactable};
 use automerge::{

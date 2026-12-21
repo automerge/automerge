@@ -5,6 +5,8 @@
 //! the same write-frontier looks identical for everyone, so a masked local
 //! author's own edits are indexed as hidden from the moment they are made.
 
+#![allow(deprecated)]
+
 use automerge::ViewPoint;
 use automerge::{
     marks::{ExpandMark, Mark},

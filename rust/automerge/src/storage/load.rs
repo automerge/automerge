@@ -581,6 +581,7 @@ fn load_next_change<'a, H: crate::hash_retention::HashRetention>(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::Error;
     use crate::storage::signatures::{HashEntries, SignaturesChunk};

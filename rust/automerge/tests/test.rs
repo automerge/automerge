@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use automerge::marks::{ExpandMark, Mark};
 use automerge_sync::{AutoCommitSync, Message, MessageVersion, State, SyncDoc};
 //use automerge::op_tree::B;

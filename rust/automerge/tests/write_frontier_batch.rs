@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use automerge::{
     hydrate,
     marks::{ExpandMark, Mark},

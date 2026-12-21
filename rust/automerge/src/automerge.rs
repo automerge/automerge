@@ -54,8 +54,10 @@ pub mod attestation;
 pub(crate) mod current_state;
 mod dirty_diff;
 #[cfg(test)]
+#[allow(deprecated)]
 mod retention_fuzz_tests;
 #[cfg(test)]
+#[allow(deprecated)]
 mod save_format_tests;
 pub(crate) mod view;
 mod visibility;
@@ -538,6 +540,10 @@ impl<H: Supports<S>, S: Signing> Automerge<H, S> {
     /// # Errors
     ///
     /// Fails if the actor's established identity differs from the local author.
+    #[deprecated(
+        since = "0.13.0",
+        note = "configure an Author and let Automerge manage actors"
+    )]
     pub fn with_actor(mut self, actor: ActorId) -> Result<Self, AutomergeError> {
         self.select_actor(actor)?;
         Ok(self)
@@ -1663,7 +1669,7 @@ impl<H: Supports<S>, S: Signing> Automerge<H, S> {
         self.try_guard_mode(&other.attestation)?;
         if self.is_attested() {
             let known = self
-                .published_head_ids()
+                .published_heads()
                 .iter()
                 .filter_map(|id| other.node_for_change_id(id))
                 .collect();
@@ -1817,6 +1823,30 @@ impl<H: Supports<S>, S: Signing> Automerge<H, S> {
         } else {
             Ok(self.whole_fragments_after(heads))
         }
+    }
+
+    /// The whole fragments at `levels` holding a change `heads` does not
+    /// cover, in apply order. Give an attested document heads from
+    /// [`Self::published_heads`]. Encodes every fragment listed.
+    pub fn fragments_since<R: RangeBounds<usize>>(
+        &self,
+        heads: &[ChangeId],
+        levels: R,
+    ) -> Vec<Fragment> {
+        self.own_fragments(self.fragments_since_meta(heads, levels))
+    }
+
+    /// [`Self::fragments_since`] without encoding them.
+    pub fn fragments_since_meta<R: RangeBounds<usize>>(
+        &self,
+        heads: &[ChangeId],
+        levels: R,
+    ) -> Vec<FragmentMeta> {
+        let mut metas = self
+            .fragments_after_meta(heads, false)
+            .expect("only a partial listing fails");
+        metas.retain(|f| levels.contains(&f.level));
+        metas
     }
 
     fn whole_fragments_after(&self, heads: &[ChangeId]) -> Vec<FragmentMeta> {
@@ -2386,7 +2416,7 @@ impl<H: Supports<S>, S: Signing> Automerge<H, S> {
         if !self.is_attested() {
             return self.get_heads();
         }
-        self.published_head_ids()
+        self.published_heads()
     }
 
     /// Record a local commit as an unpublished attestation draft.
@@ -5020,6 +5050,7 @@ pub(crate) struct Isolation {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod dirty_diff_tests {
     use std::ops::Range;
 
@@ -6261,6 +6292,7 @@ mod dirty_diff_tests {
 /// actors are added speculatively, and a stray one shifts the indexes a
 /// save writes.
 #[cfg(test)]
+#[allow(deprecated)]
 mod actor_hygiene_tests {
     use super::*;
     use crate::autocommit::AutoCommit;
@@ -6478,6 +6510,7 @@ mod actor_hygiene_tests {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod retained_hash_tests {
     use super::*;
     use crate::autocommit::AutoCommit;
