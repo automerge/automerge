@@ -59,9 +59,18 @@ pub mod leb128 {
     pub type DeltaEncoder<'a, T> = crate::DeltaEncoder<'a, T, Leb128>;
     pub type DeltaDecoder<'a, T> = crate::DeltaDecoder<'a, T, Leb128>;
 
-    /// Construct a streaming [`Decoder`] over raw column bytes.
+    /// Construct a streaming [`Decoder`] over raw column bytes, which
+    /// must be a valid encoding (see [`crate::decoder`]).
     pub fn decoder<T: crate::ColumnValueRef>(data: &[u8]) -> Decoder<'_, T> {
         crate::decoder_in::<T, Leb128>(data)
+    }
+
+    /// Construct a streaming [`Decoder`] over raw column bytes, checking
+    /// them first (see [`crate::try_decoder`]).
+    pub fn try_decoder<T: crate::ColumnValueRef>(
+        data: &[u8],
+    ) -> Result<Decoder<'_, T>, crate::PackError> {
+        crate::try_decoder_in::<T, Leb128>(data)
     }
 }
 
@@ -93,9 +102,18 @@ pub mod bijou {
     pub type DeltaEncoder<'a, T> = crate::DeltaEncoder<'a, T, Bijou64>;
     pub type DeltaDecoder<'a, T> = crate::DeltaDecoder<'a, T, Bijou64>;
 
-    /// Construct a streaming [`Decoder`] over raw column bytes.
+    /// Construct a streaming [`Decoder`] over raw column bytes, which
+    /// must be a valid encoding (see [`crate::decoder`]).
     pub fn decoder<T: crate::ColumnValueRef>(data: &[u8]) -> Decoder<'_, T> {
         crate::decoder_in::<T, Bijou64>(data)
+    }
+
+    /// Construct a streaming [`Decoder`] over raw column bytes, checking
+    /// them first (see [`crate::try_decoder`]).
+    pub fn try_decoder<T: crate::ColumnValueRef>(
+        data: &[u8],
+    ) -> Result<Decoder<'_, T>, crate::PackError> {
+        crate::try_decoder_in::<T, Bijou64>(data)
     }
 }
 
@@ -119,7 +137,7 @@ pub use delta::{
     DeltaColumn, DeltaDecoder, DeltaEncoder, DeltaIter, DeltaIterState, DeltaRun, DeltaRuns,
     DeltaValue,
 };
-pub use shift::{Ranges, Shiftable, Unshift};
+pub use shift::{ItemPerValue, Ranges, Shiftable, Unshift};
 /// Streaming encoder for column type `T`, resolved via `T::Encoding<C>`.
 ///
 /// For RLE types (u64, i64, String, etc.) this resolves to `RleEncoder`.
@@ -137,19 +155,53 @@ pub type Decoder<'a, T, C = Leb128> =
 
 /// Construct a streaming [`Decoder`] over raw column bytes ([`Leb128`]).
 ///
+/// The bytes must be a valid encoding of `T` values, as an encoder or
+/// [`Column::save`] writes: on other bytes the decoder may panic or yield
+/// nonsense. For bytes from outside the program, use [`try_decoder`],
+/// which checks them first.
+///
 /// ```no_run
 /// # let bytes: Vec<u8> = vec![0];
 /// for v in hexane::decoder::<Option<u64>>(&bytes) {
 ///     // do something
 /// }
 /// ```
+///
+/// For a string column (`String` or `Option<String>`), and with
+/// [`decoder_in`] too, the bytes are checked first, since a string handed
+/// out must be UTF-8: the decoder panics on bytes that are not a valid
+/// column of strings.
 pub fn decoder<'a, T: ColumnValueRef>(data: &'a [u8]) -> Decoder<'a, T> {
     <T::Encoding<Leb128> as ColumnEncoding>::decoder(data)
 }
 
-/// Construct a streaming [`Decoder`] over raw column bytes in codec `C`.
+/// Construct a streaming [`Decoder`] over raw column bytes in codec `C`,
+/// which must be a valid encoding (see [`decoder`]).
 pub fn decoder_in<'a, T: ColumnValueRef, C: Codec>(data: &'a [u8]) -> Decoder<'a, T, C> {
     <T::Encoding<C> as ColumnEncoding>::decoder(data)
+}
+
+/// Construct a streaming [`Decoder`] over raw column bytes ([`Leb128`]),
+/// first checking that they are a valid encoding of `T` values, as
+/// [`Column::load`] does: on any other bytes, the error, rather than a
+/// decoder that could panic on them.
+///
+/// ```
+/// let bytes = hexane::Column::<u64>::from_values(vec![1, 2, 2]).save();
+/// let values: Vec<u64> = hexane::try_decoder::<u64>(&bytes).unwrap().collect();
+/// assert_eq!(values, vec![1, 2, 2]);
+/// assert!(hexane::try_decoder::<u64>(&[0x02]).is_err());
+/// ```
+pub fn try_decoder<'a, T: ColumnValueRef>(data: &'a [u8]) -> Result<Decoder<'a, T>, PackError> {
+    try_decoder_in::<T, Leb128>(data)
+}
+
+/// [`try_decoder`] in codec `C`.
+pub fn try_decoder_in<'a, T: ColumnValueRef, C: Codec>(
+    data: &'a [u8],
+) -> Result<Decoder<'a, T, C>, PackError> {
+    <T::Encoding<C> as ColumnEncoding>::validate_encoding(data)?;
+    Ok(decoder_in::<T, C>(data))
 }
 pub use bool::BoolLoadIter;
 pub use btree::SlabAggregate;
@@ -172,6 +224,12 @@ pub use rle::RleLoadIter;
 /// can change shape in any release without breakage.
 mod sealed {
     pub trait Sealed {}
+
+    /// Proof that the caller is this crate, decoding a slab of its own
+    /// (see `ColumnEncoding::slab_decoder`). This module is private, so
+    /// other crates can't name the type, and so can't make one.
+    #[derive(Clone, Copy)]
+    pub struct Trusted;
 }
 
 #[cfg(test)]
@@ -354,6 +412,13 @@ pub trait RleValue: ColumnValueRef {
         Self::try_unpack::<C>(data).unwrap()
     }
 
+    /// Whether [`unpack`](Self::unpack) relies on its bytes having been
+    /// checked for memory safety, as `String`'s does (it skips the UTF-8
+    /// check). A decoder over bytes from outside a column then checks
+    /// them first.
+    #[doc(hidden)]
+    const UNPACK_TRUSTS_INPUT: bool = false;
+
     /// Construct the `Get` value for a null entry.
     ///
     /// # Panics
@@ -403,19 +468,35 @@ impl<T: RleValue> AsColumnRef<Option<T>> for Option<T> {
     }
 }
 
+/// A nullable column of `T`s. `T` itself can't be nullable: a column has one
+/// null, so a column of nested options couldn't tell `None` from
+/// `Some(None)`, and it doesn't compile:
+///
+/// ```compile_fail
+/// let col = hexane::Column::<Option<Option<u64>>>::from_values(vec![Some(None), None]);
+/// ```
+///
+/// ```
+/// let col = hexane::Column::<Option<u64>>::from_values(vec![Some(1), None]);
+/// assert_eq!(col.iter().collect::<Vec<_>>(), vec![Some(1), None]);
+/// ```
 impl<T: RleValue> RleValue for Option<T> {
     const NULLABLE: bool = true;
+    const UNPACK_TRUSTS_INPUT: bool = T::UNPACK_TRUSTS_INPUT;
 
     fn value_len<C: Codec>(data: &[u8]) -> Option<usize> {
+        not_nested::<T>();
         T::value_len::<C>(data)
     }
 
     fn try_unpack<C: Codec>(data: &[u8]) -> Result<(usize, Option<T::Get<'_>>), PackError> {
+        not_nested::<T>();
         let (n, v) = T::try_unpack::<C>(data)?;
         Ok((n, Some(v)))
     }
 
     fn unpack<C: Codec>(data: &[u8]) -> (usize, Option<T::Get<'_>>) {
+        not_nested::<T>();
         let (n, v) = T::unpack::<C>(data);
         (n, Some(v))
     }
@@ -429,10 +510,23 @@ impl<T: RleValue> RleValue for Option<T> {
     }
 
     fn pack<C: Codec>(value: Option<T::Get<'_>>, out: &mut Vec<u8>) -> bool {
+        not_nested::<T>();
         match value {
             Some(v) => T::pack::<C>(v, out),
             None => false,
         }
+    }
+}
+
+/// Fail to compile where `Option<T>` is used as a column type for a `T`
+/// that is nullable itself (see its `RleValue` impl).
+#[inline(always)]
+fn not_nested<T: RleValue>() {
+    const {
+        assert!(
+            !T::NULLABLE,
+            "a column of a nullable type's options can't tell `None` from `Some(None)`"
+        )
     }
 }
 
@@ -694,12 +788,16 @@ impl ColumnValueRef for String {
 }
 
 impl RleValue for String {
+    const UNPACK_TRUSTS_INPUT: bool = true;
+
     fn value_len<C: Codec>(data: &[u8]) -> Option<usize> {
         Vec::<u8>::value_len::<C>(data)
     }
     fn try_unpack<C: Codec>(data: &[u8]) -> Result<(usize, &str), PackError> {
         let (hdr, len) = C::try_read_unsigned(data)?;
-        let len = len as usize;
+        // a length past `usize::MAX` (on 32-bit targets) is past the data's
+        // end too: reject it rather than truncate it
+        let len = usize::try_from(len).map_err(|_| PackError::BadFormat)?;
         let rest = &data[hdr..];
         if rest.len() < len {
             return Err(PackError::BadFormat);
@@ -747,7 +845,7 @@ impl ColumnValueRef for Vec<u8> {
 impl RleValue for Vec<u8> {
     fn value_len<C: Codec>(data: &[u8]) -> Option<usize> {
         let (hdr, len) = C::read_unsigned(data)?;
-        let len = len as usize;
+        let len = usize::try_from(len).ok()?;
         if data.len() - hdr < len {
             return None;
         }
@@ -755,7 +853,9 @@ impl RleValue for Vec<u8> {
     }
     fn try_unpack<C: Codec>(data: &[u8]) -> Result<(usize, &[u8]), PackError> {
         let (hdr, len) = C::try_read_unsigned(data)?;
-        let len = len as usize;
+        // a length past `usize::MAX` (on 32-bit targets) is past the data's
+        // end too: reject it rather than truncate it
+        let len = usize::try_from(len).map_err(|_| PackError::BadFormat)?;
         let rest = &data[hdr..];
         if rest.len() < len {
             return Err(PackError::BadFormat);

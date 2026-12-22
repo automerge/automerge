@@ -97,6 +97,24 @@ pub trait ColumnEncoding: Default {
     /// Create a decoder that yields all items in `slab` in order.
     fn decoder(slab: &[u8]) -> Self::Decoder<'_>;
 
+    /// [`decoder`](Self::decoder) for a slab of this crate's own, whose
+    /// bytes were checked when they were loaded or written, without the
+    /// checks `decoder` makes of bytes from outside.
+    ///
+    /// Other crates can't call it: its token's type is private to this
+    /// crate, so they can't make one.
+    ///
+    /// ```compile_fail,E0603
+    /// use hexane::{ColumnEncoding, RleEncoding};
+    ///
+    /// let bytes = hexane::Column::<u64>::from_values(vec![1, 2]).save();
+    /// let _ = RleEncoding::<u64>::slab_decoder(&bytes, hexane::sealed::Trusted);
+    /// ```
+    #[doc(hidden)]
+    fn slab_decoder(slab: &[u8], _: crate::sealed::Trusted) -> Self::Decoder<'_> {
+        Self::decoder(slab)
+    }
+
     /// A [`Decoder`](Self::Decoder)'s position, detached from the bytes
     /// it was reading.
     ///
@@ -221,7 +239,9 @@ pub trait EncoderApi<'a, T: ColumnValueRef, C: crate::Codec = crate::Leb128>: Si
     /// Encoders that support slab rollover (`RleEncoder`, `BoolEncoder`)
     /// use this to cut completed output into slabs as values arrive, so
     /// `into_column` can build the column directly without re-decoding.
-    /// Must be called before appending.  The default is a no-op.
+    /// Must be called before appending, and panics if `max < 2`, like
+    /// [`Column::with_max_segments`](crate::Column::with_max_segments).
+    /// The default is a no-op.
     fn max_segments(&mut self, _max: usize) {}
 
     /// Create an encoder with an explicit slab segment budget already set,
@@ -324,7 +344,8 @@ pub trait RunDecoder: Iterator {
 
     /// Like [`next_run`](Self::next_run) but consumes at most `max` items
     /// from repeat/null runs.  The remaining items stay in the decoder
-    /// for subsequent calls.
+    /// for subsequent calls. With `max == 0` there is no run to give: it
+    /// returns `None` and consumes nothing.
     fn next_run_max(&mut self, max: usize) -> Option<Run<Self::Item>>;
 
     /// Advance past `n` items in O(runs skipped), decoding no values.

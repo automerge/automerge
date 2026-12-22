@@ -415,7 +415,11 @@ impl TryFrom<JS> for am::sync::State {
                         match s.as_str() {
                             "message-v1" => caps.push(am::sync::Capability::MessageV1),
                             "message-v2" => caps.push(am::sync::Capability::MessageV2),
-                            "supports-sync-reset" => caps.push(am::sync::Capability::SyncReset),
+                            // exportSyncState writes "sync-reset", so accept it alongside
+                            // the "supports-sync-reset" message flag name.
+                            "sync-reset" | "supports-sync-reset" => {
+                                caps.push(am::sync::Capability::SyncReset)
+                            }
                             _ => {}
                         }
                     }
@@ -1009,6 +1013,76 @@ pub(crate) fn get_heads(heads: JsValue) -> Result<Option<Vec<ChangeHash>>, error
         .map(Some)
 }
 
+/// Decode a JS view point.
+///
+/// Accepts `undefined` or `null` (no view point), a `Heads` array (a view
+/// point that follows the document's write-frontier), or an object
+/// `{ heads: Heads, writeFrontier?: Record<Author, Heads> }`. When
+/// `writeFrontier` is present it is the view point's write-frontier,
+/// otherwise the view point follows the document.
+pub(crate) fn get_view_point(value: JsValue) -> Result<Option<am::ViewPoint>, error::BadViewPoint> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    if value.is_array() {
+        let heads = get_heads(value)?.unwrap_or_default();
+        return Ok(Some(am::ViewPoint::from(heads)));
+    }
+    let Some(obj) = value.dyn_ref::<Object>() else {
+        return Err(error::BadViewPoint::NotHeadsOrObject);
+    };
+    let heads = js_get(obj, "heads")?.0;
+    let heads = get_heads(heads)?.ok_or(error::BadViewPoint::MissingHeads)?;
+    let mut view_point = am::ViewPoint::from(heads);
+    let frontier = js_get(obj, "writeFrontier")?.0;
+    if !frontier.is_undefined() && !frontier.is_null() {
+        view_point = view_point.with_write_frontier(get_write_frontier(frontier)?);
+    }
+    Ok(Some(view_point))
+}
+
+/// Decode a `Record<Author, Heads>` into a [`am::WriteFrontier`].
+pub(crate) fn get_write_frontier(
+    value: JsValue,
+) -> Result<am::WriteFrontier, error::BadWriteFrontier> {
+    let Some(obj) = value.dyn_ref::<Object>() else {
+        return Err(error::BadWriteFrontier::NotObject);
+    };
+    let mut frontier = am::WriteFrontier::new();
+    for key in Object::keys(obj).iter() {
+        let author = key
+            .as_string()
+            .ok_or(error::BadWriteFrontier::KeyNotString)?;
+        let heads = js_get(obj, key)?.0;
+        let heads = get_heads(heads)
+            .map_err(|e| error::BadWriteFrontier::BadHeads(author.clone(), e))?
+            .ok_or_else(|| error::BadWriteFrontier::MissingHeads(author.clone()))?;
+        let author = am::Author::try_from(author.clone())
+            .map_err(|e| error::BadWriteFrontier::BadAuthor(author, e))?;
+        frontier.mask_author(author, heads);
+    }
+    Ok(frontier)
+}
+
+/// Encode a [`am::ViewPoint`] as `{ heads, writeFrontier? }`.
+pub(crate) fn export_view_point(view_point: &am::ViewPoint) -> Result<JsValue, error::Export> {
+    let result = Object::new();
+    js_set(&result, "heads", AR::from(view_point.heads()))?;
+    if let Some(frontier) = view_point.write_frontier() {
+        js_set(&result, "writeFrontier", export_write_frontier(frontier)?)?;
+    }
+    Ok(result.into())
+}
+
+/// Encode a [`am::WriteFrontier`] as `Record<Author, Heads>`.
+pub(crate) fn export_write_frontier(frontier: &am::WriteFrontier) -> Result<Object, error::Export> {
+    let result = Object::new();
+    for (author, heads) in frontier.get_write_frontier() {
+        js_set(&result, author.to_string(), AR::from(heads.as_slice()))?;
+    }
+    Ok(result)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ExternalTypeConstructor {
     construct: Function,
@@ -1146,7 +1220,7 @@ pub(crate) fn import_scalar(
             } else if BigInt::is_type_of(value) {
                 Some(bigint_to_scalar(BigInt::from(value.clone()))?)
             } else if let Some(n) = value.as_f64() {
-                if (n.round() >= 1.0) && (n.round() - n).abs() < f64::EPSILON {
+                if n >= 1.0 && n.fract() == 0.0 {
                     Some(am::ScalarValue::Int(n as i64))
                 } else {
                     Some(am::ScalarValue::F64(n))
@@ -1516,14 +1590,46 @@ impl Automerge {
     }
 
     pub(crate) fn import(&self, id: JsValue) -> Result<(ObjId, am::ObjType), error::ImportObj> {
+        self.import_at(id, None)
+    }
+
+    /// Import an object ID or path, following a path as it was at `at`, or at
+    /// the latest document if `at` is `None`.
+    pub(crate) fn import_at(
+        &self,
+        id: JsValue,
+        at: Option<&am::ViewPoint>,
+    ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
         if let Some(s) = id.as_string() {
-            self.import_str(&s)
+            self.import_str(&s, at)
         } else {
             Err(error::ImportObj::NotString)
         }
     }
 
-    pub(crate) fn import_str(&self, s: &str) -> Result<(ObjId, am::ObjType), error::ImportObj> {
+    /// Import the object `id` names at `at`, or at the latest document if `at`
+    /// is `None`, reading the root when `id` is not a string.
+    ///
+    /// Without a view point, an `id` that names nothing also reads the root.
+    /// With one, it is an error, so a read at an earlier version never
+    /// silently reads the root instead.
+    pub(crate) fn import_or_root(
+        &self,
+        id: JsValue,
+        at: Option<&am::ViewPoint>,
+    ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
+        match (self.import_at(id, at), at) {
+            (Ok(obj), _) => Ok(obj),
+            (Err(error::ImportObj::NotString), _) | (Err(_), None) => Ok((ROOT, am::ObjType::Map)),
+            (Err(e), Some(_)) => Err(e),
+        }
+    }
+
+    fn import_str(
+        &self,
+        s: &str,
+        at: Option<&am::ViewPoint>,
+    ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
         // valid formats are
         // 123@aabbcc
         // 123@aabccc/prop1/prop2/prop3
@@ -1537,28 +1643,33 @@ impl Automerge {
                 .import(obj.unwrap_or_default())
                 .map_err(error::ImportObj::BadImport)?
         };
-        self.import_path(id, obj_type, components)
+        self.import_path(id, obj_type, components, at)
             .map_err(|e| error::ImportObj::InvalidPath(s.to_string(), Box::new(e)))
     }
 
-    pub(crate) fn import_path<'a, I: Iterator<Item = &'a str>>(
+    fn import_path<'a, I: Iterator<Item = &'a str>>(
         &self,
         mut obj: ObjId,
         mut obj_type: am::ObjType,
         components: I,
+        at: Option<&am::ViewPoint>,
     ) -> Result<(ObjId, am::ObjType), error::ImportPath> {
+        let get = |obj: &ObjId, prop: am::Prop| match at {
+            Some(at) => self.doc.get_at(obj, prop, at),
+            None => self.doc.get(obj, prop),
+        };
         for (i, prop) in components.enumerate() {
             if prop.is_empty() {
                 break;
             }
             let is_map = matches!(obj_type, am::ObjType::Map | am::ObjType::Table);
             let val = if is_map {
-                self.doc.get(obj, prop)?
+                get(&obj, prop.into())?
             } else {
                 let idx = prop
                     .parse()
                     .map_err(|_| error::ImportPath::IndexNotInteger(i, prop.to_string()))?;
-                self.doc.get(obj, am::Prop::Seq(idx))?
+                get(&obj, am::Prop::Seq(idx))?
             };
             match val {
                 Some((am::Value::Object(am::ObjType::Map), id)) => {
@@ -2018,6 +2129,48 @@ pub(crate) mod error {
     }
 
     #[derive(Debug, thiserror::Error)]
+    pub enum BadViewPoint {
+        #[error("a view point must be an array of heads or an object with a `heads` property")]
+        NotHeadsOrObject,
+        #[error("a view point object must have a `heads` property")]
+        MissingHeads,
+        #[error(transparent)]
+        GetProp(#[from] GetProp),
+        #[error(transparent)]
+        BadHeads(#[from] BadChangeHashes),
+        #[error("invalid `writeFrontier`: {0}")]
+        BadWriteFrontier(#[from] BadWriteFrontier),
+    }
+
+    impl From<BadViewPoint> for JsValue {
+        fn from(e: BadViewPoint) -> Self {
+            JsValue::from(e.to_string())
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    pub enum BadWriteFrontier {
+        #[error("a write frontier must be an object mapping authors to heads")]
+        NotObject,
+        #[error("write frontier keys must be author strings")]
+        KeyNotString,
+        #[error(transparent)]
+        GetProp(#[from] GetProp),
+        #[error("author {0}: {1}")]
+        BadAuthor(String, automerge::error::InvalidAuthor),
+        #[error("heads for author {0}: {1}")]
+        BadHeads(String, BadChangeHashes),
+        #[error("heads for author {0} were missing")]
+        MissingHeads(String),
+    }
+
+    impl From<BadWriteFrontier> for JsValue {
+        fn from(e: BadWriteFrontier) -> Self {
+            JsValue::from(e.to_string())
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
     pub enum BadChangeHashSet {
         #[error("not an object")]
         NotObject,
@@ -2269,7 +2422,7 @@ pub(crate) mod error {
     pub struct BadMoveCursor;
 
     #[derive(Debug, thiserror::Error)]
-    #[error("expand must be 'left', 'right', 'both', or 'none' - is 'right' by default")]
+    #[error("expand must be 'before', 'after', 'both', or 'none' - is 'after' by default")]
     pub struct BadExpand;
 
     #[derive(Debug, thiserror::Error)]

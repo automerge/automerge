@@ -55,9 +55,25 @@ impl<'a> BundleBuilder<'a> {
         mut changes: Vec<BundleMetadata<'a>>,
         mut mapper: ActorMapper<'a>,
     ) -> BundleBuilder<'a> {
-        // change[n].builder starts off as NodeIdx which is topo order
-        // writing the changes in topo order prevents un-needed hashes in the external buffer
-        changes.sort_by(|a, b| a.builder.cmp(&b.builder));
+        // NodeIdx gives a topological order, but depends on arrival order. Use
+        // it only to compute depths within this bundle, then order by depth,
+        // operation counter and hash so all peers encode the same bytes.
+        // Parents must precede children to avoid spurious external dependencies,
+        // including for empty changes whose operation counters may be equal.
+        changes.sort_unstable_by_key(|c| c.builder);
+        let mut depths = HashMap::new();
+        for change in &changes {
+            let depth = change
+                .deps
+                .iter()
+                .filter_map(|dep| depths.get(dep))
+                .copied()
+                .max()
+                .unwrap_or(0usize)
+                + 1;
+            depths.insert(change.hash, depth);
+        }
+        changes.sort_unstable_by_key(|c| (depths[&c.hash], c.start_op, c.hash));
 
         let mut builders: Vec<_> = changes
             .iter()
@@ -130,7 +146,11 @@ impl<'a> BundleBuilder<'a> {
 
     pub(crate) fn flush_deletes(&mut self) {
         if let Some((obj, key)) = self.last.take() {
-            for (id, pred) in &self.preds {
+            // HashMap iteration would give concurrent deletes a random wire
+            // order even when the fragment's members are identical.
+            let mut deletes: Vec<_> = self.preds.iter().collect();
+            deletes.sort_unstable_by_key(|(id, _)| **id);
+            for (id, pred) in deletes {
                 let op = Op::del(*id, obj, key.clone());
                 let op = op.build(pred.to_vec());
                 if let Some(index) = self.builders_index(op.id) {
@@ -227,7 +247,7 @@ impl<'a> BundleBuilder<'a> {
             _phantom: PhantomData,
         };
 
-        Bundle { storage }
+        Bundle::from_storage(storage)
     }
 
     fn builders_index(&self, id: OpId) -> Option<usize> {
@@ -606,6 +626,7 @@ impl<'a> BundleChangeIterUnverified<'a> {
         columns: &RawColumns<compression::Uncompressed>,
         data: &'a [u8],
     ) -> Result<Self, ParseError> {
+        BundleChangeIterInner::check_columns(columns, data)?;
         Ok(Self {
             inner: Some(BundleChangeIterInner::try_new(columns, data)?),
         })
@@ -613,6 +634,39 @@ impl<'a> BundleChangeIterUnverified<'a> {
 }
 
 impl<'a> BundleChangeIterInner<'a> {
+    /// Check the bytes of each change column that [`Self::try_new`]
+    /// decodes, which come from outside the program: its decoders trust
+    /// their bytes, and may panic on malformed ones. Columns it doesn't
+    /// know are left to it.
+    fn check_columns(
+        columns: &RawColumns<compression::Uncompressed>,
+        data: &[u8],
+    ) -> Result<(), ParseError> {
+        for col in columns.iter() {
+            let d = &data[col.data()];
+            match col.spec() {
+                change::ACTOR => {
+                    hexane::try_decoder::<Option<ActorIdx>>(d)?;
+                }
+                change::SEQ
+                | change::START_OP
+                | change::MAX_OP
+                | change::TIMESTAMP
+                | change::DEPS => {
+                    hexane::DeltaDecoder::<Option<i64>>::try_new(d)?;
+                }
+                change::MESSAGE => {
+                    hexane::try_decoder::<Option<String>>(d)?;
+                }
+                change::DEP_COUNT | change::EXTRA_COUNT => {
+                    hexane::try_decoder::<Option<u64>>(d)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn try_new(
         columns: &RawColumns<compression::Uncompressed>,
         data: &'a [u8],
@@ -731,6 +785,7 @@ impl<'a> OpIterUnverified<'a> {
         data: &'a [u8],
         id_ctr_values: &'a [i64],
     ) -> Result<Self, ParseError> {
+        OpIterInner::check_columns(columns, data)?;
         Ok(Self {
             inner: Some(OpIterInner::try_new(columns, data, id_ctr_values)?),
         })
@@ -794,6 +849,48 @@ impl<'a> Iterator for OpIterUnverified<'a> {
 }
 
 impl<'a> OpIterInner<'a> {
+    /// Check the bytes of each op column that [`Self::try_new`] decodes,
+    /// which come from outside the program: its decoders trust their
+    /// bytes, and may panic on malformed ones. Columns it doesn't know are
+    /// left to it.
+    fn check_columns(
+        columns: &RawColumns<compression::Uncompressed>,
+        data: &[u8],
+    ) -> Result<(), ParseError> {
+        for col in columns.iter() {
+            let d = &data[col.data()];
+            type C = ColumnType;
+            match (col.spec().id(), col.spec().col_type()) {
+                (
+                    ops::OBJ_COL_ID | ops::KEY_COL_ID | ops::ID_COL_ID | ops::PRED_COL_ID,
+                    C::Actor,
+                ) => {
+                    hexane::try_decoder::<Option<ActorIdx>>(d)?;
+                }
+                (ops::OBJ_COL_ID | ops::KEY_COL_ID | ops::PRED_COL_ID, C::DeltaInteger) => {
+                    hexane::DeltaDecoder::<Option<i64>>::try_new(d)?;
+                }
+                (ops::KEY_COL_ID | ops::MARK_NAME_COL_ID, C::String) => {
+                    hexane::try_decoder::<Option<String>>(d)?;
+                }
+                (ops::INSERT_COL_ID | ops::EXPAND_COL_ID, C::Boolean) => {
+                    hexane::try_decoder::<bool>(d)?;
+                }
+                (ops::ACTION_COL_ID, C::Integer) => {
+                    hexane::try_decoder::<Option<Action>>(d)?;
+                }
+                (ops::VAL_COL_ID, C::ValueMetadata) => {
+                    hexane::try_decoder::<Option<ValueMeta>>(d)?;
+                }
+                (ops::PRED_COL_ID, C::Group) => {
+                    hexane::try_decoder::<Option<u64>>(d)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn try_next(&mut self) -> Result<Option<OpBuilder<'a>>, ParseError> {
         let id_actor = self.id_actor.next().flatten();
         let id_ctr = self.id_ctr.next().copied();

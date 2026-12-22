@@ -22,6 +22,22 @@ import {
   UnmarkPatch,
 } from "./wasm_types.js"
 
+/**
+ * Apply a single {@link Patch} to `doc`, mutating it in place.
+ *
+ * @remarks
+ * `doc` may be a plain JavaScript object, such as a copy of a document's
+ * value kept by an application, or an Automerge document inside a
+ * {@link change} callback. The patch's path is resolved from `doc`, so `doc`
+ * must have the same shape as the document the patch was produced for.
+ * Patches with action `"conflict"` are ignored.
+ *
+ * A value returned by {@link block} is detached from the document: after
+ * applying a patch to it, write it back with {@link updateBlock}.
+ *
+ * @param doc - The object or document to modify
+ * @param patch - The patch to apply, as passed to a {@link PatchCallback}
+ */
 export function applyPatch(doc: unknown, patch: Patch) {
   const embeddedBlock = resolveEmbeddedBlock(doc, patch.path)
   if (embeddedBlock === "ignore") {
@@ -51,7 +67,7 @@ export function applyPatch(doc: unknown, patch: Patch) {
     return
   }
 
-  let path = resolvePath(doc, patch.path)
+  const path = resolvePath(doc, patch.path)
   if (patch.action === "put") {
     applyPutPatch(doc, path, patch)
   } else if (patch.action === "insert") {
@@ -78,7 +94,7 @@ function applyPutPatch(
   path: ResolvedPathElem[],
   patch: PutPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  const { obj: parent, prop } = pathElemAt(path, -1)
   parent[prop] = patch.value
 }
 
@@ -87,7 +103,7 @@ function applyInsertPatch(
   path: ResolvedPathElem[],
   patch: InsertPatch,
 ) {
-  let { obj: parent, prop, parentPath } = pathElemAt(path, -1)
+  const { obj: parent, prop, parentPath } = pathElemAt(path, -1)
 
   if (!(typeof prop === "number")) {
     throw new RangeError(`index is not a number for patch`)
@@ -129,7 +145,7 @@ function applyDelPatch(
   path: ResolvedPathElem[],
   patch: DelPatch,
 ) {
-  let { obj: parent, prop, parentPath } = pathElemAt(path, -1)
+  const { obj: parent, prop, parentPath } = pathElemAt(path, -1)
 
   if (!(typeof prop === "number")) {
     throw new RangeError(`index is not a number for patch`)
@@ -140,15 +156,15 @@ function applyDelPatch(
     if (isAutomerge(doc)) {
       splice(doc as Doc<unknown>, parentPath, prop, patch.length || 1)
     } else {
-      let { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
+      const { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
       if (typeof prop !== "number") {
         throw new RangeError(`index is not a number for patch`)
       }
-      let target = grandParent[grandParentProp]
+      const target = grandParent[grandParentProp]
       if (target == null || typeof target !== "string") {
         throw new RangeError(`target is not a string for patch`)
       }
-      let newString =
+      const newString =
         target.slice(0, prop) + target.slice(prop + (patch.length || 1))
       grandParent[grandParentProp] = newString
     }
@@ -163,22 +179,22 @@ function applySplicePatch(
   patch: SpliceTextPatch,
 ) {
   if (isAutomerge(doc)) {
-    let { obj: parent, prop, parentPath } = pathElemAt(path, -1)
+    const { prop, parentPath } = pathElemAt(path, -1)
     if (!(typeof prop === "number")) {
       throw new RangeError(`index is not a number for patch`)
     }
     splice(doc as Doc<unknown>, parentPath, prop, 0, patch.value)
   } else {
-    let { obj: parent, prop } = pathElemAt(path, -1)
-    let { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
+    const { prop } = pathElemAt(path, -1)
+    const { obj: grandParent, prop: grandParentProp } = pathElemAt(path, -2)
     if (typeof prop !== "number") {
       throw new RangeError(`index is not a number for patch`)
     }
-    let target = grandParent[grandParentProp]
+    const target = grandParent[grandParentProp]
     if (target == null || typeof target !== "string") {
       throw new RangeError(`target is not a string for patch`)
     }
-    let newString = target.slice(0, prop) + patch.value + target.slice(prop)
+    const newString = target.slice(0, prop) + patch.value + target.slice(prop)
     grandParent[grandParentProp] = newString
   }
 }
@@ -188,7 +204,7 @@ function applyIncPatch(
   path: ResolvedPathElem[],
   patch: IncPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  const { obj: parent, prop } = pathElemAt(path, -1)
   const counter = parent[prop]
   if (isAutomerge(doc)) {
     if (!isCounter(counter)) {
@@ -208,7 +224,8 @@ function applyMarkPatch(
   path: ResolvedPathElem[],
   patch: MarkPatch,
 ) {
-  let { obj: parent, prop } = pathElemAt(path, -1)
+  // Throws if the path does not resolve
+  pathElemAt(path, -1)
   if (!isAutomerge(doc)) {
     return
   }
@@ -241,6 +258,17 @@ function applyUnmarkPatch(
   )
 }
 
+/**
+ * Apply each of `patches` to `doc` in order, as with {@link applyPatch}.
+ *
+ * @remarks
+ * This can be used to keep a plain JavaScript copy of a document up to date
+ * from the patches passed to a {@link PatchCallback}, or to replay patches
+ * inside a {@link change} callback.
+ *
+ * @param doc - The object or document to modify
+ * @param patches - The patches to apply, in the order they were produced
+ */
 export function applyPatches(doc: unknown, patches: Patch[]) {
   for (const patch of patches) {
     applyPatch(doc, patch)
@@ -250,6 +278,7 @@ export function applyPatches(doc: unknown, patches: Patch[]) {
 type EmbeddedBlock = {
   textPath: Prop[]
   index: number
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- patches walk arbitrary objects
   value: { [key: string]: any }
   relativePath: Prop[]
 }
@@ -276,6 +305,7 @@ function resolveEmbeddedBlock(
   doc: unknown,
   path: Prop[],
 ): EmbeddedBlock | "ignore" | null {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- patches walk arbitrary objects
   let current: any = doc
   const currentPath: Prop[] = []
 
@@ -315,6 +345,7 @@ function resolveEmbeddedBlock(
 }
 
 type ResolvedPathElem = {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- patches walk arbitrary objects
   obj: any
   prop: Prop
   parentPath: Prop[]
@@ -354,7 +385,7 @@ type ResolvedPathElem = {
 function resolvePath(doc: unknown, path: Prop[]): ResolvedPathElem[] {
   const result: ResolvedPathElem[] = []
   let current = doc
-  let currentPath: Prop[] = []
+  const currentPath: Prop[] = []
 
   for (const [index, prop] of path.entries()) {
     result.push({ obj: current, prop, parentPath: currentPath.slice() })
@@ -384,13 +415,9 @@ function pathElemAt(
   resolved: ResolvedPathElem[],
   index: number,
 ): ResolvedPathElem {
-  let result = resolved.at(index)
+  const result = resolved.at(index)
   if (result == undefined) {
     throw new Error("invalid path")
   }
   return result
-}
-
-function reversed<T>(array: T[]): T[] {
-  return array.slice().reverse()
 }

@@ -27,18 +27,17 @@ impl<'a> TopOps<'a> {
     /// Iterate over the top op of each key or element in `range`, marking an
     /// op as a conflict when other visible ops share its key.
     ///
-    /// The `read` decides how visibility is determined. A current read, with
-    /// or without a write-frontier mask, uses the op set's indexes: the mask
-    /// is already applied to them by [`OpSet::recompute_indexes`]. A
-    /// historical read scans the ops against its clock instead. Counter values
-    /// are summed from successors at read time, so the clock from
-    /// [`ReadAt::historical_slow`] is applied to them on either path.
+    /// A current read uses the op set's indexes, while a historical read will
+    /// use the supplied clock to scan the ops.
     pub(crate) fn new(op_set: &'a OpSet, read: &ReadAt<'_>, range: Range<usize>) -> Self {
         let scan = read.historical().cloned();
         let visible_pos = range.start;
         let visible = VisIter::new(op_set, scan.as_ref(), range.clone());
-        let iter = SkipIter::new(op_set.iter_range(&range), TopIter::new(op_set, scan, range));
-        let inner = FixCounters::new(iter, read.historical_slow().cloned());
+        let iter = SkipIter::new(
+            op_set.iter_range(&range),
+            TopIter::new(op_set, scan.clone(), range),
+        );
+        let inner = FixCounters::new(iter, scan, op_set);
         Self {
             inner,
             visible,
@@ -386,11 +385,11 @@ mod tests {
     /// A two-author text document, masked at its heads so that nothing is
     /// hidden but a mask is present.
     fn masked_doc() -> AutoCommit {
-        let mut doc = AutoCommit::new().with_author(Some(author(1)));
+        let mut doc = AutoCommit::from_config(crate::Config::default().author(Some(author(1))));
         let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
         doc.splice_text(&text, 0, 0, "one ").unwrap();
         doc.commit();
-        doc.set_author(Some(author(2)));
+        doc = doc.fork_with_author(Some(author(2))).unwrap();
         doc.splice_text(&text, 4, 0, "two").unwrap();
         doc.commit();
         let heads = doc.get_heads();
@@ -407,7 +406,7 @@ mod tests {
         let obj = am.exid_to_obj(&text).unwrap();
         let range = am.ops().scope_to_obj(&obj.id);
         let read = if historical {
-            am.read_at(Some(&heads))
+            am.read_at(Some(&crate::ViewPoint::from(&heads)))
         } else {
             am.read_current()
         };

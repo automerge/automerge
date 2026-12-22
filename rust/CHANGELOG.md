@@ -1,11 +1,152 @@
-## Unreleased
+## 0.13.0
+
+### Changed
+
+* New changes depend on the transaction heads without adding a redundant edge
+  to the previous change by the same actor. Signed fragments and snapshots
+  now accept that predecessor anywhere in the dependency ancestry. Existing
+  changes keep their original dependencies and hashes.
+* `fragments` is deterministic: the same history gives the same fragments,
+  whatever order its changes arrived in. A fragment's boundary now holds only
+  its causally maximal ancestors, so it is smaller in concurrent histories.
+  Fragments can differ from those 0.12.0 produced.
+
+### Breaking Changes
+
+* The `set_author` and `with_author` methods have been removed. Being able to
+  mutate author's created complexity for introducing change attestation. Authors
+  are now set via `Config` and `Automerge::from_config`, or when using
+  `Automerge::fork_with_options` and `Automerge::fork_with_author`.
+* `Automerge` no longer implements `SyncDoc`. Documents that do not require
+  attestation can still use the sync protocol by first calling
+  `Automerge::sync()?`. `Automerge::sync` and `AutoCommit::sync` now return
+  `Result`, failing for an attested document.
+* `set_actor` and `with_actor` on `Automerge` and `AutoCommit` now return
+  `Result`, and are deprecated. Rather than choosing an `ActorId`, give the
+  document an `Author` with `Automerge::from_config(Config::default().author(..))`,
+  or `fork_with_author` for a fork, and let Automerge choose the actor. Both
+  methods fail when an `ActorId` would become associated with more than one
+  author.
+* The `apply_changes` methods are generic over `TryInto<LoadedGroup>`, so a
+  call that relied on the old signature to infer its item type may need an
+  annotation.
+* `ReadDoc::hydrate`, `ReadDoc::iter_at`, `ReadDoc::get_marks`,
+  `ReadDoc::get_cursor`, `ReadDoc::get_cursor_moving`,
+  `ReadDoc::get_cursor_position` and `Automerge::hydrate` now take
+  `Option<ViewPoint>` instead of `Option<&[ChangeHash]>`. `None` still reads
+  the current document. Callers passing `Some(&heads)` should pass
+  `Some(heads.into())`. `AutoCommit::diff_cursor` now returns a `ViewPoint`.
+
+### Deprecated
+
+* `LoadOptions::migrate_strings` is deprecated. The majority of documents should
+  have migrated and so this option will be removed in another major version.
+
+### Added
+
+* Authors can be masked to hide their changes from the document.
+  `Automerge::mask_author` hides an author's changes after the given heads, and
+  `reveal_author` restores them. Masked changes are still stored and synced.
+  Positions in list and text operations refer to the visible document.
+  `set_write_frontier` sets the heads for every author at once,
+  `get_write_frontier` returns them, and `LoadOptions::write_frontier` applies
+  them on load. `AutoCommit` has the same methods, plus `is_author_masked`.
+* A write-frontier may name heads the document has not received yet. That
+  author is hidden until a merge delivers the heads, after which their changes
+  up to those heads are shown. If only some of an author's heads are known, the
+  changes that reach them are shown. This holds for a view point's
+  write-frontier too.
+* `ViewPoint` is introduced to identify the view from which a document is read:
+  the heads of the document, and optionally a `WriteFrontier`. Every `ReadDoc`
+  `*_at` method, and `diff` and `diff_obj` on `Automerge` and `AutoCommit`, now
+  take `impl Into<ViewPoint>`. `Vec<ChangeHash>` and `&[ChangeHash]` convert
+  into a `ViewPoint` without a write-frontier, which reads under the document's
+  write-frontier at the time of the read, so existing callers are unaffected.
+* `Automerge::view_point` and `AutoCommit::view_point` return the current view
+  point, and `view_at` gives heads the document's current write-frontier. Reads
+  and diffs at these view points keep showing the same document after the
+  document's write-frontier changes. `ViewPoint::with_write_frontier` gives a
+  view point any write-frontier, and `diff` between view points with different
+  write-frontiers reports what the difference hides or reveals, even at the same
+  heads.
+* `ViewPoint` equality is structural, so a view point without a write-frontier
+  never equals one with a write-frontier. Pass both through `view_at` to compare
+  them with respect to a document.
+* `WriteFrontier` is now public, and implements `PartialEq` and `Eq`.
+* `Automerge::fork_at` and `AutoCommit::fork_at` take `impl Into<ViewPoint>`.
+  The fork reads under the view point's write-frontier; heads, or a view point
+  without a write-frontier, carry the document's write-frontier as before.
+* `Automerge::from_config` and `Autocommit::from_config` are introduced to allow
+  the construction of new documents with the given options. Currently the
+  options consist of an opaque `Author` or an ED25519 public key `Author`, and
+  the `TextEncoding`.
+* `published_heads` and the experimental `fragments_since` let a caller export
+  only the fragments published since the heads it last saw. Unattested
+  documents treat every change as published.
+* `check_actor_binding` reports whether an `ActorId` can be used by the
+  document's author, without changing the document.
+* `apply_changes`, `apply_changes_batch` and `apply_changes_log_patches` also
+  accept encoded chunk groups and `LoadedGroup`s, so signed history can be
+  applied with its signatures.
+
+#### Automerge Attestation
+
+This release includes major work on introducing attestation to Automerge to
+allow for changes to be signed and verified by ED25519 cryptographic keys. The
+introduction of this feature means the addition and changes of existing APIs.
+
+An attested document is created with `Config::attested` or loaded with
+`LoadOptions::attested`, each taking the ED25519 public key `Author` that the
+document writes as. Documents without attestation are *unattested*; the
+distinction is fixed at construction and inherited by forks. Operations that
+require attestation return `attestation::error::NotAttested` on an unattested
+document, and `signature::error::AttestationError` covers the import and
+admission failures specific to attested history.
+
+Documents prior to attestation remain compatible with the existing APIs.
+However, they cannot be upgraded to a document that can be attested. This would
+necessarily require the documents to have authors and signatures for the
+relevant changes.
+
+Certain methods are affected by a document that is being attested:
+* `SyncDoc` is not implemented for these documents, and `Automerge::sync` and
+  `Autocommit::sync` will return an error if it is an attested document.
+* `Automerge::anonymize` will return an `Automerge` document that is no longer
+  attested.
+* `Automerge::merge` requires both documents to agree on attestation, that is
+  either both unattested or both attested.
+* `Automerge::save` and other saving methods will now persist encoded signature
+  data. When loading documents, a `VerificationMode` can be supplied via
+  `LoadOptions::verification_mode`. When `VerificationMode::Check` is used, then
+  signatures are expected to accompany changes to verify them.
+  If signatures are encountered with `VerificationMode::DontCheck`, then the
+  load will fail.
+* An attested document necessarily needs changes to be signed. In order to know
+  what to sign, use `Automerge::signing_requests`. Once signatures have been
+  created, use `Automerge::insert_signatures` which produces a report of the
+  outcome.
+* `Fragment::parse_with_signatures` (experimental) parses bytes with their
+  attached signatures into a `LoadedGroup` that `apply_changes` accepts.
+  Fragment bytes are checked against the fragment's metadata, with failures
+  reported as `InvalidFragmentBytes`.
+* The types for signing live in the new `automerge::attestation` and
+  `automerge::signature` modules. `signing_message` and `verify_signature` let
+  an application produce and check signatures itself.
 
 ### Fixed
 
+* `update_object` and `update_spans` now remove trailing elements when
+  shortening a list, preserving the updated prefix.
 * `ReadDoc::get_marks` is now much faster (a benchmark on a 100,000 character
   text went from 9ms to 1.6us).
+* Counters with many increments are much faster. Applying a batch of
+  increments to one counter is no longer quadratic, and reading a counter's
+  current value no longer sums every increment.
+* Loading a document or parsing a bundle with malformed column data returns an
+  error, rather than panicking or never finishing.
 * `ReadDoc::get_marks` uses the same units as `length`, `marks`, and `get`
   rather than disagreeing under some text encodings.
+* `ReadDoc::list_range` on a text no longer yields marks as elements.
 
 ## 0.12.0
 

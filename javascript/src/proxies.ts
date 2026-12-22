@@ -64,7 +64,6 @@ import {
   UINT,
   F64,
   IMMUTABLE_STRING,
-  TEXT,
 } from "./constants.js"
 import { ImmutableString } from "./immutable_string.js"
 
@@ -504,7 +503,6 @@ export function listProxy(
 }
 
 export function rootProxy<T>(context: Automerge): T {
-  /* eslint-disable-next-line */
   return <any>mapProxy(context, "_root", [])
 }
 
@@ -643,7 +641,9 @@ function listMethods(target: Target) {
           validateForBatchInsert(vals[i], context, [...path, index + i])
         } catch (e) {
           if (e instanceof RangeError) {
-            throw new RangeError(`${e.message} (at index ${i} in the input)`)
+            throw new RangeError(`${e.message} (at index ${i} in the input)`, {
+              cause: e,
+            })
           } else {
             throw e
           }
@@ -834,57 +834,6 @@ function listMethods(target: Target) {
   return methods
 }
 
-function textMethods(target: Target) {
-  const { context, objectId } = target
-  const methods = {
-    set(index: number, value: any) {
-      return (this[index] = value)
-    },
-    get(index: number): AutomergeValue {
-      return this[index]
-    },
-    toString(): string {
-      return context.text(objectId).replace(/￼/g, "")
-    },
-    toSpans(): AutomergeValue[] {
-      const spans: AutomergeValue[] = []
-      let chars = ""
-      const length = context.length(objectId)
-      for (let i = 0; i < length; i++) {
-        const value = this[i]
-        if (typeof value === "string") {
-          chars += value
-        } else {
-          if (chars.length > 0) {
-            spans.push(chars)
-            chars = ""
-          }
-          spans.push(value)
-        }
-      }
-      if (chars.length > 0) {
-        spans.push(chars)
-      }
-      return spans
-    },
-    toJSON(): string {
-      return this.toString()
-    },
-    indexOf(o: any, start = 0) {
-      const text = context.text(objectId)
-      return text.indexOf(o, start)
-    },
-    insertAt(index: number, ...values: any[]) {
-      if (values.every(v => typeof v === "string")) {
-        context.splice(objectId, index, 0, values.join(""))
-      } else {
-        listMethods(target).insertAt(index, ...values)
-      }
-    },
-  }
-  return methods
-}
-
 function printPath(path: Prop[]): string {
   // print the path as a json pointer
   const jsonPointerComponents = path.map(component => {
@@ -903,8 +852,12 @@ function printPath(path: Prop[]): string {
   }
 }
 
-/*
- * Check if an object is a {@link ImmutableString}
+/**
+ * Check if a value is an {@link ImmutableString}.
+ *
+ * @remarks
+ * Prefer this to an `instanceof` check, which fails if more than one copy of
+ * the library is loaded.
  */
 export function isImmutableString(obj: any): obj is ImmutableString {
   // We used to determine whether something was a ImmutableString by doing an instanceof check, but
@@ -918,6 +871,13 @@ export function isImmutableString(obj: any): obj is ImmutableString {
   )
 }
 
+/**
+ * Check if a value is a {@link Counter}.
+ *
+ * @remarks
+ * Prefer this to an `instanceof` check, which fails if more than one copy of
+ * the library is loaded.
+ */
 export function isCounter(obj: any): obj is Counter {
   // We used to determine whether something was a Counter by doing an instanceof check, but
   // this doesn't work if the automerge module is loaded twice somehow. Instead, use the presence

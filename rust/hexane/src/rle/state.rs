@@ -142,7 +142,7 @@ impl WPos {
     ) -> RleTail {
         match postfix {
             0 => self.as_tail(prefix, middle),
-            len if tail.bytes <= len as u32 => tail,
+            len if tail.bytes as usize <= len => tail,
             len => self
                 .as_tail(prefix, middle + len)
                 .with_lit_tail(tail.lit_tail),
@@ -157,23 +157,36 @@ impl WPos {
                 bytes,
                 local: true,
             } => RleTail {
-                bytes: (local - *pos) as u32,
+                bytes: tail_bytes(local - *pos),
                 lit_tail: NonZeroU32::new(*bytes as u32),
             },
             WPos::Lit { pos, bytes, .. } => RleTail {
-                bytes: (len - *pos) as u32,
+                bytes: tail_bytes(len - *pos),
                 lit_tail: NonZeroU32::new(*bytes as u32),
             },
             WPos::Run { pos, local: true } => RleTail {
-                bytes: (local - *pos) as u32,
+                bytes: tail_bytes(local - *pos),
                 lit_tail: None,
             },
             WPos::Run { pos, .. } => RleTail {
-                bytes: (len - *pos) as u32,
+                bytes: tail_bytes(len - *pos),
                 lit_tail: None,
             },
         }
     }
+}
+
+/// The byte length of a slab's last run, which its [`RleTail`] records
+/// in a `u32`.
+///
+/// # Panics
+///
+/// If the run is 4 GiB or more: it has no tail record, so — like a run
+/// of more than `i64::MAX` values — it is not encodable.
+fn tail_bytes(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or_else(|_| {
+        panic!("a run of {n} bytes is not encodable: a run must stay under 4 GiB")
+    })
 }
 
 impl FlushState {
@@ -686,6 +699,13 @@ impl<'a, T: RleValue, V: AsColumnRef<T>, C: Codec> RleState<'a, T, V, C> {
             let bytes = value.pack::<C>(buf);
             WPos::lit(pos, bytes, true)
         } else {
+            // A repeat run's header is an `i64`, and a canonical encoding
+            // can't split the run in two, so a longer run has no encoding
+            // (like a `Column::fill` that long).
+            assert!(
+                count <= i64::MAX as usize,
+                "a run of {count} equal values is not encodable"
+            );
             buf.extend(C::encode_signed(count as i64));
             value.pack::<C>(buf);
             WPos::run(pos, true)
@@ -704,6 +724,87 @@ impl<'a, T: RleValue, V: AsColumnRef<T>, C: Codec> RleState<'a, T, V, C> {
 mod tests {
     use super::*;
     use crate::rle::rle_validate_encoding;
+
+    // A slab records its last run's byte length in a `u32`, and the writer
+    // truncated a run of 4 GiB or more to fit. `merge` compared the tail
+    // with a postfix truncated to `u32` too, and could rebuild the tail
+    // from the wrong run.
+
+    /// Run `f`, which records a tail. A panic must say the run is too
+    /// long, and is returned as `Err`.
+    #[cfg(target_pointer_width = "64")]
+    fn under_4gib(f: impl FnOnce() -> RleTail + std::panic::UnwindSafe) -> Result<RleTail, ()> {
+        std::panic::catch_unwind(f).map_err(|e| {
+            let msg = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert!(msg.ends_with("a run must stay under 4 GiB"), "{msg}");
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// `as_tail` records the last run's byte length, for runs and
+        /// literals, local to the slab or not, and panics on a run of
+        /// 4 GiB or more. `merge` keeps the slab's tail when the postfix
+        /// holds all of it, and otherwise records the run grown by the
+        /// postfix, with lengths around 4 GiB.
+        #[test]
+        fn tails_match_a_model(
+            lit in proptest::prelude::any::<bool>(),
+            local in proptest::prelude::any::<bool>(),
+            pos in 0usize..4,
+            prefix in 0usize..4,
+            n in proptest::sample::select(vec![
+                0usize, 1, u32::MAX as usize - 1, u32::MAX as usize, 1 << 32, (1 << 32) + 1,
+            ]),
+            postfix in proptest::sample::select(vec![
+                0usize, 3, 10, u32::MAX as usize, 1 << 32, (1 << 32) + 3,
+            ]),
+            tail in proptest::sample::select(vec![1u32, 5, u32::MAX]),
+        ) {
+            use proptest::prop_assert_eq;
+            let wpos = if lit {
+                WPos::Lit { pos, bytes: 2, local }
+            } else {
+                WPos::Run { pos, local }
+            };
+            let lit_tail = |lit| if lit { std::num::NonZeroU32::new(2) } else { None };
+            // the run's length, from `pos` to the end of `middle` (local to
+            // the slab) or of `prefix` and `middle`
+            let run = |middle: usize| (middle - pos + if local { 0 } else { prefix }) as u128;
+            let model = |bytes: u128, lit_tail| {
+                u32::try_from(bytes).map(|bytes| RleTail { bytes, lit_tail }).map_err(|_| ())
+            };
+            let middle = pos + n;
+
+            let got = under_4gib(|| wpos.as_tail(prefix, middle));
+            prop_assert_eq!(got, model(run(middle), lit_tail(lit)));
+
+            let tail = RleTail { bytes: tail, lit_tail: std::num::NonZeroU32::new(7) };
+            let got = under_4gib(|| wpos.merge(prefix, middle, postfix, tail));
+            let want = if postfix == 0 {
+                model(run(middle), lit_tail(lit))
+            } else if tail.bytes as usize <= postfix {
+                Ok(tail)
+            } else {
+                model(run(middle + postfix), tail.lit_tail)
+            };
+            prop_assert_eq!(got, want, "postfix {}", postfix);
+        }
+    }
+
+    /// End to end: a value of 4 GiB is a run the slab can't record.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[ignore = "needs well over 8 GiB of memory"]
+    #[should_panic(expected = "must stay under 4 GiB")]
+    fn a_value_of_4gib_panics() {
+        let big = "x".repeat(u32::MAX as usize + 1);
+        let _ = crate::Column::<String>::from_values(vec![big]);
+    }
 
     fn encode_vals(vals: &[u64]) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -856,5 +957,118 @@ mod tests {
         }
         state.flush(&mut buf);
         rle_validate_encoding::<Option<u64>, Leb128>(&buf).unwrap();
+    }
+
+    // A repeat run's header is an `i64`, and nothing stopped an edit
+    // growing a run past `i64::MAX`: the header wrapped to a literal
+    // run's, and the column saved to bytes that didn't load.
+
+    #[derive(Clone, Copy, Debug)]
+    enum Edit {
+        Insert(proptest::sample::Index, u64),
+        Push(u64),
+    }
+
+    fn edit() -> impl proptest::strategy::Strategy<Value = Edit> {
+        use proptest::prelude::any;
+        use proptest::strategy::Strategy;
+        proptest::prop_oneof![
+            (any::<proptest::sample::Index>(), 5u64..7).prop_map(|(i, v)| Edit::Insert(i, v)),
+            (5u64..7).prop_map(Edit::Push),
+        ]
+    }
+
+    /// `runs` with `value` inserted at `at`, merged into its neighbours.
+    fn insert_run(runs: &mut Vec<(u64, u128)>, at: u128, value: u64) {
+        let mut start = 0;
+        let mut i = 0;
+        while i < runs.len() && start + runs[i].1 < at {
+            start += runs[i].1;
+            i += 1;
+        }
+        // at the end of run `i`, or within it
+        if i < runs.len() && start + runs[i].1 > at {
+            let (v, n) = runs[i];
+            if v == value {
+                runs[i].1 += 1;
+                return;
+            }
+            let before = at - start;
+            runs.splice(i..=i, [(v, before), (value, 1), (v, n - before)]);
+            runs.retain(|r| r.1 > 0);
+        } else {
+            runs.insert((i + 1).min(runs.len()), (value, 1));
+        }
+        runs.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            if same {
+                a.1 += b.1;
+            }
+            same
+        });
+    }
+
+    /// Run `f`, an edit. A panic must say a run isn't encodable, and is
+    /// returned as `Err`.
+    fn encodable(f: impl FnOnce() + std::panic::UnwindSafe) -> Result<(), ()> {
+        std::panic::catch_unwind(f).map_err(|e| {
+            let msg = e
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert!(msg.ends_with("equal values is not encodable"), "{msg}");
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    proptest::proptest! {
+        /// Edits to a column of runs near `i64::MAX` long panic exactly
+        /// when they would make a run longer than `i64::MAX`, which has no
+        /// encoding. Until then, the column saves to bytes that load as
+        /// the same runs.
+        #[test]
+        fn a_run_longer_than_i64_max_panics(
+            short in 0usize..3,
+            edits in proptest::collection::vec(edit(), 1..5),
+        ) {
+            use proptest::prop_assert_eq;
+            use std::panic::AssertUnwindSafe;
+            let len = i64::MAX as usize - short;
+            let mut col = crate::Column::<u64>::fill(len, 5);
+            let mut runs = vec![(5u64, len as u128)];
+            for &edit in &edits {
+                let total: u128 = runs.iter().map(|r| r.1).sum();
+                let (at, value) = match edit {
+                    Edit::Insert(i, v) => (i.index(total as usize + 1), v),
+                    Edit::Push(v) => (total as usize, v),
+                };
+                insert_run(&mut runs, at as u128, value);
+                let fits = runs.iter().all(|r| r.1 <= i64::MAX as u128);
+                let done = encodable(AssertUnwindSafe(|| match edit {
+                    Edit::Insert(..) => col.insert(at, value),
+                    Edit::Push(v) => col.push(v),
+                }));
+                prop_assert_eq!(done.is_ok(), fits, "{:?}", edits);
+                if !fits {
+                    break;
+                }
+                let loaded = crate::Column::<u64>::load(&col.save());
+                prop_assert_eq!(loaded.as_ref().map(|c| c.len() as u128).ok(), Some(total + 1));
+                let loaded = loaded.unwrap();
+                let mut start = 0;
+                for &(v, n) in &runs {
+                    let (first, last) = (start as usize, (start + n - 1) as usize);
+                    prop_assert_eq!((loaded.get(first), loaded.get(last)), (Some(v), Some(v)));
+                    start += n;
+                }
+                // past `i64::MAX` items, an edit's length update overflows in
+                // debug builds (`edit.rs`, `total_len + kept - removed`), a
+                // separate bug
+                if total + 1 > i64::MAX as u128 {
+                    break;
+                }
+            }
+        }
     }
 }
