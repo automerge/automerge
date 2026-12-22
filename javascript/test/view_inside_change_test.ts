@@ -18,6 +18,7 @@ describe("view inside change", () => {
       before: { a: 1 },
       after: { b: 2 },
     })
+    assert.strictEqual(Automerge.getHistory(doc).length, 2)
   })
 
   it("sees earlier edits of the same change when view() is called without heads", () => {
