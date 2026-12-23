@@ -553,6 +553,17 @@ describe("Automerge", () => {
       assert.deepEqual(doc.getWithType("_root", "one"), ["int", 1]);
       assert.deepEqual(doc.getWithType("_root", "twentysix"), ["int", 26]);
     });
+
+    it("should store whole numbers as an int only if they are safe integers", () => {
+      const doc: Automerge = create({ actor: "aabbcc" });
+      doc.put("_root", "maxSafe", Number.MAX_SAFE_INTEGER);
+      doc.put("_root", "unsafe", Number.MAX_SAFE_INTEGER + 1);
+      doc.put("_root", "beyondI64", 1.1e24);
+
+      assert.deepStrictEqual(doc.getWithType("_root", "maxSafe"), ["int", Number.MAX_SAFE_INTEGER]);
+      assert.deepStrictEqual(doc.getWithType("_root", "unsafe"), ["f64", Number.MAX_SAFE_INTEGER + 1]);
+      assert.deepStrictEqual(doc.getWithType("_root", "beyondI64"), ["f64", 1.1e24]);
+    });
   });
 
   describe("loadIncremental", () => {

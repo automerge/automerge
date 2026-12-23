@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::ops::Deref;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -1220,7 +1220,8 @@ pub(crate) fn import_scalar(
             } else if BigInt::is_type_of(value) {
                 Some(bigint_to_scalar(BigInt::from(value.clone()))?)
             } else if let Some(n) = value.as_f64() {
-                if n >= 1.0 && n.fract() == 0.0 {
+                // Larger whole numbers don't fit in an i64, or wouldn't be read back as a number
+                if (1.0..=Number::MAX_SAFE_INTEGER).contains(&n) && n.fract() == 0.0 {
                     Some(am::ScalarValue::Int(n as i64))
                 } else {
                     Some(am::ScalarValue::F64(n))
@@ -1742,8 +1743,8 @@ pub(crate) fn alloc(value: &Value<'_>) -> (Datatype, JsValue) {
     }
 }
 
-pub(crate) const SAFE_INT: Range<i64> =
-    (Number::MIN_SAFE_INTEGER as i64)..(Number::MAX_SAFE_INTEGER as i64);
+pub(crate) const SAFE_INT: RangeInclusive<i64> =
+    (Number::MIN_SAFE_INTEGER as i64)..=(Number::MAX_SAFE_INTEGER as i64);
 pub(crate) const SAFE_UINT: Range<u64> = 0..(Number::MIN_SAFE_INTEGER as u64);
 
 pub(crate) fn alloc_scalar(value: &am::ScalarValue) -> (Datatype, JsValue) {

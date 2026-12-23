@@ -945,6 +945,45 @@ describe("Automerge", () => {
       let doc4 = Automerge.from<any>({ bad: imin - BigInt("1") })
     }, /smaller than/)
   })
+
+  it("should keep whole numbers that are too large to be a safe integer", () => {
+    const numbers = [
+      1.1e24,
+      -1.1e24,
+      Number.MAX_VALUE,
+      2 ** 63,
+      -(2 ** 63),
+      2 ** 53,
+      -(2 ** 53),
+      Number.MAX_SAFE_INTEGER,
+      Number.MIN_SAFE_INTEGER,
+    ]
+    for (const n of numbers) {
+      let doc = Automerge.from<any>({ key: n, map: { n }, list: [n] })
+      doc = Automerge.change(doc, d => {
+        d.assigned = n
+        d.list.push(n)
+        d.list[0] = n
+        d.nested = { list: [n] }
+      })
+      const expected = {
+        key: n,
+        map: { n },
+        list: [n, n],
+        assigned: n,
+        nested: { list: [n] },
+      }
+      assert.deepStrictEqual(Automerge.toJS(doc), expected)
+      const loaded = Automerge.load<any>(Automerge.save(doc))
+      assert.deepStrictEqual(Automerge.toJS(loaded), expected)
+      const datatype = Number.isSafeInteger(n) ? "int" : "f64"
+      assert.deepStrictEqual(
+        Automerge.getBackend(doc).getWithType("/", "assigned"),
+        [datatype, n],
+      )
+    }
+  })
+
   it("it should be able to handle authors", () => {
     let doc1 = Automerge.from<any>({ hello: "world" })
     assert.equal(Automerge.getAuthor(doc1), null)
