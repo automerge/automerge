@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::ops::Deref;
-use std::ops::{Range, RangeInclusive};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -1745,7 +1745,7 @@ pub(crate) fn alloc(value: &Value<'_>) -> (Datatype, JsValue) {
 
 pub(crate) const SAFE_INT: RangeInclusive<i64> =
     (Number::MIN_SAFE_INTEGER as i64)..=(Number::MAX_SAFE_INTEGER as i64);
-pub(crate) const SAFE_UINT: Range<u64> = 0..(Number::MIN_SAFE_INTEGER as u64);
+pub(crate) const SAFE_UINT: RangeInclusive<u64> = 0..=(Number::MAX_SAFE_INTEGER as u64);
 
 pub(crate) fn alloc_scalar(value: &am::ScalarValue) -> (Datatype, JsValue) {
     match value {

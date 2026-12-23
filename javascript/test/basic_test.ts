@@ -984,6 +984,29 @@ describe("Automerge", () => {
     }
   })
 
+  it("should read uints back as numbers if they are safe integers", () => {
+    for (const n of [0, 5, Number.MAX_SAFE_INTEGER]) {
+      let patches: Automerge.Patch[] = []
+      const doc = Automerge.change(
+        Automerge.init<any>(),
+        { patchCallback: p => (patches = p) },
+        d => {
+          d.key = new Automerge.Uint(n)
+          d.list = [null]
+          d.list[0] = new Automerge.Uint(n)
+        },
+      )
+      const expected = { key: n, list: [n] }
+      assert.deepStrictEqual(Automerge.toJS(doc), expected)
+      assert.strictEqual(JSON.stringify(doc), JSON.stringify(expected))
+      const patch = patches.find(p => p.path[0] === "key")
+      assert.deepStrictEqual(patch, { action: "put", path: ["key"], value: n })
+
+      const loaded = Automerge.load<any>(Automerge.save(doc))
+      assert.deepStrictEqual(Automerge.toJS(loaded), expected)
+    }
+  })
+
   it("it should be able to handle authors", () => {
     let doc1 = Automerge.from<any>({ hello: "world" })
     assert.equal(Automerge.getAuthor(doc1), null)
