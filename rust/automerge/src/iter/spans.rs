@@ -16,10 +16,12 @@ use std::sync::Arc;
 pub(crate) struct SpanDiff {
     pub(crate) diff: Diff,
     pub(crate) span: SpanInternal,
+    // Summed per op: under grapheme encoding the merged text can measure less.
+    width: usize,
 }
 
 impl SpanDiff {
-    pub(crate) fn log(self, obj: ObjId, log: &mut Events<'_>, encoding: TextEncoding) {
+    pub(crate) fn log(self, obj: ObjId, log: &mut Events<'_>) {
         match (self.diff, self.span) {
             (Diff::Add, SpanInternal::Text(text, index, marks)) => {
                 log.splice(obj, index, &text, marks.export());
@@ -29,16 +31,13 @@ impl SpanDiff {
                 let value = crate::hydrate::Value::map();
                 log.insert_and_maybe_expose(obj, index, value, id, conflict, expose);
             }
-            (Diff::Same, SpanInternal::Text(text, index, marks)) => {
+            (Diff::Same, SpanInternal::Text(_, index, marks)) => {
                 if let Some(m) = marks.export() {
-                    log.mark(obj, index, encoding.width(&text), &m);
+                    log.mark(obj, index, self.width, &m);
                 }
             }
-            (Diff::Del, SpanInternal::Text(text, index, _marks)) => {
-                log.delete_seq(obj, index, encoding.width(&text));
-            }
-            (Diff::Del, SpanInternal::Obj(_, index, _)) => {
-                log.delete_seq(obj, index, encoding.width(PLACEHOLDER));
+            (Diff::Del, SpanInternal::Text(_, index, _) | SpanInternal::Obj(_, index, _)) => {
+                log.delete_seq(obj, index, self.width);
             }
             _ => {}
         }
@@ -427,7 +426,7 @@ struct SpanState {
     // a block marker which requires us to emit the current text span and put
     // the block marker in `next_span` to be emitted on the next call to
     // `next()`.
-    next_diff: Option<(SpanDiff, usize)>,
+    next_diff: Option<SpanDiff>,
     encoding: TextEncoding,
 }
 
@@ -512,25 +511,20 @@ impl SpanState {
         self.push_str(Diff::Add, s)
     }
 
-    fn diff_width(&self, diff: Diff, s: &str) -> usize {
-        if diff == Diff::Del {
-            0
-        } else {
-            self.encoding.width(s)
-        }
-    }
-
     fn push_block(&mut self, diff: Diff, id: OpId, expose: bool) -> SpanDiff {
         assert!(self.next_diff.is_none());
-        let width = self.diff_width(diff, PLACEHOLDER);
-        if let Some(result) = self.flush() {
-            let span = SpanInternal::Obj(id, self.index, expose);
-            self.next_diff = Some((SpanDiff { diff, span }, width));
-            result
+        let flushed = self.flush();
+        let block = SpanDiff {
+            diff,
+            span: SpanInternal::Obj(id, self.index, expose),
+            width: self.encoding.width(PLACEHOLDER),
+        };
+        if let Some(text) = flushed {
+            self.next_diff = Some(block);
+            text
         } else {
-            let span = SpanInternal::Obj(id, self.index, expose);
-            self.index += width;
-            SpanDiff { diff, span }
+            self.advance(&block);
+            block
         }
     }
 
@@ -557,19 +551,25 @@ impl SpanState {
 
         let span = SpanInternal::Text(buff, self.index, marks);
 
-        if diff != Diff::Del {
-            self.index += len;
-        }
-
-        Some(SpanDiff { diff, span })
+        let result = SpanDiff {
+            diff,
+            span,
+            width: len,
+        };
+        self.advance(&result);
+        Some(result)
     }
 
     fn pop(&mut self) -> Option<SpanDiff> {
-        let (result, width) = self.next_diff.take()?;
-        if result.diff != Diff::Del {
-            self.index += width;
-        }
+        let result = self.next_diff.take()?;
+        self.advance(&result);
         Some(result)
+    }
+
+    fn advance(&mut self, emitted: &SpanDiff) {
+        if emitted.diff != Diff::Del {
+            self.index += emitted.width;
+        }
     }
 }
 

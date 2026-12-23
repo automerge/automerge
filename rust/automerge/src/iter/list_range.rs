@@ -193,23 +193,21 @@ impl<'a> Iterator for ListDiff<'a> {
                 }
             }
 
-            if let Some(mut last) = last_visible {
-                let newly_visible = last.diff == Diff::Same;
-                last.update(state.expose || newly_visible);
-                // Deleting the winning value exposes `last`, so its put
-                // patch must carry the remaining register's conflict state.
-                last.conflict = last.conflict.with_after(state.num_new > 1);
-                if last.diff.is_visible() {
-                    *index += 1;
+            let item = match last_visible {
+                Some(mut last) if diff.is_del() => {
+                    let newly_visible = last.diff == Diff::Same;
+                    last.update(state.expose || newly_visible);
+                    // Deleting the winning value exposes `last`, so its put
+                    // patch must carry the remaining register's conflict state.
+                    last.conflict = last.conflict.with_after(state.num_new > 1);
+                    last
                 }
-                return Some(last);
-            } else {
-                let item = state.diff_item(list.id, value, *index, diff);
-                if item.diff.is_visible() {
-                    *index += 1;
-                }
-                return Some(item);
+                _ => state.diff_item(list.id, value, *index, diff),
+            };
+            if item.diff.is_visible() {
+                *index += 1;
             }
+            return Some(item);
         }
         None
     }

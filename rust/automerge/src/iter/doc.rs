@@ -416,7 +416,7 @@ impl DocObjDiffItem<'_> {
         match self.item {
             DocDiffItem::Map(m) => m.log(self.obj, log, encoding),
             DocDiffItem::List(l) => l.log(self.obj, log, encoding),
-            DocDiffItem::Text(t) => t.log(self.obj, log, encoding),
+            DocDiffItem::Text(t) => t.log(self.obj, log),
         }
     }
 }
@@ -501,6 +501,7 @@ impl DocDiffItem<'_> {
             Self::Text(SpanDiff {
                 span: SpanInternal::Obj(id, _, _),
                 diff,
+                ..
             }) if diff.is_visible() => {
                 let new_typ = IterType::new(ObjType::Map);
                 let new_obj = ObjId(*id);
