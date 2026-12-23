@@ -945,6 +945,68 @@ describe("Automerge", () => {
       let doc4 = Automerge.from<any>({ bad: imin - BigInt("1") })
     }, /smaller than/)
   })
+
+  it("should keep whole numbers that are too large to be a safe integer", () => {
+    const numbers = [
+      1.1e24,
+      -1.1e24,
+      Number.MAX_VALUE,
+      2 ** 63,
+      -(2 ** 63),
+      2 ** 53,
+      -(2 ** 53),
+      Number.MAX_SAFE_INTEGER,
+      Number.MIN_SAFE_INTEGER,
+    ]
+    for (const n of numbers) {
+      let doc = Automerge.from<any>({ key: n, map: { n }, list: [n] })
+      doc = Automerge.change(doc, d => {
+        d.assigned = n
+        d.list.push(n)
+        d.list[0] = n
+        d.nested = { list: [n] }
+      })
+      const expected = {
+        key: n,
+        map: { n },
+        list: [n, n],
+        assigned: n,
+        nested: { list: [n] },
+      }
+      assert.deepStrictEqual(Automerge.toJS(doc), expected)
+      const loaded = Automerge.load<any>(Automerge.save(doc))
+      assert.deepStrictEqual(Automerge.toJS(loaded), expected)
+      const datatype = Number.isSafeInteger(n) ? "int" : "f64"
+      assert.deepStrictEqual(
+        Automerge.getBackend(doc).getWithType("/", "assigned"),
+        [datatype, n],
+      )
+    }
+  })
+
+  it("should read uints back as numbers if they are safe integers", () => {
+    for (const n of [0, 5, Number.MAX_SAFE_INTEGER]) {
+      let patches: Automerge.Patch[] = []
+      const doc = Automerge.change(
+        Automerge.init<any>(),
+        { patchCallback: p => (patches = p) },
+        d => {
+          d.key = new Automerge.Uint(n)
+          d.list = [null]
+          d.list[0] = new Automerge.Uint(n)
+        },
+      )
+      const expected = { key: n, list: [n] }
+      assert.deepStrictEqual(Automerge.toJS(doc), expected)
+      assert.strictEqual(JSON.stringify(doc), JSON.stringify(expected))
+      const patch = patches.find(p => p.path[0] === "key")
+      assert.deepStrictEqual(patch, { action: "put", path: ["key"], value: n })
+
+      const loaded = Automerge.load<any>(Automerge.save(doc))
+      assert.deepStrictEqual(Automerge.toJS(loaded), expected)
+    }
+  })
+
   it("it should be able to handle authors", () => {
     let doc1 = Automerge.from<any>({ hello: "world" })
     assert.equal(Automerge.getAuthor(doc1), null)

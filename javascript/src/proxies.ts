@@ -192,7 +192,7 @@ function import_value(
         return [value, "int"]
       }
     case "number":
-      if (Number.isInteger(value)) {
+      if (Number.isSafeInteger(value)) {
         return [value, "int"]
       } else {
         return [value, "f64"]

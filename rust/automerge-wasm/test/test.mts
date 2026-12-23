@@ -553,6 +553,43 @@ describe("Automerge", () => {
       assert.deepEqual(doc.getWithType("_root", "one"), ["int", 1]);
       assert.deepEqual(doc.getWithType("_root", "twentysix"), ["int", 26]);
     });
+
+    it("should store whole numbers as an int only if they are safe integers", () => {
+      const doc: Automerge = create({ actor: "aabbcc" });
+      doc.put("_root", "maxSafe", Number.MAX_SAFE_INTEGER);
+      doc.put("_root", "unsafe", Number.MAX_SAFE_INTEGER + 1);
+      doc.put("_root", "beyondI64", 1.1e24);
+
+      assert.deepStrictEqual(doc.getWithType("_root", "maxSafe"), ["int", Number.MAX_SAFE_INTEGER]);
+      assert.deepStrictEqual(doc.getWithType("_root", "unsafe"), ["f64", Number.MAX_SAFE_INTEGER + 1]);
+      assert.deepStrictEqual(doc.getWithType("_root", "beyondI64"), ["f64", 1.1e24]);
+    });
+
+    it("should read uints and counters as a number only if they are safe integers", () => {
+      const max = Number.MAX_SAFE_INTEGER;
+      const beyond = BigInt(max) + BigInt(1);
+      const values: [number | bigint, number | bigint][] = [
+        [0, 0],
+        [5, 5],
+        [max, max],
+        [BigInt(max), max],
+        [beyond, beyond],
+      ];
+      for (const datatype of ["uint", "counter"] as const) {
+        for (const [written, read] of values) {
+          const doc: Automerge = create({ actor: "aabbcc" });
+          doc.put("_root", "n", written as number, datatype);
+          const text = doc.putObject("_root", "text", "abc");
+          doc.mark(text, { start: 0, end: 3 }, "m", written as number, datatype);
+
+          for (const d of [doc, load(doc.save())]) {
+            assert.deepStrictEqual(d.getWithType("_root", "n"), [datatype, read]);
+            assert.deepStrictEqual(d.materialize("/"), { n: read, text: "abc" });
+            assert.deepStrictEqual(d.marks(text)[0].value, read);
+          }
+        }
+      }
+    });
   });
 
   describe("loadIncremental", () => {
