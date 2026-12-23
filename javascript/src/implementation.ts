@@ -392,6 +392,7 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
     freeze,
     patchCallback,
   }) as Doc<T>
+  handle.updateDiffCursor()
   return doc
 }
 
@@ -421,16 +422,23 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
 export function view<T>(doc: Doc<T>, at: Heads | ViewPoint): Doc<T> {
   const state = _state(doc)
   const handle = state.handle
-  const viewPoint = resolveViewPoint(state, at)
+  const draft = _is_proxy(doc)
+  const viewPoint =
+    draft && at === undefined ? undefined : resolveViewPoint(state, at)
   // The patches cached for `diff` were computed under the write-frontier of
   // `doc`, so they only hold for a view that shares it.
-  const docViewPoint = _pinnedAt(state) ?? handle.getViewPoint()
-  const mostRecentPatch = equalsWriteFrontier(
-    viewPoint.writeFrontier ?? {},
-    docViewPoint.writeFrontier ?? {},
-  )
-    ? state.mostRecentPatch
-    : { before: undefined, after: undefined, patches: [] }
+  const docViewPoint = draft
+    ? undefined
+    : (_pinnedAt(state) ?? handle.getViewPoint())
+  const mostRecentPatch =
+    viewPoint &&
+    docViewPoint &&
+    equalsWriteFrontier(
+      viewPoint.writeFrontier ?? {},
+      docViewPoint.writeFrontier ?? {},
+    )
+      ? state.mostRecentPatch
+      : { before: undefined, after: undefined, patches: [] }
   return state.handle.materialize("/", viewPoint, {
     ...state,
     handle,
@@ -551,11 +559,13 @@ export function anonymize<T>(doc: Doc<T>): Doc<Record<string, unknown>> {
   }
 
   handle.enableFreeze(state.freeze)
-  return handle.materialize("/", undefined, {
+  const anonymized = handle.materialize("/", undefined, {
     handle,
     viewedAt: undefined,
     freeze: state.freeze,
   }) as Doc<Record<string, unknown>>
+  handle.updateDiffCursor()
+  return anonymized
 }
 
 /** Explicity free the memory backing a document. Note that this is note
@@ -960,6 +970,7 @@ export function load<T>(
     viewedAt: undefined,
     patchCallback,
   }) as Doc<T>
+  handle.updateDiffCursor()
   return doc
 }
 

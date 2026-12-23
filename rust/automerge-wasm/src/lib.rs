@@ -1415,7 +1415,6 @@ impl Automerge {
     ) -> Result<JsValue, error::Materialize> {
         let at = get_view_point(heads)?;
         let (obj, obj_type) = self.import_or_root(obj, at.as_ref())?;
-        self.doc.update_diff_cursor();
         let mut cache = interop::ExportCache::new(self)?;
         Ok(cache.materialize(obj, obj_type.into(), at, &meta)?)
     }
