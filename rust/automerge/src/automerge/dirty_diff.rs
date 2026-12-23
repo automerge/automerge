@@ -122,7 +122,7 @@ impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Automerg
                     let index = iters.text_index(range.start);
                     iters.spans.shift_with_index(range, index);
                     for item in iters.spans.by_ref() {
-                        item.log(obj, patch_accumulator, encoding);
+                        item.log(obj, patch_accumulator);
                     }
                 }
             }

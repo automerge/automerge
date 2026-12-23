@@ -18,6 +18,8 @@ pub(crate) enum ParseError {
     InvalidChangeColumn(u32),
     #[error("invalid change metadata: {0}")]
     InvalidChangeMetadata(&'static str),
+    #[error("invalid op: {0}")]
+    InvalidOp(&'static str),
     #[error("invalid op column")]
     InvalidOpColumn(u32),
     #[error(transparent)]

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -7,11 +8,12 @@ use std::sync::OnceLock;
 use crate::actor::ActorTable;
 use crate::op_set2::change::ChangeCollector;
 use crate::op_set2::columns::BundleOpColumns;
-use crate::op_set2::types::ActorIdx;
-use crate::op_set2::OpSet;
+use crate::op_set2::op::follows_its_target;
+use crate::op_set2::types::{Action, ActorIdx, KeyRef, ScalarValue};
+use crate::op_set2::{Op, OpSet};
 use crate::storage::change::{OpReadState, Unverified, Verified};
 
-use crate::types::{ActorId, ChangeHash};
+use crate::types::{ActorId, ChangeHash, ObjId, OpId};
 use crate::Change;
 
 use super::builder::{change, start_op, ChangeColumns, ExternalPreds};
@@ -228,6 +230,16 @@ impl<'a> BundleStorage<'a, Unverified> {
             &mut change_columns,
         )?;
         let changes_end = bytes.len();
+        // run lengths claim rows for free, so load none that the members
+        // don't account for
+        let num_ops = change_columns.num_ops.iter().runs().fold(0u64, |sum, run| {
+            sum.saturating_add(run.value.saturating_mul(run.count as u64))
+        });
+        if op_rows as u64 > num_ops {
+            return Err(ParseError::InvalidChangeMetadata(
+                "the ops are not those of the members",
+            ));
+        }
         let mut op_columns = BundleOpColumns::default();
         let ops_meta = wire::read_section(
             &wire::OP_COLS,
@@ -321,11 +333,148 @@ impl BundleStorage<'_, Verified> {
     ) -> Result<(), ParseError> {
         let mut preds =
             ExternalPreds::new(&self.ops_meta.columns, &self.bytes[self.ops_data.clone()]);
-        collector.process_all_ops_with(ops, |out| preds.next_row(out))
+        let mut rows = RowCheck::new(self.deps.is_empty());
+        collector.process_all_ops_with(ops, |op, out| {
+            preds.next_row(out)?;
+            rows.check(op, out)
+        })?;
+        rows.finish()?;
+        if !collector.has_every_op() {
+            return Err(ParseError::InvalidOp("not as many as the changes have"));
+        }
+        Ok(())
     }
 
     pub(crate) fn deps(&self) -> &[ChangeHash] {
         &self.deps
+    }
+}
+
+/// Checks the rows of a bundle one at a time: that a change could have made
+/// each, and, if `whole`, that they are in document order. Without the
+/// document, only a bundle with no external deps can show that.
+struct RowCheck<'a> {
+    whole: bool,
+    /// the last row's object, and whether its keys make it a sequence: only a
+    /// document can tell whether that is right
+    object: Option<(ObjId, bool)>,
+    key: KeyRef<'a>,
+    id: OpId,
+    /// the last element of the object, under those it was inserted after
+    elements: Vec<OpId>,
+    mark_begins: HashSet<(ObjId, OpId)>,
+    mark_ends: Vec<(ObjId, OpId)>,
+}
+
+impl<'a> RowCheck<'a> {
+    fn new(whole: bool) -> Self {
+        RowCheck {
+            whole,
+            object: None,
+            key: KeyRef::Map(Cow::Borrowed("")),
+            id: OpId::default(),
+            elements: Vec::new(),
+            mark_begins: HashSet::new(),
+            mark_ends: Vec::new(),
+        }
+    }
+
+    /// Fails if a mark ends that never began.
+    fn finish(self) -> Result<(), ParseError> {
+        let began = |(obj, end): &(ObjId, OpId)| self.mark_begins.contains(&(*obj, end.prev()));
+        if self.mark_ends.iter().all(began) {
+            Ok(())
+        } else {
+            Err(ParseError::InvalidOp("a mark ends without beginning"))
+        }
+    }
+
+    fn check(&mut self, op: &Op<'a>, external_preds: &[OpId]) -> Result<(), ParseError> {
+        let seq = matches!(op.key, KeyRef::Seq(_));
+        let last_object = self.object.replace((op.obj, seq));
+        let same_object = last_object.is_some_and(|(obj, _)| obj == op.obj);
+        if (same_object && last_object != self.object) || (op.insert && !seq) {
+            return Err(ParseError::InvalidOp("the wrong kind of key"));
+        }
+        if self.whole {
+            let after_object = last_object.is_none_or(|(obj, _)| obj <= op.obj);
+            if !after_object || !self.in_order(op, same_object) {
+                return Err(ParseError::InvalidOp("it is out of order"));
+            }
+            self.key = op.key.clone();
+            self.id = op.id;
+        }
+        let mut last_succ = op.id;
+        for succ in op.succ() {
+            if succ.counter() <= op.id.counter() || succ < last_succ {
+                return Err(ParseError::InvalidOp("its successors are out of order"));
+            }
+            last_succ = succ;
+        }
+        if external_preds
+            .iter()
+            .any(|p| p.counter() >= op.id.counter())
+            || !follows_its_target(op.id, op.obj, &op.key)
+        {
+            return Err(ParseError::InvalidOp("it does not come after its target"));
+        }
+        if op.insert
+            && (!external_preds.is_empty()
+                || matches!(op.action, Action::Delete | Action::Increment))
+        {
+            return Err(ParseError::InvalidOp("an insert that creates no element"));
+        }
+        match op.action {
+            Action::Mark if !op.insert => Err(ParseError::InvalidOp("a mark that is not inserted")),
+            Action::Mark => {
+                if op.mark_name.is_some() {
+                    self.mark_begins.insert((op.obj, op.id));
+                } else {
+                    self.mark_ends.push((op.obj, op.id));
+                }
+                Ok(())
+            }
+            _ if op.mark_name.is_some() => {
+                Err(ParseError::InvalidOp("a mark's name on another op"))
+            }
+            Action::Increment
+                if !matches!(op.value, ScalarValue::Int(_) | ScalarValue::Uint(_)) =>
+            {
+                Err(ParseError::InvalidOp("an increment by a non-number"))
+            }
+            // a delete is stored only as a successor of its preds
+            Action::Delete
+                if external_preds.is_empty()
+                    || op.value != ScalarValue::Null
+                    || op.succ().next().is_some() =>
+            {
+                Err(ParseError::InvalidOp("a delete needs preds and no value"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn in_order(&mut self, op: &Op<'a>, same_object: bool) -> bool {
+        if !same_object {
+            self.elements.clear();
+        }
+        match &op.key {
+            KeyRef::Map(_) if !same_object => true,
+            KeyRef::Map(key) => match &self.key {
+                KeyRef::Map(last) => key > last || (key == last && op.id > self.id),
+                KeyRef::Seq(_) => false,
+            },
+            KeyRef::Seq(e) if op.insert => {
+                let mut sibling = None;
+                while self.elements.last().is_some_and(|last| *last != e.0) {
+                    sibling = self.elements.pop();
+                }
+                let anchored = e.is_head() || !self.elements.is_empty();
+                self.elements.push(op.id);
+                anchored && sibling.is_none_or(|sibling| sibling > op.id)
+            }
+            KeyRef::Seq(e) => self.elements.last() == Some(&e.0) && op.id > self.id,
+        }
     }
 }
 

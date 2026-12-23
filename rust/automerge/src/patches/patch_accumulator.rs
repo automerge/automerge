@@ -183,9 +183,11 @@ impl PatchAccumulator {
     }
 
     pub(crate) fn mark(&mut self, obj: ObjId, index: usize, len: usize, marks: &Arc<MarkSet>) {
-        if let Some((_, Event::Mark { marks: tail_marks })) = self.events.last_mut() {
-            tail_marks.add(index, len, marks);
-            return;
+        if let Some((tail_obj, Event::Mark { marks: tail_marks })) = self.events.last_mut() {
+            if *tail_obj == obj {
+                tail_marks.add(index, len, marks);
+                return;
+            }
         }
         let mut acc = MarkAccumulator::default();
         acc.add(index, len, marks);

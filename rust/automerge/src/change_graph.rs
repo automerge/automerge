@@ -20,7 +20,7 @@ use crate::{
     storage::columns::BadColumnLayout,
     storage::document::ReconstructError as LoadError,
     storage::{Columns, Document, RawColumn, RawColumns},
-    types::OpId,
+    types::{OpId, Timestamp},
     Change, ChangeHash, MalformedBundle,
 };
 
@@ -44,7 +44,7 @@ pub struct ChangeGraph<H: HashRetention = Retained> {
     max_ops: Vec<u32>,
     max_op: u32,
     num_ops: hexane::Column<u64>,
-    timestamps: hexane::DeltaColumn<i64>,
+    timestamps: hexane::DeltaColumn<Timestamp>,
     messages: hexane::Column<Option<String>>,
     extra_bytes_meta: hexane::PrefixColumn<ValueMeta>,
     extra_bytes_raw: Vec<u8>,
@@ -1051,7 +1051,11 @@ impl<H: HashRetention> ChangeGraph<H> {
         let lo = nodes[0].0 as usize;
         let span = lo..nodes[nodes.len() - 1].0 as usize + 1;
         let num_ops: Vec<_> = self.num_ops.iter_range(span.clone()).collect();
-        let timestamps: Vec<_> = self.timestamps.iter_range(span.clone()).collect();
+        let timestamps: Vec<_> = self
+            .timestamps
+            .iter_range(span.clone())
+            .map(|t| t.0)
+            .collect();
         let messages: Vec<_> = self.messages.iter_range(span.clone()).collect();
         let extra: Vec<_> = self
             .extra_bytes_meta
@@ -1214,7 +1218,7 @@ impl<H: HashRetention> ChangeGraph<H> {
             .map(|index| {
                 let i = index.0 as usize;
                 let actor = self.actors[i].into();
-                let timestamp = self.timestamps.get(i).unwrap_or_default();
+                let timestamp = self.timestamps.get(i).unwrap_or_default().0;
                 let max_op = self.max_ops[i] as u64;
                 let num_ops = self.num_ops.get(i).unwrap_or_default();
                 let message = self.messages.get(i).flatten().map(Cow::Borrowed);
@@ -1403,7 +1407,7 @@ impl<H: HashRetention> ChangeGraph<H> {
         self.num_ops
             .extend(iter.clone().map(|(c, _)| c.len() as u64));
         self.timestamps
-            .extend(iter.clone().map(|(c, _)| c.timestamp()));
+            .extend(iter.clone().map(|(c, _)| Timestamp(c.timestamp())));
         self.messages.extend(iter.clone().map(|(c, _)| c.message()));
         self.extra_bytes_meta
             .extend(iter.clone().map(|(c, _)| ValueMeta::from(c.extra_bytes())));
@@ -2024,26 +2028,24 @@ impl<H: HashRetention> ChangeGraph<H> {
                 candidates.push(*n);
             }
         }
-        let clocks: Vec<SeqClock> = candidates
-            .iter()
-            .map(|c| self.calculate_clock(vec![*c]))
-            .collect();
-        let mut boundary = self.empty_clock();
-        for c in &clocks {
-            SeqClock::merge(&mut boundary, c);
-        }
-        let deps = candidates
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| {
-                !clocks
-                    .iter()
-                    .enumerate()
-                    .any(|(j, other)| j != *i && self.is_covered_by(**c, other))
-            })
-            .map(|(_, c)| *c)
-            .collect();
-        (deps, boundary)
+        self.maximal(candidates)
+    }
+
+    /// The nodes of `nodes` in no other's ancestry, by actor, and the merged
+    /// clock of them all. Takes at most one node per actor.
+    fn maximal(&self, mut nodes: Vec<NodeIdx>) -> (Vec<NodeIdx>, SeqClock) {
+        // descendants first, so a clock is computed only for nodes kept
+        nodes.sort_unstable_by_key(|n| std::cmp::Reverse(*n));
+        let mut clock = self.empty_clock();
+        nodes.retain(|n| {
+            let keep = !self.is_covered_by(*n, &clock);
+            if keep {
+                SeqClock::merge(&mut clock, &self.calculate_clock(vec![*n]));
+            }
+            keep
+        });
+        nodes.sort_unstable_by_key(|n| self.actors[n.0 as usize]);
+        (nodes, clock)
     }
 
     /// Changes this document already had that a new fragment pins after the
@@ -2676,7 +2678,8 @@ impl<H: HashRetention> ChangeGraph<H> {
         self.seq.extend(members.iter().map(|m| m.seq as u32));
         self.max_ops.extend(members.iter().map(|m| m.max_op as u32));
         self.num_ops.extend(members.iter().map(|m| m.num_ops));
-        self.timestamps.extend(members.iter().map(|m| m.timestamp));
+        self.timestamps
+            .extend(members.iter().map(|m| Timestamp(m.timestamp)));
         self.messages
             .extend(members.iter().map(|m| m.message.clone()));
         self.extra_bytes_meta
@@ -2996,7 +2999,8 @@ impl ChangeGraphCols {
 
         let opts = hexane::LoadOpts::new().with_length(len);
 
-        let timestamps = hexane::DeltaColumn::<i64>::load_with(time_bytes, opts.with_fill(0i64))?;
+        let timestamps =
+            hexane::DeltaColumn::<Timestamp>::load_with(time_bytes, opts.with_fill(0i64))?;
         let messages =
             hexane::Column::<Option<String>>::load_with(message_bytes, opts.with_fill(None))?;
         let extra_bytes_meta =
@@ -4384,7 +4388,7 @@ pub(crate) struct ChangeIter<'a> {
     seq: std::slice::Iter<'a, u32>,
     max_ops: std::slice::Iter<'a, u32>,
     num_ops: hexane::Iter<'a, u64>,
-    timestamps: hexane::DeltaIter<'a, i64>,
+    timestamps: hexane::DeltaIter<'a, Timestamp>,
     messages: hexane::Iter<'a, Option<String>>,
     extra_bytes_meta: hexane::prefix::PrefixIter<'a, ValueMeta>,
     len: usize,
@@ -4415,7 +4419,7 @@ impl<'a> Iterator for ChangeIter<'a> {
         let seq = *self.seq.next()? as u64;
         let max_op = *self.max_ops.next()? as u64;
         let num_ops = self.num_ops.next().unwrap_or_default();
-        let timestamp = self.timestamps.next().unwrap_or_default();
+        let timestamp = self.timestamps.next().unwrap_or_default().0;
         let message = self.messages.next().flatten().map(Cow::Borrowed);
 
         let start_op = max_op - num_ops + 1;
@@ -4445,7 +4449,7 @@ impl<'a> Iterator for ChangeIter<'a> {
         let seq = *self.seq.nth(n)? as u64;
         let max_op = *self.max_ops.nth(0)? as u64;
         let num_ops = self.num_ops.next().unwrap_or_default();
-        let timestamp = self.timestamps.next().unwrap_or_default();
+        let timestamp = self.timestamps.next().unwrap_or_default().0;
         let message = self.messages.next().flatten().map(Cow::Borrowed);
 
         let start_op = max_op - num_ops + 1;

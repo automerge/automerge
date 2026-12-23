@@ -54,6 +54,30 @@ fn overlapping_signed_history_admits_over_freed_hashes() {
     assert_eq!(bob.get_head_hashes(), alice.get_heads());
 }
 
+#[test]
+fn a_fragment_is_admitted_over_a_change_on_a_freed_hash() {
+    let ka = key(1);
+    let mut alice = signing_doc(&ka, 1);
+    let first = append_at_level(&mut alice, None, 1, 0);
+    let forked = append_at_level(&mut alice, None, 2, 0);
+    let third = append_at_level(&mut alice, None, 3, 0);
+    let leveled = append_at_level(&mut alice, None, 4, 1);
+    let loose = append_at_level(&mut alice, Some(&[forked]), 5, 0);
+    for hash in [first, forked, third, leveled, loose] {
+        sign_doc(&mut alice, hash, &ka);
+    }
+    let mut bob = signed_next(2, 2);
+    bob.load_incremental(&signed_wire(&alice)).unwrap();
+    bob.gc();
+    assert!(freed(&bob) > 0, "the fixture must free some hashes");
+
+    let merged = append_at_level(&mut alice, None, 6, 1);
+    sign_doc(&mut alice, merged, &ka);
+    let fragment = alice.get_fragment(merged).unwrap();
+    assert_eq!(bob.load_incremental(&fragment.bytes).unwrap(), 1);
+    assert_eq!(bob.get_head_hashes(), [merged]);
+}
+
 /// Bob as an audit document and as one that frees hashes, fed the same
 /// deliveries.
 struct Twins {
@@ -502,4 +526,49 @@ fn a_draft_holds_its_fragment_until_published() {
     assert_eq!(carol.get_heads(), vec![draft]);
     audit.load_incremental(&bob.save()).unwrap();
     assert_eq!(audit.get_heads(), vec![draft]);
+}
+
+#[test]
+fn a_bundle_with_damaged_signatures_is_never_skipped() {
+    use crate::storage::load::Error as LoadError;
+    use crate::storage::{ChunkType, Header};
+    use crate::{AutomergeError, OnPartialLoad};
+
+    let ka = key(1);
+    let mut alice = signing_doc(&ka, 1);
+    extend_signed(&mut alice, &ka, 4);
+    let mut source = signed_next(1, 2);
+    source.load_incremental(&signed_wire(&alice)).unwrap();
+    let bytes = source.save();
+    assert_eq!(bytes[8], u8::from(ChunkType::Bundle));
+    let mut body = &bytes[9..];
+    leb128::read::unsigned(&mut body).unwrap();
+    let framed = |data: &[u8]| {
+        let mut out = Vec::new();
+        Header::new(ChunkType::Bundle, data).write(&mut out);
+        out.extend(data);
+        out
+    };
+    let load = |bytes: &[u8]| {
+        let options = crate::automerge::LoadOptions::default()
+            .attested(author(&key(8)))
+            .unwrap()
+            .on_partial_load(OnPartialLoad::Ignore);
+        SignedNext::load_signed(bytes, options)
+    };
+    assert_eq!(load(&framed(body)).unwrap().get_heads(), source.get_heads());
+
+    let earlier = signing_doc(&key(9), 9).save();
+    for damaged in [
+        framed(&body[..body.len() - 1]),
+        framed(&[body, &[1, 64]].concat()),
+    ] {
+        for stream in [damaged.clone(), [earlier.clone(), damaged].concat()] {
+            let error = load(&stream).map(drop).unwrap_err();
+            assert!(
+                matches!(error, AutomergeError::Load(LoadError::InvalidSignatures(_))),
+                "{error:?}"
+            );
+        }
+    }
 }

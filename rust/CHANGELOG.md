@@ -23,12 +23,24 @@
   `BundleChangeIter` and `AutomergeError::Unbundle`) is gone, and `Bundle` and
   `BundleChange` now name the new bundle format (see Added). Bundles that API
   saved in 0.8 to 0.12 (chunk type 3, now called BundleV0) still load.
-* `AutomergeError` has new variants (`AuditModeRequired`, `InvalidChangeId`,
-  `DecodeBundle`, `InvalidFragment`, `MalformedBundle`, `UnretainedHashes`).
+* `AutomergeError` has new variants (`AuditModeRequired`, `InvalidChange`,
+  `InvalidChangeId`, `DecodeBundle`, `InvalidFragment`, `InvalidTimestamp`,
+  `MalformedBundle`, `UnretainedHashes`).
   The payloads `automerge::error::MissingDep` and
   `automerge::error::UnretainedHashes` can now be named.
 * `Automerge::load_with` (deprecated since 0.5.2) is removed; use
   `load_with_options`. `AutoCommit::load_with` remains.
+* Applying a malformed change (one that overwrites an op of another key,
+  writes to an unknown object or list element, reuses op ids, skips a
+  sequence number, and so on) now fails with `AutomergeError::InvalidChange`,
+  `InvalidOp` or `InvalidSeq`, or with `InvalidActorId` if it names an actor
+  the document does not know, and leaves the document as it was. Such changes
+  used to be accepted, mostly giving a document that could not be saved and
+  loaded again, or to panic.
+* A change's timestamp must have a magnitude of at most 2^62 - 1, because a
+  document cannot store two that are 2^63 apart. Changes and saves with
+  others fail with `AutomergeError::InvalidTimestamp` or a load error, and
+  commits clamp theirs to that.
 * `transaction_at` and `into_transaction` return `AutomergeError` rather than
   `PatchLogMismatch`.
 * `has_our_changes` is now a method of `automerge_sync::SyncDoc` rather than

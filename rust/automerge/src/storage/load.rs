@@ -49,6 +49,8 @@ pub enum Error {
     DuplicateSignatures,
     #[error("a bundle contained an invalid change")]
     InvalidBundleChange(Box<dyn std::error::Error + Send + Sync + 'static>),
+    #[error("a chunk contained invalid signatures")]
+    InvalidSignatures(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("attached signatures require loading as an attested document")]
     SignedContent,
     #[error("a bundle carries its signatures; a signatures chunk cannot follow it")]
@@ -260,6 +262,7 @@ pub(crate) fn parse_groups_signed(data: &[u8]) -> (Vec<LoadedGroup>, Option<(Err
                         Error::DuplicateSignatures
                             | Error::OrphanSignatures
                             | Error::SignaturesAfterBundle
+                            | Error::InvalidSignatures(_)
                     ) =>
                     {
                         FailureKind::Signatures
@@ -438,7 +441,16 @@ fn parse_checked(data: parse::Input<'_>) -> Result<(parse::Input<'_>, storage::C
             Err(storage::chunk::error::Header::UnknownChunkType(tag)) => {
                 Error::UnknownChunkType(tag)
             }
-            _ => Error::Parse(Box::new(e)),
+            _ => match e {
+                // damage to the whole chunk says nothing about its proof
+                parse::ParseError::Error(e @ storage::chunk::error::Chunk::BundleSignatures(_))
+                    if storage::Header::parse::<storage::chunk::error::Header>(data)
+                        .is_ok_and(|(_, header)| header.checksum_valid()) =>
+                {
+                    Error::InvalidSignatures(Box::new(e))
+                }
+                e => Error::Parse(Box::new(e)),
+            },
         })?;
     if !chunk.checksum_valid() {
         return Err(Error::BadChecksum);

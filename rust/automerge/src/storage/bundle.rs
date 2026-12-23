@@ -739,6 +739,27 @@ const HASH: usize = 32;
 #[error("invalid bundle: {0}")]
 pub struct InvalidBundle(pub(crate) String);
 
+/// Which part of a bundle chunk's body did not parse.
+#[derive(Debug)]
+pub(crate) enum BodyError {
+    Content(InvalidBundle),
+    Signatures(InvalidBundle),
+}
+
+impl BodyError {
+    fn into_inner(self) -> InvalidBundle {
+        match self {
+            Self::Content(e) | Self::Signatures(e) => e,
+        }
+    }
+}
+
+impl From<InvalidBundle> for BodyError {
+    fn from(e: InvalidBundle) -> Self {
+        Self::Content(e)
+    }
+}
+
 /// Why a bundle was rejected as malformed.
 #[derive(Debug, thiserror::Error)]
 pub enum MalformedBundle {
@@ -871,6 +892,7 @@ impl TryFrom<&[u8]> for Bundle {
             return Err(InvalidBundle("bad checksum".to_string()));
         }
         Self::parse_body(&i.unconsumed_bytes()[..header.data_bytes().len()])
+            .map_err(BodyError::into_inner)
     }
 }
 
@@ -889,12 +911,12 @@ impl Bundle {
         })
     }
 
-    pub(crate) fn parse_after_header(i: parse::Input<'_>) -> Result<Self, InvalidBundle> {
+    pub(crate) fn parse_after_header(i: parse::Input<'_>) -> Result<Self, BodyError> {
         Self::parse_body(i.unconsumed_bytes())
     }
 
-    fn parse_body(data: &[u8]) -> Result<Self, InvalidBundle> {
-        let bad = |s: &str| InvalidBundle(s.to_string());
+    fn parse_body(data: &[u8]) -> Result<Self, BodyError> {
+        let bad = |s: &str| BodyError::Content(InvalidBundle(s.to_string()));
         let mut c = Cursor(data);
         let actors = c.actors()?;
         if actors.windows(2).any(|w| w[0] >= w[1]) {
@@ -924,15 +946,16 @@ impl Bundle {
             }
             external
         };
+        let bad_signatures = |s: String| BodyError::Signatures(InvalidBundle(s));
         let mut signatures = Vec::new();
         while !c.0.is_empty() {
             let (i, s) = parse_signature(parse::Input::new(c.0))
-                .map_err(|e| InvalidBundle(format!("invalid signature: {}", e)))?;
+                .map_err(|e| bad_signatures(format!("invalid signature: {}", e)))?;
             c.0 = i.unconsumed_bytes();
             signatures.push(s);
         }
         if signatures.len() > named.len() {
-            return Err(bad("more signatures than named hashes"));
+            return Err(bad_signatures("more signatures than named hashes".into()));
         }
 
         let mut storage = storage
@@ -1196,9 +1219,16 @@ pub(crate) fn replace_bundle_column(
 
 #[cfg(test)]
 #[allow(deprecated)]
+mod malformed_row_tests;
+
+#[cfg(test)]
+#[allow(deprecated)]
 mod tests {
 
     use super::*;
+    use crate::op_set2::types::{Action, ActorIdx, KeyRef, ScalarValue};
+    use crate::op_set2::OpBuilder;
+    use crate::types::{ObjId, OpId};
 
     #[test]
     fn bundles_carry_their_fragment_level_members_as_checkpoints() {
@@ -1314,6 +1344,35 @@ mod tests {
         Header::new(ChunkType::Bundle, &data).write(&mut out);
         out.extend(data);
         out
+    }
+
+    #[test]
+    fn an_op_count_beyond_the_members_ops_is_an_error() {
+        let rows = (1u64 << 31) - 1;
+        let mut columns = Vec::new();
+        // no object, then a key, an id, no insert, and an action
+        for _ in ["actor", "counter"] {
+            columns.push(0);
+            leb128::write::unsigned(&mut columns, rows).unwrap();
+        }
+        for value in [&[1, b'a'][..], &[0], &[1]] {
+            leb128::write::signed(&mut columns, rows as i64).unwrap();
+            columns.extend_from_slice(value);
+        }
+        leb128::write::unsigned(&mut columns, rows).unwrap();
+        leb128::write::signed(&mut columns, rows as i64).unwrap();
+        columns.push(1);
+
+        // one actor, one named hash, and one change of one op
+        let mut body = vec![1, 1, 9, 1, 127, 0];
+        body.extend_from_slice(&[0u8; 32]);
+        body.extend_from_slice(&[1, 20, 127, 0, 127, 1, 127, 1, 127, 1, 127, 0]);
+        leb128::write::unsigned(&mut body, rows).unwrap();
+        leb128::write::unsigned(&mut body, (columns.len() as u64) << 1).unwrap();
+        body.extend_from_slice(&columns);
+
+        let error = Bundle::try_from(&chunk(body)[..]).unwrap_err();
+        assert!(error.0.contains("not those of the members"), "{error}");
     }
 
     #[test]
@@ -1721,5 +1780,183 @@ mod tests {
             ),
             "got {err}"
         );
+    }
+
+    /// `good` with its op rows replaced, each given with its member
+    /// successors. The rows' actor indexes are the bundle's own.
+    fn with_rows(good: &Bundle, rows: &[(OpBuilder<'static>, Vec<OpId>)]) -> Bundle {
+        let actors = crate::actor::ActorTable::from_sorted(good.actors().to_vec()).unwrap();
+        let mut mapper = crate::op_set2::change::ActorMapper::new(&actors);
+        let mut writer = BundleOpWriter::default();
+        for (op, succ) in rows {
+            writer.add(op, succ, &mut mapper, None);
+        }
+        mapper.mapping = (0..actors.len()).map(|i| Some(ActorIdx::from(i))).collect();
+        let mut data = Vec::new();
+        let cols = writer.finish(&mapper, &mut data, &Default::default());
+
+        let mut bundle = good.clone();
+        let storage = &mut bundle.storage;
+        let mut bytes = storage.bytes[storage.changes_data.clone()].to_vec();
+        storage.changes_data = 0..bytes.len();
+        let raw = cols.raw_columns();
+        storage.ops_meta = wire::write_section(
+            &wire::OP_COLS,
+            rows.len(),
+            |spec| {
+                raw.iter()
+                    .find(|c| c.spec() == spec)
+                    .map_or(&[][..], |c| &data[c.data()])
+            },
+            &mut bytes,
+        );
+        storage.ops_data = storage.changes_data.end..bytes.len();
+        storage.bytes = bytes.into();
+        storage.compressed = Compressed::AsIs;
+        storage.bundle_ops = Default::default();
+        if let Ok(changes) = bundle.to_changes() {
+            bundle.heads[0].0 = changes[0].hash();
+        }
+        bundle
+    }
+
+    #[test]
+    fn an_audit_document_refuses_a_bundle_no_changes_could_make() {
+        use crate::tx::Transactable;
+        let mut doc = audited(&[1]);
+        let mut tx = doc.transaction();
+        tx.put(crate::ROOT, "key", "v").unwrap();
+        let list = tx
+            .put_object(crate::ROOT, "list", crate::ObjType::List)
+            .unwrap();
+        tx.insert(&list, 0, "x").unwrap();
+        tx.commit();
+        let base = doc.get_heads();
+        let mut source = doc.fork().with_actor(crate::ActorId::from([2])).unwrap();
+        let mut tx = source.transaction();
+        tx.put(crate::ROOT, "key", "w").unwrap();
+        tx.commit();
+        let good = source.single_bundle_after(&base).unwrap().unwrap();
+
+        let actor = |byte: u8| {
+            let id = crate::ActorId::from([byte]);
+            good.actors().iter().position(|a| *a == id).unwrap()
+        };
+        let (theirs, own) = (actor(1), actor(2));
+        let key = |k: &'static str| KeyRef::Map(k.into());
+        let elem = KeyRef::Seq(crate::types::ElemId(OpId::new(3, theirs)));
+        let list = ObjId(OpId::new(2, theirs));
+        let put = |obj, key, pred| OpBuilder {
+            id: OpId::new(4, own),
+            obj,
+            action: Action::Set,
+            value: ScalarValue::Str("w".into()),
+            key,
+            insert: false,
+            expand: false,
+            mark_name: None,
+            pred,
+        };
+        let root = ObjId::root;
+        let old = || vec![OpId::new(1, theirs)];
+        let valid = || put(root(), key("key"), old());
+        let bad = [
+            (
+                "delete with a value",
+                OpBuilder {
+                    action: Action::Delete,
+                    ..valid()
+                },
+                vec![],
+            ),
+            (
+                "delete of nothing",
+                OpBuilder {
+                    action: Action::Delete,
+                    value: ScalarValue::Null,
+                    pred: vec![],
+                    ..valid()
+                },
+                vec![],
+            ),
+            (
+                "delete with a successor",
+                OpBuilder {
+                    action: Action::Delete,
+                    value: ScalarValue::Null,
+                    ..valid()
+                },
+                vec![OpId::new(5, own)],
+            ),
+            (
+                "own pred",
+                put(root(), key("a"), vec![OpId::new(4, own)]),
+                vec![],
+            ),
+            (
+                "own successor",
+                put(root(), key("a"), vec![]),
+                vec![OpId::new(4, own)],
+            ),
+            (
+                "pred under another key",
+                put(root(), key("a"), old()),
+                vec![],
+            ),
+            ("map key in a list", put(list, key("a"), vec![]), vec![]),
+            (
+                "list key in a map",
+                put(root(), elem.clone(), vec![]),
+                vec![],
+            ),
+            (
+                "insert in a map",
+                OpBuilder {
+                    insert: true,
+                    ..put(root(), key("a"), vec![])
+                },
+                vec![],
+            ),
+            (
+                "mark in a list",
+                OpBuilder {
+                    action: Action::Mark,
+                    value: ScalarValue::Null,
+                    insert: true,
+                    ..put(list, elem.clone(), vec![])
+                },
+                vec![],
+            ),
+            (
+                "increment by a string",
+                OpBuilder {
+                    action: Action::Increment,
+                    ..valid()
+                },
+                vec![],
+            ),
+            (
+                "unknown object",
+                put(ObjId(OpId::new(9, own)), key("a"), vec![]),
+                vec![],
+            ),
+        ];
+
+        let apply = |rows: &[(OpBuilder<'static>, Vec<OpId>)]| {
+            let bytes = with_rows(&good, rows).bytes();
+            let mut receiver = doc.clone();
+            let before = receiver.save();
+            let result = Bundle::try_from(&bytes[..])
+                .map_err(|e| e.to_string())
+                .and_then(|b| receiver.apply_bundle(b).map_err(|e| e.to_string()));
+            (result, receiver.save() == before)
+        };
+        assert_eq!(apply(&[(valid(), vec![])]), (Ok(()), false));
+        for (name, op, succ) in bad {
+            let (result, unchanged) = apply(&[(op, succ)]);
+            let error = result.expect_err(name);
+            assert!(unchanged, "{name}: {error}");
+            assert!(!error.contains("hash"), "{name}: {error}");
+        }
     }
 }

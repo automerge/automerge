@@ -18,7 +18,9 @@ use crate::op_set2::change::build_change;
 use crate::op_set2::{Op, OpSet, SuccInsert, TxOp};
 use crate::read::ReadDoc;
 use crate::signing::Signing;
-use crate::types::{ElemId, ObjMeta, OpId, ScalarValue, SequenceType, TextEncoding, HEAD};
+use crate::types::{
+    ElemId, ObjMeta, OpId, ScalarValue, SequenceType, TextEncoding, HEAD, MAX_TIMESTAMP,
+};
 use crate::{hydrate, AutomergeError, ObjType, OpType};
 use crate::{Change, ChangeHash, Prop};
 
@@ -162,7 +164,7 @@ impl TransactionInner {
         }
 
         if let Some(t) = time {
-            self.time = t;
+            self.time = t.clamp(-MAX_TIMESTAMP, MAX_TIMESTAMP);
         }
 
         let change = self.export(doc.ops(), doc.changes());

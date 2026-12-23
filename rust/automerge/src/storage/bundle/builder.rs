@@ -15,7 +15,7 @@ use crate::storage::columns::{compression, ColumnType};
 use crate::storage::{ColumnSpec, RawColumn, RawColumns};
 
 use super::wire;
-use crate::types::{ChangeHash, ElemId, ObjId, OpId};
+use crate::types::{ChangeHash, ElemId, ObjId, OpId, Timestamp};
 
 use super::{BundleChange, BundleStorage, Compressed, ParseError};
 
@@ -689,7 +689,7 @@ pub(crate) struct ChangeColumns {
     seq: hexane::DeltaColumn<i64>,
     max_op: hexane::DeltaColumn<i64>,
     pub(crate) num_ops: hexane::Column<u64>,
-    pub(crate) timestamp: hexane::DeltaColumn<i64>,
+    pub(crate) timestamp: hexane::DeltaColumn<Timestamp>,
     dep_count: hexane::PrefixColumn<u32>,
     deps: hexane::DeltaColumn<i64>,
     pub(crate) message: hexane::Column<Option<String>>,
@@ -772,7 +772,7 @@ impl<'a> BundleChangeCols<'a> {
         self.columns.max_op.iter()
     }
 
-    pub(crate) fn timestamps(&self) -> hexane::DeltaIter<'a, i64> {
+    pub(crate) fn timestamps(&self) -> hexane::DeltaIter<'a, Timestamp> {
         self.columns.timestamp.iter()
     }
 
@@ -810,7 +810,7 @@ struct BundleChangeIterInner<'a> {
     seq: hexane::DeltaIter<'a, i64>,
     max_op: hexane::DeltaIter<'a, i64>,
     num_ops: hexane::Iter<'a, u64>,
-    timestamp: hexane::DeltaIter<'a, i64>,
+    timestamp: hexane::DeltaIter<'a, Timestamp>,
     message: hexane::Iter<'a, Option<String>>,
     dep_count: hexane::PrefixIter<'a, u32>,
     deps: hexane::DeltaIter<'a, i64>,
@@ -865,7 +865,7 @@ impl<'a> BundleChangeIterInner<'a> {
             .next()
             .ok_or(ReadOpError::MissingValue("max_op"))? as u64;
         let start_op = start_op(max_op, num_ops)?;
-        let timestamp = self.timestamp.next().unwrap_or(0);
+        let timestamp = self.timestamp.next().unwrap_or_default().0;
         let message = self.message.next().flatten().map(Cow::Borrowed);
         let dep_count = self.dep_count.next().map_or(0, |c| c.value) as usize;
 

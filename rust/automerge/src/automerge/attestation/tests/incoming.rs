@@ -9,7 +9,7 @@ use crate::storage::ChunkType;
 use crate::transaction::{CommitOptions, Transactable};
 use crate::{
     ActorId, Author, Automerge, AutomergeError, Change, ChangeHash, ExpandedChange, LoadOptions,
-    OnPartialLoad, ReadDoc, ROOT,
+    OnPartialLoad, ReadDoc, SignatureBatchOutcome, ROOT,
 };
 
 use super::ingress::arbitrary_meta;
@@ -697,6 +697,205 @@ fn sibling_fragments_delivered_before_their_root_apply_once_it_arrives() {
     );
     assert_eq!(receiver.get_heads(), source.get_heads());
     assert!(!receiver.0.attestation.has_pending_groups());
+}
+
+#[test]
+fn an_invalid_queued_group_neither_fails_the_call_nor_takes_others_with_it() {
+    let k1 = key(1);
+    let signed = |change: &Change| {
+        let hash = change.hash();
+        attach_signatures(change.raw_bytes(), [(hash, sig(&k1, hash))])
+    };
+    let mut source = Automerge::from_config(crate::Config::default().author(Some(author(&k1))))
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let first = append_at_level(&mut source, None, "a", 1, 0);
+    let second = append_at_level(&mut source, None, "b", 2, 0);
+    source.set_actor(ActorId::from([2])).unwrap();
+    let honest = append_at_level(&mut source, Some(&[first]), "c", 3, 0);
+    let later = append_at_level(&mut source, Some(&[honest]), "d", 4, 0);
+    let change = |hash| source.get_change_by_hash(hash).unwrap();
+    let (first, honest, later) = (change(&first), change(&honest), change(&later));
+
+    // Properly signed, but it overwrites "a" from under another key.
+    let mut expanded = ExpandedChange::from(&change(&second));
+    expanded.hash = None;
+    expanded.operations[0].pred = vec![crate::legacy::OpId::new(1, &ActorId::from([1]))].into();
+    let invalid = (0..10_000)
+        .map(|time| {
+            Change::from(ExpandedChange {
+                time,
+                ..expanded.clone()
+            })
+        })
+        .find(|change| change.hash().fragment_level() == 0)
+        .unwrap();
+
+    // before, between and after the groups it must not affect
+    for queue in [
+        [&invalid, &honest, &later],
+        [&later, &invalid, &honest],
+        [&later, &honest, &invalid],
+    ] {
+        let mut receiver = new_receiver();
+        for change in queue {
+            assert_eq!(receiver.load_incremental(&signed(change)).unwrap(), 0);
+        }
+        assert_eq!(receiver.load_incremental(&signed(&first)).unwrap(), 3);
+        assert_eq!(receiver.get_heads(), [later.hash()]);
+        assert!(is_published(&mut receiver, &later.hash()));
+        assert!(!receiver.0.attestation.has_pending_groups());
+
+        // brought by the call itself, it fails the call
+        receiver.load_incremental(&signed(&invalid)).unwrap_err();
+        assert_eq!(receiver.get_heads(), [later.hash()]);
+        assert!(!receiver.0.attestation.has_pending_groups());
+    }
+
+    let mut receiver = new_receiver();
+    receiver.load_incremental(&signed(&honest)).unwrap();
+    let both = [signed(&first), signed(&invalid)].concat();
+    receiver.load_incremental(&both).unwrap_err();
+    assert!(receiver.get_heads().is_empty());
+    assert_eq!(receiver.load_incremental(&signed(&first)).unwrap(), 2);
+    assert_eq!(receiver.get_heads(), [honest.hash()]);
+}
+
+#[test]
+fn queued_groups_with_rival_changes_do_not_block_what_they_wait_for() {
+    let (k1, k2) = (key(1), key(2));
+    let signed = |key, change: &Change| {
+        let hash = change.hash();
+        attach_signatures(change.raw_bytes(), [(hash, sig(key, hash))])
+    };
+    let mut source = Automerge::from_config(crate::Config::default().author(Some(author(&k1))))
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let first = append_at_level(&mut source, None, "a", 1, 0);
+    let version = |value| {
+        let config = crate::Config::default().author(Some(author(&k2)));
+        let mut doc = Automerge::from_config(config)
+            .with_actor(ActorId::from([2]))
+            .unwrap();
+        doc.merge(&mut source.clone()).unwrap();
+        let hash = append_at_level(&mut doc, Some(&[first]), "b", value, 0);
+        doc.get_change_by_hash(&hash).unwrap()
+    };
+    let (one, other) = (version(1), version(2));
+    let first = source.get_change_by_hash(&first).unwrap();
+
+    for queue in [[&one, &other], [&other, &one]] {
+        let mut receiver = new_receiver();
+        for change in queue {
+            assert_eq!(receiver.load_incremental(&signed(&k2, change)).unwrap(), 0);
+        }
+        // neither is chosen over the other
+        assert_eq!(receiver.load_incremental(&signed(&k1, &first)).unwrap(), 1);
+        assert_eq!(receiver.get_heads(), [first.hash()]);
+        assert_eq!(receiver.0.attestation.pending_group_count(), 2);
+        // until one is delivered again
+        assert_eq!(receiver.load_incremental(&signed(&k2, &one)).unwrap(), 1);
+        assert_eq!(receiver.get_heads(), [one.hash()]);
+        assert!(!receiver.0.attestation.has_pending_groups());
+    }
+}
+
+fn at_level_0(expanded: ExpandedChange) -> Change {
+    (0..10_000)
+        .map(|time| {
+            Change::from(ExpandedChange {
+                time,
+                hash: None,
+                ..expanded.clone()
+            })
+        })
+        .find(|change| change.hash().fragment_level() == 0)
+        .unwrap()
+}
+
+/// `change`, overwriting a value that does not exist.
+fn invalidated(change: &Change) -> Change {
+    let mut expanded = ExpandedChange::from(change);
+    expanded.operations[0].pred = vec![crate::legacy::OpId::new(9, &ActorId::from([1]))].into();
+    at_level_0(expanded)
+}
+
+#[test]
+fn a_delivered_change_is_chosen_over_a_queued_rival_despite_an_invalid_queued_group() {
+    let (k1, k2) = (key(1), key(2));
+    let signed = |key, change: &Change| {
+        let hash = change.hash();
+        attach_signatures(change.raw_bytes(), [(hash, sig(key, hash))])
+    };
+    let mut source = Automerge::from_config(crate::Config::default().author(Some(author(&k1))))
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let first = append_at_level(&mut source, None, "a", 1, 0);
+    let second = append_at_level(&mut source, None, "b", 1, 0);
+    let by_other = |actor: u8, dep, value| {
+        let config = crate::Config::default().author(Some(author(&k2)));
+        let mut doc = Automerge::from_config(config)
+            .with_actor(ActorId::from([actor]))
+            .unwrap();
+        doc.merge(&mut source.clone()).unwrap();
+        let hash = append_at_level(&mut doc, Some(&[dep]), "a", value, 0);
+        doc.get_change_by_hash(&hash).unwrap()
+    };
+    let (one, other) = (by_other(2, second, 2), by_other(2, second, 3));
+    let invalid = invalidated(&by_other(3, first, 4));
+    let first = source.get_change_by_hash(&first).unwrap();
+    let second = source.get_change_by_hash(&second).unwrap();
+
+    let mut receiver = new_receiver();
+    for change in [
+        &signed(&k1, &second),
+        &signed(&k2, &other),
+        &signed(&k2, &invalid),
+    ] {
+        assert_eq!(receiver.load_incremental(change).unwrap(), 0);
+    }
+    let call = [signed(&k1, &first), signed(&k2, &one)].concat();
+    assert_eq!(receiver.load_incremental(&call).unwrap(), 3);
+    assert_eq!(receiver.get_heads(), [one.hash()]);
+    assert!(!receiver.0.attestation.has_pending_groups());
+}
+
+#[test]
+fn queued_rivals_are_reported_when_a_group_freed_by_a_dropped_one_is_invalid() {
+    let (k1, k2) = (key(1), key(2));
+    let mut receiver = super::signing_doc(&k1, 1);
+    let first = append_at_level(&mut receiver, None, "a", 1, 0);
+    let by_other = |actor: u8, value| {
+        let mut source = Automerge::from_config(crate::Config::default().author(Some(author(&k2))))
+            .with_actor(ActorId::from([actor]))
+            .unwrap();
+        source
+            .apply_changes([receiver.get_change_by_hash(&first).unwrap()])
+            .unwrap();
+        let hash = append_at_level(&mut source, None, "b", value, 0);
+        source.get_change_by_hash(&hash).unwrap()
+    };
+    let (one, other) = (by_other(2, 1), by_other(2, 2));
+    let dropped = invalidated(&by_other(3, 1));
+    // held back by its rival until `dropped` takes that one with it
+    let freed = invalidated(&by_other(4, 1));
+    let mut rival = ExpandedChange::from(&by_other(4, 2));
+    rival.deps = sorted(&[first, dropped.hash()]);
+    rival.start_op = (dropped.max_op() + 1).try_into().unwrap();
+    let rival = at_level_0(rival);
+
+    for change in [&one, &other, &dropped, &freed, &rival] {
+        let hash = change.hash();
+        let bytes = attach_signatures(change.raw_bytes(), [(hash, sig(&k2, hash))]);
+        assert_eq!(receiver.load_incremental(&bytes).unwrap(), 0);
+    }
+    let outcome = receiver.insert_signatures([(first, super::sig(&k1, &first))]);
+    assert!(matches!(
+        outcome,
+        SignatureBatchOutcome::PublicationFailed { .. }
+    ));
+    assert!(is_published(&mut receiver, &first));
+    assert_eq!(receiver.get_heads(), [first]);
 }
 
 #[test]

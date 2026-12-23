@@ -1,13 +1,12 @@
 use crate::automerge::AuditMode;
 use crate::automerge::Automerge;
 use crate::change_graph::ApplyLookup;
-use crate::op_set2::types::{KeyRef, ScalarValue as OpScalarValue};
+use crate::op_set2::types::{Action, KeyRef, ScalarValue as OpScalarValue};
 use crate::staging::{ChangeBatch, StagedChanges};
-use crate::types::{ActorId, Clock, ElemId, ObjId, OpId, SmallHashMap};
-use crate::AutomergeError;
-use crate::Change;
+use crate::types::{ActorId, Clock, ElemId, ObjId, OpId, SmallHashMap, Timestamp};
+use crate::{AutomergeError, Change, ObjType};
 
-use super::super::op::{ChangeOp, OpBuilder};
+use super::super::op::{follows_its_target, ChangeOp, OpBuilder};
 use super::super::op_set::{ObjIdIter, OpSet};
 
 use std::borrow::Cow;
@@ -15,22 +14,29 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-type PredCache = SmallHashMap<OpId, Vec<(OpId, Option<i64>)>>;
-
 #[derive(Debug, Clone, Default)]
 struct BatchApply<'a> {
     ops: Vec<ChangeOp>,
+    /// Each actor's changes in `ops`, ascending.
+    runs: SmallHashMap<usize, Vec<ChangeRun>>,
     changes: Vec<&'a Change>,
+}
+
+/// A change's ops, whose ids are consecutive.
+#[derive(Debug, Clone, Copy)]
+struct ChangeRun {
+    first: u64,
+    max: u64,
+    index: usize,
 }
 
 /// Document order for map ops; sequence ops still need untangling.
 fn doc_order_cmp(a: &ChangeOp, b: &ChangeOp) -> Ordering {
-    a.bld.obj.cmp(&b.bld.obj).then_with(|| {
-        match a.elemid_or_key().partial_cmp(&b.elemid_or_key()) {
-            Some(Ordering::Equal) | None => a.bld.id.cmp(&b.bld.id),
-            Some(order) => order,
-        }
-    })
+    a.bld
+        .obj
+        .cmp(&b.bld.obj)
+        .then_with(|| a.elemid_or_key().cmp(&b.elemid_or_key()))
+        .then_with(|| a.bld.id.cmp(&b.bld.id))
 }
 
 /// Fewer targets than this are found by seeking to each one's row; more
@@ -239,21 +245,53 @@ fn permute_in_place(items: &mut [u32], mut order: Vec<u32>) {
     }
 }
 
-/// Increments on a non-counter target act as plain overwrites.
-fn normalize_increment_successors(is_counter: bool, successors: &mut [(OpId, Option<i64>)]) {
-    if !is_counter {
-        for (_, increment) in successors {
-            if increment.is_some() {
-                *increment = None;
-            }
+/// The successors each op of a batch has in the batch.
+#[derive(Default)]
+struct InBatchSuccs {
+    /// where each op's successors start in `succs`; empty if there are none
+    starts: Vec<u32>,
+    succs: Vec<u32>,
+}
+
+impl InBatchSuccs {
+    /// `links` are pairs of an op and its successor.
+    fn new(ops: &[ChangeOp], links: &[(u32, u32)]) -> Self {
+        if links.is_empty() {
+            return Self::default();
+        }
+        // a counting sort; each start is off by one op until the fill moves it
+        let mut starts = vec![0; ops.len() + 2];
+        for (op, _) in links {
+            starts[*op as usize + 2] += 1;
+        }
+        for i in 2..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut succs = vec![0; links.len()];
+        for (op, succ) in links {
+            let next = &mut starts[*op as usize + 1];
+            succs[*next as usize] = *succ;
+            *next += 1;
+        }
+        Self { starts, succs }
+    }
+
+    fn get(&self, op: u32) -> &[u32] {
+        match self.starts.get(op as usize..op as usize + 2) {
+            Some(range) => &self.succs[range[0] as usize..range[1] as usize],
+            None => &[],
         }
     }
 }
+
+const WRONG_PRED: AutomergeError =
+    AutomergeError::InvalidChange("an op's pred is not in the document under the same key");
 
 impl<'a> BatchApply<'a> {
     fn new(changes: Vec<&'a Change>) -> Self {
         Self {
             ops: Vec::default(),
+            runs: Default::default(),
             changes,
         }
     }
@@ -277,6 +315,7 @@ impl<'a> BatchApply<'a> {
         &mut self,
         doc: &mut Automerge<H, S>,
     ) -> Result<(), AutomergeError> {
+        doc.check_actor_seqs(&self.changes)?;
         let added = self.insert_new_actors(doc);
         let result = self.apply_as_bundle(doc);
         if result.is_err() {
@@ -285,47 +324,52 @@ impl<'a> BatchApply<'a> {
         result
     }
 
-    fn move_in_batch_preds_to_succ(&mut self, clock: &Clock) {
-        let mut succ_map = PredCache::default();
-        for op in self.ops.iter_mut() {
-            let id = op.id();
-            let inc = op.get_increment_value();
+    /// Removes the preds that `clock` does not cover, returning the links
+    /// they make between the batch's ops.
+    fn take_in_batch_preds(&mut self, clock: &Clock) -> Result<InBatchSuccs, AutomergeError> {
+        let Self { ops, runs, .. } = self;
+        let find = |id: &OpId| {
+            let runs = runs.get(&id.actor())?;
+            let run = match runs.last()? {
+                last if last.first <= id.counter() => last,
+                _ => {
+                    &runs[runs
+                        .partition_point(|r| r.first <= id.counter())
+                        .checked_sub(1)?]
+                }
+            };
+            (id.counter() <= run.max).then(|| run.index as u64 + id.counter() - run.first)
+        };
+        let mut links = Vec::new();
+        let mut missing = false;
+        for (i, op) in ops.iter_mut().enumerate() {
             op.bld.pred.retain(|p| {
                 if clock.covers(p) {
-                    true
-                } else {
-                    succ_map.entry(*p).or_default().push((id, inc));
-                    false
+                    return true;
                 }
+                match find(p) {
+                    Some(target) => links.push((target as u32, i as u32)),
+                    None => missing = true,
+                }
+                false
             });
         }
-        for op in self.ops.iter_mut() {
-            if let Some(mut succ) = succ_map.remove(&op.id()) {
-                succ.sort_unstable_by_key(|(id, _)| *id);
-                let is_counter = matches!(op.bld.value, OpScalarValue::Counter(_));
-                normalize_increment_successors(is_counter, &mut succ);
-                op.succ = succ;
-            }
+        if missing {
+            return Err(WRONG_PRED);
         }
-        debug_assert!(succ_map.is_empty(), "succ target missing from batch");
+        Ok(InBatchSuccs::new(ops, &links))
     }
 
     fn apply_as_bundle<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &mut self,
         doc: &mut Automerge<H, S>,
     ) -> Result<(), AutomergeError> {
-        for c in &self.changes {
-            doc.import_ops_to(c, &mut self.ops)?;
-        }
         let clock_before_batch = doc.change_graph.current_clock();
-        self.move_in_batch_preds_to_succ(&clock_before_batch);
+        self.import_ops(doc, &clock_before_batch)?;
+        let succs = self.take_in_batch_preds(&clock_before_batch)?;
 
         let (idxs, hints) = self.doc_ordered_indexes(doc)?;
-        let (raw, data) = encode_bundle_ops(
-            idxs.iter().map(|&i| &self.ops[i as usize]),
-            doc.ops(),
-            &hints,
-        );
+        let (raw, data) = encode_bundle_ops(&self.ops, &idxs, succs, doc.ops(), &hints)?;
 
         let first_authors: Vec<_> = self
             .changes
@@ -351,13 +395,42 @@ impl<'a> BatchApply<'a> {
             mask,
         )?;
         // the last fallible step; nothing below can fail
-        let r = frag.resolve(doc)?;
+        let r = frag.resolve(doc).map_err(AutomergeError::InvalidChange)?;
 
         doc.pin_incoming_boundaries(&self.changes);
         doc.update_history_batch(&self.changes);
         frag.commit(doc, r);
         doc.debug_assert_mask_indexes();
         doc.republish_if_pending();
+        Ok(())
+    }
+
+    fn import_ops<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+        &mut self,
+        doc: &mut Automerge<H, S>,
+        clock_before: &Clock,
+    ) -> Result<(), AutomergeError> {
+        self.ops.reserve(self.changes.iter().map(|c| c.len()).sum());
+        for change in &self.changes {
+            if change.max_op() >= u32::MAX as u64 {
+                return Err(AutomergeError::InvalidChange("an op id is out of range"));
+            }
+            let index = self.ops.len();
+            // where a change with no ops would have started counts too
+            let first = doc.import_ops(change, &mut self.ops)?;
+            let runs = self.runs.entry(first.actor()).or_default();
+            let follows = runs.last().is_none_or(|run| first.counter() > run.max);
+            if clock_before.covers(&first) || !follows {
+                return Err(AutomergeError::InvalidChange(
+                    "its op ids do not follow its actor's last change",
+                ));
+            }
+            runs.push(ChangeRun {
+                first: first.counter(),
+                max: change.max_op(),
+                index,
+            });
+        }
         Ok(())
     }
 
@@ -394,16 +467,21 @@ impl<'a> BatchApply<'a> {
             }
             let obj_type = new_objs
                 .object_type(&obj)
-                .or_else(|| doc.ops().obj_info.object_type(&obj));
-            let seq = matches!(obj_type, Some(t) if t.is_sequence());
-            let wrong_key = |i: &u32| {
+                .or_else(|| doc.ops().obj_info.object_type(&obj))
+                .ok_or(AutomergeError::InvalidChange(
+                    "an op's object is not in the document",
+                ))?;
+            let seq = obj_type.is_sequence();
+            let misplaced = |i: &u32| {
                 let op = &self.ops[*i as usize].bld;
-                matches!(op.key, KeyRef::Seq(_)) != seq || (op.insert && !seq)
+                matches!(op.key, KeyRef::Seq(_)) != seq
+                    || (op.insert && !seq)
+                    || (op.action == Action::Mark && !(op.insert && obj_type == ObjType::Text))
             };
-            if let Some(t) = obj_type.filter(|_| idxs[start..end].iter().any(wrong_key)) {
-                return Err(AutomergeError::InvalidOp(t));
+            if idxs[start..end].iter().any(misplaced) {
+                return Err(AutomergeError::InvalidOp(obj_type));
             }
-            if let Some(t) = obj_type.filter(|_| seq) {
+            if seq {
                 let obj_range = walker.seek_to_obj(obj);
                 let placed = untangle_order_idx(
                     &self.ops,
@@ -413,7 +491,9 @@ impl<'a> BatchApply<'a> {
                     &mut hints,
                 );
                 if !placed {
-                    return Err(AutomergeError::InvalidOp(t));
+                    return Err(AutomergeError::InvalidChange(
+                        "an op's list element is not in the document",
+                    ));
                 }
             }
             start = end;
@@ -438,36 +518,57 @@ impl<'a> ObjWalker<'a> {
     }
 }
 
-/// Encode doc-ordered, succ-stamped ops as bundle op columns, keeping
-/// the document's actor indexes.
-fn encode_bundle_ops<'x, I>(
-    ops: I,
+/// Encode `ops`, in the document order `idxs` gives, as bundle op columns,
+/// keeping the document's actor indexes. Fails if an op and its successor
+/// have different keys.
+fn encode_bundle_ops(
+    ops: &[ChangeOp],
+    idxs: &[u32],
+    succs: InBatchSuccs,
     op_set: &OpSet,
     hints: &HashMap<OpId, u64>,
-) -> (
-    crate::storage::RawColumns<crate::storage::columns::compression::Uncompressed>,
-    Vec<u8>,
-)
-where
-    I: Iterator<Item = &'x ChangeOp> + Clone,
-{
+) -> Result<
+    (
+        crate::storage::RawColumns<crate::storage::columns::compression::Uncompressed>,
+        Vec<u8>,
+    ),
+    AutomergeError,
+> {
     let actors_len = op_set.actors.len();
     let mut mapper = crate::op_set2::change::ActorMapper::new(&op_set.actors);
     let mut writer = crate::storage::bundle::BundleOpWriter::default();
-    for op in ops {
-        let succ_ids: Vec<OpId> = op.succ.iter().map(|s| s.0).collect();
+    let mut succ = Vec::new();
+    let mut linked = 0;
+    for &i in idxs {
+        let op = &ops[i as usize];
+        succ.clear();
+        // read here, once, because the ops of a register are adjacent and
+        // too large to stay cached
+        for s in succs.get(i) {
+            let s = &ops[*s as usize];
+            if op.bld.is_delete() || !op.same_register(s) {
+                return Err(WRONG_PRED);
+            }
+            succ.push(s.id());
+        }
+        succ.sort_unstable();
+        linked += succ.len();
         let target = match &op.bld.key {
             KeyRef::Seq(e) if hints.contains_key(&e.0) => Some(e.0),
             _ => None,
         };
-        writer.add(&op.bld, &succ_ids, &mut mapper, target);
+        writer.add(&op.bld, &succ, &mut mapper, target);
+    }
+    // the rest succeed deletes, which are not written
+    if linked != succs.succs.len() {
+        return Err(WRONG_PRED);
     }
     mapper.mapping = (0..actors_len)
         .map(|i| Some(crate::op_set2::types::ActorIdx::from(i)))
         .collect();
     let mut data = Vec::new();
     let cols = writer.finish(&mapper, &mut data, hints);
-    (cols.raw_columns(), data)
+    Ok((cols.raw_columns(), data))
 }
 
 impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Automerge<H, S> {
@@ -519,6 +620,7 @@ impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Automerg
             if c.author().is_some() && c.seq() != 1 {
                 return Err(AutomergeError::author_on_non_initial_seq(&c));
             }
+            Timestamp::checked(c.timestamp())?;
             if c.author().is_some()
                 && (self.get_author_for_actor(c.actor_id()).is_some()
                     || !actors_with_author.insert(c.actor_id().clone()))
@@ -571,17 +673,23 @@ impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Automerg
         }
     }
 
-    fn import_ops_to(
-        &mut self,
-        change: &Change,
-        ops: &mut Vec<ChangeOp>,
-    ) -> Result<(), AutomergeError> {
-        let new_ops = self.import_ops(change)?;
-        ops.extend(new_ops);
+    /// Each change must be its actor's next.
+    fn check_actor_seqs(&self, changes: &[&Change]) -> Result<(), AutomergeError> {
+        let mut last_seqs: HashMap<&ActorId, u64> = HashMap::new();
+        for change in changes {
+            let last = last_seqs
+                .entry(change.actor_id())
+                .or_insert_with(|| self.seq_for_actor_id(change.actor_id()));
+            if change.seq() != *last + 1 {
+                return Err(AutomergeError::InvalidSeq(change.seq()));
+            }
+            *last += 1;
+        }
         Ok(())
     }
 
-    fn import_ops(&mut self, change: &Change) -> Result<Vec<ChangeOp>, AutomergeError> {
+    /// Appends the change's ops to `ops`, returning the id its first has.
+    fn import_ops(&self, change: &Change, ops: &mut Vec<ChangeOp>) -> Result<OpId, AutomergeError> {
         // a ready change naming an unknown actor is malformed, untrusted input
         let actors: Vec<_> = change
             .actors()
@@ -592,37 +700,73 @@ impl<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing> Automerg
             })
             .collect::<Result<_, _>>()?;
 
-        change
-            .iter_ops()
-            .enumerate()
-            .map(|(i, c)| {
-                let id = OpId::new(change.start_op().get() + i as u64, 0).map(&actors)?;
-                let key = c.key.map(&actors)?;
-                let obj = c.obj.map(&actors)?;
-                let pred = c
-                    .pred
-                    .into_iter()
-                    .map(|id| id.map(&actors))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let bld = OpBuilder {
-                    id,
-                    obj,
-                    key,
-                    action: c.action.try_into().map_err(AutomergeError::encoding)?,
-                    value: c.val.into_ref(),
-                    mark_name: c.mark_name.map(String::from).map(Cow::Owned),
-                    expand: c.expand,
-                    insert: c.insert,
-                    pred,
-                };
-                let change = ChangeOp {
-                    conflicted: false,
-                    succ: vec![],
-                    bld,
-                };
-                Ok(change)
-            })
-            .collect()
+        // the object of the last op, if it began a mark
+        let mut mark_begun = None;
+        for (i, c) in change.iter_ops().enumerate() {
+            let id = OpId::new(change.start_op().get() + i as u64, 0).map(&actors)?;
+            let key = c.key.map(&actors)?;
+            let obj = c.obj.map(&actors)?;
+            let pred = c
+                .pred
+                .into_iter()
+                .map(|id| id.map(&actors))
+                .collect::<Result<Vec<_>, _>>()?;
+            let bld = OpBuilder {
+                id,
+                obj,
+                key,
+                action: c.action.try_into().map_err(AutomergeError::encoding)?,
+                value: c.val.into_ref(),
+                mark_name: c.mark_name.map(String::from).map(Cow::Owned),
+                expand: c.expand,
+                insert: c.insert,
+                pred,
+            };
+            if bld.pred.iter().any(|p| p.counter() >= id.counter()) {
+                return Err(AutomergeError::InvalidChange(
+                    "an op does not come after its pred",
+                ));
+            }
+            if !follows_its_target(id, bld.obj, &bld.key) {
+                return Err(AutomergeError::InvalidChange(
+                    "an op does not come after its object or list element",
+                ));
+            }
+            if bld.insert
+                && (!bld.pred.is_empty()
+                    || matches!(bld.action, Action::Delete | Action::Increment))
+            {
+                return Err(AutomergeError::InvalidChange(
+                    "an insert has preds or creates no element",
+                ));
+            }
+            // a delete is stored only as a successor of its preds
+            if bld.is_delete() && (bld.pred.is_empty() || bld.value != OpScalarValue::Null) {
+                return Err(AutomergeError::InvalidChange(
+                    "a delete needs preds and no value",
+                ));
+            }
+            if bld.action == Action::Increment
+                && !matches!(bld.value, OpScalarValue::Int(_) | OpScalarValue::Uint(_))
+            {
+                return Err(AutomergeError::InvalidChange(
+                    "an increment by a non-number",
+                ));
+            }
+            if bld.action != Action::Mark && bld.mark_name.is_some() {
+                return Err(AutomergeError::InvalidChange("an op with a mark's name"));
+            }
+            // the op after a mark's begin is its end, by which it is known
+            let ends_mark = bld.action == Action::Mark && bld.mark_name.is_none();
+            if ends_mark && mark_begun != Some(obj) {
+                return Err(AutomergeError::InvalidChange(
+                    "a mark ends without beginning",
+                ));
+            }
+            mark_begun = (bld.action == Action::Mark && !ends_mark).then_some(obj);
+            ops.push(ChangeOp { bld });
+        }
+        OpId::new(change.start_op().get(), 0).map(&actors)
     }
 }
 

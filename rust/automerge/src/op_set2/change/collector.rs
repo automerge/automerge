@@ -56,6 +56,8 @@ pub(crate) struct ChangeCollector<'a> {
     /// the first failure while hashing as changes complete, reported when
     /// collecting
     error: Option<Error>,
+    /// how many ops came, whether or not a change has them
+    added: u64,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -773,6 +775,7 @@ impl<'a> ChangeCollector<'a> {
             preds: Default::default(),
             hashing: None,
             error: None,
+            added: 0,
         })
     }
 
@@ -977,6 +980,7 @@ impl<'a> ChangeCollector<'a> {
     }
 
     pub(crate) fn add(&mut self, op: OpBuilder<'a>) {
+        self.added += 1;
         let Some(index) = self.builders_index(op.id) else {
             return;
         };
@@ -1028,7 +1032,14 @@ impl<'a> ChangeCollector<'a> {
             let hashed = cursor
                 .order
                 .check(change)
-                .and_then(|()| builder.hash(change, &all_deps, &mut self.mapper));
+                .and_then(|()| builder.hash(change, &all_deps, &mut self.mapper))
+                .and_then(|(hash, num_ops)| {
+                    // a document only knows where its changes' ops end
+                    if cursor.order.continuing && num_ops != change.num_ops() as u64 {
+                        return Err(Error::MissingOps);
+                    }
+                    Ok((hash, num_ops))
+                });
             match hashed {
                 Ok((hash, num_ops)) => {
                     for dep in &change.deps {
@@ -1134,16 +1145,31 @@ impl<'a> ChangeCollector<'a> {
             }
 
             let all_deps = BundleDeps::new(num_changes, &changes, deps);
-            let change =
+            let built =
                 self.builders[change.builder].finish(&change, &all_deps, &mut self.mapper)?;
-
-            changes.push(Change::from(change));
+            let built = Change::from(built);
+            if built.len() != change.num_ops() {
+                return Err(Error::MissingOps);
+            }
+            changes.push(built);
         }
         Ok(changes)
     }
 
+    /// Whether the ops added are as many as the changes say they have. A
+    /// bundle's change must also have that many distinct ops to be built, so
+    /// then no op was added twice or belonged to no change.
+    pub(crate) fn has_every_op(&mut self) -> bool {
+        self.flush_deletes();
+        let claimed = self
+            .changes
+            .iter()
+            .try_fold(0u64, |sum, c| sum.checked_add(c.num_ops() as u64));
+        claimed == Some(self.added)
+    }
+
     pub(crate) fn process_all_ops(&mut self, op_set: &'a OpSet) -> Result<(), ReadOpError> {
-        self.process_all_ops_with(op_set, |_| Ok(()))
+        self.process_all_ops_with(op_set, |_, _| Ok(()))
     }
 
     /// [`Self::process_all_ops`], with `external_preds` adding to each row
@@ -1151,7 +1177,7 @@ impl<'a> ChangeCollector<'a> {
     pub(crate) fn process_all_ops_with<E: From<ReadOpError>>(
         &mut self,
         op_set: &'a OpSet,
-        mut external_preds: impl FnMut(&mut Vec<OpId>) -> Result<(), E>,
+        mut external_preds: impl FnMut(&Op<'a>, &mut Vec<OpId>) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut iter = op_set.iter();
         let mut external = Vec::new();
@@ -1164,7 +1190,7 @@ impl<'a> ChangeCollector<'a> {
                 self.flush_deletes();
             }
             // after the flush, which would take them for an elided delete
-            external_preds(&mut external)?;
+            external_preds(&op, &mut external)?;
             if !external.is_empty() {
                 let pred = self.preds.entry(op_id).or_default();
                 pred.append(&mut external);

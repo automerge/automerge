@@ -41,6 +41,10 @@ impl ValueMeta {
         (self.0 >> 4) as usize
     }
 
+    pub(crate) fn is_integer(&self) -> bool {
+        matches!(self.type_code(), ValueType::Leb | ValueType::Uleb)
+    }
+
     /// Metadata for `len` raw bytes.
     pub(crate) const fn bytes(len: usize) -> Self {
         Self(((len as u64) << 4) | 7)
@@ -110,6 +114,9 @@ impl hexane::ColumnValue for ValueMeta {
 impl hexane::RleValue for ValueMeta {
     fn try_unpack<C: hexane::Codec>(data: &[u8]) -> Result<(usize, ValueMeta), PackError> {
         let (n, v) = C::try_read_unsigned(data)?;
+        if v >> 4 > MAX_LENGTH {
+            return Err(PackError::InvalidValue("value length out of range".into()));
+        }
         Ok((n, ValueMeta(v)))
     }
     fn pack<C: hexane::Codec>(value: ValueMeta, out: &mut Vec<u8>) -> bool {
@@ -118,6 +125,10 @@ impl hexane::RleValue for ValueMeta {
     }
 }
 
+/// Bounds the values, at 64 GiB each, so that only a column of over 2^28 of
+/// them has to check on every edit that its sums fit.
+const MAX_LENGTH: u64 = 1 << 36;
+
 impl hexane::PrefixValue for ValueMeta {
     type Prefix = u64;
     fn accumulate(target: &mut u64, val: ValueMeta) {
@@ -125,6 +136,15 @@ impl hexane::PrefixValue for ValueMeta {
     }
     fn accumulate_run(target: &mut u64, run: &hexane::Run<ValueMeta>) {
         *target += run.value.length() as u64 * run.count as u64;
+    }
+    const MAX_UNCHECKED_LEN: usize = (1 << 28) - 1;
+    fn try_accumulate_run(target: &mut u64, run: &hexane::Run<ValueMeta>) -> bool {
+        (run.value.length() as u64)
+            .checked_mul(run.count as u64)
+            .is_some_and(|sum| Self::try_add_prefix(target, &sum))
+    }
+    fn try_add_prefix(total: &mut u64, part: &u64) -> bool {
+        total.checked_add(*part).map(|sum| *total = sum).is_some()
     }
 }
 
@@ -177,5 +197,22 @@ mod tests {
         let pv = iter.next().unwrap();
         assert_eq!(pv.value, ValueMeta(3));
         assert_eq!(pv.total(), 40);
+    }
+
+    #[test]
+    fn lengths_that_cannot_be_summed_do_not_load() {
+        let load = |length: u64, count: usize| {
+            let mut e = hexane::Encoder::<ValueMeta>::default();
+            e.append_n(ValueMeta((length << 4) | 6), count);
+            e.append(ValueMeta((length << 4) | 7));
+            let mut data = Vec::new();
+            e.save_to(&mut data);
+            PrefixColumn::<ValueMeta>::load_exactly_n(count + 1, &data)
+        };
+        let (col, _) = load(MAX_LENGTH, (1 << 28) - 2).unwrap();
+        assert_eq!(col.get_prefix(col.len()), MAX_LENGTH * ((1 << 28) - 1));
+        assert!(load(MAX_LENGTH, 1 << 28).is_err());
+        assert!(load(MAX_LENGTH, (1 << 28) - 1).is_err());
+        assert!(load(MAX_LENGTH + 1, 1).is_err());
     }
 }

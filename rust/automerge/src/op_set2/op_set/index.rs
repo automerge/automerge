@@ -3,6 +3,7 @@ use crate::actor::{ActorRefs, ActorRemoval, ActorShift, HasActorIndices};
 use crate::clock::Clock;
 use crate::iter::tools::Shiftable;
 use crate::op_set2::meta::ValueType;
+use crate::op_set2::op_set::ColumnValidationError;
 use crate::op_set2::op_set::OpIdIter;
 use crate::op_set2::op_set::{MarkIdx, MarkIndexBuilder, MarkIndexColumn};
 use crate::op_set2::types::{Action, ScalarValue};
@@ -17,14 +18,16 @@ use hexane::{EncoderApi, RunSrc};
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 /// Streaming index builder: ops are buffered one register at a time and
 /// flushed to run-length encoders at each register boundary.
 pub(crate) struct IndexBuilder {
-    /// counter succ id -> (absolute inc index, absolute op index)
-    counters: FxHashMap<OpId, (usize, usize)>,
-    /// further counters sharing a succ id, which only conflicting counters do
-    shared_counters: Vec<(OpId, (usize, usize))>,
+    /// by counter succ id
+    counters: FxHashMap<OpId, CounterSucc>,
+    /// further counters sharing a succ id, which only conflicting counters
+    /// do: chained from `counters`, so each increment walks only its own
+    shared_counters: Vec<CounterSucc>,
     /// the current, unflushed register
     group: Vec<GroupOp>,
     group_incs: Vec<Option<i64>>,
@@ -43,9 +46,23 @@ pub(crate) struct IndexBuilder {
     text_encoding: TextEncoding,
     mark_order: MarkOrderValidator,
     split_by_elem: bool,
+    refuse_bad_increments: bool,
     /// objects the input creates itself, whose registers are always
     /// insert-bounded; a `Make` row always precedes its object's rows
     own_objs: rustc_hash::FxHashSet<ObjId>,
+}
+
+/// A counter's successor, before the successor itself is reached. Small, as a
+/// counter can have very many.
+#[derive(Debug, Clone, Copy)]
+struct CounterSucc {
+    /// in `group_incs`
+    inc_index: u32,
+    /// in `group`
+    op_index: u32,
+    /// one more than the index in `shared_counters` of the next with the
+    /// same succ id
+    shared: Option<NonZeroU32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -313,6 +330,7 @@ impl IndexBuilder {
             text_encoding: encoding,
             mark_order: MarkOrderValidator::default(),
             split_by_elem: false,
+            refuse_bad_increments: false,
             own_objs: rustc_hash::FxHashSet::default(),
         }
     }
@@ -330,10 +348,6 @@ impl IndexBuilder {
     /// Ops processed so far, flushed or buffered.
     pub(crate) fn ops_len(&self) -> usize {
         self.ops_flushed() + self.group.len()
-    }
-
-    fn incs_flushed(&self) -> usize {
-        self.inc.len()
     }
 
     /// Close the current register.
@@ -445,45 +459,44 @@ impl IndexBuilder {
     }
 
     fn apply_increment(&mut self, id: OpId, inc_value: Option<i64>, visible: bool) {
-        let first = self.counters.remove(&id);
+        let mut next = self.counters.remove(&id);
         let Some(i) = inc_value else {
             return;
         };
-        let mut apply = |(inc_idx, op_idx): (usize, usize)| {
+        while let Some(succ) = next {
             // a counter and its increments share a register
-            self.group_incs[inc_idx - self.inc.len()] = Some(i);
+            self.group_incs[succ.inc_index as usize] = Some(i);
             if visible {
-                let g = op_idx - self.visible.len();
+                let g = succ.op_index as usize;
                 self.group[g].succ -= 1;
-                if let Some((_, t)) = self.group_totals.iter_mut().find(|(at, _)| *at == g) {
-                    *t = t.wrapping_add(i);
+                if let Ok(at) = self.group_totals.binary_search_by_key(&g, |(at, _)| *at) {
+                    let total = &mut self.group_totals[at].1;
+                    *total = total.wrapping_add(i);
                 }
             }
-        };
-        if let Some(entry) = first {
-            apply(entry);
-        }
-        let mut j = 0;
-        while j < self.shared_counters.len() {
-            if self.shared_counters[j].0 == id {
-                apply(self.shared_counters.swap_remove(j).1);
-            } else {
-                j += 1;
-            }
+            next = succ
+                .shared
+                .map(|at| self.shared_counters[at.get() as usize - 1]);
         }
     }
 
     pub(crate) fn process_succ(&mut self, op_is_counter: bool, id: OpId) {
         if op_is_counter {
-            let entry = (
-                self.incs_flushed() + self.group_incs.len(),
-                self.ops_flushed() + self.group.len() - 1,
-            );
+            let mut succ = CounterSucc {
+                inc_index: self.group_incs.len() as u32,
+                op_index: self.group.len() as u32 - 1,
+                shared: None,
+            };
             match self.counters.entry(id) {
                 Entry::Vacant(v) => {
-                    v.insert(entry);
+                    v.insert(succ);
                 }
-                Entry::Occupied(_) => self.shared_counters.push((id, entry)),
+                Entry::Occupied(mut o) => {
+                    let first = o.get_mut();
+                    self.shared_counters.push(*first);
+                    succ.shared = NonZeroU32::new(self.shared_counters.len() as u32);
+                    *first = succ;
+                }
             }
         }
         self.group_incs.push(None);
@@ -700,6 +713,13 @@ impl IndexBuilder {
         Ok(())
     }
 
+    /// Fail on an increment by a non-number, which documents have always
+    /// been allowed to hold.
+    pub(crate) fn refusing_bad_increments(mut self) -> Self {
+        self.refuse_bad_increments = true;
+        self
+    }
+
     /// With `singletons`, each op is its own register.
     fn rare_run(
         &mut self,
@@ -710,6 +730,9 @@ impl IndexBuilder {
         rare: &mut RareOps<'_>,
         singletons: bool,
     ) -> Result<(), ReadOpError> {
+        if self.refuse_bad_increments && run.action == Action::Increment && !run.meta.is_integer() {
+            return Err(ColumnValidationError::NonNumericIncrement.into());
+        }
         let len = run.meta.length();
         for i in 0..run.count {
             let p = pos + i;
@@ -1270,5 +1293,20 @@ mod tests {
         tx.increment(&l, 0, 7).unwrap();
         tx.commit();
         assert_builders_match(&doc);
+    }
+
+    #[test]
+    fn a_make_op_with_a_string_value_is_as_wide_as_any_object() {
+        use crate::ReadDoc;
+        // a text object holding a map, whose make op has the value ""
+        let bytes = hex::decode(
+            "856f4a832bb9248001340001aa010100000008010402041304150534024203560370020001\
+             7f0000017f0100017f007f0174000101017e04007e00060200",
+        )
+        .unwrap();
+        let doc = crate::Automerge::load(&bytes).unwrap();
+        let (_, text) = doc.get(ROOT, "t").unwrap().unwrap();
+        assert_eq!(doc.length(&text), 1);
+        assert_builders_match(&doc.0);
     }
 }

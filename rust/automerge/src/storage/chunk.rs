@@ -36,7 +36,9 @@ pub(crate) mod error {
         #[error("failed to parse BundleV0: {0}")]
         BundleV0(#[from] bundle::ParseError),
         #[error(transparent)]
-        Bundle(#[from] crate::storage::bundle::InvalidBundle),
+        Bundle(crate::storage::bundle::InvalidBundle),
+        #[error(transparent)]
+        BundleSignatures(crate::storage::bundle::InvalidBundle),
         #[error("failed to parse header: {0}")]
         Header(#[from] Header),
         #[error("bad change chunk: {0}")]
@@ -47,6 +49,15 @@ pub(crate) mod error {
         Signatures(#[from] signatures::ParseError),
         #[error("unable to decompresse compressed chunk")]
         Deflate,
+    }
+
+    impl From<bundle::BodyError> for Chunk {
+        fn from(e: bundle::BodyError) -> Self {
+            match e {
+                bundle::BodyError::Content(e) => Self::Bundle(e),
+                bundle::BodyError::Signatures(e) => Self::BundleSignatures(e),
+            }
+        }
     }
 
     #[derive(thiserror::Error, Debug)]
@@ -177,7 +188,7 @@ impl<'a> Chunk<'a> {
             }
             ChunkType::Bundle => {
                 let bundle = crate::storage::Bundle::parse_after_header(chunk_input)
-                    .map_err(|e| parse::ParseError::Error(error::Chunk::Bundle(e)))?;
+                    .map_err(|e| parse::ParseError::Error(e.into()))?;
                 Chunk::Bundle(Box::new(bundle), header)
             }
             ChunkType::Signatures => {

@@ -174,26 +174,30 @@ impl<'a> Iterator for ListDiff<'a> {
                 }
             }
 
-            let item = if let Some(mut last) = last_visible {
-                let newly_visible = last.diff == Diff::Same;
-                last.state.expose |= state.expose || newly_visible;
-                // Deleting the winning value exposes `last`, so its put
-                // patch must carry the remaining register's conflict state.
-                last.state.conflict = state.num_new > 1;
-                last.state.num_old = state.num_old;
-                self.materialize(op_set, last)
-            } else {
-                let mut pending = PendingListDiffItem {
-                    diff,
-                    list,
-                    state,
-                    index: self.index,
-                };
-                if diff == Diff::Same && pending.state.num_old > 1 && pending.state.num_new == 1 {
-                    // the survivor is unchanged but loses its conflict flag
-                    pending.state.expose = true;
+            let item = match last_visible {
+                Some(mut last) if diff.is_del() => {
+                    let newly_visible = last.diff == Diff::Same;
+                    last.state.expose |= state.expose || newly_visible;
+                    // Deleting the winning value exposes `last`, so its put
+                    // patch must carry the remaining register's conflict state.
+                    last.state.conflict = state.num_new > 1;
+                    last.state.num_old = state.num_old;
+                    self.materialize(op_set, last)
                 }
-                self.materialize(op_set, pending)
+                _ => {
+                    let mut pending = PendingListDiffItem {
+                        diff,
+                        list,
+                        state,
+                        index: self.index,
+                    };
+                    if diff == Diff::Same && pending.state.num_old > 1 && pending.state.num_new == 1
+                    {
+                        // the survivor is unchanged but loses its conflict flag
+                        pending.state.expose = true;
+                    }
+                    self.materialize(op_set, pending)
+                }
             };
             if item.diff.is_visible() {
                 self.index += 1;

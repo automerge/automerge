@@ -4,7 +4,8 @@ use automerge::ViewPoint;
 use automerge::{
     marks::{ExpandMark, Mark},
     transaction::Transactable,
-    ActorId, Author, AutoCommit, Automerge, ObjType, PatchAction, ReadDoc, TextEncoding, ROOT,
+    ActorId, Author, AutoCommit, Automerge, ObjId, ObjType, Patch, PatchAction, ReadDoc,
+    TextEncoding, ROOT,
 };
 
 const ENCODING: TextEncoding = TextEncoding::UnicodeCodePoint;
@@ -465,4 +466,140 @@ fn local_commit_before_merge_does_not_split_the_pending_segment() {
         "winning foo must be flagged as a conflict: {:?}",
         patches[0]
     );
+}
+
+/// The patches since the diff cursor, from `diff` and `diff_incremental`,
+/// which must agree and take `view` to the current document.
+fn agreeing_patches(
+    doc: &mut AutoCommit,
+    view: &mut automerge::hydrate::Value,
+    encoding: TextEncoding,
+) -> Vec<Patch> {
+    let before = doc.diff_cursor();
+    let after = doc.view_point();
+    let patches = doc.diff(before, after);
+    assert_eq!(doc.diff_incremental(), patches);
+    view.apply_patches(encoding, patches.clone()).unwrap();
+    assert_eq!(*view, doc.hydrate(ROOT, None).unwrap());
+    patches
+}
+
+fn byte_actor(b: u8) -> ActorId {
+    ActorId::from([b].as_slice())
+}
+
+#[test]
+fn overwriting_a_conflicted_list_winner_reports_the_new_value() {
+    let mut a = AutoCommit::new_with_encoding(ENCODING)
+        .with_actor(byte_actor(1))
+        .unwrap();
+    let list = a.put_object(ROOT, "list", ObjType::List).unwrap();
+    a.insert(&list, 0, "base").unwrap();
+    a.commit();
+    let mut b = a.fork().with_actor(byte_actor(2)).unwrap();
+    a.put(&list, 0, "loser").unwrap();
+    b.put(&list, 0, "winner").unwrap();
+    b.commit();
+    a.merge(&mut b.clone()).unwrap();
+    a.update_diff_cursor();
+    let mut view = a.hydrate(ROOT, None).unwrap();
+
+    b.put(&list, 0, "overwrite").unwrap();
+    a.merge(&mut b).unwrap();
+    agreeing_patches(&mut a, &mut view, ENCODING);
+}
+
+#[test]
+fn marks_on_two_texts_are_reported_on_their_own_text() {
+    let mut doc = AutoCommit::new_with_encoding(ENCODING);
+    let first = doc.put_object(ROOT, "first", ObjType::Text).unwrap();
+    doc.splice_text(&first, 0, 0, "hello").unwrap();
+    let second = doc.put_object(ROOT, "second", ObjType::Text).unwrap();
+    doc.splice_text(&second, 0, 0, "world").unwrap();
+    doc.update_diff_cursor();
+    let before = doc.get_heads();
+
+    for (text, start, end) in [(&first, 0, 2), (&second, 3, 5)] {
+        let bold = Mark::new("bold".into(), true, start, end);
+        doc.mark(text, bold, ExpandMark::None).unwrap();
+    }
+    let after = doc.get_heads();
+    let patches = doc.diff_incremental();
+    assert_eq!(patches, doc.diff(&before, &after));
+    let marked: Vec<(ObjId, usize, usize)> = patches
+        .into_iter()
+        .flat_map(|p| match p.action {
+            PatchAction::Mark { marks } => marks
+                .into_iter()
+                .map(|m| (p.obj.clone(), m.start, m.end))
+                .collect::<Vec<_>>(),
+            other => panic!("unexpected patch {other:?}"),
+        })
+        .collect();
+    assert_eq!(marked, [(first, 0, 2), (second, 3, 5)]);
+}
+
+#[test]
+fn deleted_graphemes_are_counted_as_the_document_counts_them() {
+    let encoding = TextEncoding::GraphemeCluster;
+    let mut doc = AutoCommit::new_with_encoding(encoding);
+    let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+    // "\r\n" is one grapheme, but these are two elements of width one.
+    doc.splice_text(&text, 0, 0, "x\r").unwrap();
+    doc.splice_text(&text, 2, 0, "\n").unwrap();
+    doc.splice_text(&text, 3, 0, "y").unwrap();
+    doc.update_diff_cursor();
+    let before = doc.get_heads();
+
+    doc.splice_text(&text, 1, 2, "").unwrap();
+    assert_eq!(doc.text(&text).unwrap(), "xy");
+    let after = doc.get_heads();
+    let patches = doc.diff_incremental();
+    assert_eq!(patches, doc.diff(&before, &after));
+    assert_eq!(patches.len(), 1);
+    assert_eq!(
+        patches[0].action,
+        PatchAction::DeleteSeq {
+            index: 1,
+            length: 2
+        }
+    );
+}
+
+#[test]
+fn typing_in_a_mark_after_the_first_transaction_was_undone() {
+    for rollback in [true, false] {
+        let mut a = AutoCommit::new_with_encoding(ENCODING)
+            .with_actor(byte_actor(0x50))
+            .unwrap();
+        let text = a.put_object(ROOT, "text", ObjType::Text).unwrap();
+        a.splice_text(&text, 0, 0, "abc").unwrap();
+        let bold = Mark::new("bold".into(), true, 0, 3);
+        a.mark(&text, bold, ExpandMark::None).unwrap();
+        a.commit();
+
+        // Sorts before `a`, so dropping it again renumbers `a`.
+        let mut b = AutoCommit::new_with_encoding(ENCODING)
+            .with_actor(byte_actor(0x30))
+            .unwrap();
+        b.merge(&mut a).unwrap();
+        if rollback {
+            b.put(ROOT, "k", 1).unwrap();
+            b.rollback();
+        } else {
+            b.splice_text(&text, 0, 0, "").unwrap();
+            b.commit();
+        }
+        b.update_diff_cursor();
+        let mut view = b.hydrate(ROOT, None).unwrap();
+
+        b.splice_text(&text, 1, 0, "Z").unwrap();
+        let patches = agreeing_patches(&mut b, &mut view, ENCODING);
+        assert_eq!(patches.len(), 1);
+        assert!(matches!(
+            &patches[0].action,
+            PatchAction::SpliceText { index: 1, marks: Some(marks), .. }
+                if marks.iter().any(|(name, _)| name == "bold")
+        ));
+    }
 }

@@ -3,7 +3,7 @@ use crate::clock::Clock;
 use crate::op_set2::op_set::manifold::{ApplyManifold, ManifoldResult};
 use crate::op_set2::op_set::OpSet;
 use crate::storage::Bundle;
-use crate::{AutomergeError, MalformedBundle};
+use crate::{AutomergeError, MalformedBundle, ObjType};
 
 #[derive(Debug)]
 pub(crate) enum BundleSrc<'a> {
@@ -112,12 +112,39 @@ fn invalid(_: crate::op_set2::ReadOpError) -> AutomergeError {
 }
 
 impl<'a> BundleApply<'a> {
+    /// Fails on ops that do not suit their object's type, going by the first
+    /// op of each: an audited bundle's ops on one object all have the same
+    /// kind of key.
+    pub(crate) fn check_objects(&self, doc_ops: &OpSet) -> Result<(), AutomergeError> {
+        let mut keys = self.frag.key_str_iter();
+        let mut marks = self.frag.mark_rows().peekable();
+        let mut pos = 0;
+        for (obj, rows) in self.frag.iter_obj_ids() {
+            let obj_type = self
+                .frag
+                .obj_info
+                .object_type(&obj)
+                .or_else(|| doc_ops.obj_info.object_type(&obj))
+                .ok_or(AutomergeError::InvalidChange(
+                    "an op's object is not in the document",
+                ))?;
+            let key = keys.nth(rows.start - pos).flatten();
+            pos = rows.start + 1;
+            let marked = marks.peek().is_some_and(|m| m.start < rows.end);
+            while marks.next_if(|m| m.end <= rows.end).is_some() {}
+            if key.is_none() != obj_type.is_sequence() || (marked && obj_type != ObjType::Text) {
+                return Err(AutomergeError::InvalidOp(obj_type));
+            }
+        }
+        Ok(())
+    }
+
     /// Everything that can reject the bundle happens here, without
-    /// writing, so [`Self::commit`] cannot fail.
+    /// writing, so [`Self::commit`] cannot fail. The error says why.
     pub(crate) fn resolve<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
         &self,
         doc: &Automerge<H, S>,
-    ) -> Result<ManifoldResult, AutomergeError> {
+    ) -> Result<ManifoldResult, &'static str> {
         let (raw, data) = self.src.parts();
         let len = self.frag.len();
         let mask = self.mask.as_ref();

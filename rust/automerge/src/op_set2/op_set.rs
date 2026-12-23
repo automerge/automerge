@@ -1493,6 +1493,35 @@ impl OpSet {
         Ok(())
     }
 
+    /// The runs of rows that are marks.
+    pub(crate) fn mark_rows(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let mut end = 0;
+        self.cols.action.iter().runs().filter_map(move |run| {
+            let start = end;
+            end += run.count;
+            (run.value == Action::Mark).then_some(start..end)
+        })
+    }
+
+    fn check_increments(&self) -> Result<(), ReadOpError> {
+        let mut pos = 0;
+        let mut actions = self.cols.action.iter();
+        while let Some(run) = actions.next_run() {
+            let rows = pos..pos + run.count;
+            pos = rows.end;
+            if run.value != Action::Increment {
+                continue;
+            }
+            let mut metas = self.cols.value_meta.values().iter_range(rows);
+            while let Some(meta) = metas.next_run() {
+                if !meta.value.is_integer() {
+                    return Err(ColumnValidationError::NonNumericIncrement.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn iter_obj_ids(&self) -> IterObjIds<'_> {
         let mut ctr = self.cols.obj_ctr.iter();
         let mut actor = self.cols.obj_actor.iter();
@@ -1754,11 +1783,12 @@ impl OpSet {
             text_encoding,
         };
         if let Some(mask) = mask {
+            op_set.check_increments()?;
             let (indexes, _) = op_set.indexes_under(mask, |_| false);
             op_set.set_indexes(indexes);
             return Ok(op_set);
         }
-        let mut builder = IndexBuilder::new(text_encoding);
+        let mut builder = IndexBuilder::new(text_encoding).refusing_bad_increments();
         if has_deps {
             builder.split_by_elem();
         }
@@ -2177,6 +2207,7 @@ impl OpSet {
         let (actor, removal) = self.actors.remove(idx);
         self.cols.flush_actor_map();
         self.cols.rewrite_without_actor(idx);
+        self.cols.index.mark.remove_actor(&removal);
         self.obj_info
             .0
             .remove_actor(&removal)
@@ -2381,6 +2412,8 @@ const PRED_COL_ID: crate::storage::columns::ColumnId = crate::storage::columns::
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ColumnValidationError {
+    #[error("an increment by a non-number")]
+    NonNumericIncrement,
     #[error("column {0} has length {1}, expected {2}")]
     ColumnLength(&'static str, usize, usize),
     #[error("raw value column has {0} bytes but the value meta column expects {1}")]

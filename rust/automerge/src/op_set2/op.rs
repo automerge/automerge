@@ -52,20 +52,10 @@ impl AsBuilder for &TxOp {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChangeOp {
-    pub(crate) succ: Vec<(OpId, Option<i64>)>,
-    pub(crate) conflicted: bool,
     pub(crate) bld: OpBuilder<'static>,
 }
 
 impl ChangeOp {
-    pub(crate) fn visible(&self) -> bool {
-        !(self.bld.is_inc() || self.bld.is_delete() || self.has_succ())
-    }
-
-    pub(crate) fn has_succ(&self) -> bool {
-        self.succ.iter().any(|(_, inc)| inc.is_none())
-    }
-
     pub(crate) fn insert(&self) -> bool {
         self.bld.insert
     }
@@ -78,6 +68,10 @@ impl ChangeOp {
         self.bld.id
     }
 
+    pub(crate) fn same_register(&self, other: &Self) -> bool {
+        self.bld.obj == other.bld.obj && self.elemid_or_key() == other.elemid_or_key()
+    }
+
     pub(crate) fn elemid_or_key(&self) -> KeyRef<'_> {
         if self.bld.insert {
             KeyRef::Seq(ElemId(self.bld.id))
@@ -86,14 +80,6 @@ impl ChangeOp {
                 KeyRef::Map(Cow::Owned(s)) => KeyRef::Map(Cow::Borrowed(s)),
                 _ => self.bld.key.clone(),
             }
-        }
-    }
-
-    pub(crate) fn get_increment_value(&self) -> Option<i64> {
-        match (self.bld.action, &self.bld.value) {
-            (Action::Increment, ScalarValue::Int(i)) => Some(*i),
-            (Action::Increment, ScalarValue::Uint(i)) => Some(*i as i64),
-            _ => None,
         }
     }
 }
@@ -123,6 +109,16 @@ pub(crate) struct OpBuilder<'a> {
     pub(crate) expand: bool,
     pub(crate) mark_name: Option<Cow<'a, str>>,
     pub(crate) pred: Vec<OpId>,
+}
+
+/// Whether an op's id comes after those of its object and list element, as it
+/// does in any change made after them.
+pub(crate) fn follows_its_target(id: OpId, obj: ObjId, key: &KeyRef<'_>) -> bool {
+    let elem = match key {
+        KeyRef::Seq(e) => e.0.counter(),
+        KeyRef::Map(_) => 0,
+    };
+    obj.0.counter().max(elem) < id.counter()
 }
 
 impl OpBuilder<'_> {
@@ -512,111 +508,6 @@ impl OpLike for TxOp {
 
     fn succ(&self) -> Self::SuccIter<'_> {
         [].into_iter()
-    }
-
-    fn id(&self) -> OpId {
-        self.as_builder().id
-    }
-
-    fn obj(&self) -> ObjId {
-        self.as_builder().obj
-    }
-
-    fn action(o: &Self) -> Action {
-        o.as_builder().action
-    }
-
-    fn key_str(o: &Self) -> Option<&str> {
-        match &o.as_builder().key {
-            KeyRef::Map(Cow::Owned(s)) => Some(s),
-            KeyRef::Map(Cow::Borrowed(s)) => Some(*s),
-            _ => None,
-        }
-    }
-
-    fn key(&self) -> KeyRef<'_> {
-        match &self.as_builder().key {
-            KeyRef::Map(Cow::Owned(s)) => KeyRef::Map(Cow::Borrowed(s)),
-            _ => self.as_builder().key.clone(),
-        }
-    }
-
-    fn raw_value(&self) -> Option<Cow<'_, [u8]>> {
-        self.as_builder().value.as_raw()
-    }
-
-    fn meta_value(&self) -> ValueMeta {
-        ValueMeta::from(&self.as_builder().value)
-    }
-
-    fn insert(o: &Self) -> bool {
-        o.as_builder().insert
-    }
-
-    fn mark_name(o: &Self) -> Option<&str> {
-        o.as_builder().mark_name.as_deref()
-    }
-
-    fn expand(o: &Self) -> bool {
-        o.as_builder().expand
-    }
-}
-
-impl OpLike for ChangeOp {
-    type SuccIter<'b> = Box<dyn ExactSizeIterator<Item = OpId> + 'b>;
-
-    fn mark_index(op: &Self) -> Option<MarkIndexBuilder> {
-        op.bld.mark_index()
-    }
-
-    fn width(op: &Self, seq_type: SequenceType, text_encoding: TextEncoding) -> u64 {
-        if op.visible() {
-            op.bld.width(seq_type, text_encoding) as u64
-        } else {
-            0
-        }
-    }
-
-    fn visible(op: &Self) -> bool {
-        op.visible()
-    }
-
-    fn top(op: &Self) -> bool {
-        !op.conflicted && op.visible()
-    }
-
-    fn obj_info(&self) -> Option<ObjInfo> {
-        let obj_type = ObjType::try_from(self.bld.action).ok()?;
-        let parent = self.bld.obj;
-        Some(ObjInfo { parent, obj_type })
-    }
-
-    fn id_actor(op: &Self) -> ActorIdx {
-        op.as_builder().id.actoridx()
-    }
-
-    fn id_ctr(op: &Self) -> i64 {
-        op.as_builder().id.icounter()
-    }
-
-    fn succ_inc(op: &Self) -> Box<dyn Iterator<Item = Option<i64>> + '_> {
-        Box::new(op.succ.iter().map(|o| o.1))
-    }
-
-    fn counter_total(op: &Self) -> Option<i64> {
-        match op.bld.value {
-            ScalarValue::Counter(base) => Some(
-                op.succ
-                    .iter()
-                    .filter_map(|(_, inc)| *inc)
-                    .fold(base, i64::wrapping_add),
-            ),
-            _ => None,
-        }
-    }
-
-    fn succ(&self) -> Self::SuccIter<'_> {
-        Box::new(self.succ.iter().map(|o| o.0))
     }
 
     fn id(&self) -> OpId {
@@ -1076,12 +967,10 @@ impl<'a> Op<'a> {
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        if self.action == Action::Mark {
-            ""
-        } else if let ScalarValue::Str(s) = &self.value {
-            s.as_ref()
-        } else {
-            "\u{fffc}"
+        match (self.action, &self.value) {
+            (Action::Set, ScalarValue::Str(s)) => s,
+            (Action::Mark, _) => "",
+            _ => "\u{fffc}",
         }
     }
 

@@ -109,7 +109,7 @@ pub use batch::{
     PublicationError, SignatureBatchOutcome, SignatureInsertError, SignatureInsertOutcome,
     SignatureRejection,
 };
-use incoming::{Incoming, PendingGroups, PreparedAdmission};
+use incoming::{Incoming, PendingGroup, PendingGroups, PreparedAdmission};
 use readiness::{FragmentReadiness, OutgoingSelection};
 use requests::LocalDrafts;
 pub use requests::{SigningRequest, SigningRequests};
@@ -453,14 +453,17 @@ impl<H: HashRetention> AttestedDocument<'_, H> {
             .is_some_and(|node| self.state.published.contains_node(self.graph, node))
     }
 
-    fn publish_proved_local(&mut self) {
+    /// Returns whether it published anything.
+    fn publish_proved_local(&mut self) -> bool {
         let fragments = self.local_candidate_fragments();
         let selection = select_fragments(&PublishedNodes(self), &fragments);
         let members: Vec<NodeIdx> = selection
             .selected()
             .flat_map(|fragment| fragment.members.iter().copied())
             .collect();
+        let advanced = !members.is_empty();
         self.state.published.include_nodes(self.graph, members);
+        advanced
     }
 
     /// Independently proved, not-wholly-published local descriptors.
@@ -551,11 +554,13 @@ impl<H: HashRetention> AttestedDocument<'_, H> {
     }
 
     /// Publish proved local history, retire published tracking entries and
-    /// reclaim evidence made redundant by published covers.
-    pub(super) fn publish_local(&mut self) {
-        self.publish_proved_local();
+    /// reclaim evidence made redundant by published covers. Returns whether
+    /// it published anything.
+    pub(super) fn publish_local(&mut self) -> bool {
+        let advanced = self.publish_proved_local();
         self.state.reclaim_covered(self.graph);
         self.state.remove_published_drafts(self.graph);
+        advanced
     }
 }
 
@@ -576,22 +581,32 @@ impl<H: crate::hash_retention::Supports<S>, S: Signing> Automerge<H, S> {
         if groups.is_empty() {
             return Ok(());
         }
-        self.admit_attested_groups(groups)
+        self.admit_attested_groups(groups)?;
+        Ok(())
     }
 
     fn retry_pending_groups(&mut self) -> Result<(), AutomergeError> {
         if !self.attestation.has_pending_groups() {
             return Ok(());
         }
-        self.admit_attested_groups(Vec::new())
+        match self.admit_attested_groups(Vec::new())? {
+            Some(rivalry) => Err(rivalry),
+            None => Ok(()),
+        }
     }
 
-    fn admit_attested_groups(&mut self, groups: Vec<LoadedGroup>) -> Result<(), AutomergeError> {
+    /// Returns why groups that could be admitted were left queued, if any
+    /// were.
+    fn admit_attested_groups(
+        &mut self,
+        groups: Vec<LoadedGroup>,
+    ) -> Result<Option<AutomergeError>, AutomergeError> {
         // admission names applied changes by hash until it completes
         let gc_mode = self.gc_mode();
         self.change_graph.set_gc_mode(GcMode::Manual);
         self.rebuild_overlapped_hashes(&groups);
         let result = self.admit_attested_groups_inner(groups);
+        self.with_attestation(|signing| signing.state.pending.end_delivery());
         self.form_published_fragments();
         self.set_gc_mode(gc_mode);
         result
@@ -654,10 +669,80 @@ impl<H: crate::hash_retention::Supports<S>, S: Signing> Automerge<H, S> {
     fn admit_attested_groups_inner(
         &mut self,
         groups: Vec<LoadedGroup>,
-    ) -> Result<(), AutomergeError> {
-        let prepared = self
-            .try_with_attestation(|signing| signing.admit_with_pending(groups))
-            .expect("signed admission requires an attested document")?;
+    ) -> Result<Option<AutomergeError>, AutomergeError> {
+        let prepared = self.prepare_attested_groups(groups)?;
+        let Err(error) = self.apply_prepared(&prepared) else {
+            let rivalry = prepared.rivalry();
+            self.complete_prepared(prepared);
+            return Ok(rivalry);
+        };
+        let (queued, incoming) = prepared.into_queued_and_incoming();
+        if queued.is_empty() {
+            return Err(error);
+        }
+        // what waited must not fail the call that enabled it
+        if let Err(error) = self.admit_queued(incoming) {
+            self.replace_queued(queued);
+            return Err(error);
+        }
+        let mut waiting = self.replace_queued(Vec::new());
+        waiting.extend(queued);
+        Ok(self.admit_apart(waiting))
+    }
+
+    fn prepare_attested_groups(
+        &mut self,
+        groups: Vec<LoadedGroup>,
+    ) -> Result<PreparedAdmission, AutomergeError> {
+        self.try_with_attestation(|signing| signing.admit_with_pending(groups))
+            .expect("signed admission requires an attested document")
+    }
+
+    /// Admits each of `groups` that applies, dropping those that cannot
+    /// without taking others with them, and queues the rest.
+    fn admit_apart(&mut self, groups: Vec<PendingGroup>) -> Option<AutomergeError> {
+        self.replace_queued(groups);
+        let prepared = self.prepare_attested_groups(Vec::new()).ok()?;
+        let (enabled, mut waiting) = prepared.into_enabled_and_waiting();
+        // Halved rather than tried one by one, because a peer chooses how
+        // many wait.
+        let mut parts = vec![enabled];
+        while let Some(part) = parts.pop() {
+            let applied = self.admit_queued(part).is_ok();
+            let mut left = self.replace_queued(Vec::new());
+            if applied {
+                waiting.append(&mut left);
+            } else if left.len() > 1 {
+                let second = left.split_off(left.len() / 2);
+                parts.extend([second, left]);
+            }
+        }
+        self.replace_queued(waiting);
+        let prepared = self.prepare_attested_groups(Vec::new()).ok()?;
+        let rivalry = prepared.rivalry();
+        if self.apply_prepared(&prepared).is_ok() {
+            self.complete_prepared(prepared);
+        }
+        rivalry
+    }
+
+    /// Admits what it can of `groups`, leaving the rest as the only queued
+    /// groups. If that fails, all of them are left queued.
+    fn admit_queued(&mut self, groups: Vec<PendingGroup>) -> Result<(), AutomergeError> {
+        self.replace_queued(groups);
+        let prepared = self.prepare_attested_groups(Vec::new())?;
+        self.apply_prepared(&prepared)?;
+        self.complete_prepared(prepared);
+        Ok(())
+    }
+
+    fn replace_queued(&mut self, groups: Vec<PendingGroup>) -> Vec<PendingGroup> {
+        self.with_attestation(|signing| {
+            std::mem::replace(&mut signing.state.pending.groups, groups)
+        })
+    }
+
+    fn apply_prepared(&mut self, prepared: &PreparedAdmission) -> Result<(), AutomergeError> {
         let changes: Vec<Change> = prepared.changes().into_iter().cloned().collect();
         if !changes.is_empty() {
             let hashes: Vec<ChangeHash> = changes.iter().map(Change::hash).collect();
@@ -665,10 +750,13 @@ impl<H: crate::hash_retention::Supports<S>, S: Signing> Automerge<H, S> {
             self.attestation
                 .changes_added(&self.change_graph, &self.authors, hashes);
         }
+        Ok(())
+    }
+
+    fn complete_prepared(&mut self, prepared: PreparedAdmission) {
         // Graph/actor mutation ended; use a fresh aligned view for publication.
         self.try_with_attestation(|mut signing| prepared.complete(&mut signing))
             .expect("application preserves attestation");
-        Ok(())
     }
 
     /// Verify and insert signatures for applied changes, then complete
@@ -711,14 +799,10 @@ impl<H: crate::hash_retention::Supports<S>, S: Signing> Automerge<H, S> {
     }
 
     /// Publish newly proved local history and admit pending groups enabled by
-    /// it, repeating only while the retry settles a retained group.
+    /// it, repeating only while that lets more local history publish.
     ///
-    /// A retry with no new input can only make progress by selecting a pending
-    /// group, and every selected group leaves the pending set whether it
-    /// applied new history, merely merged proof for already-applied contents
-    /// or only advanced publication. Any of those can enable a further local
-    /// publication, so another local pass follows. The pending set is finite
-    /// and strictly shrinks on each continued iteration, bounding the loop.
+    /// Settling pending groups alone is no reason to repeat: a peer chooses
+    /// how many there are, and could have each retry settle just one.
     ///
     /// Local publication is attempted first and always retained. Incoming
     /// retry failures surface as [`PublicationError`] with everything done so
@@ -727,19 +811,21 @@ impl<H: crate::hash_retention::Supports<S>, S: Signing> Automerge<H, S> {
         if !self.is_attested() {
             return Ok(());
         }
+        self.publish_local_drafts();
         loop {
-            self.with_attestation(|mut signing| signing.publish_local());
-            self.form_published_fragments();
             let before = self.attestation.pending_group_count();
-            if before == 0 {
-                return Ok(());
-            }
-            self.retry_pending_groups()
-                .map_err(PublicationError::Admission)?;
-            if self.attestation.pending_group_count() == before {
-                return Ok(());
+            let retried = self.retry_pending_groups();
+            let settled = self.attestation.pending_group_count() != before;
+            if !(settled && self.publish_local_drafts()) {
+                return retried.map_err(PublicationError::Admission);
             }
         }
+    }
+
+    fn publish_local_drafts(&mut self) -> bool {
+        let advanced = self.with_attestation(|mut signing| signing.publish_local());
+        self.form_published_fragments();
+        advanced
     }
 
     /// Return owned messages for every unsigned local draft.

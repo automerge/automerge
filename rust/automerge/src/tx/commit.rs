@@ -3,7 +3,8 @@
 pub struct CommitOptions {
     /// A message which describes the commit
     pub message: Option<String>,
-    /// The unix timestamp (in seconds) of the commit (purely advisory, not used in conflict resolution)
+    /// The unix timestamp (in seconds) of the commit (purely advisory, not used in conflict resolution).
+    /// A magnitude above 2^62 - 1 is clamped to that.
     pub time: Option<i64>,
 }
 

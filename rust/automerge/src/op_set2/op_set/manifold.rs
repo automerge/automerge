@@ -6,7 +6,6 @@ use crate::op_set2::op::{DocSucc, SuccPlacer};
 use crate::op_set2::types::Action;
 use crate::storage::bundle::{ManifoldOp, ManifoldOps};
 use crate::types::{Clock, ElemId, ObjId, ObjType, OpId};
-use crate::{AutomergeError, MalformedBundle};
 
 use super::index::{ObjIndex, ObjInfo};
 use super::op_iter::{ObjIdIter, OpIdIter, SuccIterIter};
@@ -44,6 +43,11 @@ pub(crate) struct CopyRange {
 ///
 /// Ops must arrive in final document order, with actor indexes mapped
 /// to this doc: every cursor here is forward-only.
+//
+// TODO: a maliciously crafted bundle with misordered inserts could break
+// eventual consistency unless either the manifold keeps a stack of all visited
+// anchors or bundles are converted to changes before they are applied. Address
+// this later, with signed bundles.
 pub(crate) struct ApplyManifold<'a> {
     op_set: &'a OpSet,
     clock: Clock,
@@ -183,13 +187,13 @@ impl<'a> ApplyManifold<'a> {
 
     /// Resolve the fragment against the document without writing to it.
     ///
-    /// Fails with [`AutomergeError::MalformedBundle`] if an op's position
-    /// hint overshoots its target row: hints are floors in any document
-    /// holding the bundle's deps, so the sender computed it wrong.
+    /// Fails, saying why, on an op the document cannot hold, or whose
+    /// position hint overshoots its target row: hints are floors in any
+    /// document holding the bundle's deps, so the sender computed it wrong.
     pub(crate) fn apply_bundle_ops(
         mut self,
         src: &mut ManifoldOps<'_>,
-    ) -> Result<ManifoldResult, AutomergeError> {
+    ) -> Result<ManifoldResult, &'static str> {
         while src.pos < src.len {
             if self.tail_ready(src) {
                 self.consume_tail(src);
@@ -198,7 +202,7 @@ impl<'a> ApplyManifold<'a> {
             let op = src.next_op();
             self.apply_op(&op);
             if let Some(why) = self.malformed {
-                return Err(MalformedBundle::Invalid(why).into());
+                return Err(why);
             }
         }
         self.finish()
@@ -325,6 +329,10 @@ impl<'a> ApplyManifold<'a> {
             if rem == 0 {
                 return;
             }
+            if src.pred_free_run() < rem {
+                self.malformed
+                    .get_or_insert("an op's pred is not in the document");
+            }
             let (sub_end, val_end) = src.consume_rest();
             let (sub, val) = (sub_end - self.sub_consumed, val_end - self.val_consumed);
             self.push_run(end, rem, sub, val);
@@ -362,6 +370,11 @@ impl<'a> ApplyManifold<'a> {
         if op.obj != self.obj && !self.enter_object(op.obj) {
             self.malformed
                 .get_or_insert("an op's object is not in the document");
+            return;
+        }
+        if op.key.key_str().is_some() != (self.obj_type == ObjType::Map) {
+            self.malformed
+                .get_or_insert("an op has the wrong kind of key for its object");
             return;
         }
         if self.obj_type == ObjType::Map {
@@ -485,6 +498,12 @@ impl<'a> ApplyManifold<'a> {
 
     fn apply_elem_update(&mut self, op: &ManifoldOp<'_>) {
         let e = op.key.elemid().unwrap();
+        // a pending element has no document rows to succeed
+        if self.last_insert == Some(e.0) && !op.preds.is_empty() {
+            self.malformed
+                .get_or_insert("an op's pred is not in the document");
+            return;
+        }
         if self.elem != Some(e) {
             if self.last_insert == Some(e.0) {
                 debug_assert!(self.succ_cache.preds.is_empty());
@@ -594,10 +613,10 @@ impl<'a> ApplyManifold<'a> {
         }
     }
 
-    fn finish(mut self) -> Result<ManifoldResult, AutomergeError> {
+    fn finish(mut self) -> Result<ManifoldResult, &'static str> {
         self.close_scope();
         if let Some(why) = self.malformed {
-            return Err(MalformedBundle::Invalid(why).into());
+            return Err(why);
         }
 
         Ok(ManifoldResult {
@@ -689,7 +708,7 @@ impl TopCalc {
             pos = rows.end;
             if run.value {
                 old_top = Some(rows.end - 1);
-                if let Some(p) = rows.rev().find(|p| !deleted.contains(p)) {
+                if let Some(p) = rows.rev().find(|p| deleted.binary_search(p).is_err()) {
                     last_doc = Some(p);
                 }
             }
@@ -715,7 +734,7 @@ impl TopCalc {
         };
         // `add_succ` already cleared `top` on every row in `deleted`
         if let Some(old) = old_top {
-            if doc_top != Some(old) && !deleted.contains(&old) {
+            if doc_top != Some(old) && deleted.binary_search(&old).is_err() {
                 self.doc_tops.push((old, false));
             }
         }

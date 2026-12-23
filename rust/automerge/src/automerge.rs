@@ -55,6 +55,9 @@ pub(crate) mod current_state;
 mod dirty_diff;
 #[cfg(test)]
 #[allow(deprecated)]
+mod malformed_change_tests;
+#[cfg(test)]
+#[allow(deprecated)]
 mod retention_fuzz_tests;
 #[cfg(test)]
 #[allow(deprecated)]
@@ -1624,7 +1627,7 @@ impl<H: Supports<S>, S: Signing> Automerge<H, S> {
         None
     }
 
-    fn seq_for_actor_id(&self, actor: &ActorId) -> u64 {
+    pub(crate) fn seq_for_actor_id(&self, actor: &ActorId) -> u64 {
         self.ops
             .lookup_actor(actor)
             .map_or(0, |a| self.change_graph.seq_for_actor(a))
@@ -3230,14 +3233,22 @@ impl<H: Supports<S>, S: Signing> Automerge<H, S> {
     /// Rebuilds and hashes every member instead of trusting the bundle's
     /// metadata.
     pub(crate) fn apply_bundle_verified(&mut self, bundle: Bundle) -> Result<(), AutomergeError> {
-        let hashes = bundle.audit::<ChangeHash>()?;
-        // checked before applying, so a rejected bundle leaves no trace
+        if bundle.deps().is_empty() {
+            let hashes = bundle.audit::<ChangeHash>()?;
+            return self.apply_bundle_columns(bundle, Some(hashes));
+        }
+        // where the rows belong depends on the document, so the audit cannot
+        // vouch for their order: only for the changes they make
+        let changes = bundle.audit::<Change>()?;
         for dep in bundle.deps() {
             if !self.change_graph.has_change(dep)? {
                 return Err(AutomergeError::MissingDeps);
             }
         }
-        self.apply_bundle_columns(bundle, Some(hashes))
+        // the ids it gives for changes outside it
+        let hashes = changes.iter().map(Change::hash).collect();
+        self.plan_bundle(&bundle, Some(hashes))?;
+        self.apply_changes_batch_with(changes, false)
     }
 
     /// `member_hashes`, when given, are every member's verified hash, and
@@ -3249,6 +3260,7 @@ impl<H: Supports<S>, S: Signing> Automerge<H, S> {
     ) -> Result<(), AutomergeError> {
         let bundle_ops = bundle.take_bundle_ops()?;
         let bundle = &bundle;
+        let verified = member_hashes.is_some();
         let Some(plan) = self.plan_bundle(bundle, member_hashes)? else {
             return Ok(());
         };
@@ -3270,7 +3282,10 @@ impl<H: Supports<S>, S: Signing> Automerge<H, S> {
                 bundle_ops,
                 mask,
             )?;
-            let resolved = ops.resolve(self)?;
+            if verified {
+                ops.check_objects(&self.ops)?;
+            }
+            let resolved = ops.resolve(self).map_err(MalformedBundle::Invalid)?;
             let graph = self.commit_bundle_graph(bundle, plan, &actor_map)?;
             Ok((ops, resolved, graph))
         })();

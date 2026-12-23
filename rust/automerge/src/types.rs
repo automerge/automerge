@@ -20,6 +20,44 @@ use rustc_hash::FxBuildHasher;
 pub(crate) type SmallHasher = FxBuildHasher;
 pub(crate) type SmallHashMap<A, B> = HashMap<A, B, SmallHasher>;
 
+/// The largest magnitude a change's timestamp can have: any two differ by less
+/// than 2^63, which is what the delta encoded columns that hold them allow.
+pub(crate) const MAX_TIMESTAMP: i64 = (1 << 62) - 1;
+
+/// A change's timestamp as a column value: loading a column of them fails on
+/// one beyond [`MAX_TIMESTAMP`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Timestamp(pub(crate) i64);
+
+impl Timestamp {
+    pub(crate) fn checked(time: i64) -> Result<Self, AutomergeError> {
+        if (-MAX_TIMESTAMP..=MAX_TIMESTAMP).contains(&time) {
+            Ok(Timestamp(time))
+        } else {
+            Err(AutomergeError::InvalidTimestamp(time))
+        }
+    }
+}
+
+impl hexane::DeltaValue for Timestamp {
+    const NULLABLE: bool = false;
+    type Inner = i64;
+    const MIN_I64: i64 = -MAX_TIMESTAMP;
+    const MAX_I64: i64 = MAX_TIMESTAMP;
+
+    fn to_i64(self) -> Option<i64> {
+        Some(self.0)
+    }
+
+    fn from_i64(v: i64) -> Self {
+        Timestamp(v)
+    }
+
+    fn null_value() -> Self {
+        panic!("a timestamp is never null")
+    }
+}
+
 // thanks to https://qrng.anu.edu.au/ for some random bytes
 pub(crate) const CONCURRENCY_MAGIC_BYTES: [u8; 4] = [0x13, 0xb2, 0x23, 0x09];
 

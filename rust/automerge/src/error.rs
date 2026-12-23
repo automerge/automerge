@@ -63,6 +63,12 @@ pub enum AutomergeError {
     InvalidObjId(String),
     #[error("invalid obj id format `{0}`")]
     InvalidObjIdFormat(String),
+    /// An incoming change cannot be applied: it is malformed, or it does not
+    /// fit the history it depends on.
+    #[error("invalid change: {0}")]
+    InvalidChange(&'static str),
+    #[error("the timestamp {0} is out of range")]
+    InvalidTimestamp(i64),
     #[error("invalid op for object of type `{0}`")]
     InvalidOp(ObjType),
     #[error("seq {0} is out of bounds")]

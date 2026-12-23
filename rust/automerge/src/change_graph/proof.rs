@@ -66,27 +66,11 @@ impl<H: HashRetention> ChangeGraph<H> {
 
     /// The changes in `clock` that no other change in it depends on.
     pub(crate) fn head_nodes_at_clock(&self, clock: &SeqClock) -> Vec<NodeIdx> {
-        let tips: Vec<NodeIdx> = clock
-            .iter()
-            .filter_map(|(actor, seq)| {
-                let seq = seq?.get() as usize;
-                self.seq_index.get(actor)?.get(seq - 1).copied()
-            })
-            .collect();
-        let clocks: Vec<SeqClock> = tips
-            .iter()
-            .map(|t| self.calculate_clock(vec![*t]))
-            .collect();
-        tips.iter()
-            .enumerate()
-            .filter(|(i, t)| {
-                !clocks
-                    .iter()
-                    .enumerate()
-                    .any(|(j, c)| j != *i && self.is_covered_by(**t, c))
-            })
-            .map(|(_, t)| *t)
-            .collect()
+        let tips = clock.iter().filter_map(|(actor, seq)| {
+            let seq = seq?.get() as usize;
+            self.seq_index.get(actor)?.get(seq - 1).copied()
+        });
+        self.maximal(tips.collect()).0
     }
 
     /// A node's fragment level; a node whose hash was freed is level 0,
