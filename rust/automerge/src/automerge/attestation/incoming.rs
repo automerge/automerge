@@ -28,6 +28,7 @@ use crate::signature::{
 };
 use crate::storage::load::{LoadedGroup, LoadedGroupBody};
 use crate::storage::signatures::HashEntries;
+use crate::types::is_valid_timestamp;
 use crate::{ActorId, Author, AutomergeError, Change, ChangeHash, Fragment};
 
 use super::{has_signature, AttestedDocument};
@@ -317,6 +318,9 @@ impl Incoming<'_> {
             let seq = change.seq();
             if seq == 0 || u32::try_from(seq).is_err() {
                 return Err(AutomergeError::InvalidSeq(seq));
+            }
+            if !is_valid_timestamp(change.timestamp()) {
+                return Err(AutomergeError::InvalidTimestamp(change.timestamp()));
             }
             if change.author().is_some() && seq != 1 {
                 return Err(AutomergeError::author_on_non_initial_seq(change));

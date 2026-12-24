@@ -1,3 +1,13 @@
+## Unreleased
+
+### Fixed
+
+* Applying a change whose timestamp was 2^63 or more from another's in the
+  document panicked, so a peer could crash it. Changes and documents with a
+  timestamp of magnitude above 2^62 - 1 now fail with
+  `AutomergeError::InvalidTimestamp` or a load error, and commits clamp theirs
+  to that.
+
 ## 0.13.0
 
 ### Changed

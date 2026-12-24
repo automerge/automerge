@@ -20,6 +20,14 @@ use rustc_hash::FxBuildHasher;
 pub(crate) type SmallHasher = FxBuildHasher;
 pub(crate) type SmallHashMap<A, B> = HashMap<A, B, SmallHasher>;
 
+/// The largest magnitude a change's timestamp can have: any two differ by less
+/// than 2^63, which is what the delta encoded columns that hold them allow.
+pub(crate) const MAX_TIMESTAMP: i64 = (1 << 62) - 1;
+
+pub(crate) fn is_valid_timestamp(time: i64) -> bool {
+    (-MAX_TIMESTAMP..=MAX_TIMESTAMP).contains(&time)
+}
+
 // thanks to https://qrng.anu.edu.au/ for some random bytes
 pub(crate) const CONCURRENCY_MAGIC_BYTES: [u8; 4] = [0x13, 0xb2, 0x23, 0x09];
 

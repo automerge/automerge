@@ -67,6 +67,8 @@ pub enum AutomergeError {
     InvalidOp(ObjType),
     #[error("seq {0} is out of bounds")]
     InvalidSeq(u64),
+    #[error("timestamp {0} is out of bounds")]
+    InvalidTimestamp(i64),
     #[error("cursor {0} is invalid")]
     InvalidCursor(Cursor),
     #[error("op has no valid cursor")] // this error sucks

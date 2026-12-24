@@ -472,6 +472,8 @@ pub(crate) enum ReconstructError {
     InvalidActorId(usize),
     #[error("invalid column length {0:?}")]
     InvalidColumnLength(ColumnSpec),
+    #[error("timestamp {0} is out of bounds")]
+    InvalidTimestamp(i64),
     #[error("max_op is lower than start_op")]
     InvalidMaxOp,
     #[error("author provided for change with non-initial sequence number: {0}")]

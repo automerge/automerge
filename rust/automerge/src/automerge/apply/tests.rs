@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::staging::StagedGroup;
+use crate::storage::{ChunkType, Header};
 use crate::transaction::{CommitOptions, Transactable};
+use crate::types::MAX_TIMESTAMP;
 use crate::{ActorId, Automerge, AutomergeError, Change, Fragment, PatchLog, ReadDoc, ROOT};
 
 fn at_level(doc: &mut Automerge, value: i64, level: usize) -> Change {
@@ -318,4 +320,79 @@ fn compatible_log_survives_actor_insertion_and_visibility_transition() {
     assert!(!patches.is_empty());
     // Masked author's contribution is invisible; the visible view is a's.
     assert_eq!(receiver.get(ROOT, "value").unwrap().unwrap().0, 3.into());
+}
+
+fn change_at(actor: u8, time: i64) -> Change {
+    let mut doc = Automerge::new().with_actor(ActorId::from([actor])).unwrap();
+    let mut tx = doc.transaction();
+    tx.put(ROOT, "key", 1).unwrap();
+    tx.commit();
+    let mut change = doc.get_changes(&[])[0].decode();
+    change.time = time;
+    change.into()
+}
+
+#[test]
+fn changes_as_far_apart_in_time_as_they_can_be_apply_save_and_load() {
+    let mut doc = Automerge::new();
+    for (actor, time) in [(1, MAX_TIMESTAMP), (2, -MAX_TIMESTAMP), (3, 0)] {
+        doc.apply_changes([change_at(actor, time)]).unwrap();
+    }
+    let loaded = Automerge::load(&doc.save()).unwrap();
+    assert_eq!(loaded.get_heads(), doc.get_heads());
+}
+
+#[test]
+fn a_change_with_an_out_of_bounds_timestamp_is_refused() {
+    for time in [i64::MIN, -MAX_TIMESTAMP - 1, MAX_TIMESTAMP + 1, i64::MAX] {
+        let mut doc = Automerge::new();
+        let result = doc.apply_changes([change_at(1, 1), change_at(2, time)]);
+        assert!(matches!(result, Err(AutomergeError::InvalidTimestamp(t)) if t == time));
+        assert!(doc.is_empty());
+        let bytes = change_at(2, time).raw_bytes().to_vec();
+        assert!(doc.load_incremental(&bytes).is_err());
+        assert!(Automerge::load(&bytes).is_err());
+    }
+}
+
+#[test]
+fn a_document_with_an_out_of_bounds_timestamp_is_refused() {
+    let mut doc = Automerge::new();
+    doc.apply_changes([change_at(1, MAX_TIMESTAMP)]).unwrap();
+    let saved = doc.save_nocompress();
+    let mut body = &saved[9..];
+    leb128::read::unsigned(&mut body).unwrap();
+    // as long when encoded, and one too low
+    let sleb = |time| {
+        let mut out = Vec::new();
+        leb128::write::signed(&mut out, time).unwrap();
+        out
+    };
+    let (valid, invalid) = (sleb(MAX_TIMESTAMP), sleb(-MAX_TIMESTAMP - 1));
+    assert_eq!(valid.len(), invalid.len());
+    let at = body.windows(valid.len()).position(|w| w == valid).unwrap();
+    let body = [&body[..at], &invalid, &body[at + valid.len()..]].concat();
+    let mut bytes = Vec::new();
+    Header::new(ChunkType::Document, &body).write(&mut bytes);
+    bytes.extend(body);
+    let error = Automerge::load(&bytes).unwrap_err().to_string();
+    assert!(error.contains("is out of bounds"), "{error}");
+}
+
+#[test]
+fn a_commit_clamps_its_timestamp() {
+    for (time, expected) in [
+        (i64::MIN, -MAX_TIMESTAMP),
+        (i64::MAX, MAX_TIMESTAMP),
+        (5, 5),
+    ] {
+        let mut doc = Automerge::new();
+        doc.empty_commit(CommitOptions::default().with_time(time));
+        let mut tx = doc.transaction();
+        tx.put(ROOT, "key", 1).unwrap();
+        tx.commit_with(CommitOptions::default().with_time(time));
+        let changes = doc.get_changes(&[]);
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().all(|c| c.timestamp() == expected));
+    }
 }

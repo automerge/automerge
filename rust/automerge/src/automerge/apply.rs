@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use crate::op_set2::change::batch::BatchApply;
 use crate::signature::error::AttestationError;
 use crate::staging::{ChangeBatch, StagedChanges};
+use crate::types::is_valid_timestamp;
 use crate::{ActorId, AutomergeError, Change, ChangeHash, Fragment, PatchLog, PatchLogMismatch};
 
 use super::{ActorMaintenance, AuthorRegistration, Automerge, History, HistoryUpdate};
@@ -146,6 +147,9 @@ impl Automerge {
             }
             if change.author().is_some() && change.seq() != 1 {
                 return Err(AutomergeError::author_on_non_initial_seq(&change));
+            }
+            if !is_valid_timestamp(change.timestamp()) {
+                return Err(AutomergeError::InvalidTimestamp(change.timestamp()));
             }
 
             seen.insert(hash);

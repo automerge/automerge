@@ -18,7 +18,7 @@ use crate::{
     storage::columns::BadColumnLayout,
     storage::document::ReconstructError as LoadError,
     storage::{Columns, Document, RawColumn, RawColumns},
-    types::OpId,
+    types::{is_valid_timestamp, OpId},
     Change, ChangeHash,
 };
 
@@ -1311,6 +1311,9 @@ impl ChangeGraphCols {
         }
         if timestamps.len() != len {
             return Err(LoadError::InvalidColumnLength(TIME_COL_SPEC));
+        }
+        if let Some(time) = timestamps.iter().find(|t| !is_valid_timestamp(*t)) {
+            return Err(LoadError::InvalidTimestamp(time));
         }
         if messages.len() != len {
             return Err(LoadError::InvalidColumnLength(MESSAGE_COL_SPEC));
