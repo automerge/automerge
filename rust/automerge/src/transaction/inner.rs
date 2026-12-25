@@ -1018,6 +1018,7 @@ impl TransactionInner {
             .next_back()
             .ok_or(AutomergeError::InvalidIndex(index))?;
         let block_id = target.id;
+        let width = target.width(SequenceType::Text, doc.text_encoding());
 
         let elemid = target.elemid_or_key().elemid().unwrap();
 
@@ -1040,7 +1041,7 @@ impl TransactionInner {
         op.undo = doc.ops_mut().add_succ_with_undo(&succ_pos);
 
         if self.logs(patch_log) {
-            patch_log.delete_seq(text_obj.id, index, 1);
+            patch_log.delete_seq(text_obj.id, index, width);
         }
 
         self.pending.push(op);
