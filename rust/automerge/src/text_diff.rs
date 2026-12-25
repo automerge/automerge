@@ -177,7 +177,7 @@ fn apply_marks_diff(
     for span in new_spans {
         match span {
             Span::Block(_) => {
-                idx += 1; // Blocks take up one position
+                idx += block_width(doc.text_encoding());
             }
             Span::Text { text, marks } => {
                 let text_width = doc.text_encoding().width(text);
@@ -261,6 +261,11 @@ struct BlockDiffHook<'a, 'e> {
     idx: usize,
 }
 
+// A block is indexed as the object replacement character
+fn block_width(encoding: TextEncoding) -> usize {
+    encoding.width("\u{fffc}")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum BlockOrGrapheme {
     Block(crate::hydrate::Map),
@@ -270,7 +275,7 @@ enum BlockOrGrapheme {
 impl BlockOrGrapheme {
     fn width(&self, encoding: TextEncoding) -> usize {
         match self {
-            BlockOrGrapheme::Block(_) => 1,
+            BlockOrGrapheme::Block(_) => block_width(encoding),
             BlockOrGrapheme::Grapheme(g) => encoding.width(g),
         }
     }
@@ -336,7 +341,7 @@ impl myers::DiffHook for BlockDiffHook<'_, '_> {
                         run.clear();
                     }
                     split_block(self.doc, self.tx, self.patch_log, self.obj, self.idx, b)?;
-                    self.idx += 1;
+                    self.idx += block_width(self.doc.text_encoding());
                 }
                 BlockOrGrapheme::Grapheme(g) => {
                     run.push_str(g);
@@ -378,7 +383,7 @@ impl myers::DiffHook for BlockDiffHook<'_, '_> {
                 (None, Some(val)) => match val {
                     BlockOrGrapheme::Block(b) => {
                         split_block(self.doc, self.tx, self.patch_log, self.obj, self.idx, b)?;
-                        self.idx += 1;
+                        self.idx += block_width(self.doc.text_encoding());
                         new_idx += 1;
                     }
                     BlockOrGrapheme::Grapheme(g) => {
@@ -405,7 +410,7 @@ impl myers::DiffHook for BlockDiffHook<'_, '_> {
                         if b1 != b2 {
                             update_block(self.doc, self.tx, self.patch_log, self.obj, self.idx, b2)?
                         }
-                        self.idx += 1;
+                        self.idx += block_width(self.doc.text_encoding());
                         old_idx += 1;
                         new_idx += 1;
                     }
@@ -431,7 +436,7 @@ impl myers::DiffHook for BlockDiffHook<'_, '_> {
                         self.tx
                             .delete(self.doc, self.patch_log, self.obj, self.idx)?;
                         split_block(self.doc, self.tx, self.patch_log, self.obj, self.idx, b2)?;
-                        self.idx += 1;
+                        self.idx += block_width(self.doc.text_encoding());
                         old_idx += 1;
                         new_idx += 1;
                     }

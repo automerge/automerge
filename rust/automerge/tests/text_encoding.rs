@@ -40,8 +40,12 @@
 //   the text
 // - The UTF-16 code unit offset
 // - The grapheme cluster index
+use std::sync::Arc;
+
 use automerge::{
-    marks::{ExpandMark, Mark},
+    hydrate_map,
+    iter::Span,
+    marks::{ExpandMark, Mark, UpdateSpansConfig},
     transaction::Transactable,
     AutoCommit, ObjId, ObjType, ReadDoc, ScalarValue, Value, ROOT,
 };
@@ -633,6 +637,175 @@ fn patch_mark() {
             utf8: (1, 27),
             utf16: (1, 13),
             grapheme: (1, 3),
+        },
+    }
+    .run_fallible()
+}
+
+// A block marker is as wide as U+FFFC, which is 3 utf-8 code units
+
+fn paragraph() -> Span {
+    Span::Block(hydrate_map! { "type" => "paragraph" })
+}
+
+fn heading() -> Span {
+    Span::Block(hydrate_map! { "type" => "heading" })
+}
+
+fn plain(text: &str) -> Span {
+    Span::Text {
+        text: text.into(),
+        marks: None,
+    }
+}
+
+fn bold(text: &str) -> Span {
+    Span::Text {
+        text: text.into(),
+        marks: Some(Arc::new(
+            [("bold".to_string(), true.into())].into_iter().collect(),
+        )),
+    }
+}
+
+#[test]
+fn update_spans_after_blocks() {
+    let cases = [
+        // edit text after a block
+        (
+            vec![paragraph(), plain("abcdef")],
+            vec![paragraph(), plain("abcXdef")],
+        ),
+        // change a later block
+        (
+            vec![paragraph(), plain("ab"), paragraph(), plain("cd")],
+            vec![paragraph(), plain("ab"), heading(), plain("cXd")],
+        ),
+        // insert blocks and text between blocks
+        (
+            vec![paragraph(), plain("ab")],
+            vec![
+                paragraph(),
+                plain("ab"),
+                heading(),
+                plain("cd"),
+                paragraph(),
+                plain("ef"),
+            ],
+        ),
+        // replace one character with a block and more text
+        (
+            vec![plain("abXcd")],
+            vec![plain("ab"), heading(), plain("YZcd")],
+        ),
+        // replace a block with text and more blocks
+        (
+            vec![plain("ab"), heading(), plain("cd")],
+            vec![
+                plain("abXY"),
+                paragraph(),
+                plain("Z"),
+                paragraph(),
+                plain("cd"),
+            ],
+        ),
+        // replace text with several blocks
+        (
+            vec![paragraph(), plain("abXYZcd")],
+            vec![
+                paragraph(),
+                plain("ab"),
+                heading(),
+                heading(),
+                heading(),
+                heading(),
+                plain("cd"),
+            ],
+        ),
+        // remove a block
+        (
+            vec![paragraph(), plain("ab"), heading(), plain("cd")],
+            vec![paragraph(), plain("abcXd")],
+        ),
+    ];
+
+    for encoding in [
+        Encoding::UnicodeCodePoint,
+        Encoding::Utf8CodeUnit,
+        Encoding::Utf16CodeUnit,
+        Encoding::GraphemeCluster,
+    ] {
+        for (before, after) in &cases {
+            let mut doc = AutoCommit::new_with_encoding(encoding.into());
+            let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+            for spans in [before, after] {
+                doc.update_spans(&text, UpdateSpansConfig::default(), spans.clone())
+                    .unwrap_or_else(|e| panic!("failed for {}: {}", encoding, e));
+                assert_eq!(
+                    &doc.spans(&text).unwrap().collect::<Vec<_>>(),
+                    spans,
+                    "failed for {}",
+                    encoding
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn update_spans_marks_after_blocks() {
+    for encoding in [
+        Encoding::UnicodeCodePoint,
+        Encoding::Utf8CodeUnit,
+        Encoding::Utf16CodeUnit,
+        Encoding::GraphemeCluster,
+    ] {
+        let spans = vec![
+            paragraph(),
+            plain("ab"),
+            paragraph(),
+            bold("cdef"),
+            plain("gh"),
+        ];
+        let mut doc = AutoCommit::new_with_encoding(encoding.into());
+        let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+        doc.update_spans(&text, UpdateSpansConfig::default(), spans.clone())
+            .unwrap();
+        assert_eq!(
+            doc.spans(&text).unwrap().collect::<Vec<_>>(),
+            spans,
+            "failed for {}",
+            encoding
+        );
+
+        doc.update_diff_cursor();
+        doc.update_spans(&text, UpdateSpansConfig::default(), spans)
+            .unwrap();
+        assert_eq!(doc.diff_incremental(), vec![], "failed for {}", encoding);
+    }
+}
+
+#[test]
+fn patch_join_block() {
+    Scenario {
+        text: "hello",
+        action: |doc: &mut AutoCommit, text: &ObjId, _encoding: Encoding| {
+            doc.split_block(text, 2).unwrap();
+            doc.update_diff_cursor();
+            doc.join_block(text, 2).unwrap();
+            match doc.diff_incremental().as_slice() {
+                [automerge::Patch {
+                    action: automerge::PatchAction::DeleteSeq { index: 2, length },
+                    ..
+                }] => Ok(*length),
+                other => Err(format!("unexpected patches {other:?}")),
+            }
+        },
+        expected: Expected::ByEncoding {
+            code_point: 1,
+            utf8: 3,
+            utf16: 1,
+            grapheme: 1,
         },
     }
     .run_fallible()
