@@ -1,3 +1,17 @@
+## Unreleased
+
+### Breaking Changes
+
+* The actor index hint in `ExId::Id` is now an `Option<u32>`. It's `Some`
+  for IDs the document produced, and `None` for IDs read with
+  `TryFrom<&[u8]>`. Code that constructs or destructures `ExId::Id` must be
+  updated.
+
+### Fixed
+
+* `ExId::to_bytes` gives the same bytes for an object before and after a merge
+  that changes the order of the document's actors.
+
 ## 0.13.0
 
 ### Changed
