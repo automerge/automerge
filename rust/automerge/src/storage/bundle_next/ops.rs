@@ -10,6 +10,9 @@ use super::write::column;
 #[derive(Default)]
 pub(crate) struct OpWriter<'a> {
     pub(crate) rows: usize,
+    pub(crate) pred_count: hexane::Encoder<'a, u32>,
+    pub(crate) pred_actor: hexane::Encoder<'a, ActorIdx>,
+    pub(crate) pred_ctr: hexane::DeltaEncoder<'a, i64>,
     pub(crate) obj_actor: hexane::Encoder<'a, Option<ActorIdx>>,
     pub(crate) obj_ctr: hexane::Encoder<'a, Option<u64>>,
     pub(crate) key_str: hexane::Encoder<'a, Option<String>>,
@@ -29,13 +32,25 @@ pub(crate) struct OpWriter<'a> {
 }
 
 impl<'a> OpWriter<'a> {
-    /// `succ` is ascending, and all members.
-    pub(super) fn add(&mut self, op: Op<'a>, succ: &[OpId], actors: &mut UsedActors) {
+    /// `preds` and `succ` are ascending, `preds` not members and `succ` all
+    /// members.
+    pub(super) fn add(
+        &mut self,
+        op: Op<'a>,
+        preds: &[OpId],
+        succ: &[OpId],
+        actors: &mut UsedActors,
+    ) {
         let mut used = |a: ActorIdx| {
             actors.include(a);
             a
         };
         self.rows += 1;
+        self.pred_count.append(preds.len() as u32);
+        for p in preds {
+            self.pred_actor.append(used(p.actoridx()));
+            self.pred_ctr.append(p.icounter());
+        }
         self.succ_count.append(succ.len() as u32);
         for s in succ {
             self.succ_actor.append(s.actoridx());
@@ -59,15 +74,25 @@ impl<'a> OpWriter<'a> {
         self.mark_name.append(op.mark_name);
     }
 
-    /// In the order of [`super::wire::OP_COLS`].
-    pub(super) fn finish(self, actors: &ActorMap) -> Vec<Vec<u8>> {
+    /// In the order of [`super::wire::OP_COLS`]. `hints` are of ascending rows.
+    pub(super) fn finish(
+        self,
+        actors: &ActorMap,
+        hints: impl Iterator<Item = (usize, u64)>,
+    ) -> Vec<Vec<u8>> {
         let actor = |a| actors.get(a);
         let opt_actor = |a: Option<ActorIdx>| a.map(actor);
-        let mut no_preds = hexane::Encoder::<u32>::default();
-        let mut no_hints = hexane::DeltaEncoder::<Option<i64>>::default();
-        if self.rows > 0 {
-            no_preds.append_n(0, self.rows);
-            no_hints.append_n(None, self.rows);
+        let mut hint = hexane::DeltaEncoder::<Option<i64>>::default();
+        let mut next = 0;
+        for (row, value) in hints {
+            if row > next {
+                hint.append_n(None, row - next);
+            }
+            hint.append(Some(value as i64));
+            next = row + 1;
+        }
+        if self.rows > next {
+            hint.append_n(None, self.rows - next);
         }
         vec![
             column(|out| self.obj_actor.save_to_and_remap(out, opt_actor)),
@@ -79,12 +104,12 @@ impl<'a> OpWriter<'a> {
             column(|out| self.action.save_to(out)),
             column(|out| self.value_meta.save_to(out)),
             self.value,
-            no_preds.save(),
-            Vec::new(),
-            Vec::new(),
+            column(|out| self.pred_count.save_to(out)),
+            column(|out| self.pred_actor.save_to_and_remap(out, actor)),
+            column(|out| self.pred_ctr.save_to(out)),
             column(|out| self.key_actor.save_to_and_remap(out, opt_actor)),
             column(|out| self.key_ctr.save_to(out)),
-            no_hints.save(),
+            column(|out| hint.save_to(out)),
             column(|out| self.succ_count.save_to(out)),
             column(|out| self.succ_actor.save_to_and_remap(out, actor)),
             column(|out| self.succ_ctr.save_to(out)),

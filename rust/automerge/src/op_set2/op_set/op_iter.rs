@@ -392,6 +392,18 @@ impl<'a> SuccWalker<'a> {
             self.per_row = run.value.value as usize;
         }
     }
+
+    /// A range covering the rows that own the next run of found entries. Rows with
+    /// no successors may lie between them.
+    pub(crate) fn next_range(&mut self) -> Option<Range<usize>> {
+        let entries = self.next_entries()?;
+        let first = self.row_of(entries.start)?;
+        let last = match entries.end - 1 {
+            e if e < self.entry => first,
+            e => self.row_of(e)?,
+        };
+        Some(first..last + 1)
+    }
 }
 
 impl Iterator for SuccWalker<'_> {

@@ -1621,7 +1621,7 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     pub(crate) fn merge_published(&mut self, other: &Self) -> Result<Vec<H::Name>, AutomergeError> {
-        let mut groups = other.published_groups(&self.published_heads());
+        let mut groups = other.published_groups(&self.published_head_hashes());
         // Oldest first so admission resolves causal context in one pass.
         groups.reverse();
         let groups = groups.into_iter().map(crate::LoadedGroup::from).collect();
@@ -2358,44 +2358,45 @@ impl Automerge {
     pub fn bundle_fragments<I: IntoIterator<Item = Fragment>>(&self, fragments: I) -> Vec<Vec<u8>> {
         fragments
             .into_iter()
-            .filter_map(|f| {
-                let proof = match &self.attestation {
-                    AttestationState::Unattested { .. } => None,
-                    AttestationState::Attested(attested) => {
-                        Some(attested.fragment_proof(&self.change_graph, &self.authors, &f)?)
-                    }
-                };
-                let mut bytes = if f.head.fragment_level() == 0 && f.members.len() == 1 {
-                    self.get_change_by_hash(&f.head)?.bytes().to_vec()
-                } else {
-                    // The proof (if any) is appended below; encode the bare
-                    // chunk rather than going through the public `bundle`.
-                    Bundle::for_hashes(&self.ops, &self.change_graph, f.members)
-                        .ok()?
-                        .bytes()
-                        .to_vec()
-                };
-                if let Some(proof) = proof {
-                    bytes.extend_from_slice(proof.bytes());
-                }
-                Some(bytes)
-            })
+            .filter_map(|f| self.encode_with_proof(f))
             .collect()
     }
 }
 
 impl<H: HashRetention> Automerge<H> {
+    /// `None` if this is an attested document that lacks the proof, or the
+    /// document does not have the fragment. Panics if it freed a hash of the
+    /// fragment.
+    #[inline(never)]
+    pub(crate) fn encode_with_proof(&self, f: Fragment) -> Option<Vec<u8>> {
+        let proof = match &self.attestation {
+            AttestationState::Unattested { .. } => None,
+            AttestationState::Attested(attested) => {
+                Some(attested.fragment_proof(&self.change_graph, &self.authors, &f)?)
+            }
+        };
+        let mut bytes = if f.head.fragment_level() == 0 && f.members.len() == 1 {
+            let node = self.change_graph.node_for_hash(&f.head)?;
+            let changes =
+                ChangeCollector::for_nodes(&self.ops, &self.change_graph, &BTreeSet::from([node]));
+            changes.into_iter().next()?.1.bytes().to_vec()
+        } else {
+            // The proof (if any) is appended below; encode the bare
+            // chunk rather than going through the public `bundle`.
+            Bundle::for_hashes(&self.ops, &self.change_graph, f.members)
+                .ok()?
+                .bytes()
+                .to_vec()
+        };
+        if let Some(proof) = proof {
+            bytes.extend_from_slice(proof.bytes());
+        }
+        Some(bytes)
+    }
+
     /// Get the heads of this document.
     pub fn get_heads(&self) -> Vec<H::Name> {
         H::head_names(&self.change_graph, &self.ops.actors)
-    }
-
-    /// What the next save would cover.
-    pub(crate) fn saved_heads(&self) -> Vec<H::Name> {
-        self.published_heads()
-            .iter()
-            .map(|hash| self.name_of(hash))
-            .collect()
     }
 
     pub(crate) fn head_hashes(&self) -> Vec<ChangeHash> {

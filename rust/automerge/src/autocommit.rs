@@ -743,7 +743,7 @@ impl<H: HashRetention> AutoCommit<H> {
         self.doc.ops.settle_actors();
         let bytes = self.doc.save_with_options(options);
         if !bytes.is_empty() {
-            self.save_cursor = self.doc.saved_heads()
+            self.save_cursor = self.doc.published_heads()
         }
         bytes
     }
@@ -814,7 +814,7 @@ impl AutoCommit {
         self.ensure_transaction_closed();
         let bytes = self.doc.save_after(&self.save_cursor);
         if !bytes.is_empty() {
-            self.save_cursor = self.doc.saved_heads()
+            self.save_cursor = self.doc.published_heads()
         }
         bytes
     }
@@ -953,7 +953,7 @@ impl<H: HashRetention> AutoCommit<H> {
     }
 }
 
-impl AutoCommit {
+impl<H: HashRetention> AutoCommit<H> {
     /// Get the frontier heads of the published history of this document.
     ///
     /// In an attested document these exclude unpublished local drafts and
@@ -961,13 +961,11 @@ impl AutoCommit {
     /// document's applied heads.
     ///
     /// This closes the transaction first, if one is in progress.
-    pub fn published_heads(&mut self) -> Vec<ChangeHash> {
+    pub fn published_heads(&mut self) -> Vec<H::Name> {
         self.ensure_transaction_closed();
         self.doc.published_heads()
     }
-}
 
-impl<H: HashRetention> AutoCommit<H> {
     /// The [`ViewPoint`](crate::ViewPoint) of the current state of the document.
     ///
     /// This closes the transaction first, if one is in progress. While

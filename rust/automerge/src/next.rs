@@ -12,7 +12,8 @@
 //!   methods which take or return a [`ChangeHash`](crate::ChangeHash) still
 //!   work for every change, but may have to rebuild hashes, which can take as
 //!   long as loading the document.
-//! - [`Automerge::save`] writes the type-5 bundle format.
+//! - [`Automerge::save`], [`Automerge::save_after`] and
+//!   [`Automerge::fragments`] write the type-5 bundle format.
 //! - [`Automerge::load`] loads that format quickly by trusting it, so it must
 //!   come from a source you trust.
 //!
@@ -22,6 +23,7 @@
 mod autocommit;
 mod automerge;
 mod error;
+mod fragment;
 mod impls;
 mod read;
 mod transactable;
@@ -35,6 +37,7 @@ pub use crate::change_id::{ChangeId, ParseChangeIdError};
 pub use crate::read::Stats;
 pub use crate::{Config, ForkOptions, LoadOptions, SaveFormat, SaveOptions};
 pub use error::ConsumeError;
+pub use fragment::{Fragment, FragmentMeta};
 pub use read::ReadDoc;
 use transactable::Transactable;
 

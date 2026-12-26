@@ -20,6 +20,14 @@ pub(crate) struct FragmentCache {
     leveled: ActorIndexed<Vec<NodeIdx>>,
 }
 
+/// A fragment whose members' hashes may have been freed.
+#[derive(Debug, Clone)]
+pub(crate) struct NodeFragment {
+    pub(crate) head: NodeIdx,
+    pub(crate) boundary: Vec<NodeIdx>,
+    pub(crate) members: Vec<NodeIdx>,
+}
+
 pub(super) struct Candidate {
     fragment: FragmentNode,
     supersede: Vec<usize>,
@@ -139,13 +147,12 @@ impl FragmentCache {
         Cow::Owned(FragmentNode::new(graph, head, level))
     }
 
-    pub(crate) fn get_fragment<H: HashRetention>(
+    pub(super) fn cached_at<H: HashRetention>(
         &self,
         graph: &ChangeGraph<H>,
-        head: ChangeHash,
-    ) -> Option<Fragment> {
-        let node = *graph.nodes_by_hash.get(&head)?;
-        self.canonical_at(node).map(|f| f.export(graph))
+        head: NodeIdx,
+    ) -> Option<NodeFragment> {
+        self.canonical_at(head).map(|f| f.with_members(graph))
     }
 
     pub(super) fn requirements<H: HashRetention>(
@@ -163,7 +170,7 @@ impl FragmentCache {
         head: ChangeHash,
     ) -> Option<Fragment> {
         let node = *graph.nodes_by_hash.get(&head)?;
-        Some(self.historical_at(graph, node).export(graph))
+        Some(graph.describe(&self.historical_at(graph, node).with_members(graph)))
     }
 
     pub(super) fn historical_members_all<H: HashRetention>(
@@ -177,58 +184,44 @@ impl FragmentCache {
         };
         let fragment = self.historical_at(graph, node);
         let boundary_clock = graph.calculate_clock(fragment.deps.iter().copied().collect());
-        let covered = graph.fragment_content(node, &boundary_clock).all(predicate);
+        let covered = graph
+            .bfs_until_clock([node], &boundary_clock)
+            .map(|n| graph.hash(n))
+            .all(predicate);
         covered
     }
 
-    pub(crate) fn fragments<'a, H: HashRetention, R: RangeBounds<usize> + 'a>(
+    /// Newest first.
+    pub(super) fn matching<'a, H: HashRetention, R: RangeBounds<usize> + 'a>(
         &'a self,
         graph: &'a ChangeGraph<H>,
         levels: R,
-    ) -> impl Iterator<Item = Fragment> + 'a {
-        self.fragments_matching(graph, levels, |_| true)
-    }
-
-    pub(crate) fn fragments_matching<'a, H: HashRetention, R: RangeBounds<usize> + 'a>(
-        &'a self,
-        graph: &'a ChangeGraph<H>,
-        levels: R,
-        include: impl Fn(ChangeHash) -> bool + 'a,
-    ) -> impl Iterator<Item = Fragment> + 'a {
+        include: impl Fn(NodeIdx) -> bool + 'a,
+    ) -> impl Iterator<Item = NodeFragment> + 'a {
         let mut loose = levels
             .contains(&0)
-            .then(|| self.loose_fragments(graph))
+            .then(|| self.loose_changes(graph))
             .into_iter()
             .flatten();
         let mut cached = self.fragments.iter().rev();
         std::iter::from_fn(move || {
             // Selection must not prune traversal to a rejected head's ancestors.
-            for fragment in loose.by_ref() {
-                if include(fragment.head) {
-                    return Some(fragment);
-                }
+            if let Some(n) = loose.by_ref().find(|n| include(*n)) {
+                return Some(graph.loose_change(n));
             }
-            for fragment in cached.by_ref() {
-                let head = graph.hash(fragment.head);
-                if levels.contains(&head.fragment_level()) && include(head) {
-                    return Some(fragment.export(graph));
-                }
-            }
-            None
+            cached
+                .by_ref()
+                .find(|f| levels.contains(&graph.level(f.head)) && include(f.head))
+                .map(|f| f.with_members(graph))
         })
     }
 
-    fn loose_fragments<'a, H: HashRetention>(
+    fn loose_changes<'a, H: HashRetention>(
         &'a self,
         graph: &'a ChangeGraph<H>,
-    ) -> impl Iterator<Item = Fragment> + 'a {
-        let nodes = graph
-            .heads()
-            .filter_map(|h| graph.nodes_by_hash.get(&h).copied())
-            .filter(|n| !self.covers(graph, *n));
-        graph
-            .bfs_until_clock(nodes, &self.top)
-            .filter_map(|n| graph.loose_commit(n))
+    ) -> impl Iterator<Item = NodeIdx> + 'a {
+        let nodes = graph.head_nodes().filter(|n| !self.covers(graph, *n));
+        graph.bfs_until_clock(nodes, &self.top)
     }
 
     pub(super) fn covers<H: HashRetention>(&self, graph: &ChangeGraph<H>, n: NodeIdx) -> bool {
@@ -267,32 +260,12 @@ impl FragmentNode {
         ))
     }
 
-    fn export<H: HashRetention>(&self, graph: &ChangeGraph<H>) -> Fragment {
-        export_fragment(graph, self.head, &self.deps)
-    }
-}
-
-#[inline(never)]
-fn export_fragment<H: HashRetention>(
-    graph: &ChangeGraph<H>,
-    head_node: NodeIdx,
-    deps: &[NodeIdx],
-) -> Fragment {
-    let head = graph.hash(head_node);
-    let level = head.fragment_level();
-    let boundary = deps.iter().map(|d| graph.hash(*d)).collect();
-    let clock = graph.calculate_clock(deps.iter().copied().collect());
-    let members: Vec<_> = graph.fragment_content(head_node, &clock).collect();
-    let checkpoints = members
-        .iter()
-        .copied()
-        .filter(|h| *h != head && h.fragment_level() > 0)
-        .collect();
-    Fragment {
-        head,
-        level,
-        boundary,
-        checkpoints,
-        members,
+    fn with_members<H: HashRetention>(&self, graph: &ChangeGraph<H>) -> NodeFragment {
+        let boundary = graph.calculate_clock(self.deps.iter().copied().collect());
+        NodeFragment {
+            head: self.head,
+            boundary: self.deps.clone(),
+            members: graph.bfs_until_clock([self.head], &boundary).collect(),
+        }
     }
 }

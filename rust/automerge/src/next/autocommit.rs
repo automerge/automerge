@@ -28,7 +28,7 @@ impl AutoCommit {
         let bytes = self.doc.save_after(&self.save_cursor);
         let bytes = bytes.expect("the save cursor is in the document");
         if !bytes.is_empty() {
-            self.save_cursor = self.doc.saved_heads();
+            self.save_cursor = self.doc.published_heads();
         }
         bytes
     }

@@ -1,10 +1,11 @@
 //! Parts of the graph, as a type-5 bundle lists them.
 
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::ops::Range;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::clock::SeqClock;
 use crate::hash_retention::HashRetention;
@@ -25,8 +26,7 @@ pub(crate) fn is_rehashable(num_changes: usize, num_ops: u64) -> bool {
     num_changes <= REHASHABLE_CHANGES && num_ops <= REHASHABLE_OPS
 }
 
-/// Changes and all they build on, in the order every peer holding them lists
-/// them.
+/// Some changes, in the order every peer holding them lists them.
 pub(crate) struct Members<'a, H: HashRetention> {
     graph: &'a ChangeGraph<H>,
     /// Ascending.
@@ -34,19 +34,21 @@ pub(crate) struct Members<'a, H: HashRetention> {
     /// The members as they are listed and each of `nodes`' place there, unless
     /// that is the order of `nodes`.
     order: Option<(Vec<NodeIdx>, Vec<u32>)>,
+    /// What the members depend on besides each other, in the order they name
+    /// it.
+    external: Vec<NodeIdx>,
+    /// Whether each of `nodes` is needed; see [`Members::needed`].
+    needed: OnceCell<Vec<bool>>,
 }
 
 impl<H: HashRetention> ChangeGraph<H> {
-    /// `nodes` must ascend and hold every dep of each of them.
+    /// `nodes` must ascend.
     pub(crate) fn members(&self, nodes: impl IntoIterator<Item = NodeIdx>) -> Members<'_, H> {
         let nodes: Vec<_> = nodes.into_iter().collect();
         debug_assert!(nodes.is_sorted_by(|a, b| a < b));
-        let mut members = Members {
-            graph: self,
-            order: None,
-            nodes,
-        };
+        let mut members = Members::new(self, nodes);
         members.order = members.sort();
+        members.find_external();
         members
     }
 
@@ -87,6 +89,16 @@ impl<H: HashRetention> ChangeGraph<H> {
 }
 
 impl<'a, H: HashRetention> Members<'a, H> {
+    fn new(graph: &'a ChangeGraph<H>, nodes: Vec<NodeIdx>) -> Self {
+        Self {
+            graph,
+            nodes,
+            order: None,
+            external: Vec::new(),
+            needed: OnceCell::new(),
+        }
+    }
+
     /// Parents first; then a change's successor by its own actor when
     /// listing it freed one; otherwise the least ready `(actor, seq)`.
     /// Every peer must list them alike, so that equal histories encode to equal
@@ -168,6 +180,19 @@ impl<'a, H: HashRetention> Members<'a, H> {
         (order != *nodes).then_some((order, places))
     }
 
+    fn find_external(&mut self) {
+        let mut seen = FxHashSet::default();
+        let mut external = Vec::new();
+        for n in self.order() {
+            for p in self.graph.parents(*n) {
+                if self.index_of(p).is_none() && seen.insert(p) {
+                    external.push(p);
+                }
+            }
+        }
+        self.external = external;
+    }
+
     pub(crate) fn order(&self) -> &[NodeIdx] {
         match &self.order {
             Some((order, _)) => order,
@@ -196,6 +221,32 @@ impl<'a, H: HashRetention> Members<'a, H> {
         self.nodes.len()
     }
 
+    pub(crate) fn nodes(&self) -> &[NodeIdx] {
+        &self.nodes
+    }
+
+    pub(crate) fn external(&self) -> &[NodeIdx] {
+        &self.external
+    }
+
+    /// The actor, seq, first op and last op of each member, in the order the
+    /// document has them.
+    pub(crate) fn op_spans(&self) -> impl Iterator<Item = (usize, u64, u64, u64)> + '_ {
+        let graph = self.graph;
+        let range = match (self.nodes.first(), self.nodes.last()) {
+            (Some(first), Some(last)) => first.0 as usize..last.0 as usize + 1,
+            _ => 0..0,
+        };
+        let mut num_ops = graph.num_ops.iter_range(range);
+        self.nodes.iter().map(move |n| {
+            let i = n.0 as usize;
+            let num_ops = num_ops.nth(i - num_ops.pos()).expect("a node has a count");
+            let last = u64::from(graph.max_ops[i]);
+            let (actor, seq) = graph.actor_seq(*n);
+            (actor, seq, last + 1 - num_ops, last)
+        })
+    }
+
     pub(crate) fn write_changes(&self, actors: &mut UsedActors) -> ChangeWriter<'a> {
         let graph = self.graph;
         let mut to = ChangeWriter::default();
@@ -214,6 +265,7 @@ impl<'a, H: HashRetention> Members<'a, H> {
             }
         }
 
+        let external: FxHashMap<_, _> = self.external.iter().zip(self.len()..).collect();
         let mut last_actor = None;
         for n in self.order() {
             let i = n.0 as usize;
@@ -226,7 +278,7 @@ impl<'a, H: HashRetention> Members<'a, H> {
             let deps = graph.parents(*n);
             to.dep_count.append(deps.len() as u32);
             for dep in deps {
-                let place = self.place(dep).expect("the history is closed");
+                let place = self.place(dep).unwrap_or_else(|| external[&dep]);
                 to.deps.append(place as i64);
             }
         }
@@ -305,7 +357,7 @@ impl<'a, H: HashRetention> Members<'a, H> {
             }
         }
         #[cfg(feature = "slow_path_assertions")]
-        {
+        if self.external.is_empty() {
             let clock = graph.calculate_clock(self.nodes.iter().copied().collect());
             let found = std::iter::zip(&self.nodes, &needed);
             let found: BTreeSet<_> = found.filter(|(_, is)| **is).map(|(n, _)| *n).collect();
@@ -321,6 +373,7 @@ impl<'a, H: HashRetention> Members<'a, H> {
         let graph = self.graph;
         let num_ops = |n: &NodeIdx| graph.num_ops.get(n.0 as usize).unwrap_or_default();
         let skip_tiny = rehashable
+            && self.external.is_empty()
             && self.len() <= REHASHABLE_CHANGES
             && is_rehashable(self.len(), self.nodes.iter().map(num_ops).sum());
 
@@ -330,7 +383,7 @@ impl<'a, H: HashRetention> Members<'a, H> {
                 is_head[p] = false;
             }
         }
-        let needed = self.needed();
+        let needed = self.needed.get_or_init(|| self.needed());
         let is_named = |i: &usize| {
             let n = &self.nodes[*i];
             let is_skipped = || skip_tiny && graph.level(*n) == 0 && num_ops(n) <= TINY_CHANGE_OPS;

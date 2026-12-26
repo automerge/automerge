@@ -4,6 +4,7 @@ use crate::storage::{parse, Header};
 use crate::types::{ActorId, ChangeHash};
 
 mod changes;
+mod hint;
 mod ops;
 mod read;
 #[cfg(test)]
@@ -11,14 +12,15 @@ mod row_tests;
 mod rows;
 #[cfg(test)]
 mod tests;
+mod walk;
 mod wire;
 mod write;
 
 pub(crate) use changes::ChangeWriter;
-pub(crate) use ops::UsedActors;
+pub(crate) use ops::{OpWriter, UsedActors};
 #[cfg(test)]
 pub(crate) use read::reopen_unchecked;
-pub(crate) use write::encode_history;
+pub(crate) use write::{encode_each, encode_history, hashes_to_name};
 
 const HASH: usize = 32;
 

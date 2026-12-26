@@ -38,6 +38,7 @@ enum Delivery {
     Merge,
     MissingChanges,
     OutOfOrder(u64),
+    Fragments,
     WholeSave,
 }
 
@@ -49,6 +50,7 @@ trait Side: Sized {
     fn head_hashes(&mut self) -> Vec<ChangeHash>;
     fn merge(&mut self, other: &mut Self);
     fn save_after(&mut self, hashes: &[ChangeHash]) -> Vec<u8>;
+    fn fragments_after(&mut self, hashes: &[ChangeHash]) -> Vec<Vec<u8>>;
     fn changes(&mut self, have: &[ChangeHash]) -> Vec<Change>;
     fn apply(&mut self, change: Change);
     fn load_incremental(&mut self, data: &[u8]);
@@ -64,7 +66,7 @@ trait Side: Sized {
 }
 
 macro_rules! side {
-    ($doc:ty, $read:path, $transact:path, $names:expr, $ok:expr) => {
+    ($doc:ty, $read:path, $transact:path, $names:expr, $ok:expr, $fragments:expr) => {
         impl Side for $doc {
             #[allow(deprecated)]
             fn new(n: usize) -> Self {
@@ -136,6 +138,11 @@ macro_rules! side {
             fn save_after(&mut self, hashes: &[ChangeHash]) -> Vec<u8> {
                 let names = $names(self, hashes);
                 $ok(self.save_after(&names))
+            }
+
+            fn fragments_after(&mut self, hashes: &[ChangeHash]) -> Vec<Vec<u8>> {
+                let names = $names(self, hashes);
+                $fragments(self, &names)
             }
 
             fn changes(&mut self, have: &[ChangeHash]) -> Vec<Change> {
@@ -211,14 +218,22 @@ side!(
     crate::ReadDoc,
     crate::transaction::Transactable,
     |_: &mut crate::AutoCommit, hashes: &[ChangeHash]| hashes.to_vec(),
-    std::convert::identity
+    std::convert::identity,
+    |doc: &mut crate::AutoCommit, heads: &[ChangeHash]| {
+        let fragments = doc.fragments_since(heads, ..);
+        doc.bundle_fragments(fragments)
+    }
 );
 side!(
     AutoCommit,
     crate::next::ReadDoc,
     crate::next::transaction::Transactable,
     |doc: &mut AutoCommit, hashes: &[ChangeHash]| doc.hashes_to_change_ids(hashes).unwrap(),
-    |result: Result<_, AutomergeError>| result.unwrap()
+    |result: Result<_, AutomergeError>| result.unwrap(),
+    |doc: &mut AutoCommit, heads: &[ChangeId]| {
+        let fragments = doc.fragments_since(heads, ..).unwrap();
+        fragments.into_iter().map(|f| f.bytes).collect::<Vec<_>>()
+    }
 );
 
 fn deliver<D: Side>(docs: &mut [D], from: usize, to: usize, how: Delivery) {
@@ -237,6 +252,11 @@ fn deliver<D: Side>(docs: &mut [D], from: usize, to: usize, how: Delivery) {
             changes.sort_by_key(Change::hash);
             while !changes.is_empty() {
                 b.apply(changes.swap_remove(rng.below(changes.len())));
+            }
+        }
+        Delivery::Fragments => {
+            for bytes in a.fragments_after(&known) {
+                b.load_incremental(&bytes);
             }
         }
         Delivery::WholeSave => b.load_incremental(&a.save_as(SaveFormat::BundleNext)),
@@ -295,7 +315,10 @@ fn check(root: &mut crate::AutoCommit, next: &mut AutoCommit, at: &str) {
     };
     let audit = next.document().clone().into_audit().unwrap();
     audit.validate_document();
-    assert_eq!(sorted(root.document()), sorted(&audit), "{at}: fragments");
+    let fragments = sorted(root.document());
+    assert_eq!(fragments, sorted(&audit), "{at}: fragments");
+    check_fragments(&fragments, next, at);
+    check_bundles(next, at);
 
     let document = next.save_as(SaveFormat::Document);
     let reloaded = crate::Automerge::load(&document).unwrap();
@@ -303,6 +326,56 @@ fn check(root: &mut crate::AutoCommit, next: &mut AutoCommit, at: &str) {
     let mut reloaded = AutoCommit::load(&next.save()).unwrap();
     assert_eq!(reloaded.head_hashes(), next.head_hashes(), "{at}: reload");
     reloaded.edit(1);
+}
+
+fn check_fragments(expected: &[crate::Fragment], next: &mut AutoCommit, at: &str) {
+    let fragments = next.fragments(..);
+    assert_eq!(fragments.len(), expected.len(), "{at}: fragments");
+    assert_eq!(
+        fragments.iter().map(|f| f.meta.clone()).collect::<Vec<_>>(),
+        next.fragments_meta(..)
+    );
+    for fragment in fragments {
+        let meta = &fragment.meta;
+        let i = expected.binary_search_by_key(&meta.head, |f| f.head);
+        let expected = &expected[i.expect("a fragment the root has")];
+        assert_eq!(meta.level, expected.level, "{at}");
+        assert_eq!(meta.boundary, expected.boundary, "{at}");
+        assert_eq!(meta.checkpoints, expected.checkpoints, "{at}");
+        let mut members = next.change_ids_to_hashes(&meta.members).unwrap();
+        members.sort();
+        assert_eq!(members, expected.members, "{at}");
+        expected.parse_with_signatures(&fragment.bytes).unwrap();
+        assert_eq!(next.get_fragment(meta.head).as_ref(), Some(&fragment));
+    }
+}
+
+/// Any changes at all, bundled, are the same changes when read back.
+fn check_bundles(next: &mut AutoCommit, at: &str) {
+    use crate::change_graph::NodeIdx;
+    use crate::storage::{parse::Input, Chunk};
+
+    let doc = next.document();
+    let mut rng = Rng(doc.change_graph.len() as u64);
+    let sets: Vec<Vec<_>> = [2, 10, 50, 90]
+        .into_iter()
+        .map(|percent| {
+            let nodes = (0..doc.change_graph.len() as u32).map(NodeIdx);
+            nodes.filter(|_| rng.percent(percent)).collect()
+        })
+        .filter(|set: &Vec<_>| !set.is_empty())
+        .collect();
+    let bundles = doc.bundle_each(sets.clone());
+    for (set, bytes) in sets.iter().zip(bundles) {
+        let (_, Chunk::BundleNext(bundle)) = Chunk::parse(Input::new(&bytes)).unwrap() else {
+            panic!("expected a bundle");
+        };
+        let mut read = bundle.to_changes().unwrap();
+        let mut expected = doc.changes_at(&set.iter().copied().collect());
+        read.sort_by_key(Change::hash);
+        expected.sort_by_key(Change::hash);
+        assert_eq!(read, expected, "{at}: bundled changes");
+    }
 }
 
 fn run(seed: u64, steps: usize) {
@@ -341,7 +414,8 @@ fn run(seed: u64, steps: usize) {
                 let how = match rng.below(20) {
                     0..=9 => Delivery::Merge,
                     10..=14 => Delivery::MissingChanges,
-                    15..=17 => Delivery::OutOfOrder(seed),
+                    15..=16 => Delivery::OutOfOrder(seed),
+                    17..=18 => Delivery::Fragments,
                     _ => Delivery::WholeSave,
                 };
                 deliver(&mut root, from, i, how);

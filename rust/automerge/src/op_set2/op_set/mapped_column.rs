@@ -215,6 +215,10 @@ where
         }
     }
 
+    pub(crate) fn stored_iter(&self) -> hexane::Iter<'_, T> {
+        self.col.iter()
+    }
+
     #[inline]
     pub(crate) fn iter_range(&self, range: std::ops::Range<usize>) -> MappedIter<'_, T> {
         MappedIter {

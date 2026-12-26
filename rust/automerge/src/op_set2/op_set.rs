@@ -40,6 +40,8 @@ mod mark_index;
 mod marks;
 mod op_iter;
 mod op_query;
+mod row_copier;
+mod row_runs;
 mod run_head;
 mod top_op;
 mod visible;
@@ -59,6 +61,8 @@ pub(crate) use op_iter::{
     OpIter, ReadOpError, SuccIterIter, SuccWalker, ValueIter, WidthIter,
 };
 pub(crate) use op_query::{FixCounters, OpQuery, OpQueryTerm};
+pub(crate) use row_copier::RowCopier;
+pub(crate) use row_runs::{IdRun, RowRun, RowRuns, Steps};
 pub(crate) use top_op::{TopIter, TopOps};
 pub(crate) use visible::{VisIter, VisibleOpIter};
 
@@ -1661,6 +1665,25 @@ impl OpSet {
             )
             .skip(),
         )
+    }
+
+    /// Ranges holding the rows whose id counter, or one of whose
+    /// successors' counters, is in `counters`; two that are less than
+    /// `gap` apart are joined.
+    pub(crate) fn ctr_ranges(&self, counters: Range<usize>, gap: usize) -> Vec<Range<usize>> {
+        let mut ids = CtrWalker::new(&self.cols.id_ctr, counters.clone());
+        let mut succ = SuccWalker::new(self, counters);
+        let mut rows: Vec<_> = std::iter::from_fn(|| ids.next_range()).collect();
+        rows.extend(std::iter::from_fn(|| succ.next_range()));
+        rows.sort_unstable_by_key(|r| r.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(rows.len());
+        for r in rows {
+            match merged.last_mut() {
+                Some(last) if r.start < last.end + gap => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        merged
     }
 
     pub(crate) fn prop_range(&self, obj: &ObjId, prop: &str) -> Range<usize> {

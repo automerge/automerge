@@ -1,8 +1,8 @@
-use crate::hash_retention::HashRetention;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::change_graph::ChangeGraph;
-use crate::clock::{Clock, SeqClock};
+use crate::change_graph::{ChangeGraph, Members, NodeIdx};
+use crate::clock::SeqClock;
+use crate::hash_retention::HashRetention;
 use crate::op_set2::change::length_prefixed_bytes;
 use crate::op_set2::OpSet;
 use crate::signature::Signature;
@@ -10,8 +10,10 @@ use crate::storage::signatures::encode_signature;
 use crate::storage::{ChunkType, Header};
 use crate::ChangeHash;
 
-use super::ops::{OpWriter, UsedActors};
-use super::wire;
+use super::changes::ChangeWriter;
+use super::ops::{ActorMap, UsedActors};
+use super::walk::{write_ops, BundleOps};
+use super::{hint, wire};
 
 pub(super) fn column(save: impl FnOnce(&mut Vec<u8>) -> std::ops::Range<usize>) -> Vec<u8> {
     let mut out = Vec::new();
@@ -24,6 +26,7 @@ pub(super) fn column(save: impl FnOnce(&mut Vec<u8>) -> std::ops::Range<usize>) 
 ///
 /// Panics if `clock` covers no change, or covers a change but not its deps,
 /// or if a signature is for a change it does not cover.
+#[inline(never)]
 pub(crate) fn encode_history<H: HashRetention>(
     op_set: &OpSet,
     graph: &ChangeGraph<H>,
@@ -32,27 +35,159 @@ pub(crate) fn encode_history<H: HashRetention>(
     deflate: bool,
 ) -> Vec<u8> {
     let members = graph.members(graph.nodes_within(clock));
-    assert!(members.len() > 0, "a bundle needs a head");
-    let mut actors = UsedActors::new(op_set.actors.len());
-    let changes = members.write_changes(&mut actors);
-    let is_whole = members.len() == graph.len() && actors.is_every();
-    let (rows, actors, ops) = match is_whole {
-        true => (op_set.len(), actors.number(), op_set.save_as_bundle()),
-        false => {
-            let covered = graph.clock_from_seq_clock(clock);
-            let ops = write_ops(op_set, &covered, &mut actors);
-            let actors = actors.number();
-            let rows = ops.rows;
-            let ops = ops.finish(&actors);
-            (rows, actors, ops)
-        }
-    };
+    assert!(members.external().is_empty(), "a history has every dep");
+    let parts = parts_of_one(op_set, graph, &members);
+    encode(
+        op_set,
+        graph,
+        parts,
+        &|n| graph.hash(n),
+        signatures,
+        deflate,
+    )
+}
 
+fn parts_of_one<'a, 'g, H: HashRetention>(
+    op_set: &OpSet,
+    graph: &ChangeGraph<H>,
+    members: &'a Members<'g, H>,
+) -> Parts<'a, 'g, H> {
+    if members.len() == graph.len() {
+        let mut actors = UsedActors::new(op_set.actors.len());
+        let changes = members.write_changes(&mut actors);
+        if actors.is_every() {
+            return Parts {
+                members,
+                actors: actors.number(),
+                changes,
+                rows: op_set.len(),
+                ops: op_set.save_as_bundle(),
+            };
+        }
+    }
+    let mut parts = parts_of_each(op_set, graph, &[members]);
+    parts.pop().expect("one for each set")
+}
+
+/// Each of `sets` as a bundle chunk. `hash` must give the hash of any of their
+/// [`hashes_to_name`]. The ops are read only once however many there are,
+/// unless they share members.
+///
+/// Panics if one is empty.
+#[inline(never)]
+pub(crate) fn encode_each<H: HashRetention>(
+    op_set: &OpSet,
+    graph: &ChangeGraph<H>,
+    sets: &[Members<'_, H>],
+    hash: &dyn Fn(NodeIdx) -> ChangeHash,
+    deflate: bool,
+) -> Vec<Vec<u8>> {
+    let mut chunks = vec![Vec::new(); sets.len()];
+    for pass in disjoint_groups(sets) {
+        let members: Vec<_> = pass.iter().map(|i| &sets[*i]).collect();
+        for (i, parts) in pass.into_iter().zip(parts_of_each(op_set, graph, &members)) {
+            chunks[i] = encode(op_set, graph, parts, hash, Vec::new(), deflate);
+        }
+    }
+    chunks
+}
+
+/// No two of `sets` may share a member.
+fn parts_of_each<'a, 'g, H: HashRetention>(
+    op_set: &OpSet,
+    graph: &ChangeGraph<H>,
+    sets: &[&'a Members<'g, H>],
+) -> Vec<Parts<'a, 'g, H>> {
+    let (changes, mut bundles): (Vec<_>, Vec<_>) = sets
+        .iter()
+        .map(|members| {
+            let mut actors = UsedActors::new(op_set.actors.len());
+            let changes = members.write_changes(&mut actors);
+            (changes, BundleOps::new(actors))
+        })
+        .unzip();
+    write_ops(op_set, sets, &mut bundles);
+    let requests: Vec<_> = std::iter::zip(sets, &bundles)
+        .map(|(members, bundle)| hint::Request {
+            targets: &bundle.targets,
+            rows: &bundle.rows,
+            history: match bundle.targets.is_empty() {
+                true => None,
+                false => graph.history_of(members.nodes()),
+            },
+        })
+        .collect();
+    let hints = hint::hints(op_set, &requests);
+    let sets = sets.iter().zip(changes).zip(bundles).zip(hints);
+    sets.map(|(((members, changes), bundle), hints)| {
+        let actors = bundle.actors.number();
+        let hints = bundle.targets.iter().map(|t| t.row).zip(hints);
+        Parts {
+            members,
+            rows: bundle.ops.rows,
+            ops: bundle.ops.finish(&actors, hints),
+            actors,
+            changes,
+        }
+    })
+    .collect()
+}
+
+/// The changes whose hashes [`encode_each`] writes for `members`.
+pub(crate) fn hashes_to_name<'a, H: HashRetention>(
+    members: &'a Members<'_, H>,
+) -> impl Iterator<Item = NodeIdx> + 'a {
+    let named = members.named(true).into_iter().map(|(_, n)| n);
+    named.chain(members.external().iter().copied())
+}
+
+fn disjoint_groups<H: HashRetention>(sets: &[Members<'_, H>]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(Vec<usize>, HashSet<NodeIdx>)> = Vec::new();
+    for (i, members) in sets.iter().enumerate() {
+        let is_free = |seen: &HashSet<_>| !members.nodes().iter().any(|n| seen.contains(n));
+        let at = match groups.iter().position(|(_, seen)| is_free(seen)) {
+            Some(at) => at,
+            None => {
+                groups.push(Default::default());
+                groups.len() - 1
+            }
+        };
+        groups[at].0.push(i);
+        groups[at].1.extend(members.nodes());
+    }
+    groups.into_iter().map(|(indexes, _)| indexes).collect()
+}
+
+struct Parts<'a, 'g, H: HashRetention> {
+    members: &'a Members<'g, H>,
+    actors: ActorMap,
+    changes: ChangeWriter<'g>,
+    rows: usize,
+    /// In the order of [`wire::OP_COLS`].
+    ops: Vec<Vec<u8>>,
+}
+
+fn encode<H: HashRetention>(
+    op_set: &OpSet,
+    graph: &ChangeGraph<H>,
+    parts: Parts<'_, '_, H>,
+    hash: &dyn Fn(NodeIdx) -> ChangeHash,
+    signatures: Vec<(ChangeHash, Signature)>,
+    deflate: bool,
+) -> Vec<u8> {
+    let Parts {
+        members,
+        actors,
+        changes,
+        rows,
+        ops,
+    } = parts;
+    assert!(members.len() > 0, "a bundle needs a head");
     let mut signatures: HashMap<ChangeHash, Signature> = signatures.into_iter().collect();
     let mut named: Vec<_> = members
         .named(signatures.is_empty())
         .into_iter()
-        .map(|(i, n)| (i, graph.hash(n)))
+        .map(|(i, n)| (i, hash(n)))
         .collect();
     if !signatures.is_empty() {
         for (i, n) in members.order().iter().enumerate() {
@@ -73,11 +208,15 @@ pub(crate) fn encode_history<H: HashRetention>(
     for (_, hash) in &named {
         data.extend_from_slice(hash.as_bytes());
     }
-    let changes = wire::write_section(&wire::CHANGE_COLS, members.len(), &changes.finish(&actors));
+    let changes = changes.finish(&actors);
+    let changes = wire::write_section(&wire::CHANGE_COLS, members.len(), &changes);
     wire::encode_section(members.len(), &changes, deflate, &mut data);
     let ops = wire::write_section(&wire::OP_COLS, rows, &ops);
     wire::encode_section(rows, &ops, deflate, &mut data);
-    if !signatures.is_empty() {
+    let external = members.external();
+    if !external.is_empty() {
+        put_external(op_set, graph, external, &actors.table, hash, &mut data);
+    } else if !signatures.is_empty() {
         leb128::write::unsigned(&mut data, 0).unwrap();
     }
     for (_, hash) in &named {
@@ -97,13 +236,33 @@ pub(crate) fn encode_history<H: HashRetention>(
     out
 }
 
-fn write_ops<'a>(op_set: &'a OpSet, covered: &Clock, actors: &mut UsedActors) -> OpWriter<'a> {
-    let mut ops = OpWriter::default();
-    let mut succ = Vec::new();
-    for op in op_set.iter().filter(|op| covered.covers(&op.id)) {
-        succ.clear();
-        succ.extend(op.succ().filter(|id| covered.covers(id)));
-        ops.add(op, &succ, actors);
+/// `table` holds the document's index of each of the bundle's actors.
+fn put_external<H: HashRetention>(
+    op_set: &OpSet,
+    graph: &ChangeGraph<H>,
+    external: &[NodeIdx],
+    table: &[usize],
+    hash: &dyn Fn(NodeIdx) -> ChangeHash,
+    data: &mut Vec<u8>,
+) {
+    let ids: Vec<_> = external.iter().map(|n| graph.actor_seq(*n)).collect();
+    let mut missing: Vec<_> = ids.iter().map(|(actor, _)| *actor).collect();
+    missing.retain(|actor| table.binary_search(actor).is_err());
+    missing.sort_unstable();
+    missing.dedup();
+    let index = |actor: &usize| match table.binary_search(actor) {
+        Ok(i) => i as u64,
+        Err(_) => (table.len() + missing.binary_search(actor).unwrap()) as u64,
+    };
+
+    leb128::write::unsigned(data, external.len() as u64).unwrap();
+    leb128::write::unsigned(data, missing.len() as u64).unwrap();
+    for actor in &missing {
+        length_prefixed_bytes(&op_set.actors[*actor], data);
     }
-    ops
+    wire::put_uints(ids.iter().map(|(actor, _)| index(actor)), data);
+    wire::put_deltas(ids.iter().map(|(_, seq)| *seq as i64), data);
+    for n in external {
+        data.extend_from_slice(hash(*n).as_bytes());
+    }
 }

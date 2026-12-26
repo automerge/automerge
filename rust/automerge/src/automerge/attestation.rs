@@ -342,7 +342,7 @@ impl AttestationState {
         }
     }
 
-    pub(super) fn fragments<H: HashRetention, R: RangeBounds<usize>>(
+    pub(crate) fn fragments<H: HashRetention, R: RangeBounds<usize>>(
         &self,
         graph: &ChangeGraph<H>,
         authors: &Authors,
@@ -359,7 +359,7 @@ impl AttestationState {
         }
     }
 
-    pub(super) fn fragments_since<H: HashRetention, R: RangeBounds<usize>>(
+    pub(crate) fn fragments_since<H: HashRetention, R: RangeBounds<usize>>(
         &self,
         graph: &ChangeGraph<H>,
         authors: &Authors,
@@ -385,7 +385,7 @@ impl AttestationState {
         }
     }
 
-    pub(super) fn get_fragment<H: HashRetention>(
+    pub(crate) fn get_fragment<H: HashRetention>(
         &self,
         graph: &ChangeGraph<H>,
         authors: &Authors,
@@ -966,7 +966,12 @@ impl<H: HashRetention> Automerge<H> {
     /// In an attested document these are the frontier heads of the published
     /// prefix (excluding unpublished local drafts and unapplied pending
     /// groups). In an unattested document this returns [`Self::get_heads`].
-    pub fn published_heads(&self) -> Vec<ChangeHash> {
+    pub fn published_heads(&self) -> Vec<H::Name> {
+        let hashes = self.published_head_hashes();
+        hashes.iter().map(|hash| self.name_of(hash)).collect()
+    }
+
+    pub(crate) fn published_head_hashes(&self) -> Vec<ChangeHash> {
         let AttestationState::Attested(attested) = &self.attestation else {
             return self.head_hashes();
         };

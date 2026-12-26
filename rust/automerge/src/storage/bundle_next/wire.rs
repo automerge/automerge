@@ -283,6 +283,14 @@ pub(super) fn take_deltas(data: &[u8], n: usize) -> Result<(Vec<i64>, &[u8]), he
     Ok((column.iter().collect(), &data[len..]))
 }
 
+pub(super) fn put_uints(values: impl Iterator<Item = u64>, out: &mut Vec<u8>) {
+    let mut e = hexane::Encoder::<u64>::default();
+    for v in values {
+        e.append(v);
+    }
+    e.save_to(out);
+}
+
 pub(super) fn put_deltas(values: impl Iterator<Item = i64>, out: &mut Vec<u8>) {
     let mut e = hexane::DeltaEncoder::<i64>::default();
     for v in values {

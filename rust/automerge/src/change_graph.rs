@@ -28,7 +28,9 @@ use crate::{
 
 mod fragment;
 use fragment::FragmentCache;
+pub(crate) use fragment::NodeFragment;
 mod members;
+pub(crate) use members::Members;
 
 /// The graph of changes
 ///
@@ -823,11 +825,23 @@ impl<H: HashRetention> ChangeGraph<H> {
     }
 
     pub(crate) fn get_fragment(&self, head: ChangeHash) -> Option<Fragment> {
-        let n = self.nodes_by_hash.get(&head).copied()?;
-        if head.fragment_level() == 0 {
-            self.loose_commit(n)
-        } else {
-            self.fragment_cache.get_fragment(self, head)
+        let fragment = self.node_fragment(self.node_for_hash(&head)?)?;
+        Some(self.describe(&fragment))
+    }
+
+    /// The fragment `head` ends, if it is one of [`Self::node_fragments`].
+    pub(crate) fn listed_fragment(&self, head: NodeIdx) -> Option<NodeFragment> {
+        if self.level(head) == 0 && self.fragment_cache.covers(self, head) {
+            return None;
+        }
+        self.node_fragment(head)
+    }
+
+    /// The fragment `head` ends, unless a larger one superseded it.
+    pub(crate) fn node_fragment(&self, head: NodeIdx) -> Option<NodeFragment> {
+        match self.level(head) {
+            0 => Some(self.loose_change(head)),
+            _ => self.fragment_cache.cached_at(self, head),
         }
     }
 
@@ -855,7 +869,7 @@ impl<H: HashRetention> ChangeGraph<H> {
     pub(crate) fn get_historical_fragment(&self, head: ChangeHash) -> Option<Fragment> {
         let n = self.nodes_by_hash.get(&head).copied()?;
         if head.fragment_level() == 0 {
-            self.loose_commit(n)
+            Some(self.describe(&self.loose_change(n)))
         } else {
             self.fragment_cache.get_historical_fragment(self, head)
         }
@@ -881,27 +895,40 @@ impl<H: HashRetention> ChangeGraph<H> {
         self.nodes_by_hash.get(hash).map(|node| node.0)
     }
 
-    fn loose_commit(&self, n: NodeIdx) -> Option<Fragment> {
-        let head = self.hashes.get(n)?;
-        assert_eq!(head.fragment_level(), 0);
-        let boundary = self.parents(n).map(|p| self.hash(p)).collect();
-        let members = vec![head];
-        let checkpoints = vec![];
-        let level = head.fragment_level();
-        Some(Fragment {
+    fn loose_change(&self, n: NodeIdx) -> NodeFragment {
+        assert_eq!(self.level(n), 0);
+        NodeFragment {
+            head: n,
+            boundary: self.parents(n).collect(),
+            members: vec![n],
+        }
+    }
+
+    /// Panics if a hash of `fragment` was freed.
+    #[inline(never)]
+    pub(crate) fn describe(&self, fragment: &NodeFragment) -> Fragment {
+        let hashes = |nodes: &[NodeIdx]| nodes.iter().map(|n| self.hash(*n)).collect();
+        let head = self.hash(fragment.head);
+        let members: Vec<_> = hashes(&fragment.members);
+        let checkpoints = members
+            .iter()
+            .copied()
+            .filter(|h| *h != head && h.fragment_level() > 0)
+            .collect();
+        Fragment {
             head,
-            level,
-            boundary,
+            level: head.fragment_level(),
+            boundary: hashes(&fragment.boundary),
             checkpoints,
             members,
-        })
+        }
     }
 
     pub(crate) fn fragments<'a, R: RangeBounds<usize> + 'a>(
         &'a self,
         levels: R,
     ) -> impl Iterator<Item = Fragment> + 'a {
-        self.fragment_cache.fragments(self, levels)
+        self.fragments_filtered(levels, |_| true)
     }
 
     pub(crate) fn fragments_filtered<'a, R: RangeBounds<usize> + 'a>(
@@ -909,16 +936,18 @@ impl<H: HashRetention> ChangeGraph<H> {
         levels: R,
         include_head: impl Fn(&ChangeHash) -> bool + Copy + 'a,
     ) -> impl Iterator<Item = Fragment> + 'a {
-        self.fragment_cache
-            .fragments_matching(self, levels, move |head| include_head(&head))
+        self.node_fragments(levels, move |head| include_head(&self.hash(head)))
+            .map(|f| self.describe(&f))
     }
 
-    fn fragment_content<'a>(
+    /// The fragments covering this history at `levels` whose heads pass
+    /// `include`, newest first.
+    pub(crate) fn node_fragments<'a, R: RangeBounds<usize> + 'a>(
         &'a self,
-        node: NodeIdx,
-        clock: &'a SeqClock,
-    ) -> impl Iterator<Item = ChangeHash> + 'a {
-        self.bfs_until_clock([node], clock).map(|n| self.hash(n))
+        levels: R,
+        include: impl Fn(NodeIdx) -> bool + 'a,
+    ) -> impl Iterator<Item = NodeFragment> + 'a {
+        self.fragment_cache.matching(self, levels, include)
     }
 
     fn bfs_until_clock<'a, I>(
@@ -1257,6 +1286,13 @@ impl<H: HashRetention> ChangeGraph<H> {
 
     pub(crate) fn clock_at_nodes(&self, nodes: BTreeSet<NodeIdx>) -> Clock {
         self.clock_from_seq_clock(&self.calculate_clock(nodes))
+    }
+
+    /// The ops of `nodes` and all they build on, or `None` if that is every
+    /// op.
+    pub(crate) fn history_of(&self, nodes: &[NodeIdx]) -> Option<Clock> {
+        let clock = self.calculate_clock(nodes.iter().copied().collect());
+        (!self.is_all_within(&clock)).then(|| self.clock_from_seq_clock(&clock))
     }
 
     pub(crate) fn seq_clock_for_heads(&self, heads: &[ChangeHash]) -> SeqClock {

@@ -172,8 +172,59 @@ fn converting_keeps_the_cursors_isolation_and_write_frontier() {
     assert_eq!(audit.diff_incremental(), patches);
     assert_eq!(again.diff_incremental(), patches);
     let saved = next.save_incremental();
-    assert_eq!(audit.save_incremental(), saved);
     assert_eq!(again.save_incremental(), saved);
+    let mut base = next.fork_at(&ids).unwrap();
+    base.load_incremental(&saved).unwrap();
+    assert_eq!(base.get_heads(), next.doc.get_heads());
+    let mut base = base.fork_at(&ids).unwrap();
+    base.load_incremental(&audit.save_incremental()).unwrap();
+    assert_eq!(base.get_heads(), next.doc.get_heads());
+}
+
+#[test]
+fn changes_after_any_point_are_one_bundle() {
+    let _small = SmallFragments::new(3);
+    let mut next = doc(0);
+    let ids = commit(&mut next, LONG);
+    assert!(freed(&mut next) > LONG / 2);
+    for known in [1, 7, 50, 121, LONG] {
+        let bytes = next.save_after(&ids[known - 1..known]).unwrap();
+        assert_eq!(bytes.is_empty(), known == LONG);
+        let mut peer = next.fork_at(&ids[known - 1..known]).unwrap();
+        peer.load_incremental(&bytes).unwrap();
+        assert_eq!(peer.get_heads(), next.get_heads());
+        assert_eq!(peer.save(), next.save());
+    }
+}
+
+#[test]
+fn fragments_since_a_point_bring_a_peer_at_it_up_to_date() {
+    let _small = SmallFragments::new(3);
+    let mut next = doc(0);
+    let ids = commit(&mut next, LONG);
+    let all = next.fragments(..);
+    assert!(all.len() < LONG / 4);
+    assert_eq!(next.fragments_since(&[], ..).unwrap(), all);
+    let largest = all.iter().map(|f| f.meta.level).max().unwrap();
+    let mut by_level = Vec::new();
+    for level in 0..=largest {
+        by_level.extend(next.fragments(level..=level));
+    }
+    assert_eq!(by_level.len(), all.len());
+
+    for known in [1, 7, 50, 121, LONG] {
+        let known = &ids[known - 1..known];
+        let fragments = next.fragments_since(known, ..).unwrap();
+        let metas: Vec<_> = fragments.iter().map(|f| f.meta.clone()).collect();
+        assert_eq!(next.fragments_since_meta(known, ..).unwrap(), metas);
+        let mut peer = next.fork_at(known).unwrap();
+        for fragment in &fragments {
+            peer.load_incremental(&fragment.bytes).unwrap();
+        }
+        assert_eq!(peer.get_heads(), next.get_heads());
+    }
+    assert_invalid_id!(next.fragments_since(&[unknown_id()], ..));
+    assert_eq!(next.get_fragment(ChangeHash([7; 32])), None);
 }
 
 #[test]
@@ -282,13 +333,129 @@ impl AutoCommit {
 #[test]
 fn an_attested_document_keeps_every_hash() {
     let _small = SmallFragments::new(3);
-    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-    let author = crate::Author::from(key.verifying_key().to_bytes().to_vec());
-    let mut next = AutoCommit::from_config(Config::default().attested(author).unwrap());
+    let mut next = AutoCommit::from_config(attested().0);
     commit(&mut next, LONG);
     assert_eq!(freed(&mut next), 0);
     let audit = next.clone().into_audit().unwrap();
     assert_eq!(freed(&mut audit.into_next().unwrap()), 0);
+}
+
+#[test]
+fn only_listed_fragments_are_found_by_head() {
+    let _small = SmallFragments::new(3);
+    let mut other = doc(1);
+    commit(&mut other, 40);
+    let mut next = doc(0);
+    next.merge(&mut other).unwrap();
+    commit(&mut next, LONG);
+
+    let mut listed = next.fragments(..);
+    let mut heads: Vec<_> = next.get_changes(&[]).unwrap();
+    let mut found = next.get_fragments(&heads.iter().map(Change::hash).collect::<Vec<_>>());
+    listed.sort_by_key(|f| f.meta.head);
+    found.sort_by_key(|f| f.meta.head);
+    assert_eq!(found, listed);
+    heads.retain(|c| listed.iter().all(|f| f.meta.head != c.hash()));
+    assert!(!heads.is_empty());
+    for change in heads {
+        assert_eq!(next.get_fragment_meta(change.hash()), None);
+    }
+}
+
+fn attested() -> (Config, ed25519_dalek::SigningKey) {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let author = crate::Author::from(key.verifying_key().to_bytes().to_vec());
+    (Config::default().attested(author).unwrap(), key)
+}
+
+fn sign(doc: &mut AutoCommit, key: &ed25519_dalek::SigningKey, except: &[ChangeHash]) {
+    use ed25519_dalek::Signer;
+    let requests = doc.signing_requests().unwrap();
+    let signed = requests
+        .iter()
+        .filter(|r| !except.contains(&r.hash()))
+        .map(|request| {
+            let message = crate::signature::signing_message(&request.hash());
+            let signature = key.sign(&message).to_bytes();
+            let signature = crate::signature::ed25519::Signature::from_bytes(signature);
+            (request.hash(), signature)
+        });
+    let signed: Vec<_> = signed.collect();
+    doc.insert_signatures(signed);
+}
+
+#[test]
+#[allow(deprecated)]
+fn reading_fragments_leaves_an_open_transaction_alone() {
+    let _small = SmallFragments::new(3);
+    let mut next = doc(5);
+    let list = next.put_object(ROOT, "list", ObjType::List).unwrap();
+    commit(&mut next, LONG);
+    let head = next.get_head_hashes()[0];
+    let read = |doc: &AutoCommit| {
+        let heads: Vec<_> = doc.fragments_meta(..).iter().map(|f| f.head).collect();
+        let one = (doc.get_fragment(head), doc.get_fragment_meta(head));
+        (doc.fragments(..), doc.get_fragments(&heads), one)
+    };
+    let before = read(&next);
+    // One actor sorts before the other's, the other after.
+    for n in [1, 9] {
+        let mut next = next.clone();
+        next.set_actor(actor(n)).unwrap();
+        next.put(ROOT, "n", "other").unwrap();
+        next.insert(&list, 0, 1).unwrap();
+        next.delete(ROOT, "list").unwrap();
+        assert_eq!(read(&next), before);
+        assert_eq!(next.pending_ops(), 3);
+        next.commit().unwrap();
+        next.into_audit().unwrap();
+    }
+}
+
+#[test]
+fn signed_changes_are_not_shared_before_they_are_published() {
+    // Signing the end of a larger fragment would publish all of it.
+    let _all_loose = SmallFragments::new(64);
+    let (config, key) = attested();
+    let mut next = AutoCommit::from_config(config);
+    let first = commit(&mut next, 1).remove(0);
+    commit(&mut next, 9);
+    let first = next.change_id_to_hash(&first).unwrap();
+    sign(&mut next, &key, &[first]);
+    assert_eq!(next.published_heads(), []);
+    assert_eq!(next.fragments(..), []);
+    assert_eq!(next.fragments_since(&[], ..).unwrap(), []);
+    let head = next.get_head_hashes()[0];
+    assert_eq!(next.get_fragment(head), None);
+
+    sign(&mut next, &key, &[]);
+    assert_eq!(next.published_heads(), next.get_heads());
+    assert!(next.get_fragment(head).is_some());
+}
+
+#[test]
+fn an_attested_document_shares_only_signed_fragments() {
+    let _small = SmallFragments::new(3);
+    let (config, key) = attested();
+    let mut next = AutoCommit::from_config(config.clone());
+    let ids = commit(&mut next, 60);
+    assert_eq!(next.fragments(..), []);
+
+    sign(&mut next, &key, &[]);
+    let fragments = next.fragments(..);
+    commit(&mut next, 1);
+    assert_eq!(next.fragments(..), fragments);
+    assert!(next.fragments_since(&ids[59..], ..).unwrap().is_empty());
+
+    let mut peer = AutoCommit::from_config(config);
+    for fragment in &fragments {
+        assert_eq!(
+            next.get_fragment(fragment.meta.head).as_ref(),
+            Some(fragment)
+        );
+        peer.load_incremental(&fragment.bytes).unwrap();
+    }
+    assert_eq!(peer.get_heads(), ids[59..]);
 }
 
 #[test]

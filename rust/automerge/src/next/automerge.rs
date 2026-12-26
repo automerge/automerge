@@ -44,19 +44,23 @@ impl Automerge {
         self.load_incremental_with(data, Self::load_with_options)
     }
 
-    /// Save the changes which are not in the history of `heads`.
+    /// Save the changes which are not in the history of `heads`, or nothing if
+    /// there are none.
     pub fn save_after(&self, heads: &[ChangeId]) -> Result<Vec<u8>, AutomergeError> {
         if self.attestation.is_attested() {
             let mut groups = self.published_groups(&self.change_ids_to_hashes(heads)?);
             groups.reverse();
             return Ok(self.encode_published_groups(groups));
         }
-        let changes = self.get_changes(heads)?;
-        Ok(changes
-            .iter()
-            .flat_map(|c| c.raw_bytes())
-            .copied()
-            .collect())
+        self.check_ids(heads)?;
+        let clock = self.change_graph.calculate_clock(self.nodes_named(heads));
+        let missing: Vec<_> = self
+            .change_graph
+            .nodes_outside(&clock)
+            .into_iter()
+            .collect();
+        let missing = (!missing.is_empty()).then_some(missing);
+        Ok(self.bundle_each(missing).pop().unwrap_or_default())
     }
 
     /// Start a transaction isolated at the given heads.
@@ -357,18 +361,18 @@ impl Automerge {
         node.ok_or_else(|| AutomergeError::InvalidChangeId(id.clone()))
     }
 
-    fn id_at(&self, node: NodeIdx) -> ChangeId {
+    pub(super) fn id_at(&self, node: NodeIdx) -> ChangeId {
         HashRetention::name(&self.change_graph, &self.ops.actors, node)
     }
 
-    fn rebuild_hashes(&self, nodes: &BTreeSet<NodeIdx>) -> HashMap<NodeIdx, ChangeHash> {
+    pub(super) fn rebuild_hashes(&self, nodes: &BTreeSet<NodeIdx>) -> HashMap<NodeIdx, ChangeHash> {
         ChangeCollector::for_nodes(&self.ops, &self.change_graph, nodes)
             .into_iter()
             .map(|(node, change)| (node, change.hash()))
             .collect()
     }
 
-    fn changes_at(&self, nodes: &BTreeSet<NodeIdx>) -> Vec<Change> {
+    pub(super) fn changes_at(&self, nodes: &BTreeSet<NodeIdx>) -> Vec<Change> {
         ChangeCollector::for_nodes(&self.ops, &self.change_graph, nodes)
             .into_iter()
             .map(|(_, change)| change)

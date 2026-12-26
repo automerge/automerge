@@ -1,4 +1,4 @@
-use super::run_head::RunHead;
+use super::run_head::{Rle, RunHead};
 use super::{Columns, CounterIndex, MappedIter};
 use crate::actor::{ActorRefs, ActorRemoval, ActorShift, HasActorIndices};
 use crate::clock::Clock;
@@ -219,8 +219,8 @@ pub(crate) struct Indexes {
 /// Object ranges from the obj_actor / obj_ctr run streams. Errors if an id
 /// is half null or the ids are not strictly increasing.
 struct ObjRunWalk<'a> {
-    actor: RunHead<'a, Option<ActorIdx>, MappedIter<'a, Option<ActorIdx>>>,
-    ctr: RunHead<'a, Option<u32>, hexane::Iter<'a, Option<u32>>>,
+    actor: RunHead<Rle<'a, Option<ActorIdx>, MappedIter<'a, Option<ActorIdx>>>>,
+    ctr: RunHead<Rle<'a, Option<u32>, hexane::Iter<'a, Option<u32>>>>,
     pos: usize,
     prev: Option<ObjId>,
 }
@@ -228,8 +228,8 @@ struct ObjRunWalk<'a> {
 impl<'a> ObjRunWalk<'a> {
     fn new(cols: &'a Columns) -> Self {
         Self {
-            actor: RunHead::new(cols.obj_actor.iter(), "obj_actor"),
-            ctr: RunHead::new(cols.obj_ctr.iter(), "obj_ctr"),
+            actor: RunHead::rle(cols.obj_actor.iter(), "obj_actor"),
+            ctr: RunHead::rle(cols.obj_ctr.iter(), "obj_ctr"),
             pos: 0,
             prev: None,
         }
@@ -827,8 +827,8 @@ impl ElemBounds<'_> {
 }
 
 struct BoundaryIter<'a> {
-    inserts: RunHead<'a, bool, hexane::Iter<'a, bool>>,
-    keys: RunHead<'a, Option<String>, hexane::Iter<'a, Option<String>>>,
+    inserts: RunHead<Rle<'a, bool, hexane::Iter<'a, bool>>>,
+    keys: RunHead<Rle<'a, Option<String>, hexane::Iter<'a, Option<String>>>>,
     /// items owed to each stream by objects that did not consult it
     insert_owed: usize,
     keys_owed: usize,
@@ -851,8 +851,8 @@ struct BoundaryIter<'a> {
 impl<'a> BoundaryIter<'a> {
     fn new(cols: &'a Columns, elem: Option<ElemBounds<'a>>) -> Self {
         Self {
-            inserts: RunHead::new(cols.insert.values().iter(), "insert"),
-            keys: RunHead::new(cols.key_str.iter(), "key_str"),
+            inserts: RunHead::rle(cols.insert.values().iter(), "insert"),
+            keys: RunHead::rle(cols.key_str.iter(), "key_str"),
             insert_owed: 0,
             keys_owed: 0,
             seq: false,
@@ -975,9 +975,9 @@ impl<'a> BoundaryIter<'a> {
 }
 
 struct IndexIter<'a> {
-    action: RunHead<'a, Action, hexane::Iter<'a, Action>>,
-    meta: RunHead<'a, ValueMeta, hexane::Iter<'a, ValueMeta>>,
-    succ: RunHead<'a, u32, hexane::Iter<'a, u32>>,
+    action: RunHead<Rle<'a, Action, hexane::Iter<'a, Action>>>,
+    meta: RunHead<Rle<'a, ValueMeta, hexane::Iter<'a, ValueMeta>>>,
+    succ: RunHead<Rle<'a, u32, hexane::Iter<'a, u32>>>,
     /// absolute succ-column offset at the current position
     succ_prefix: u64,
     /// absolute raw value byte offset at the current position
@@ -1011,9 +1011,9 @@ struct IndexRun {
 impl<'a> IndexIter<'a> {
     fn new(cols: &'a Columns) -> Self {
         Self {
-            action: RunHead::new(cols.action.iter(), "action"),
-            meta: RunHead::new(cols.value_meta.values().iter(), "value_meta"),
-            succ: RunHead::new(cols.succ_count.values().iter(), "succ_count"),
+            action: RunHead::rle(cols.action.iter(), "action"),
+            meta: RunHead::rle(cols.value_meta.values().iter(), "value_meta"),
+            succ: RunHead::rle(cols.succ_count.values().iter(), "succ_count"),
             succ_prefix: 0,
             raw_prefix: 0,
         }
