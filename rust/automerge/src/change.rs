@@ -340,8 +340,10 @@ impl From<&Change> for crate::ExpandedChange {
             .cloned()
             .enumerate()
             .collect::<std::collections::HashMap<_, _>>();
-        let operations = c
-            .iter_ops()
+        // `iter_ops` has no size hint, so collecting would grow the `Vec` by doubling. That can ask
+        // for almost twice the memory the ops need, which overflows on 32-bit targets.
+        let mut operations = Vec::with_capacity(c.len());
+        c.iter_ops()
             .map(|o| crate::legacy::Op {
                 action: crate::legacy::OpType::from_parts(crate::legacy::OpTypeParts {
                     action: o.action,
@@ -383,7 +385,7 @@ impl From<&Change> for crate::ExpandedChange {
                     .map(|p| crate::legacy::OpId::new(p.counter(), actors.get(&p.actor()).unwrap()))
                     .collect(),
             })
-            .collect::<Vec<_>>();
+            .for_each(|op| operations.push(op));
         crate::ExpandedChange {
             operations,
             actor_id: actors.get(&0).unwrap().clone(),
@@ -442,8 +444,19 @@ fn decode_author_footer<'a>(mut buff: &'a [u8]) -> Option<Author<'a>> {
 #[cfg(test)]
 mod tests {
     use super::{decode_author_footer, encode_author_footer};
-    use crate::Author;
+    use crate::transaction::Transactable;
+    use crate::{Author, AutoCommit, ObjType, ROOT};
     use proptest::prelude::*;
+
+    #[test]
+    fn decode_allocates_exactly_one_slot_per_op() {
+        let mut doc = AutoCommit::new();
+        let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+        doc.splice_text(&text, 0, 0, &"a".repeat(1024)).unwrap();
+        let expanded = doc.get_last_local_change().unwrap().decode();
+        assert_eq!(expanded.operations.len(), 1025);
+        assert_eq!(expanded.operations.capacity(), 1025);
+    }
 
     /// Author byte lengths that cross the leb128 single-byte boundary
     /// (127/128), so the length prefix is sometimes multi-byte.
