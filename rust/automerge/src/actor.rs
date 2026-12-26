@@ -26,4 +26,4 @@ mod table;
 pub(crate) use index::ActorIndexed;
 pub(crate) use list::ActorList;
 pub(crate) use reference::{ActorRefs, HasActorIndices, NoActorIndices};
-pub(crate) use table::{ActorInsert, ActorRemoval, ActorShift, ActorTable, UnsortedActors};
+pub(crate) use table::{ActorRemoval, ActorShift, ActorTable, UnsortedActors};

@@ -1,9 +1,12 @@
 //! Unit tests for [`CounterIndex`]'s set of methods.
 
-use crate::op_set2::op::{ChangeOp, OpBuilder, SuccInsert, SuccessorValue};
+use crate::op_set2::meta::ValueMeta;
+use crate::op_set2::op::{OpBuilder, OpLike, SuccInsert};
 use crate::op_set2::op_set::counter_index::CounterIndex;
-use crate::op_set2::types::{Action, KeyRef, ScalarValue};
-use crate::types::{ObjId, OpId};
+use crate::op_set2::op_set::{MarkIndexBuilder, ObjInfo};
+use crate::op_set2::types::{Action, ActorIdx, KeyRef, ScalarValue};
+use crate::types::{ObjId, OpId, SequenceType};
+use crate::TextEncoding;
 use proptest::prelude::*;
 use std::borrow::Cow;
 
@@ -11,14 +14,97 @@ fn id(counter: u64, actor: usize) -> OpId {
     OpId::new(counter, actor)
 }
 
-/// A `Set` op at `ROOT["k"]` with the given value and successors.
-fn op(id: OpId, value: ScalarValue<'static>, succ: Vec<SuccessorValue>) -> ChangeOp {
-    ChangeOp {
+#[derive(Clone, Copy, Debug)]
+struct Succ {
+    id: OpId,
+    inc: Option<i64>,
+    masked: bool,
+}
+
+/// A `Set` op at `ROOT["k"]` carrying successors, as the index sees it.
+#[derive(Debug)]
+struct TestOp {
+    bld: OpBuilder<'static>,
+    succ: Vec<Succ>,
+}
+
+impl OpLike for TestOp {
+    type SuccIter<'b> = Box<dyn ExactSizeIterator<Item = OpId> + 'b>;
+
+    fn id(&self) -> OpId {
+        self.bld.id
+    }
+    fn obj(&self) -> ObjId {
+        self.bld.obj
+    }
+    fn action(op: &Self) -> Action {
+        op.bld.action
+    }
+    fn key_str(op: &Self) -> Option<&str> {
+        match &op.bld.key {
+            KeyRef::Map(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn key(&self) -> KeyRef<'_> {
+        self.bld.key.clone()
+    }
+    fn raw_value(&self) -> Option<Cow<'_, [u8]>> {
+        self.bld.value.as_raw()
+    }
+    fn meta_value(&self) -> ValueMeta {
+        ValueMeta::from(&self.bld.value)
+    }
+    fn insert(op: &Self) -> bool {
+        op.bld.insert
+    }
+    fn expand(op: &Self) -> bool {
+        op.bld.expand
+    }
+    fn succ(&self) -> Self::SuccIter<'_> {
+        Box::new(self.succ.iter().map(|s| s.id))
+    }
+    fn succ_inc(op: &Self) -> Box<dyn Iterator<Item = Option<i64>> + '_> {
+        Box::new(op.succ.iter().map(|s| s.inc))
+    }
+    fn counter_total(op: &Self) -> Option<i64> {
+        match op.bld.value {
+            ScalarValue::Counter(base) => Some(
+                op.succ
+                    .iter()
+                    .filter(|s| !s.masked)
+                    .filter_map(|s| s.inc)
+                    .fold(base, i64::wrapping_add),
+            ),
+            _ => None,
+        }
+    }
+    fn mark_name(op: &Self) -> Option<&str> {
+        op.bld.mark_name.as_deref()
+    }
+    fn mark_index(_: &Self) -> Option<MarkIndexBuilder> {
+        None
+    }
+    fn width(_: &Self, _: SequenceType, _: TextEncoding) -> u64 {
+        1
+    }
+    fn visible(op: &Self) -> bool {
+        op.succ.iter().all(|s| s.masked || s.inc.is_some())
+    }
+    fn obj_info(&self) -> Option<ObjInfo> {
+        None
+    }
+    fn id_actor(op: &Self) -> ActorIdx {
+        op.bld.id.actoridx()
+    }
+    fn id_ctr(op: &Self) -> i64 {
+        op.bld.id.icounter()
+    }
+}
+
+fn op(id: OpId, value: ScalarValue<'static>, succ: Vec<Succ>) -> TestOp {
+    TestOp {
         succ,
-        pos: None,
-        subsort: 0,
-        conflicted: false,
-        masked: false,
         bld: OpBuilder {
             id,
             obj: ObjId::root(),
@@ -33,24 +119,28 @@ fn op(id: OpId, value: ScalarValue<'static>, succ: Vec<SuccessorValue>) -> Chang
     }
 }
 
-fn counter(id: OpId, base: i64, succ: Vec<SuccessorValue>) -> ChangeOp {
+fn counter(id: OpId, base: i64, succ: Vec<Succ>) -> TestOp {
     op(id, ScalarValue::Counter(base), succ)
 }
 
-fn string(id: OpId) -> ChangeOp {
+fn string(id: OpId) -> TestOp {
     op(id, ScalarValue::str("s"), vec![])
 }
 
-fn inc(id: OpId, n: i64) -> SuccessorValue {
-    SuccessorValue::new(id, Some(n), false)
+fn succ(id: OpId, inc: Option<i64>, masked: bool) -> Succ {
+    Succ { id, inc, masked }
 }
 
-fn masked_inc(id: OpId, n: i64) -> SuccessorValue {
-    SuccessorValue::new(id, Some(n), true)
+fn inc(id: OpId, n: i64) -> Succ {
+    succ(id, Some(n), false)
 }
 
-fn delete(id: OpId) -> SuccessorValue {
-    SuccessorValue::new(id, None, false)
+fn masked_inc(id: OpId, n: i64) -> Succ {
+    succ(id, Some(n), true)
+}
+
+fn delete(id: OpId) -> Succ {
+    succ(id, None, false)
 }
 
 /// A `SuccInsert` targeting the op at `pos`; only `pos`, `inc` and `masked`
@@ -163,7 +253,7 @@ fn splice_inserts_at_position_and_shifts_later_slots() {
 fn splice_with_del_removes_slots() {
     let mut index = CounterIndex::from_values(vec![Some(1), None, Some(3), Some(4)]);
 
-    index.splice(1, 2, std::iter::empty::<&ChangeOp>());
+    index.splice(1, 2, std::iter::empty::<&TestOp>());
 
     assert_eq!(totals(&index), vec![Some(1), Some(4)]);
 }
@@ -328,7 +418,7 @@ proptest! {
         let succs: Vec<_> = shapes
             .iter()
             .enumerate()
-            .map(|(i, &(inc, m))| SuccessorValue::new(id(i as u64 + 2, 0), inc, m))
+            .map(|(i, &(inc, m))| succ(id(i as u64 + 2, 0), inc, m))
             .collect();
 
         let mut spliced = CounterIndex::new();
@@ -357,7 +447,7 @@ proptest! {
         let initial: Vec<_> = before.iter().chain(&removed).chain(&after).copied().collect();
         let mut index = CounterIndex::from_values(initial);
 
-        let ops: Vec<ChangeOp> = added
+        let ops: Vec<TestOp> = added
             .iter()
             .enumerate()
             .map(|(i, v)| match v {

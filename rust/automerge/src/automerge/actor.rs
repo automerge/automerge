@@ -4,7 +4,6 @@
 //! [`ActorMaintenance::insert`] or [`ActorMaintenance::remove`] to update all
 //! affected actor indices together.
 
-use crate::actor::ActorInsert;
 use crate::author::Authors;
 use crate::change_graph::ChangeGraph;
 use crate::op_set2::OpSet;
@@ -47,19 +46,15 @@ impl<'a> ActorMaintenance<'a> {
         }
     }
 
-    /// Ensure an actor is present, shifting all affected indices if inserted.
-    pub(super) fn insert(&mut self, actor: ActorId) -> usize {
-        match self.ops.insert_actor(actor) {
-            ActorInsert::Existing(index) => index,
-            ActorInsert::Inserted(shift) => {
-                self.graph.insert_actor(&shift);
-                self.local_actor.shift(&shift);
-                self.authors.insert_actor(&shift);
-                self.visibility.insert_actor(&shift);
-                self.attestation.insert_actor(&shift);
-                shift.index()
-            }
-        }
+    pub(super) fn insert(&mut self, actors: impl IntoIterator<Item = ActorId>) {
+        let Some(shift) = self.ops.insert_actors(actors) else {
+            return;
+        };
+        self.graph.insert_actor(&shift);
+        self.local_actor.shift(&shift);
+        self.authors.insert_actor(&shift);
+        self.visibility.insert_actor(&shift);
+        self.attestation.insert_actor(&shift);
     }
 
     /// Remove an actor with no changes in the document from all indexed state.

@@ -1140,6 +1140,27 @@ impl PreparedAdmission {
             .include_hashes(attested.graph, self.plan.published_member_hashes);
         attested.state.reclaim_covered(attested.graph);
         attested.state.remove_published_drafts(attested.graph);
+        Self::keep_pending(
+            self.candidates,
+            &self.plan.remaining_candidate_indices,
+            attested,
+        );
+    }
+
+    /// Drop the groups this admission selected, applying none of them.
+    pub(super) fn discard_selected(self, attested: &mut AttestedDocument<'_>) {
+        Self::keep_pending(
+            self.candidates,
+            &self.plan.remaining_candidate_indices,
+            attested,
+        );
+    }
+
+    fn keep_pending(
+        candidates: Vec<CandidateGroup>,
+        remaining: &HashSet<usize>,
+        attested: &mut AttestedDocument<'_>,
+    ) {
         let incoming = Incoming {
             graph: attested.graph,
             ops: attested.ops,
@@ -1147,9 +1168,8 @@ impl PreparedAdmission {
             state: attested.state,
         };
         let mut pending = PendingGroups::default();
-        for (index, candidate) in self.candidates.into_iter().enumerate() {
-            if self.plan.remaining_candidate_indices.contains(&index)
-                && incoming.pending_group_remains_viable(&candidate.group)
+        for (index, candidate) in candidates.into_iter().enumerate() {
+            if remaining.contains(&index) && incoming.pending_group_remains_viable(&candidate.group)
             {
                 pending.push_dedup(candidate.group);
             }

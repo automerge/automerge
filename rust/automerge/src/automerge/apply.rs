@@ -1,16 +1,17 @@
 //! Coordinate incoming change validation and application.
 //!
 //! [`Automerge::apply_changes_batch`] stages validated changes and
-//! applies causally ready history. Operation conversion, walking, and installation
-//! are handled by [`BatchApply`].
+//! applies causally ready history. Operation conversion and application are
+//! handled by [`BatchApply`].
 
 use std::collections::{HashMap, HashSet};
 
+use crate::clock::Clock;
 use crate::op_set2::change::batch::BatchApply;
 use crate::signature::error::AttestationError;
 use crate::staging::{ChangeBatch, StagedChanges};
 use crate::types::is_valid_timestamp;
-use crate::{ActorId, AutomergeError, Change, ChangeHash, Fragment};
+use crate::{ActorId, AutomergeError, Change, Fragment};
 
 use super::view::Mask;
 use super::{ActorMaintenance, AuthorRegistration, Automerge, History, HistoryUpdate};
@@ -87,24 +88,19 @@ impl Automerge {
         self.attestation
             .when_attested(|| Err(AttestationError::UnauthenticatedChanges))?;
 
-        let mut seen: HashSet<ChangeHash> = self.staged.iter().map(Change::hash).collect();
-        let mut actor_seqs: HashMap<ActorId, HashSet<u64>> = HashMap::new();
-        let mut actor_author: HashSet<ActorId> = HashSet::new();
-
-        for change in self.staged.iter() {
-            actor_seqs
-                .entry(change.actor_id().clone())
-                .or_default()
-                .insert(change.seq());
-            if change.author().is_some() {
-                actor_author.insert(change.actor_id().clone());
-            }
-        }
-
+        let mut actors_with_author: HashSet<ActorId> = self
+            .staged
+            .iter()
+            .filter(|change| change.author().is_some())
+            .map(|change| change.actor_id().clone())
+            .collect();
         let mut incoming = ChangeBatch::new();
         for change in changes {
             let hash = change.hash();
-            if self.change_graph.has_change(&hash) || seen.contains(&hash) {
+            if self.change_graph.has_change(&hash)
+                || self.staged.has_hash(&hash)
+                || incoming.has_hash(&hash)
+            {
                 continue;
             }
             if self.has_actor_seq(&change) {
@@ -112,16 +108,13 @@ impl Automerge {
                     .remove_actor_branch_from(change.actor_id(), change.seq().saturating_add(1));
                 return Err(AutomergeError::duplicate_seq(&change));
             }
-            if actor_seqs
-                .get(change.actor_id())
-                .is_some_and(|seqs| seqs.contains(&change.seq()))
-            {
+            if self.staged.has_actor_seq(&change) || incoming.has_actor_seq(&change) {
                 return Err(AutomergeError::duplicate_seq(&change));
             }
             // TODO(finto): Refactor with BatchBuilder pattern
             if change.author().is_some()
                 && (self.get_author_for_actor(change.actor_id()).is_some()
-                    || actor_author.contains(change.actor_id()))
+                    || !actors_with_author.insert(change.actor_id().clone()))
             {
                 return Err(AutomergeError::duplicate_author(&change));
             }
@@ -130,15 +123,6 @@ impl Automerge {
             }
             if !is_valid_timestamp(change.timestamp()) {
                 return Err(AutomergeError::InvalidTimestamp(change.timestamp()));
-            }
-
-            seen.insert(hash);
-            actor_seqs
-                .entry(change.actor_id().clone())
-                .or_default()
-                .insert(change.seq());
-            if change.author().is_some() {
-                actor_author.insert(change.actor_id().clone());
             }
             incoming.push(change)?;
         }
@@ -150,41 +134,69 @@ impl Automerge {
                     .extend_with_fragments(incoming, fragments, &self.change_graph);
             }
         }
-        self.apply_ready();
-        Ok(())
+        self.apply_ready()
     }
 
-    fn apply_ready(&mut self) {
+    /// A batch that fails is dropped, rather than kept to fail every later
+    /// apply and be saved as an orphan.
+    fn apply_ready(&mut self) -> Result<(), AutomergeError> {
         let mut staged = std::mem::replace(&mut self.staged, StagedChanges::new());
         let prepared = staged.prepare(&self.change_graph);
         let changes = prepared.changes().to_vec();
-        let completed = changes.iter().map(|c| c.hash()).collect::<HashSet<_>>();
-        self.apply_prepared_changes(changes);
-        staged.remove_completed(&completed, &self.change_graph);
+        let attempted = changes.iter().map(|c| c.hash()).collect::<HashSet<_>>();
+        let result = self.apply_prepared_changes(changes);
+        match result {
+            Ok(()) => staged.remove_completed(&attempted, &self.change_graph),
+            Err(_) => staged.discard(&attempted),
+        }
         self.staged = staged;
+        result
+    }
+
+    fn check_actor_seqs(&self, changes: &[&Change]) -> Result<(), AutomergeError> {
+        let mut last_seqs: HashMap<&ActorId, u64> = HashMap::new();
+        for change in changes {
+            let last = last_seqs.entry(change.actor_id()).or_insert_with(|| {
+                self.ops
+                    .lookup_actor(change.actor_id())
+                    .map_or(0, |actor| self.change_graph.seq_for_actor(actor))
+            });
+            if change.seq() != *last + 1 {
+                return Err(AutomergeError::InvalidSeq(change.seq()));
+            }
+            *last += 1;
+        }
+        Ok(())
     }
 
     /// Apply causally ordered, validated changes to actors, authors, history,
-    /// operations and visibility.
-    pub(super) fn apply_prepared_changes(&mut self, changes: Vec<&Change>) {
+    /// operations and visibility, or fail and leave them all as they were.
+    pub(super) fn apply_prepared_changes(
+        &mut self,
+        changes: Vec<&Change>,
+    ) -> Result<(), AutomergeError> {
+        self.check_actor_seqs(&changes)?;
         let mut batch = BatchApply::new(changes);
+        let new_actors: Vec<ActorId> = batch
+            .changes()
+            .iter()
+            .filter(|change| change.seq() == 1)
+            .map(|change| change.actor_id().clone())
+            .filter(|actor| self.ops.lookup_actor(actor).is_none())
+            .collect();
 
         {
             let changes: &[&Change] = batch.changes();
-            let mut actors = ActorMaintenance::new(
+            let firsts = changes.iter().filter(|change| change.seq() == 1);
+            ActorMaintenance::new(
                 &mut self.ops,
                 &mut self.change_graph,
                 &mut self.actor,
                 &mut self.authors,
                 &mut self.visibility,
                 &mut self.attestation,
-            );
-            // Insert every new actor first: a later insertion would shift the
-            // indices collected for the earlier ones. The second pass is pure
-            // lookup.
-            for change in changes.iter().filter(|change| change.seq() == 1) {
-                actors.insert(change.actor_id().clone());
-            }
+            )
+            .insert(firsts.map(|change| change.actor_id().clone()));
             let pairs: Vec<_> = changes
                 .iter()
                 .filter(|change| change.seq() == 1)
@@ -208,6 +220,20 @@ impl Automerge {
 
         self.assert_mask_derived();
         let mask0 = self.mask().cloned();
+        let clock_before = Clock::from_actor_fn(&self.ops.actors, |actor| {
+            self.change_graph.max_op_for_actor(actor) as u32
+        });
+
+        let batch_ops = match batch.resolve(&self.ops, &clock_before, mask0.as_ref()) {
+            Ok(batch_ops) => batch_ops,
+            Err(error) => {
+                for actor in &new_actors {
+                    let index = self.ops.lookup_actor(actor).expect("inserted above");
+                    self.remove_actor(index);
+                }
+                return Err(error);
+            }
+        };
 
         // Mark whether a pending boundary has been resolved by any of the
         // incoming changes. If resolved is true, the mask is published after
@@ -228,31 +254,11 @@ impl Automerge {
             resolved
         };
 
-        let actors_before = self.ops().actors.len();
-        batch.import_ops(self.actors(), mask0.as_ref());
-
-        self.assert_no_unused_actors(cfg!(debug_assertions));
-        ActorMaintenance::new(
-            &mut self.ops,
-            &mut self.change_graph,
-            &mut self.actor,
-            &mut self.authors,
-            &mut self.visibility,
-            &mut self.attestation,
-        )
-        .remove_unused();
-
-        // The mask snapshot and the imported ops use the actor indices established
-        // above. Every inserted actor now has a graph entry, so cleanup must not
-        // renumber actors between import and the operation walk.
-        debug_assert_eq!(
-            self.ops().actors.len(),
-            actors_before,
-            "no actor renumbering between the mask snapshot and the walk"
-        );
-
-        let updates = batch.walk(self, mask0.as_ref());
-        batch.install(&mut self.ops, updates);
+        let into_empty = self.ops.len() == 0;
+        if let Some(batch_ops) = batch_ops {
+            batch_ops.commit(&mut self.ops);
+        }
+        let mut rebuilt = false;
 
         // If the batch witnessed a pending write-frontier boundary, publish the
         // mask change once, between two internally consistent op-set states.
@@ -271,12 +277,25 @@ impl Automerge {
                 self.ops.recompute_indexes(after.clock(), |id| {
                     Mask::toggles(before.as_ref(), now.as_ref(), id)
                 });
+                rebuilt = true;
             }
         }
 
+        // as after a load, the indexes show every op
+        if into_empty && !rebuilt && self.mask_hides_existing_ops() {
+            self.ops
+                .recompute_indexes(self.visible_current().clock(), |_| false);
+            rebuilt = true;
+        }
+        if into_empty && rebuilt {
+            self.ops.mark_all_visible_dirty();
+        }
+
+        self.remove_unused_actors(true);
         debug_assert!(self.ops.validate_op_order());
         #[cfg(feature = "slow_path_assertions")]
         self.ops
             .assert_counter_index_matches(self.mask().map(crate::automerge::view::Mask::clock));
+        Ok(())
     }
 }

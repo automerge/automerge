@@ -8,7 +8,6 @@ use crate::types::{ActorId, ChangeHash, ElemId, ObjType};
 use crate::value;
 use crate::{hydrate, TextEncoding};
 
-use std::cmp::Ordering;
 use std::fmt;
 
 use super::meta::{ValueMeta, ValueType};
@@ -582,25 +581,10 @@ impl<'a> From<&'a str> for ScalarValue<'a> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PropRef<'a> {
-    Map(Cow<'a, str>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum KeyRef<'a> {
     Map(Cow<'a, str>),
     Seq(ElemId),
-}
-
-impl PartialOrd for KeyRef<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        match (self, other) {
-            (Self::Map(s1), Self::Map(s2)) => Some(s1.cmp(s2)),
-            (Self::Seq(e1), Self::Seq(e2)) => Some(e1.cmp(e2)),
-            _ => None,
-        }
-    }
 }
 
 impl From<ElemId> for KeyRef<'static> {
@@ -736,7 +720,7 @@ impl hexane::RleValue for ActorIdx {
         Ok((n, ActorIdx::from(v)))
     }
     fn pack<C: hexane::Codec>(value: ActorIdx, out: &mut Vec<u8>) -> bool {
-        out.extend(C::encode_unsigned(u64::from(value)));
+        out.extend_from_slice(&C::encode_unsigned(u64::from(value)));
         true
     }
 }

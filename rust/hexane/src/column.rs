@@ -9,7 +9,7 @@ use crate::edit::Edit;
 use crate::encoding::{ColumnEncoding, RunDecoder};
 use crate::index::ColumnIndex;
 use crate::PackError;
-use crate::{AsColumnRef, Codec, ColumnValueRef, Leb128, LoadOpts, MaybeFill, Run};
+use crate::{AsColumnRef, Codec, ColumnValueRef, Leb128, LoadOpts, MaybeFill, RleValue, Run};
 
 /// Type alias for the slab tail metadata of a column value type.
 pub type TailOf<T, C = Leb128> = <<T as ColumnValueRef>::Encoding<C> as ColumnEncoding>::Tail;
@@ -1537,6 +1537,38 @@ where
                 segments = new_seg;
                 tail = new_tail;
                 buf.clear();
+            }
+        }
+        start..out.len()
+    }
+
+    /// [`save_to`](Self::save_to) with every value mapped through `f`, for
+    /// little more than the cost of a plain save.
+    ///
+    /// `f` must be one-to-one and keep nulls null: otherwise the output
+    /// isn't canonical and [`load`](Self::load) can reject it.
+    pub fn save_to_and_remap<F>(&self, out: &mut Vec<u8>, f: F) -> Range<usize>
+    where
+        T: RleValue,
+        F: Fn(T) -> T,
+    {
+        let start = out.len();
+        let saved = self.save();
+        out.reserve(saved.len());
+        let mut rest = saved.as_slice();
+        while let Some((header, count)) = C::read_signed(rest) {
+            let copy = if count == 0 {
+                header + C::unsigned_len(&rest[header..]).unwrap_or(0)
+            } else {
+                header
+            };
+            out.extend_from_slice(&rest[..copy]);
+            rest = &rest[copy..];
+            let values = if count > 0 { 1 } else { count.unsigned_abs() };
+            for _ in 0..values {
+                let (len, value) = T::unpack::<C>(rest);
+                T::pack::<C>(f(T::to_owned(value)).as_column_ref(), out);
+                rest = &rest[len..];
             }
         }
         start..out.len()

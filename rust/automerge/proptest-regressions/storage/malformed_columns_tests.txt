@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 0612272d464a6b3a0126ecdb2cf826e7eb5ecf105243f7bb172340efaa506686 # shrinks to commits = [[(0, Int(0))], [(0, Int(0))]], bad = [5], which = Index(0)
+cc b7f2d8e8cd09c589f4f910ef03ef45097c8c9df7212f77b5afc66e7de45beefb # shrinks to commits = [[(0, Int(0))], [(0, Str(""))]]

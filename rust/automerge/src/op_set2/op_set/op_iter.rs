@@ -1,3 +1,4 @@
+use super::mapped_column::{MappedIter, MappedIterState};
 use super::Op;
 use crate::iter::tools::Shiftable;
 use crate::{
@@ -8,7 +9,7 @@ use crate::{
         types::{Action, ActorIdx, KeyRef, ScalarValue},
         OpSet,
     },
-    types::{ElemId, ObjId, OpId},
+    types::{ElemId, ObjId, OpId, TextEncoding},
 };
 
 use std::borrow::Cow;
@@ -74,6 +75,12 @@ pub(crate) enum ReadOpError {
     MissingValue(&'static str),
     #[error("invalid value: {0}")]
     InvalidValue(#[from] op_set2::types::ReadScalarError),
+    #[error(transparent)]
+    PackErr(#[from] hexane::PackError),
+    #[error("op {0} has a partially null object id")]
+    InvalidObjId(usize),
+    #[error("ops out of order: the object id at op {0} does not increase")]
+    ObjOutOfOrder(usize),
 }
 
 impl ExactSizeIterator for OpIter<'_> {
@@ -265,7 +272,7 @@ impl<'a> KeyRef<'a> {
 
 #[derive(Clone, Default, Debug)]
 pub(crate) struct OpIdIter<'a> {
-    pub(super) actor: hexane::Iter<'a, ActorIdx>,
+    pub(super) actor: MappedIter<'a, ActorIdx>,
     ctr: hexane::DeltaIter<'a, u32>,
 }
 
@@ -285,7 +292,7 @@ impl OpIdIterState {
 }
 
 pub(crate) struct OpIdIterState {
-    actor_state: hexane::column::IterState,
+    actor_state: MappedIterState,
     ctr_state: hexane::DeltaIterState,
 }
 
@@ -399,7 +406,7 @@ impl Iterator for SuccWalker<'_> {
 }
 
 impl<'a> OpIdIter<'a> {
-    pub(crate) fn new(actor: hexane::Iter<'a, ActorIdx>, ctr: hexane::DeltaIter<'a, u32>) -> Self {
+    pub(crate) fn new(actor: MappedIter<'a, ActorIdx>, ctr: hexane::DeltaIter<'a, u32>) -> Self {
         Self { actor, ctr }
     }
 
@@ -444,6 +451,60 @@ impl<'a> OpIdIter<'a> {
             actor_state: self.actor.suspend(),
             ctr_state: self.ctr.suspend(),
         }
+    }
+}
+
+impl OpIdIter<'_> {
+    /// Only valid on a range of sorted op ids.
+    pub(crate) fn seek_to_value(&mut self, target: &OpId) -> Range<usize> {
+        let range = self.ctr.seek_to_value(target.counter() as u32, ..);
+        let range = self.actor.seek_to_value(target.actoridx(), range);
+        self.ctr.advance_to(range.start);
+        range
+    }
+
+    // the cursors must leave a miss in step: later advances move both by
+    // the same count
+    fn park_miss(&mut self) {
+        let max = self.actor.end_pos();
+        self.actor.advance_to(max);
+        self.ctr.advance_to(max);
+        debug_assert_eq!(self.ctr.pos(), self.actor.pos());
+        debug_assert_eq!(self.ctr.end_pos(), self.actor.end_pos());
+    }
+
+    pub(crate) fn scan_to_value(&mut self, target: &OpId) -> Option<usize> {
+        loop {
+            let Some(pos) = self.ctr.scan_to_value(target.counter() as u32) else {
+                break;
+            };
+            let Some(actor) = self.actor.scan_to_pos(pos) else {
+                break;
+            };
+            if actor == target.actoridx() {
+                return Some(pos);
+            }
+        }
+        self.park_miss();
+        None
+    }
+
+    /// On a hit the cursor is just past it.
+    pub(crate) fn scan_to_lesser(&mut self, target: OpId) -> Option<(usize, OpId)> {
+        loop {
+            let Some((pos, ctr)) = self.ctr.scan_to_range(..=target.counter() as u32) else {
+                break;
+            };
+            let Some(actor) = self.actor.scan_to_pos(pos) else {
+                break;
+            };
+            let found = OpId::new(ctr as u64, u64::from(actor) as usize);
+            if found < target {
+                return Some((pos, found));
+            }
+        }
+        self.park_miss();
+        None
     }
 }
 
@@ -538,15 +599,47 @@ impl Iterator for InsertIter<'_> {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ElemIdIter<'a> {
+    key_actor: MappedIter<'a, Option<ActorIdx>>,
+    key_ctr: hexane::DeltaIter<'a, Option<u32>>,
+}
+
+impl<'a> ElemIdIter<'a> {
+    pub(crate) fn new(
+        key_actor: MappedIter<'a, Option<ActorIdx>>,
+        key_ctr: hexane::DeltaIter<'a, Option<u32>>,
+    ) -> Self {
+        Self { key_actor, key_ctr }
+    }
+
+    /// The element id at `pos`, which must be at or after the last row
+    /// read. `None` is the head of a sequence.
+    pub(crate) fn at(&mut self, pos: usize) -> Result<Option<ElemId>, ReadOpError> {
+        let skip = pos
+            .checked_sub(self.key_actor.pos())
+            .expect("ElemIdIter::at went backwards");
+        let actor = self
+            .key_actor
+            .nth(skip)
+            .ok_or(ReadOpError::MissingValue("key_actor"))?;
+        let ctr = self
+            .key_ctr
+            .nth(skip)
+            .ok_or(ReadOpError::MissingValue("key_ctr"))?;
+        ElemId::try_load(actor, ctr.map(i64::from))
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct KeyIter<'a> {
     key_str: hexane::Iter<'a, Option<String>>,
-    key_actor: hexane::Iter<'a, Option<ActorIdx>>,
+    key_actor: MappedIter<'a, Option<ActorIdx>>,
     key_ctr: hexane::DeltaIter<'a, Option<u32>>,
 }
 
 pub(crate) struct KeyIterState {
     key_str: hexane::IterState,
-    key_actor: hexane::column::IterState,
+    key_actor: MappedIterState,
     key_ctr: hexane::DeltaIterState,
 }
 
@@ -572,7 +665,7 @@ impl KeyIterState {
 impl<'a> KeyIter<'a> {
     pub(crate) fn new(
         key_str: hexane::Iter<'a, Option<String>>,
-        key_actor: hexane::Iter<'a, Option<ActorIdx>>,
+        key_actor: MappedIter<'a, Option<ActorIdx>>,
         key_ctr: hexane::DeltaIter<'a, Option<u32>>,
     ) -> Self {
         Self {
@@ -646,12 +739,12 @@ impl<'a> Iterator for KeyIter<'a> {
 
 #[derive(Clone, Default, Debug)]
 pub(crate) struct ObjIdIter<'a> {
-    obj_actor: hexane::Iter<'a, Option<ActorIdx>>,
+    obj_actor: MappedIter<'a, Option<ActorIdx>>,
     obj_ctr: hexane::Iter<'a, Option<u32>>,
 }
 
 pub(crate) struct ObjIdIterState {
-    obj_actor: hexane::column::IterState,
+    obj_actor: MappedIterState,
     obj_ctr: hexane::column::IterState,
 }
 
@@ -672,14 +765,14 @@ impl ObjIdIterState {
 
 impl<'a> ObjIdIter<'a> {
     pub(crate) fn new(
-        obj_actor: hexane::Iter<'a, Option<ActorIdx>>,
+        obj_actor: MappedIter<'a, Option<ActorIdx>>,
         obj_ctr: hexane::Iter<'a, Option<u32>>,
     ) -> Self {
         Self { obj_actor, obj_ctr }
     }
 
     pub(crate) fn new_range(
-        obj_actor: hexane::Iter<'a, Option<ActorIdx>>,
+        obj_actor: MappedIter<'a, Option<ActorIdx>>,
         obj_ctr: hexane::Iter<'a, Option<u32>>,
     ) -> Self {
         Self { obj_actor, obj_ctr }
@@ -881,6 +974,42 @@ impl Shiftable for ActionValueIter<'_> {
     }
 }
 
+pub(crate) struct WidthIter<'a> {
+    ops: ActionValueIter<'a>,
+    pos: usize,
+    text_encoding: TextEncoding,
+}
+
+impl<'a> WidthIter<'a> {
+    pub(crate) fn new(
+        action: hexane::Iter<'a, Action>,
+        value: ValueIter<'a>,
+        text_encoding: TextEncoding,
+    ) -> Self {
+        Self {
+            ops: ActionValueIter::new(ActionIter::new(action), value),
+            pos: 0,
+            text_encoding,
+        }
+    }
+
+    /// `Op::width(SequenceType::Text, _)` of the row at `pos`, which must be
+    /// after the last row read.
+    pub(crate) fn seek_to(&mut self, pos: usize) -> u32 {
+        let (action, value, _) = self
+            .ops
+            .nth(pos - self.pos)
+            .expect("width of a row that is not there");
+        self.pos = pos + 1;
+        let s = match (action, &value) {
+            (Action::Mark, _) => return 0,
+            (Action::Set, ScalarValue::Str(s)) => s,
+            _ => "\u{fffc}",
+        };
+        self.text_encoding.width(s) as u32
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub(crate) struct ActionIter<'a> {
     iter: hexane::Iter<'a, Action>,
@@ -1030,14 +1159,14 @@ impl<'a> Iterator for ValueIter<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct SuccIterIter<'a> {
     count: hexane::PrefixIter<'a, u32>,
-    actor: hexane::Iter<'a, ActorIdx>,
+    actor: MappedIter<'a, ActorIdx>,
     ctr: hexane::DeltaIter<'a, u32>,
     incs: hexane::Iter<'a, Option<i64>>,
 }
 
 pub(crate) struct SuccIterIterState {
     count: hexane::PrefixIterState<u32>,
-    actor: hexane::column::IterState,
+    actor: MappedIterState,
     ctr: hexane::DeltaIterState,
     incs: hexane::column::IterState,
 }
@@ -1083,7 +1212,7 @@ impl<'a> SuccIterIter<'a> {
 
     pub(crate) fn new(
         count: hexane::PrefixIter<'a, u32>,
-        actor: hexane::Iter<'a, ActorIdx>,
+        actor: MappedIter<'a, ActorIdx>,
         ctr: hexane::DeltaIter<'a, u32>,
         incs: hexane::Iter<'a, Option<i64>>,
     ) -> Self {
@@ -1156,6 +1285,15 @@ impl<'a> SuccIterIter<'a> {
             incs: self.incs.suspend(),
         }
     }
+
+    /// The successors of the op at row `pos`, which must not precede a row
+    /// already asked for.
+    pub(crate) fn cursors_at(&mut self, pos: usize) -> Option<SuccCursors<'a>> {
+        if pos > self.count.pos() {
+            let _ = self.nth(pos - self.count.pos() - 1);
+        }
+        self.clone().next()
+    }
 }
 
 impl hexane::Shiftable for SuccIterIter<'_> {
@@ -1202,6 +1340,55 @@ mod tests {
     use crate::transaction::Transactable;
     use crate::types::{ActorId, OpId};
     use crate::{Automerge, ROOT};
+    use hexane::Shiftable as _;
+
+    #[test]
+    fn scan_to_lesser_finds_first_smaller_id() {
+        // concurrent inserts give unsorted ids in document order
+        let a1 = ActorId::try_from("aaaaaaaa").unwrap();
+        let a2 = ActorId::try_from("bbbbbbbb").unwrap();
+        let a3 = ActorId::try_from("cccccccc").unwrap();
+
+        let mut doc = crate::autocommit::AutoCommit::new().with_actor(a1).unwrap();
+        let list = doc.put_object(&ROOT, "list", crate::ObjType::List).unwrap();
+        for i in 0..8 {
+            doc.insert(&list, i, i as i64).unwrap();
+        }
+        let mut d2 = doc.fork().with_actor(a2).unwrap();
+        let mut d3 = doc.fork().with_actor(a3).unwrap();
+        for i in 0..5 {
+            d2.insert(&list, 2 + i, 100 + i as i64).unwrap();
+            d3.insert(&list, 6, 200 + i as i64).unwrap();
+        }
+        doc.merge(&mut d2).unwrap();
+        doc.merge(&mut d3).unwrap();
+
+        let op_set = doc.doc.ops();
+        let range = 0..op_set.len();
+        let ids: Vec<OpId> = op_set.id_iter_range(&range).collect();
+
+        // reference: first id after `from` that is less than `target`
+        let reference = |from: usize, target: OpId| {
+            ids[from..]
+                .iter()
+                .position(|id| *id < target)
+                .map(|i| from + i)
+        };
+
+        for from in [0usize, 3, 7, ids.len() / 2] {
+            for target in &ids {
+                let mut iter = op_set.id_iter_range(&range);
+                iter.shift(from..range.end);
+                let got = iter.scan_to_lesser(*target);
+                let want = reference(from, *target);
+                assert_eq!(got.map(|(p, _)| p), want, "from {from} target {target:?}");
+                if let Some((pos, id)) = got {
+                    assert_eq!(id, ids[pos], "the id found at the hit");
+                    assert_eq!(iter.get_pos(), pos + 1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn skip_op_ids() {
@@ -1337,7 +1524,7 @@ mod tests {
         );
 
         // seek each element and read it
-        let mut iter = ObjIdIter::new(v1_actor.iter(), v1_ctr.iter());
+        let mut iter = ObjIdIter::new(MappedIter::raw(v1_actor.iter()), v1_ctr.iter());
         let range = iter.seek_to_value(r);
         assert_eq!(range, 0..4);
         assert_eq!(iter.pos(), 0);
@@ -1375,7 +1562,7 @@ mod tests {
         assert_eq!(iter.next(), Some(o32));
 
         // seek each element and DONT read it
-        let mut iter = ObjIdIter::new(v1_actor.iter(), v1_ctr.iter());
+        let mut iter = ObjIdIter::new(MappedIter::raw(v1_actor.iter()), v1_ctr.iter());
         let range = iter.seek_to_value(r);
         assert_eq!(range, 0..4);
         assert_eq!(iter.pos(), 0);
@@ -1399,7 +1586,7 @@ mod tests {
         assert_eq!(iter.pos(), 12);
 
         // seek only odd items
-        let mut iter = ObjIdIter::new(v1_actor.iter(), v1_ctr.iter());
+        let mut iter = ObjIdIter::new(MappedIter::raw(v1_actor.iter()), v1_ctr.iter());
         let range = iter.seek_to_value(o11);
         assert_eq!(range, 4..6);
         assert_eq!(iter.pos(), 4);
@@ -1411,7 +1598,7 @@ mod tests {
         assert_eq!(iter.pos(), 12);
 
         // seek only even items
-        let mut iter = ObjIdIter::new(v1_actor.iter(), v1_ctr.iter());
+        let mut iter = ObjIdIter::new(MappedIter::raw(v1_actor.iter()), v1_ctr.iter());
         let range = iter.seek_to_value(r);
         assert_eq!(range, 0..4);
         assert_eq!(iter.pos(), 0);

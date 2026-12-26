@@ -1,5 +1,23 @@
 ## 0.14.0
 
+### Changed
+
+* Applying changes merges each batch into the document in a single pass
+  rather than splicing it in run by run, which is substantially faster for a
+  document that already holds history.
+* Applying a malformed change (one that overwrites an op of another key,
+  writes to an unknown object or list element, reuses op ids, skips a
+  sequence number, and so on) now fails with `AutomergeError::InvalidChange`,
+  `InvalidOp` or `InvalidSeq`, or with `InvalidActorId` if it names an actor
+  the document does not know, and leaves the document as it was. The queued
+  changes that the call made ready are dropped along with those it brought.
+  Such changes used to be accepted, mostly giving a document that could not be
+  saved and loaded again, or to panic.
+* Loading a document, and applying a batch of changes that hides none of its
+  ops, index the ops a run at a time rather than one by one, which makes
+  loading faster. Applying changes to an empty document builds it as a load
+  does.
+
 ### Breaking Changes
 
 * `PatchLog` is gone, along with `make_patches`, the `*_log_patches` methods,

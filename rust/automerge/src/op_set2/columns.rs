@@ -1,6 +1,6 @@
 use super::meta::ValueMeta;
 use super::op::OpLike;
-use super::op_set::{CounterIndex, MarkIndexColumn};
+use super::op_set::{manifold::CopyRange, ActorMap, CounterIndex, MappedColumn, MarkIndexColumn};
 use super::types::{Action, ActorIdx, ScalarValue};
 use crate::actor::ActorTable;
 use crate::storage::columns::compression::Uncompressed;
@@ -13,18 +13,19 @@ use hexane::PackError;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(super) struct Columns {
-    pub(super) id_actor: hexane::Column<ActorIdx>,
+    pub(super) id_actor: MappedColumn<ActorIdx>,
     pub(super) id_ctr: hexane::DeltaColumn<u32>,
-    pub(super) obj_actor: hexane::Column<Option<ActorIdx>>,
+    pub(super) obj_actor: MappedColumn<Option<ActorIdx>>,
     pub(super) obj_ctr: hexane::Column<Option<u32>>,
-    pub(super) key_actor: hexane::Column<Option<ActorIdx>>,
+    pub(super) key_actor: MappedColumn<Option<ActorIdx>>,
     pub(super) key_ctr: hexane::DeltaColumn<Option<u32>>,
     pub(super) key_str: hexane::Column<Option<String>>,
     pub(super) succ_count: hexane::PrefixColumn<u32>,
-    pub(super) succ_actor: hexane::Column<ActorIdx>,
+    pub(super) succ_actor: MappedColumn<ActorIdx>,
     pub(super) succ_ctr: hexane::DeltaColumn<u32>,
     pub(super) insert: hexane::PrefixColumn<bool>,
     pub(super) action: hexane::Column<Action>,
@@ -67,15 +68,15 @@ impl Default for Indexes {
 impl Default for Columns {
     fn default() -> Self {
         Self {
-            id_actor: hexane::Column::new(),
+            id_actor: MappedColumn::new(),
             id_ctr: hexane::DeltaColumn::new(),
-            obj_actor: hexane::Column::new(),
+            obj_actor: MappedColumn::new(),
             obj_ctr: hexane::Column::new(),
-            key_actor: hexane::Column::new(),
+            key_actor: MappedColumn::new(),
             key_ctr: hexane::DeltaColumn::new(),
             key_str: hexane::Column::new(),
             succ_count: hexane::PrefixColumn::new(),
-            succ_actor: hexane::Column::new(),
+            succ_actor: MappedColumn::new(),
             succ_ctr: hexane::DeltaColumn::new(),
             insert: hexane::PrefixColumn::new(),
             action: hexane::Column::new(),
@@ -342,14 +343,14 @@ impl Columns {
     ) -> Result<Self, PackError> {
         let data_for = |spec| &data[cols.get(&spec).cloned().unwrap_or_default()];
 
-        let id_actor = hexane::Column::<ActorIdx>::load(data_for(ID_ACTOR_COL_SPEC))?;
+        let id_actor = MappedColumn::<ActorIdx>::load(data_for(ID_ACTOR_COL_SPEC))?;
         let len = id_actor.len();
 
         let opts = hexane::LoadOpts::new().with_length(len);
 
         let id_ctr = hexane::DeltaColumn::<u32>::load_with(data_for(ID_COUNTER_COL_SPEC), opts)?;
 
-        let obj_actor = hexane::Column::<Option<ActorIdx>>::load_with(
+        let obj_actor = MappedColumn::<Option<ActorIdx>>::load_with(
             data_for(OBJ_ID_ACTOR_COL_SPEC),
             opts.with_fill(None),
         )?;
@@ -359,7 +360,7 @@ impl Columns {
             opts.with_fill(None),
         )?;
 
-        let key_actor = hexane::Column::<Option<ActorIdx>>::load_with(
+        let key_actor = MappedColumn::<Option<ActorIdx>>::load_with(
             data_for(KEY_ACTOR_COL_SPEC),
             opts.with_fill(None),
         )?;
@@ -383,7 +384,7 @@ impl Columns {
         let succ_len = succ_count.get_prefix(succ_count.len()) as usize;
         let succ_opts = hexane::LoadOpts::new().with_length(succ_len);
         let succ_actor =
-            hexane::Column::<ActorIdx>::load_with(data_for(SUCC_ACTOR_COL_SPEC), succ_opts)?;
+            MappedColumn::<ActorIdx>::load_with(data_for(SUCC_ACTOR_COL_SPEC), succ_opts)?;
 
         let succ_ctr =
             hexane::DeltaColumn::<u32>::load_with(data_for(SUCC_COUNTER_COL_SPEC), succ_opts)?;
@@ -421,19 +422,44 @@ impl Columns {
     {
         self.id_actor.remap(f);
         self.succ_actor.remap(f);
-        self.obj_actor.remap(&|a: Option<ActorIdx>| a.map(f));
-        self.key_actor.remap(&|a: Option<ActorIdx>| a.map(f));
+        self.obj_actor.remap(f);
+        self.key_actor.remap(f);
     }
 
-    pub(crate) fn rewrite_with_new_actor(&mut self, idx: usize) {
-        let idx = idx as u32;
-        self.remap_actors(&move |a| match a {
-            ActorIdx(actor) if actor >= idx => ActorIdx(actor + 1),
-            _ => a,
-        });
+    pub(super) fn actor_map(&self) -> &Arc<ActorMap> {
+        self.id_actor.actor_map()
+    }
+
+    pub(super) fn set_actor_map(&mut self, map: Arc<ActorMap>) {
+        self.id_actor.set_map(map.clone());
+        self.obj_actor.set_map(map.clone());
+        self.key_actor.set_map(map.clone());
+        self.succ_actor.set_map(map);
+    }
+
+    pub(super) fn adopt_actor_map(&mut self, map: &Arc<ActorMap>) {
+        if self.actor_map().same_mapping(map) {
+            return;
+        }
+        let same = |a| a;
+        self.id_actor.remap_into(&same, map.clone());
+        self.succ_actor.remap_into(&same, map.clone());
+        self.obj_actor.remap_into(&same, map.clone());
+        self.key_actor.remap_into(&same, map.clone());
+    }
+
+    pub(super) fn flush_actor_map(&mut self) {
+        if self.actor_map().is_identity() {
+            return;
+        }
+        self.id_actor.flush();
+        self.obj_actor.flush();
+        self.key_actor.flush();
+        self.succ_actor.flush();
     }
 
     pub(crate) fn rewrite_without_actor(&mut self, idx: usize) {
+        self.flush_actor_map();
         let idx = idx as u32;
         self.remap_actors(&move |a| match a {
             ActorIdx(id) if id > idx => ActorIdx(id - 1),
@@ -591,6 +617,65 @@ impl Columns {
         let ops: Vec<_> = ops.collect();
         op_set.splice(0, &ops, TextEncoding::platform_default());
         op_set
+    }
+
+    /// Fragment rows not covered by a run are dropped. Merged rows are dirty
+    /// exactly when visible.
+    pub(super) fn merge(&mut self, frag: Columns, runs: &[CopyRange]) {
+        let subs: Vec<hexane::Splice> = runs
+            .iter()
+            .map(|cr| hexane::Splice {
+                pos: self.succ_count.get_prefix(cr.pos) as usize,
+                delete: 0,
+                range: cr.sub_range.clone(),
+            })
+            .collect();
+        // slab boundaries stay on value boundaries, so `RawColumn::get`
+        // stays a single slice
+        let vals = runs.iter().map(|cr| hexane::Splice {
+            pos: self.value_meta.get_prefix(cr.pos) as usize,
+            delete: 0,
+            range: cr.val_range.clone(),
+        });
+        self.value.copy_ranges(frag.value, vals);
+
+        let rows = || {
+            runs.iter().map(|cr| hexane::Splice {
+                pos: cr.pos,
+                delete: 0,
+                range: cr.range.clone(),
+            })
+        };
+        self.id_actor.copy_ranges(frag.id_actor, rows());
+        self.id_ctr.copy_ranges(frag.id_ctr, rows());
+        self.obj_actor.copy_ranges(frag.obj_actor, rows());
+        self.obj_ctr.copy_ranges(frag.obj_ctr, rows());
+        self.key_actor.copy_ranges(frag.key_actor, rows());
+        self.key_ctr.copy_ranges(frag.key_ctr, rows());
+        self.key_str.copy_ranges(frag.key_str, rows());
+        self.insert.copy_ranges(frag.insert, rows());
+        self.action.copy_ranges(frag.action, rows());
+        self.mark_name.copy_ranges(frag.mark_name, rows());
+        self.expand.copy_ranges(frag.expand, rows());
+        self.value_meta.copy_ranges(frag.value_meta, rows());
+
+        self.succ_count.copy_ranges(frag.succ_count, rows());
+        self.succ_actor
+            .copy_ranges(frag.succ_actor, subs.iter().cloned());
+        self.succ_ctr
+            .copy_ranges(frag.succ_ctr, subs.iter().cloned());
+
+        self.index
+            .inc
+            .copy_ranges(frag.index.inc, subs.iter().cloned());
+        self.index
+            .dirty
+            .copy_ranges(frag.index.visible.clone(), rows());
+        self.index.visible.copy_ranges(frag.index.visible, rows());
+        self.index.counter.copy_ranges(frag.index.counter, rows());
+        self.index.top.copy_ranges(frag.index.top, rows());
+        self.index.text.copy_ranges(frag.index.text, rows());
+        self.index.mark.merge_from(frag.index.mark, rows());
     }
 
     pub(crate) fn len(&self) -> usize {

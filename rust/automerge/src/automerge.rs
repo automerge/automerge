@@ -1708,6 +1708,23 @@ impl Automerge {
         self.ops.debug_cmp(&other.ops);
     }
 
+    /// Panics if the op columns are out of order, an index is stale, or
+    /// replaying the document's changes into a new document gives other
+    /// heads or ops.
+    #[cfg(test)]
+    pub(crate) fn validate_document(&self) {
+        assert!(self.ops.validate_op_order(), "op columns out of order");
+        self.ops
+            .validate_indexes(self.mask().map(crate::automerge::view::Mask::clock));
+
+        let mut replay = Automerge::new();
+        replay
+            .apply_changes(self.get_changes(&[]))
+            .expect("replaying the document's changes");
+        assert_eq!(self.get_heads(), replay.get_heads(), "replay heads diverge");
+        self.ops.debug_cmp(&replay.ops);
+    }
+
     /// Save the entirety of this document in a compact form.
     ///
     /// Unattested documents produce a plain snapshot. Attested documents
@@ -2132,7 +2149,8 @@ impl Automerge {
             &mut self.visibility,
             &mut self.attestation,
         )
-        .insert(actor)
+        .insert([actor.clone()]);
+        self.ops.lookup_actor(&actor).expect("inserted above")
     }
 
     #[doc(hidden)]

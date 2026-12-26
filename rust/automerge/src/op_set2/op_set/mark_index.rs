@@ -22,6 +22,18 @@ pub(crate) enum MarkIndexBuilder {
     End(OpId),
 }
 
+impl MarkIndexBuilder {
+    pub(crate) fn into_idx(self, cache: &mut HashMap<OpId, MarkData<'static>>) -> MarkIdx {
+        match self {
+            MarkIndexBuilder::Start(id, mark) => {
+                cache.insert(id, mark);
+                MarkIdx::Start(id)
+            }
+            MarkIndexBuilder::End(id) => MarkIdx::End(id),
+        }
+    }
+}
+
 impl MarkIdx {
     pub(super) fn as_i64(&self) -> i64 {
         match self {
@@ -234,6 +246,26 @@ impl MarkIndexColumn {
         }
     }
 
+    pub(crate) fn from_parts(
+        data: PrefixColumn<Option<MarkIdx>>,
+        cache: HashMap<OpId, MarkData<'static>>,
+    ) -> Self {
+        Self {
+            data,
+            cache: ActorRefs(cache),
+        }
+    }
+
+    #[cfg(any(test, feature = "slow_path_assertions"))]
+    pub(crate) fn assert_same(&self, other: &Self) {
+        assert_eq!(
+            self.data.save(),
+            other.data.save(),
+            "index drift: mark column"
+        );
+        assert_eq!(self.cache.0, other.cache.0, "index drift: mark cache");
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.data.len()
     }
@@ -288,16 +320,18 @@ impl MarkIndexColumn {
         self.data = new_data;
     }
 
+    pub(crate) fn merge_from<R>(&mut self, other: Self, splices: R)
+    where
+        R: IntoIterator<Item = hexane::Splice>,
+    {
+        self.data.copy_ranges(other.data, splices);
+        self.cache.extend(other.cache.0);
+    }
+
     pub(crate) fn extend(&mut self, index: usize, values: Vec<Option<MarkIndexBuilder>>) {
         let mark_values: Vec<Option<MarkIdx>> = values
             .into_iter()
-            .map(|v| match v? {
-                MarkIndexBuilder::Start(id, mark) => {
-                    self.cache.insert(id, mark);
-                    Some(MarkIdx::Start(id))
-                }
-                MarkIndexBuilder::End(id) => Some(MarkIdx::End(id)),
-            })
+            .map(|v| Some(v?.into_idx(&mut self.cache.0)))
             .collect();
         self.data.splice(index, 0, mark_values);
     }

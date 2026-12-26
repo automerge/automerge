@@ -36,11 +36,9 @@ use crate::{op_set2::ActorIdx, ActorId};
 ///
 /// # Insertion and Removal
 ///
-/// - [`ActorTable::insert`] attempts to insert an [`ActorId`] into the table.
-///   The return value reports whether the actor was already existing, or if it
-///   was inserted, with the index of the actor's position in both cases.
-///   If the [`ActorId`] is newly inserted, an [`ActorShift`] token is provided
-///   to update other sets that mirror the actor's indices.
+/// - [`ActorTable::insert`] adds the [`ActorId`]s that the table lacks. If
+///   there are any, an [`ActorShift`] token is provided to update other sets
+///   that mirror the actors' indices.
 /// - [`ActorTable::remove`] removes the [`ActorId`] found at the given index,
 ///   returning the [`ActorId`] that was in that position.
 ///   An [`ActorRemoval`] token is also provided to update other sets that
@@ -67,9 +65,7 @@ impl ActorTable {
     #[cfg(test)]
     pub(crate) fn from_actors(actors: impl IntoIterator<Item = ActorId>) -> Self {
         let mut table = Self::new();
-        for actor in actors {
-            table.insert(actor);
-        }
+        table.insert(actors);
         table
     }
 
@@ -109,21 +105,27 @@ impl ActorTable {
         self.table.binary_search(actor).ok()
     }
 
-    /// Insert the [`ActorId`] into the table.
+    /// Insert those of `actors` that are not in the table yet. `None` if that
+    /// is none of them.
     ///
-    /// [`ActorInsert`] reports whether the [`ActorId`] already existed, and the
-    /// index of where it lives in the table.
-    ///
-    /// If the insertion was new, the [`ActorShift`] token must be used in other
-    /// actor-ordered tables.
-    pub(crate) fn insert(&mut self, actor: ActorId) -> ActorInsert {
-        match self.table.binary_search(&actor) {
-            Ok(idx) => ActorInsert::Existing(idx),
-            Err(idx) => {
-                Arc::make_mut(&mut self.table).insert(idx, actor);
-                ActorInsert::Inserted(ActorShift(idx))
-            }
+    /// The [`ActorShift`] token must be used in other actor-ordered tables.
+    pub(crate) fn insert(
+        &mut self,
+        actors: impl IntoIterator<Item = ActorId>,
+    ) -> Option<ActorShift> {
+        let mut new: Vec<_> = actors.into_iter().collect();
+        new.sort_unstable();
+        new.dedup();
+        new.retain(|actor| self.lookup(actor).is_none());
+        let place = |actor| self.table.partition_point(|a| a < actor);
+        let shift = ActorShift(new.iter().map(place).collect());
+        if new.is_empty() {
+            return None;
         }
+        let table = Arc::make_mut(&mut self.table);
+        table.append(&mut new);
+        table.sort_unstable();
+        Some(shift)
     }
 
     /// Remove the actor at `idx`. Structures indexed by actor must shift
@@ -157,55 +159,37 @@ impl Index<ActorIdx> for ActorTable {
     }
 }
 
-/// Result of [`ActorTable::insert`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActorInsert {
-    /// The actor was already present at this index.
-    Existing(usize),
-    /// The actor was inserted; every structure indexed by actor must apply
-    /// the shift.
-    Inserted(ActorShift),
-}
-
-impl ActorInsert {
-    #[cfg(test)]
-    pub(crate) fn index(&self) -> usize {
-        match self {
-            Self::Existing(idx) => *idx,
-            Self::Inserted(shift) => shift.index(),
-        }
-    }
-}
-
-/// Evidence that an actor was inserted into an [`ActorTable`] at
-/// [`Self::index`], obtainable only from [`ActorTable::insert`].
+/// Evidence that actors were inserted into an [`ActorTable`], obtainable only
+/// from [`ActorTable::insert`]. Holds the index that each was inserted before,
+/// as of before any was, ascending.
 ///
 /// Every structure which stores actor indices must be told about the
-/// insertion so it can move indices `>= index` up by one; taking this token
-/// as the argument ties those updates to a real table mutation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ActorShift(usize);
+/// insertion so it can move them; taking this token as the argument ties
+/// those updates to a real table mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActorShift(Vec<usize>);
 
 impl ActorShift {
     /// Fabricate a shift for tests which model an actor-indexed structure in
     /// isolation from an actual table.
     #[cfg(test)]
     pub(crate) fn for_test(index: usize) -> Self {
-        Self(index)
+        Self(vec![index])
     }
 
-    /// Return the inner index value.
-    pub(crate) fn index(&self) -> usize {
-        self.0
+    /// The index that each new actor was inserted before.
+    pub(crate) fn places(&self) -> &[usize] {
+        &self.0
+    }
+
+    /// The new actors' own indices.
+    pub(crate) fn inserted(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().map(|(i, place)| place + i)
     }
 
     /// Map an actor index stored before the insertion to its new value.
-    pub(super) fn apply(&self, idx: usize) -> usize {
-        if idx >= self.0 {
-            idx + 1
-        } else {
-            idx
-        }
+    pub(crate) fn apply(&self, idx: usize) -> usize {
+        idx + self.0.partition_point(|place| *place <= idx)
     }
 }
 
@@ -286,10 +270,10 @@ mod tests {
     #[test]
     fn insert_keeps_order_and_reports_position() {
         let mut t = ActorTable::new();
-        assert_eq!(t.insert(actor(5)).index(), 0);
-        assert_eq!(t.insert(actor(1)).index(), 0);
-        assert_eq!(t.insert(actor(9)).index(), 2);
-        assert_eq!(t.insert(actor(5)), ActorInsert::Existing(1));
+        assert_eq!(t.insert([actor(5)]), Some(ActorShift::for_test(0)));
+        assert_eq!(t.insert([actor(1)]), Some(ActorShift::for_test(0)));
+        assert_eq!(t.insert([actor(9)]), Some(ActorShift::for_test(2)));
+        assert_eq!(t.insert([actor(5)]), None);
         assert_eq!(t.to_vec(), [actor(1), actor(5), actor(9)]);
         assert_eq!(t.lookup(&actor(9)), Some(2));
         assert_eq!(t.lookup(&actor(7)), None);
@@ -298,10 +282,10 @@ mod tests {
     #[test]
     fn shift_moves_indices_at_or_after_insertion() {
         let mut t = ActorTable::from_actors([actor(1), actor(9)]);
-        let ActorInsert::Inserted(shift) = t.insert(actor(5)) else {
+        let Some(shift) = t.insert([actor(5)]) else {
             panic!("expected insertion")
         };
-        assert_eq!(shift.index(), 1);
+        assert_eq!(shift.places(), [1]);
         assert_eq!(shift.apply(0), 0);
         assert_eq!(shift.apply(1), 2);
         assert_eq!(shift.apply(5), 6);
@@ -317,5 +301,27 @@ mod tests {
         assert_eq!(removal.apply(0), Some(0));
         assert_eq!(removal.apply(1), None);
         assert_eq!(removal.apply(2), Some(1));
+    }
+
+    #[test]
+    fn inserting_all_moves_indices_as_one_at_a_time_does() {
+        let old = [2, 4, 6].map(actor);
+        for new in [&[1, 3, 5, 7, 8][..], &[7], &[1, 1, 4], &[4, 6], &[]] {
+            let mut one_by_one = ActorTable::from_actors(old.clone());
+            let mut at_once = one_by_one.clone();
+            let mut indices = [0, 1, 2];
+            for actor in new.iter().copied().map(actor) {
+                if let Some(shift) = one_by_one.insert([actor]) {
+                    indices = indices.map(|i| shift.apply(i));
+                }
+            }
+            let shift = at_once.insert(new.iter().copied().map(actor));
+            assert_eq!(at_once, one_by_one);
+            let shifted = |i| shift.as_ref().map_or(i, |shift| shift.apply(i));
+            assert_eq!([0, 1, 2].map(shifted), indices);
+            for i in shift.iter().flat_map(ActorShift::inserted) {
+                assert!(!old.contains(&at_once[i]));
+            }
+        }
     }
 }

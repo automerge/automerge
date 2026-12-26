@@ -92,13 +92,11 @@ fn check_malformed_from(start_op: u64, operations: Vec<Op>) {
 }
 
 #[test]
-#[ignore = "bug: to be fixed in a future PR"]
 fn an_insert_with_a_pred() {
     check_malformed(vec![insert(in_list(base_op(3), vec![base_op(4)]))]);
 }
 
 #[test]
-#[ignore = "bug: to be fixed in a future PR"]
 fn a_pred_under_another_element() {
     check_malformed(vec![
         insert(in_list(base_op(3), vec![])),
@@ -107,7 +105,6 @@ fn a_pred_under_another_element() {
 }
 
 #[test]
-#[ignore = "bug: to be fixed in a future PR"]
 fn a_delete_whose_pred_is_under_another_element() {
     let delete = Op {
         action: OpType::Delete,
@@ -117,7 +114,6 @@ fn a_delete_whose_pred_is_under_another_element() {
 }
 
 #[test]
-#[ignore = "bug: to be fixed in a future PR"]
 fn a_pred_of_an_actor_the_document_does_not_know() {
     let unknown = OpId::new(6, &ActorId::from([3]));
     check_malformed(vec![put(ObjectId::Root, "a".into(), vec![unknown])]);
@@ -135,7 +131,6 @@ fn a_mark_that_ends_without_beginning() {
 }
 
 #[test]
-#[ignore = "bug: to be fixed in a future PR"]
 fn an_op_id_that_is_the_highest_storable() {
     check_malformed_from(
         u32::MAX as u64,

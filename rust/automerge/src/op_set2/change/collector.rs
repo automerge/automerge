@@ -31,46 +31,6 @@ use crate::{
 #[error("out of memory")]
 pub(crate) struct OutOfMemory;
 
-pub(crate) struct IndexedChangeCollector<'a> {
-    pub(crate) index: &'a mut IndexBuilder,
-    pub(crate) collector: ChangeCollector<'a>,
-}
-
-impl<'a> IndexedChangeCollector<'a> {
-    pub(crate) fn process_ops(&mut self, op_set: &'a OpSet) -> Result<(), ReadOpError> {
-        let mut iter = op_set.iter();
-
-        while let Some(op) = iter.try_next()? {
-            let op_id = op.id;
-            let op_succ = op.succ();
-
-            self.process_op(op);
-
-            for id in op_succ {
-                self.collector.process_succ(op_id, id);
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn collect(self, op_set: &OpSet) -> Result<CollectedChanges, Error> {
-        self.collector.collect(op_set)
-    }
-
-    pub(crate) fn process_op(&mut self, op: Op<'a>) {
-        let next = Some((op.obj, op.elemid_or_key()));
-        let flush = self.collector.last != next;
-        if flush {
-            self.index.flush();
-        }
-        self.index.process_op(&op, None);
-        self.collector.process_op_internal(op, flush);
-        if flush {
-            self.collector.last = next;
-        }
-    }
-}
-
 // TODO: the most memory efficient version of the ChangeCollector
 // would consume a change_meta_iter and an op_iter and itself be an iterator
 // that emits Change's.  This iterator could then be fed into a
@@ -612,13 +572,6 @@ impl<'a> ChangeBuilder<'a> {
 }
 
 impl<'a> ChangeCollector<'a> {
-    pub(crate) fn with_index(self, index: &'a mut IndexBuilder) -> IndexedChangeCollector<'a> {
-        IndexedChangeCollector {
-            collector: self,
-            index,
-        }
-    }
-
     pub(crate) fn try_new(
         change_cols: &'a ChangeGraphCols,
         op_set: &'a OpSet,

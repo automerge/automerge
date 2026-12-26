@@ -36,7 +36,7 @@ impl ChangeBatch {
         }
 
         let actor_seq = (change.actor_id().clone(), change.seq());
-        if self.incoming_actor_seqs.contains(&actor_seq) {
+        if !self.incoming_actor_seqs.insert(actor_seq) {
             return Err(AutomergeError::DuplicateSeqNumber(
                 change.seq(),
                 change.actor_id().clone(),
@@ -44,9 +44,17 @@ impl ChangeBatch {
         }
 
         self.hashes.insert(hash);
-        self.incoming_actor_seqs.insert(actor_seq);
         self.changes.push(change);
         Ok(())
+    }
+
+    pub(crate) fn has_hash(&self, hash: &ChangeHash) -> bool {
+        self.hashes.contains(hash)
+    }
+
+    pub(crate) fn has_actor_seq(&self, change: &Change) -> bool {
+        let actor_seq = (change.actor_id().clone(), change.seq());
+        self.incoming_actor_seqs.contains(&actor_seq)
     }
 }
 
@@ -94,6 +102,15 @@ impl StagedChanges {
         &self.groups
     }
 
+    pub(crate) fn has_hash(&self, hash: &ChangeHash) -> bool {
+        self.hashes.contains(hash)
+    }
+
+    pub(crate) fn has_actor_seq(&self, change: &Change) -> bool {
+        let actor_seq = (change.actor_id().clone(), change.seq());
+        self.incoming_actor_seqs.contains(&actor_seq)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
@@ -130,6 +147,12 @@ impl StagedChanges {
             }
         }
 
+        self.discard(&removed);
+    }
+
+    /// Remove changes that will never be applied, and every group they were
+    /// members of. Their dependents stay, unready.
+    pub(crate) fn discard(&mut self, removed: &HashSet<ChangeHash>) {
         self.changes.retain(|change| {
             if removed.contains(&change.hash()) {
                 self.hashes.remove(&change.hash());
@@ -239,7 +262,12 @@ impl StagedChanges {
         completed: &HashSet<ChangeHash>,
         applied: &ChangeGraph,
     ) {
-        if !completed.is_empty() {
+        let is_completed = |change: &Change| completed.contains(&change.hash());
+        if self.changes.iter().all(is_completed) {
+            self.changes = Vec::new();
+            self.hashes = HashSet::new();
+            self.incoming_actor_seqs = HashSet::new();
+        } else if !completed.is_empty() {
             self.changes.retain(|change| {
                 let hash = change.hash();
                 if !completed.contains(&hash) {

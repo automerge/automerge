@@ -394,18 +394,16 @@ impl<'a> Document<'a> {
         let mut op_set = OpSet::load(self, text_encoding)?;
         let change_cols = ChangeGraphCols::load(self, &op_set.actors)?;
 
-        let mut index = op_set.index_builder();
+        let indexes = op_set.build_indexes()?;
 
-        let change_collector = ChangeCollector::try_new(&change_cols, &op_set)?;
-        let mut change_collector = change_collector.with_index(&mut index);
-
-        change_collector.process_ops(&op_set)?;
+        let mut mark_order_validator = MarkOrderValidator::default();
+        let mut change_collector = ChangeCollector::try_new(&change_cols, &op_set)?;
+        change_collector.process_ops(&op_set, &mut mark_order_validator)?;
 
         let changes = change_collector.collect(&op_set)?;
 
         self.verify_changes(&changes, mode)?;
 
-        let (indexes, mut mark_order_validator) = index.finish();
         op_set.set_indexes(indexes);
 
         let mut authors = Authors::new(&op_set.actors);

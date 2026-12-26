@@ -141,7 +141,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::table::{ActorInsert, ActorTable};
+    use crate::actor::table::ActorTable;
     use crate::ActorId;
 
     fn actor(b: u8) -> ActorId {
@@ -154,7 +154,7 @@ mod tests {
         // Elements refer to actor indices 0 and 1.
         let mut refs: ActorRefs<Vec<usize>> = ActorRefs(vec![0, 1, 1]);
 
-        let ActorInsert::Inserted(shift) = table.insert(actor(5)) else {
+        let Some(shift) = table.insert([actor(5)]) else {
             panic!("expected insertion")
         };
         refs.shift_actors(&shift);
@@ -176,7 +176,7 @@ mod tests {
         let mut table = ActorTable::from_actors([actor(1), actor(9)]);
         let mut refs: ActorRefs<HashMap<usize, usize>> = ActorRefs(HashMap::from([(0, 1), (1, 0)]));
 
-        let ActorInsert::Inserted(shift) = table.insert(actor(0)) else {
+        let Some(shift) = table.insert([actor(0)]) else {
             panic!("expected insertion")
         };
         refs.shift_actors(&shift);

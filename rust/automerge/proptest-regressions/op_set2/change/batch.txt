@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 883718875821fd7a1bebb705db5d9c22be6b5267a6cdd4ad062bacd99b179174 # shrinks to initial = 1, a_edits = [], b_edits = [Increment(0), Insert(1)], mask = false, b_sees_a = false, b_later = []
+cc 3740a3ab3eb7d32b4dae38012dd4896ff7ff9cbb4b80d451747cb5522d4c8462 # shrinks to initial = 1, a_edits = [Put(0)], b_edits = [Delete(0)], mask = false, b_sees_a = false, b_later = []

@@ -5,8 +5,6 @@ use std::num::NonZeroU32;
 use std::ops::Add;
 use std::ops::RangeBounds;
 
-#[cfg(test)]
-use crate::actor::ActorInsert;
 use crate::actor::{ActorIndexed, ActorRefs, ActorRemoval, ActorShift, ActorTable};
 use crate::storage::BundleMetadata;
 use crate::{
@@ -1642,10 +1640,9 @@ mod tests {
         fn actor(&mut self) -> ActorId {
             use rand::RngExt;
             let actor = ActorId::from(self.rng.random::<[u8; 16]>().to_vec());
-            match self.actors.insert(actor.clone()) {
-                ActorInsert::Inserted(shift) => self.graph.insert_actor(&shift),
-                ActorInsert::Existing(_) => panic!("random actor already present"),
-            }
+            let shift = self.actors.insert([actor.clone()]);
+            self.graph
+                .insert_actor(&shift.expect("random actor already present"));
             actor
         }
 

@@ -15,7 +15,8 @@
   `finalize_counted` on the load iterators returns the same count.
 
 * `DeltaEncoder::append_run` and `DeltaEncoderState::append_run` append a
-  whole `DeltaRun` in two appends, however long it is.
+  whole `DeltaRun` in constant time, however long it is.
+* `Column::save_to_and_remap` saves the column with each value mapped.
 * `RawColumn::extend_range_to` appends a byte range of the column to a buffer.
 * `RawColumnIter::try_take` and `try_skip`, which fail rather than panic when
   a read would run past the end of the column.

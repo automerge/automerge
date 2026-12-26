@@ -698,6 +698,46 @@ fn sibling_fragments_delivered_before_their_root_apply_once_it_arrives() {
 }
 
 #[test]
+fn an_invalid_pending_group_fails_once_and_is_not_retried() {
+    let k1 = key(1);
+    let signed = |change: &Change| {
+        let hash = change.hash();
+        attach_signatures(change.raw_bytes(), [(hash, sig(&k1, hash))])
+    };
+    let mut source = Automerge::from_config(crate::Config::default().author(Some(author(&k1))))
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let first = append_at_level(&mut source, None, "a", 1, 0);
+    let second = append_at_level(&mut source, None, "b", 2, 0);
+    let first = source.get_change_by_hash(&first).unwrap();
+
+    // Properly signed, but it overwrites "a" from under another key.
+    let mut expanded = ExpandedChange::from(&source.get_change_by_hash(&second).unwrap());
+    expanded.hash = None;
+    expanded.operations[0].pred = vec![crate::legacy::OpId::new(1, &ActorId::from([1]))].into();
+    let invalid = (0..10_000)
+        .map(|time| {
+            Change::from(ExpandedChange {
+                time,
+                ..expanded.clone()
+            })
+        })
+        .find(|change| change.hash().fragment_level() == 0)
+        .unwrap();
+
+    let mut receiver = new_receiver();
+    assert_eq!(receiver.load_incremental(&signed(&invalid)).unwrap(), 0);
+    assert!(receiver.attestation.has_pending_groups());
+
+    receiver.load_incremental(&signed(&first)).unwrap_err();
+    assert!(receiver.get_heads().is_empty());
+    assert!(!receiver.attestation.has_pending_groups());
+
+    assert_eq!(receiver.load_incremental(&signed(&first)).unwrap(), 1);
+    assert_eq!(receiver.get_heads(), [first.hash()]);
+}
+
+#[test]
 fn a_forged_orphan_claiming_an_unknown_actor_is_purged_when_the_real_actor_arrives() {
     let (source, _, [root, _, b1, _]) = signed_source();
     let malloy = key(99);

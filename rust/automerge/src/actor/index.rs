@@ -107,10 +107,26 @@ impl<T> ActorIndexed<T> {
         Self { slots }
     }
 
-    /// Add the slot for an actor just inserted into the actor table.
-    #[inline]
-    pub(crate) fn insert(&mut self, shift: &ActorShift, element: T) {
-        self.slots.insert(shift.index(), element);
+    /// Add a slot holding `element` for each actor just inserted into the
+    /// actor table.
+    pub(crate) fn insert(&mut self, shift: &ActorShift, element: T)
+    where
+        T: Clone,
+    {
+        if let [place] = shift.places() {
+            self.slots.insert(*place, element);
+            return;
+        }
+        let mut places = shift.places().iter().peekable();
+        let num_slots = self.slots.len() + places.len();
+        let old = std::mem::replace(&mut self.slots, Vec::with_capacity(num_slots));
+        for (i, slot) in old.into_iter().enumerate() {
+            while places.next_if_eq(&&i).is_some() {
+                self.slots.push(element.clone());
+            }
+            self.slots.push(slot);
+        }
+        self.slots.resize(num_slots, element);
     }
 
     /// Drop the slot of an actor just removed from the actor table.
@@ -152,7 +168,6 @@ impl<T> Deref for ActorIndexed<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::actor::table::ActorInsert;
     use crate::ActorId;
 
     fn actor(b: u8) -> ActorId {
@@ -165,7 +180,7 @@ mod tests {
         let mut slots: ActorIndexed<u8> = ActorIndexed::build_from(&table, |i| i as u8 * 10);
         assert_eq!(&*slots, &[0, 10]);
 
-        let ActorInsert::Inserted(shift) = table.insert(actor(5)) else {
+        let Some(shift) = table.insert([actor(5)]) else {
             panic!("expected insertion")
         };
         slots.insert(&shift, 99);

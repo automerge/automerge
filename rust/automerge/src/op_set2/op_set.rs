@@ -1,5 +1,5 @@
 use super::parents::Parents;
-use crate::actor::{ActorInsert, ActorRemoval, ActorShift, ActorTable};
+use crate::actor::{ActorRemoval, ActorShift, ActorTable};
 use crate::automerge::view::{ClockRange, ReadAt};
 use crate::clock::Clock;
 use crate::exid::ExId;
@@ -34,10 +34,13 @@ mod counter_index;
 mod found_op;
 mod index;
 mod insert;
+pub(crate) mod manifold;
+mod mapped_column;
 mod mark_index;
 mod marks;
 mod op_iter;
 mod op_query;
+mod run_head;
 mod top_op;
 mod visible;
 
@@ -48,11 +51,12 @@ pub(crate) use crate::iter::{Keys, ListRange, MapRange, SpansInternal};
 pub(crate) use counter_index::CounterIndex;
 pub(crate) use found_op::OpsFoundIter;
 pub(crate) use insert::InsertQuery;
+pub(crate) use mapped_column::{ActorMap, MappedColumn, MappedIter};
 pub(crate) use mark_index::{MarkIdx, MarkIndexBuilder, MarkIndexColumn};
 pub(crate) use marks::{MarkIter, NoMarkIter};
 pub(crate) use op_iter::{
     ActionIter, ActionValueIter, CtrWalker, InsertIter, KeyIter, MarkInfoIter, ObjIdIter, OpIdIter,
-    OpIter, ReadOpError, SuccIterIter, SuccWalker, ValueIter,
+    OpIter, ReadOpError, SuccIterIter, SuccWalker, ValueIter, WidthIter,
 };
 pub(crate) use op_query::{FixCounters, OpQuery, OpQueryTerm};
 pub(crate) use top_op::{TopIter, TopOps};
@@ -72,6 +76,42 @@ impl OpSet {
     #[cfg(test)]
     pub(crate) fn debug_cmp(&self, other: &Self) {
         self.cols.debug_cmp(&other.cols)
+    }
+
+    /// Panics if an index differs from one rebuilt from the op columns
+    /// under `mask`.
+    #[cfg(test)]
+    pub(crate) fn validate_indexes(&self, mask: Option<&Clock>) {
+        let (fresh, _) = self.indexes_under(mask, |_| false);
+        let index = &self.cols.index;
+        assert!(
+            index.text.values().iter().eq(fresh.text.values().iter()),
+            "text index diverges from rebuild"
+        );
+        assert!(
+            index.top.values().iter().eq(fresh.top.values().iter()),
+            "top index diverges from rebuild"
+        );
+        assert!(
+            index.visible.iter().eq(fresh.visible.iter()),
+            "visible index diverges from rebuild"
+        );
+        assert!(
+            index.inc.iter().eq(fresh.inc.iter()),
+            "inc index diverges from rebuild"
+        );
+        assert!(
+            index.counter.iter().eq(fresh.counter.iter()),
+            "counter index diverges from rebuild"
+        );
+        assert!(
+            index.mark.iter().eq(fresh.mark.iter()),
+            "mark index diverges from rebuild"
+        );
+        assert_eq!(
+            *self.obj_info.0, *fresh.obj_info.0,
+            "obj info diverges from rebuild"
+        );
     }
 
     #[cfg(test)]
@@ -115,16 +155,18 @@ impl OpSet {
         self.cols.index.counter.get(pos)
     }
 
-    /// Whether the op at `pos` is visible under the current indexes.
-    ///
-    /// The indexes are built under the write-frontier mask, so this already
-    /// accounts for successors the mask hides.
-    pub(crate) fn indexed_visible(&self, pos: usize) -> bool {
-        self.cols.index.visible.get(pos).unwrap_or(false)
+    pub(crate) fn index_builder(&self) -> IndexBuilder {
+        IndexBuilder::new(self.text_encoding)
     }
 
-    pub(crate) fn index_builder(&self) -> IndexBuilder {
-        IndexBuilder::new(self, self.text_encoding)
+    /// With no op hidden.
+    pub(crate) fn build_indexes(&self) -> Result<Indexes, ReadOpError> {
+        let mut builder = self.index_builder();
+        builder.process_op_set(self, None)?;
+        let (indexes, _) = builder.finish();
+        #[cfg(any(test, feature = "slow_path_assertions"))]
+        indexes.assert_same(&self.indexes_under(None, |_| false).0);
+        Ok(indexes)
     }
 
     pub(crate) fn reset_top(&mut self, range: Range<usize>) {
@@ -274,6 +316,12 @@ impl OpSet {
     /// The indexes now describe the view an incremental diff will start from.
     pub(crate) fn clear_dirty(&mut self) {
         self.cols.index.dirty = hexane::Column::fill(self.len(), false);
+    }
+
+    /// Marks exactly the visible rows dirty: an incremental diff will start
+    /// from an empty document.
+    pub(crate) fn mark_all_visible_dirty(&mut self) {
+        self.cols.index.dirty = self.cols.index.visible.clone();
     }
 
     /// Marks `rows` dirty if they are visible: a successor can only change
@@ -437,31 +485,47 @@ impl OpSet {
         }
     }
 
-    pub(crate) fn add_succ(&mut self, op_pos: &[SuccInsert]) {
-        self.mark_visible_rows_dirty(op_pos.iter().map(|i| i.pos));
-        let mut succ_inc = 0;
-        let mut last_pos = None;
-        for i in op_pos.iter().rev() {
-            if last_pos == Some(i.pos) {
-                succ_inc += 1;
-            } else {
-                last_pos = Some(i.pos);
-                succ_inc = 1;
-            }
+    pub(crate) fn add_succ(&mut self, s: manifold::DocSucc) {
+        if s.is_empty() {
+            return;
+        }
+        let splices = || s.splices.iter().cloned();
+        let map = self.cols.actor_map().clone();
+        self.cols
+            .succ_actor
+            .copy_ranges(MappedColumn::from_logical_values(s.actors, map), splices());
+        self.cols
+            .succ_ctr
+            .copy_ranges(hexane::DeltaColumn::from_values(s.ctrs), splices());
+        self.cols
+            .index
+            .inc
+            .copy_ranges(hexane::Column::from_values(s.incs), splices());
+
+        let counts = hexane::Column::from_values(s.counts.iter().map(|(_, c)| *c).collect());
+        let changed_rows = || replace_each_row(s.counts.iter().map(|(pos, _)| *pos));
+        self.cols
+            .succ_count
+            .copy_ranges(hexane::PrefixColumn::from_column(counts), changed_rows());
+        self.mark_visible_rows_dirty(s.counts.iter().map(|(pos, _)| *pos));
+
+        self.cols.index.counter.add_increments(&s.incs_by_row);
+
+        if !s.clears.is_empty() {
+            let n = s.clears.len();
+            let clear_splices = || replace_each_row(s.clears.iter().copied());
             self.cols
-                .succ_count
-                .splice(i.pos, 1, [(i.len + succ_inc) as u32]);
-            self.cols.succ_actor.splice(i.sub_pos, 0, [i.id.actoridx()]);
-            self.cols
-                .succ_ctr
-                .splice(i.sub_pos, 0, [i.id.counter() as u32]);
-            self.cols.index.inc.splice(i.sub_pos, 0, [i.inc]);
-            self.cols.index.counter.add_succ(i);
-            if !i.masked && i.inc.is_none() {
-                self.cols.index.visible.splice(i.pos, 1, [false]);
-                self.cols.index.text.splice(i.pos, 1, [None::<u32>]);
-                self.cols.index.top.splice(i.pos, 1, [false]);
-            }
+                .index
+                .visible
+                .copy_ranges(hexane::Column::from_values(vec![false; n]), clear_splices());
+            self.cols.index.top.copy_ranges(
+                hexane::PrefixColumn::from_values(vec![false; n]),
+                clear_splices(),
+            );
+            self.cols.index.text.copy_ranges(
+                hexane::PrefixColumn::from_values(vec![None::<u32>; n]),
+                clear_splices(),
+            );
         }
     }
 
@@ -608,10 +672,6 @@ impl OpSet {
 
     pub(crate) fn len(&self) -> usize {
         self.cols.len()
-    }
-
-    pub(crate) fn sub_len(&self) -> usize {
-        self.cols.sub_len()
     }
 
     pub(crate) fn seq_length(
@@ -1055,7 +1115,7 @@ impl OpSet {
         Some((elemid, last_pos))
     }
 
-    fn get_op_id_pos(&self, id: OpId) -> Option<usize> {
+    pub(crate) fn get_op_id_pos(&self, id: OpId) -> Option<usize> {
         self.cols
             .id_ctr
             .find_by_value(id.counter() as u32)
@@ -1583,10 +1643,6 @@ impl OpSet {
         ValueIter::new(meta, value_raw)
     }
 
-    pub(crate) fn id_iter(&self) -> OpIdIter<'_> {
-        OpIdIter::new(self.cols.id_actor.iter(), self.cols.id_ctr.iter())
-    }
-
     pub(crate) fn id_iter_range(&self, range: &Range<usize>) -> OpIdIter<'_> {
         OpIdIter::new(
             self.cols.id_actor.iter_range(range.clone()),
@@ -1606,6 +1662,20 @@ impl OpSet {
     /// dirty every op whose id or a successor's id satisfies `dirty`: a delete
     /// has no row of its own, only a successor link on its target.
     pub(crate) fn recompute_indexes(&mut self, clock: &Clock, dirty: impl Fn(&OpId) -> bool) {
+        let (indexes, dirty_rows) = self.indexes_under(Some(clock), dirty);
+        self.set_indexes(indexes);
+        let mut marks = self.cols.index.dirty.edit();
+        for pos in dirty_rows {
+            marks.seek(pos).replace(|_| true);
+        }
+        marks.finish();
+    }
+
+    fn indexes_under(
+        &self,
+        clock: Option<&Clock>,
+        dirty: impl Fn(&OpId) -> bool,
+    ) -> (Indexes, Vec<usize>) {
         let mut builder = self.index_builder();
         let mut last = None;
         let mut dirty_rows = vec![];
@@ -1620,15 +1690,144 @@ impl OpSet {
             if dirty(&op.id) || op.succ().any(|id| dirty(&id)) {
                 dirty_rows.push(op.pos);
             }
-            builder.process_op(&op, Some(clock));
+            builder.process_op(&op, clock);
         }
         let (indexes, _) = builder.finish();
-        self.set_indexes(indexes);
-        let mut marks = self.cols.index.dirty.edit();
-        for pos in dirty_rows {
-            marks.seek(pos).replace(|_| true);
+        (indexes, dirty_rows)
+    }
+
+    /// `raw` must use `doc`'s actor indexes. Ops `mask` does not cover are
+    /// indexed as hidden.
+    pub(crate) fn load_fragment(
+        raw: &RawColumns<Uncompressed>,
+        data: &[u8],
+        doc: &OpSet,
+        mask: Option<&Clock>,
+    ) -> Result<Self, ReadOpError> {
+        let mut op_set = Self::unindexed(raw, data, doc)?;
+        let indexes = match mask {
+            // the columns can only be walked a run at a time when every op is visible
+            Some(_) => op_set.indexes_under(mask, |_| false).0,
+            None => {
+                let mut builder = op_set.index_builder();
+                // the batch updates elements it does not hold
+                builder.split_by_elem();
+                builder.process_op_set(&op_set, Some(&doc.obj_info))?;
+                let indexes = builder.finish().0;
+                #[cfg(any(test, feature = "slow_path_assertions"))]
+                indexes.assert_same(&op_set.indexes_under(None, |_| false).0);
+                indexes
+            }
+        };
+        op_set.set_indexes(indexes);
+        op_set.cols.adopt_actor_map(doc.cols.actor_map());
+        Ok(op_set)
+    }
+
+    /// `raw` must use `doc`'s actor indexes.
+    pub(crate) fn load_document_batch(
+        raw: &RawColumns<Uncompressed>,
+        data: &[u8],
+        doc: &OpSet,
+    ) -> Result<Self, ReadOpError> {
+        let mut op_set = Self::unindexed(raw, data, doc)?;
+        let indexes = op_set.build_indexes()?;
+        op_set.set_indexes(indexes);
+        Ok(op_set)
+    }
+
+    fn unindexed(
+        raw: &RawColumns<Uncompressed>,
+        data: &[u8],
+        doc: &OpSet,
+    ) -> Result<Self, ReadOpError> {
+        Ok(OpSet {
+            actors: doc.actors.clone(),
+            cols: Columns::load(raw.as_map(), data, &doc.actors)?,
+            obj_info: ObjIndex::default(),
+            text_encoding: doc.text_encoding,
+        })
+    }
+
+    pub(crate) fn succ_entries(&self) -> usize {
+        self.cols.succ_actor.len()
+    }
+
+    /// Keyed by succ position.
+    pub(crate) fn inc_index(&self) -> &hexane::Column<Option<i64>> {
+        &self.cols.index.inc
+    }
+
+    pub(crate) fn value_bytes(&self) -> usize {
+        self.cols.value.len()
+    }
+
+    /// Set the `top` bit of each `(row, top)`, rows strictly ascending, and
+    /// mark the rows dirty if `dirty`. A row set `top` must be visible.
+    pub(crate) fn write_tops(&mut self, writes: &[(usize, bool)], dirty: bool) {
+        if writes.is_empty() {
+            return;
         }
-        marks.finish();
+        debug_assert!(
+            writes.windows(2).all(|w| w[0].0 < w[1].0),
+            "write_tops wants strictly ascending positions"
+        );
+        debug_assert!(writes
+            .iter()
+            .all(|&(pos, t)| !t || self.cols.index.visible.get(pos) == Some(true)));
+        let cols = &mut self.cols;
+        let index = &mut cols.index;
+
+        let mut top = index.top.edit();
+        for &(pos, t) in writes {
+            top.seek(pos).replace(|_| t);
+        }
+        top.finish();
+
+        let mut widths = WidthIter::new(
+            cols.action.iter(),
+            ValueIter::new(cols.value_meta.iter(), cols.value.iter()),
+            self.text_encoding,
+        );
+        let mut text = index.text.edit();
+        for &(pos, t) in writes {
+            text.seek(pos).replace(|_| t.then(|| widths.seek_to(pos)));
+        }
+        text.finish();
+
+        if dirty {
+            let mut marks = index.dirty.edit();
+            for &(pos, _) in writes {
+                marks.seek(pos).replace(|_| true);
+            }
+            marks.finish();
+        }
+    }
+
+    pub(crate) fn merge(&mut self, frag: OpSet, runs: &[manifold::CopyRange]) {
+        self.obj_info.0.extend(frag.obj_info.0 .0);
+        self.cols.merge(frag.cols, runs);
+    }
+
+    pub(crate) fn id_iter(&self) -> OpIdIter<'_> {
+        OpIdIter::new(self.cols.id_actor.iter(), self.cols.id_ctr.iter())
+    }
+
+    pub(crate) fn key_str_iter(&self) -> hexane::Iter<'_, Option<String>> {
+        self.cols.key_str.iter()
+    }
+
+    pub(crate) fn insert(&self) -> &hexane::PrefixColumn<bool> {
+        &self.cols.insert
+    }
+
+    pub(crate) fn succ_iter(&self) -> SuccIterIter<'_> {
+        SuccIterIter::new(
+            self.cols.succ_count.iter(),
+            self.cols.succ_actor.iter(),
+            self.cols.succ_ctr.iter(),
+            self.cols.index.inc.iter(),
+        )
     }
 
     pub(crate) fn succ_iter_range(&self, range: &Range<usize>) -> SuccIterIter<'_> {
@@ -1732,23 +1931,31 @@ impl OpSet {
     // * maybe do something with types to make scan required to get
     //    validated bytes
 
-    /// Ensure `actor` is in the actor table, shifting op actor indices if it
-    /// had to be inserted before existing actors.
+    /// Ensure `actors` are in the actor table.
     ///
-    /// The returned [`ActorInsert::Inserted`] token must be applied to every
-    /// other actor-indexed structure in the document.
-    pub(crate) fn insert_actor(&mut self, actor: ActorId) -> ActorInsert {
-        let insert = self.actors.insert(actor);
-        if let ActorInsert::Inserted(shift) = &insert {
-            if shift.index() + 1 != self.actors.len() {
-                self.shift_actors(shift)
-            }
+    /// The returned token must be applied to every other actor-indexed
+    /// structure in the document.
+    pub(crate) fn insert_actors(
+        &mut self,
+        actors: impl IntoIterator<Item = ActorId>,
+    ) -> Option<ActorShift> {
+        let len = self.actors.len();
+        let shift = self.actors.insert(actors)?;
+        if shift.places()[0] != len {
+            self.shift_index_sidecars(&shift);
         }
-        insert
+        let map = self.cols.actor_map().insert(&shift, len);
+        self.cols.set_actor_map(map);
+        Some(shift)
     }
 
-    fn shift_actors(&mut self, shift: &ActorShift) {
-        self.cols.rewrite_with_new_actor(shift.index());
+    /// Saves renumber the actors each time until this is called.
+    pub(crate) fn settle_actors(&mut self) {
+        self.cols.flush_actor_map();
+    }
+
+    /// The op columns are left alone; they translate through [`ActorMap`].
+    fn shift_index_sidecars(&mut self, shift: &ActorShift) {
         self.cols.index.mark.shift(shift);
         self.obj_info.0.shift_actors(shift);
     }
@@ -1882,7 +2089,7 @@ impl ResolvedAction {
 
 pub(crate) struct IterObjIds<'a> {
     v1_ctr: hexane::Iter<'a, Option<u32>>,
-    v1_actor: hexane::Iter<'a, Option<ActorIdx>>,
+    v1_actor: MappedIter<'a, Option<ActorIdx>>,
     next_ctr: Option<hexane::Run<Option<u32>>>,
     next_actor: Option<hexane::Run<Option<ActorIdx>>>,
     pos: usize,
@@ -1946,6 +2153,16 @@ impl SuccUndo {
             top,
         }
     }
+}
+
+fn replace_each_row(
+    positions: impl Iterator<Item = usize>,
+) -> impl Iterator<Item = hexane::Splice> {
+    positions.enumerate().map(|(k, pos)| hexane::Splice {
+        pos,
+        delete: 1,
+        range: k..k + 1,
+    })
 }
 
 #[cfg(test)]
@@ -2102,7 +2319,7 @@ pub(crate) mod tests {
             .flat_map(|o| o.succs.iter().map(|s| s.counter() as u32))
             .collect();
         let group_col = hexane::PrefixColumn::<u32>::from_values(group_counts);
-        let actor_col = hexane::Column::<ActorIdx>::from_values(succ_actors);
+        let actor_col = MappedColumn::from_logical(hexane::Column::from_values(succ_actors));
         let counter_col = hexane::DeltaColumn::<u32>::from_values(succ_counters);
         let inc_col = hexane::Column::<Option<i64>>::fill(actor_col.len(), None);
 

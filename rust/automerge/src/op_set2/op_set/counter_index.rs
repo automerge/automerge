@@ -37,10 +37,15 @@ impl CounterIndex {
     }
 
     /// Build a [`CounterIndex`] from one slot per op.
+    #[cfg(test)]
     pub(crate) fn from_values(totals: Vec<Option<i64>>) -> Self {
         Self {
             totals: hexane::Column::from_values(totals),
         }
+    }
+
+    pub(crate) fn from_column(totals: hexane::Column<Option<i64>>) -> Self {
+        Self { totals }
     }
 
     /// Number of ops indexed.
@@ -71,11 +76,35 @@ impl CounterIndex {
         self.totals.splice(pos, del, ops.map(O::counter_total));
     }
 
+    pub(crate) fn iter(&self) -> hexane::Iter<'_, Option<i64>> {
+        self.totals.iter()
+    }
+
+    pub(crate) fn copy_ranges<R>(&mut self, other: Self, splices: R)
+    where
+        R: IntoIterator<Item = hexane::Splice>,
+    {
+        self.totals.copy_ranges(other.totals, splices);
+    }
+
     /// A successor was added to the op at [`SuccInsert::pos`].
     ///
     /// Only an unmasked increment changes the total.
     pub(crate) fn add_succ(&mut self, insert: &SuccInsert) {
         self.adjust(insert.pos, insert.inc, insert.masked);
+    }
+
+    /// Add each `(pos, inc)` to the total at `pos`, positions ascending.
+    /// A non-counter slot is left alone.
+    pub(crate) fn add_increments(&mut self, incs: &[(usize, i64)]) {
+        if incs.is_empty() {
+            return;
+        }
+        let mut totals = self.totals.edit();
+        for &(pos, inc) in incs {
+            totals.seek(pos).replace(|t| t.map(|t| t.wrapping_add(inc)));
+        }
+        totals.finish();
     }
 
     /// The successor recorded by `insert` was removed again.

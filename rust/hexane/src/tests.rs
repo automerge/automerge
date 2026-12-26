@@ -3831,6 +3831,27 @@ fn remap_empty() {
     assert_eq!(col.len(), 0);
 }
 
+#[test]
+fn save_to_and_remap_matches_remap() {
+    let swap = |v: Option<u64>| v.map(|v| if v < 256 { 255 - v } else { v });
+    for max_segments in [4, 64] {
+        for n in 0..300u64 {
+            let vals = (0..n).flat_map(|i| {
+                let value = (i % 7 != 3).then_some(i * 37 % 300);
+                std::iter::repeat_n(value, 1 + (i % 5 == 0) as usize * 3)
+            });
+            let mut col = Column::<Option<u64>>::from_values_with_max_segments(
+                vals.collect::<Vec<_>>(),
+                max_segments,
+            );
+            let mut out = vec![9];
+            assert_eq!(col.save_to_and_remap(&mut out, swap), 1..out.len());
+            col.remap(swap);
+            assert_eq!(out[1..], col.save());
+        }
+    }
+}
+
 // ── seek_to_value tests ───────────────────────────────────────────────────
 
 #[test]

@@ -675,7 +675,11 @@ impl Automerge {
             .expect("signed admission requires an attested document")?;
         let changes = prepared.changes();
         if !changes.is_empty() {
-            self.apply_prepared_changes(changes);
+            if let Err(error) = self.apply_prepared_changes(changes) {
+                // a selected group left pending would fail every later admission
+                self.with_attestation(|mut attested| prepared.discard_selected(&mut attested));
+                return Err(error);
+            }
         }
         // Graph/actor mutation ended; use a fresh aligned view for publication.
         self.try_with_attestation(|mut attested| prepared.complete(&mut attested))

@@ -15,6 +15,7 @@ use std::ops::Range;
 
 pub(crate) mod batch;
 pub(crate) mod collector;
+pub(crate) mod manifold_ops;
 
 pub(crate) use collector::{BuildChangeMetadata, ChangeCollector, CollectedChanges, OutOfMemory};
 
