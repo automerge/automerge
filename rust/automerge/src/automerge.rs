@@ -49,6 +49,9 @@ mod apply;
 pub mod attestation;
 mod author;
 pub(crate) mod current_state;
+mod dirty_diff;
+#[cfg(test)]
+mod dirty_diff_tests;
 mod history;
 pub(crate) mod view;
 mod visibility;
@@ -500,7 +503,8 @@ impl Automerge {
         };
         doc.remove_unused_actors(false);
         if doc.mask_hides_existing_ops() {
-            doc.ops.recompute_indexes(doc.visible_current().clock());
+            doc.ops
+                .recompute_indexes(doc.visible_current().clock(), |_| false);
         }
         doc
     }
@@ -720,6 +724,7 @@ impl Automerge {
     ) -> Result<(), crate::PatchLogMismatch> {
         log.transition_to(self, |d| d.visible_current())?;
         update(&mut self.write_frontier);
+        let before = self.mask().cloned();
         let changed = self.visibility.refresh(
             &self.write_frontier,
             &self.change_graph,
@@ -733,7 +738,10 @@ impl Automerge {
         // reindex can be skipped.
         if changed {
             let after = self.visible_current();
-            self.ops.recompute_indexes(after.clock());
+            let now = self.mask().cloned();
+            self.ops.recompute_indexes(after.clock(), |id| {
+                Mask::toggles(before.as_ref(), now.as_ref(), id)
+            });
             log.transition_to(self, |_| after)?;
         }
         Ok(())
@@ -2102,6 +2110,10 @@ impl Automerge {
     /// The mask is always the document's *currently derived* one. Use
     /// [`Automerge::visible_at`] when a [`ViewPoint`] may have its own
     /// write-frontier.
+    pub(crate) fn causal_clock(&self, heads: &[ChangeHash]) -> Clock {
+        self.change_graph.clock_at(heads)
+    }
+
     pub(crate) fn visible(&self, heads: &[ChangeHash]) -> VisibleClock {
         VisibleClock::new(self.change_graph.clock_at(heads), self.mask())
     }

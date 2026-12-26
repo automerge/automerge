@@ -3,7 +3,7 @@
 //!
 //! [`Automerge`]: super::Automerge
 
-use crate::actor::{ActorRemoval, ActorShift};
+use crate::actor::{ActorRemoval, ActorShift, ActorTable};
 use crate::change_graph::FreshActor;
 use crate::clock::Clock;
 use crate::types::OpId;
@@ -70,6 +70,44 @@ impl VisibleClock {
     }
 }
 
+/// A [`VisibleClock`] together with the actors behind its columns, so it
+/// keeps its meaning while the document's actor table changes.
+#[derive(Debug, Clone)]
+pub(crate) struct ActorBoundClock {
+    visible: VisibleClock,
+    /// The clock before the write-frontier mask.
+    causal: Clock,
+    actors: ActorTable,
+}
+
+impl ActorBoundClock {
+    pub(crate) fn new(visible: VisibleClock, causal: Clock, actors: &ActorTable) -> Self {
+        Self {
+            visible,
+            causal,
+            actors: actors.clone(),
+        }
+    }
+
+    /// The visible and causal clocks with one column per actor in `actors`.
+    /// An actor these clocks never saw covers nothing.
+    pub(crate) fn for_actors(&self, actors: &ActorTable) -> (VisibleClock, Clock) {
+        if &self.actors == actors {
+            return (self.visible.clone(), self.causal.clone());
+        }
+        let remap = |clock: &Clock| {
+            let counters: Vec<u32> = clock.counters().collect();
+            Clock::from_actor_fn(actors, |index| {
+                actors
+                    .get(index)
+                    .and_then(|actor| self.actors.lookup(actor))
+                    .map_or(0, |old| counters[old])
+            })
+        };
+        (VisibleClock(remap(&self.visible.0)), remap(&self.causal))
+    }
+}
+
 /// A [`Clock`] that restricts an actors operations from being visible.
 ///
 /// A `u32::MAX` means the actor is unrestricted.
@@ -94,6 +132,12 @@ impl Mask {
     /// This is the inverse of [`Clock::covers`].
     pub(crate) fn hides(&self, id: &OpId) -> bool {
         !self.0.covers(id)
+    }
+
+    /// Whether going from mask `before` to `after` hides or reveals `id`.
+    pub(crate) fn toggles(before: Option<&Mask>, after: Option<&Mask>, id: &OpId) -> bool {
+        let hides = |mask: Option<&Mask>| mask.is_some_and(|m| m.hides(id));
+        hides(before) != hides(after)
     }
 
     /// Add an unrestricted slot for an actor just inserted into the actor table.
@@ -196,7 +240,20 @@ pub(crate) struct ClockRange<'a>(RangeInner<'a>);
 #[derive(Debug, Clone, PartialEq)]
 enum RangeInner<'a> {
     To(ReadAt<'a>),
-    Between(VisibleClock, VisibleClock),
+    /// `after` may be a current read, which diffs against the indexes.
+    Between(VisibleClock, ReadAt<'a>, Before),
+}
+
+/// What is known about the `before` endpoint of a [`ClockRange`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Before {
+    /// Only the clock describes it.
+    Clock,
+    /// It is the view the op set's dirty bits were last cleared at, so the
+    /// visibility index of every clean row also describes it. `causal` is
+    /// its clock before the write-frontier mask: an op it covers existed
+    /// there, if hidden.
+    DirtyCleared { causal: Clock },
 }
 
 /// A borrowed view of a [`ClockRange`].
@@ -205,14 +262,32 @@ pub(crate) enum RangeView<'r, 'a> {
     To(&'r ReadAt<'a>),
     Between {
         before: &'r VisibleClock,
-        after: &'r VisibleClock,
+        after: &'r ReadAt<'a>,
+        basis: &'r Before,
     },
 }
 
 impl<'a> ClockRange<'a> {
     /// A range between two [`VisibleClock`] points.
     pub(crate) fn between(before: VisibleClock, after: VisibleClock) -> Self {
-        Self(RangeInner::Between(before, after))
+        Self(RangeInner::Between(
+            before,
+            ReadAt::at(Cow::Owned(after)),
+            Before::Clock,
+        ))
+    }
+
+    pub(crate) fn since_dirty_cleared(
+        before: &ActorBoundClock,
+        current: ReadAt<'a>,
+        actors: &ActorTable,
+    ) -> Self {
+        let (visible, causal) = before.for_actors(actors);
+        Self(RangeInner::Between(
+            visible,
+            current,
+            Before::DirtyCleared { causal },
+        ))
     }
 
     /// A range from the start of the document up to this point.
@@ -224,7 +299,11 @@ impl<'a> ClockRange<'a> {
     pub(crate) fn view(&self) -> RangeView<'_, 'a> {
         match &self.0 {
             RangeInner::To(read) => RangeView::To(read),
-            RangeInner::Between(before, after) => RangeView::Between { before, after },
+            RangeInner::Between(before, after, basis) => RangeView::Between {
+                before,
+                after,
+                basis,
+            },
         }
     }
 
@@ -232,24 +311,29 @@ impl<'a> ClockRange<'a> {
     pub(crate) fn read_after(&self) -> ReadAt<'_> {
         match &self.0 {
             RangeInner::To(read) => read.borrow(),
-            RangeInner::Between(_, after) => ReadAt(Inner::At(Cow::Borrowed(after))),
+            RangeInner::Between(_, after, _) => after.borrow(),
         }
     }
 
     pub(crate) fn visible_after(&self, id: &OpId) -> bool {
         match &self.0 {
-            RangeInner::Between(_, after) => after.covers(id),
-            RangeInner::To(r) => r.historical_slow().is_none_or(|c| c.covers(id)),
+            RangeInner::Between(_, after, _) | RangeInner::To(after) => {
+                after.historical_slow().is_none_or(|c| c.covers(id))
+            }
         }
     }
 
     pub(crate) fn visible_before(&self, id: &OpId) -> bool {
-        self.predates(id)
+        match &self.0 {
+            RangeInner::Between(before, _, _) => before.covers(id),
+            RangeInner::To(_) => false,
+        }
     }
 
     pub(crate) fn predates(&self, id: &OpId) -> bool {
         match &self.0 {
-            RangeInner::Between(before, _) => before.covers(id),
+            RangeInner::Between(_, _, Before::DirtyCleared { causal }) => causal.covers(id),
+            RangeInner::Between(before, _, Before::Clock) => before.covers(id),
             RangeInner::To(_) => false,
         }
     }
@@ -276,12 +360,13 @@ impl<'a> ClockRange<'a> {
         match &self.0 {
             // An already-empty `before` cannot be narrowed further, so keep
             // the cheap shifting path for diffs from the empty document.
-            RangeInner::Between(before, after)
+            RangeInner::Between(before, after, _)
                 if before.covers_something() && !before.covers(parent) =>
             {
                 Some(Self(RangeInner::Between(
                     VisibleClock::new(before.empty_like(), None),
                     after.clone(),
+                    Before::Clock,
                 )))
             }
             _ => None,

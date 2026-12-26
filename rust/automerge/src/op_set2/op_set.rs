@@ -3,7 +3,7 @@ use crate::actor::{ActorInsert, ActorRemoval, ActorShift, ActorTable};
 use crate::automerge::view::{ClockRange, ReadAt};
 use crate::clock::Clock;
 use crate::exid::ExId;
-use crate::iter::tools::{MergeIter, SkipIter, SkipWrap};
+use crate::iter::tools::{BoolColumnSkipper, MergeIter, SkipIter, SkipWrap};
 use crate::marks::{MarkSet, RichTextQueryState};
 use crate::op_set2::op_set::index::Indexes;
 use crate::storage::columns::BadColumnLayout;
@@ -166,10 +166,12 @@ impl OpSet {
         self.cols.index.top.splice(pos, 1, [false]);
         // Make sure losing ops are not contributing width to the text sequence length.
         self.cols.index.text.splice(pos, 1, [NONE]);
+        self.cols.index.dirty.splice(pos, 1, [true]);
     }
 
     pub(crate) fn expose(&mut self, pos: usize) {
         self.cols.index.top.splice(pos, 1, [true]);
+        self.cols.index.dirty.splice(pos, 1, [true]);
         // Note we alwasy set the exposed widht using the text type, as the text
         // index is only used for text width. Non-text ops are never measured
         // anyway. We could alternatively require the caller pass the object type
@@ -252,6 +254,151 @@ impl OpSet {
         self.cols.index.mark = indexes.mark;
         self.cols.index.counter = indexes.counter;
         self.obj_info = indexes.obj_info;
+        // A rebuild over the same rows keeps the live dirty bits; a new op
+        // set has no diff cursor yet, so everything it shows is new.
+        if self.cols.index.dirty.len() != self.len() {
+            self.cols.index.dirty = self.cols.index.visible.clone();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_dirty(&mut self, pos: usize) {
+        self.cols
+            .index
+            .dirty
+            .edit()
+            .seek(pos)
+            .replace(|_| true)
+            .finish();
+    }
+
+    /// The indexes now describe the view an incremental diff will start from.
+    pub(crate) fn clear_dirty(&mut self) {
+        self.cols.index.dirty = hexane::Column::fill(self.len(), false);
+    }
+
+    /// Marks `rows` dirty if they are visible: a successor can only change
+    /// what a visible row shows, so rows already hidden stay clean.
+    fn mark_visible_rows_dirty(&mut self, rows: impl Iterator<Item = usize>) {
+        let mut rows: Vec<usize> = rows.collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let index = &mut self.cols.index;
+        let mut visible = index.visible.iter();
+        let mut marks = index.dirty.edit();
+        for pos in rows {
+            visible.advance_to(pos);
+            if visible.next() == Some(true) {
+                marks.seek(pos).replace(|_| true);
+            }
+        }
+        marks.finish();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dirty_positions(&self) -> impl Iterator<Item = usize> {
+        self.dirty_runs().flatten()
+    }
+
+    pub(crate) fn dirty_runs(&self) -> impl Iterator<Item = Range<usize>> {
+        let mut out: Vec<Range<usize>> = vec![];
+        let mut pos = 0;
+        let mut iter = self.cols.index.dirty.iter();
+        while let Some(run) = iter.next_run() {
+            let start = pos;
+            pos += run.count;
+            if run.value {
+                match out.last_mut() {
+                    Some(last) if last.end == start => last.end = pos,
+                    _ => out.push(start..pos),
+                }
+            }
+        }
+        out.into_iter()
+    }
+
+    pub(crate) fn obj_range_containing(&self, pos: usize) -> Option<(ObjId, Range<usize>)> {
+        if pos >= self.len() {
+            return None;
+        }
+        let ctr = self.cols.obj_ctr.get(pos)?;
+        let actor = self.cols.obj_actor.get(pos)?;
+        let obj = ObjId::load(ctr.map(u64::from), actor)?;
+        Some((obj, self.scope_to_obj(&obj)))
+    }
+
+    /// The contiguous run of ops sharing the map key of the op at `pos`,
+    /// clamped to `obj_range`. O(log n).
+    pub(crate) fn map_key_register_at_pos(
+        &self,
+        pos: usize,
+        obj_range: Range<usize>,
+    ) -> Range<usize> {
+        let Some(key) = self.cols.key_str.get(pos) else {
+            return pos..pos;
+        };
+        self.cols.key_str.scope_to_value(key, obj_range)
+    }
+
+    /// `range` (within `obj_range`) widened to whole sequence registers.
+    pub(crate) fn expand_to_seq_register_boundaries(
+        &self,
+        range: Range<usize>,
+        obj_range: Range<usize>,
+    ) -> Range<usize> {
+        if range.is_empty() {
+            return range;
+        }
+        let start = self
+            .list_register_at_pos(range.start, obj_range.clone())
+            .start;
+        let end = self.list_register_at_pos(range.end - 1, obj_range).end;
+        start..end.max(range.end)
+    }
+
+    pub(crate) fn map_range_is_on_key_boundaries(
+        &self,
+        range: &Range<usize>,
+        obj_range: Range<usize>,
+    ) -> bool {
+        self.is_on_register_boundaries(range, obj_range, Self::map_key_register_at_pos)
+    }
+
+    pub(crate) fn list_range_is_on_register_boundaries(
+        &self,
+        range: &Range<usize>,
+        obj_range: Range<usize>,
+    ) -> bool {
+        self.is_on_register_boundaries(range, obj_range, Self::list_register_at_pos)
+    }
+
+    fn is_on_register_boundaries(
+        &self,
+        range: &Range<usize>,
+        obj_range: Range<usize>,
+        register_at: fn(&Self, usize, Range<usize>) -> Range<usize>,
+    ) -> bool {
+        if range.is_empty() {
+            return true;
+        }
+        if register_at(self, range.start, obj_range.clone()).start != range.start {
+            return false;
+        }
+        range.end >= obj_range.end || register_at(self, range.end, obj_range).start == range.end
+    }
+
+    pub(crate) fn list_index_at(&self, obj_start: usize, pos: usize) -> usize {
+        let top = &self.cols.index.top;
+        top.get_prefix(pos) - top.get_prefix(obj_start)
+    }
+
+    pub(crate) fn text_index_at(&self, obj_start: usize, pos: usize) -> usize {
+        let text = &self.cols.index.text;
+        (text.get_prefix(pos) - text.get_prefix(obj_start)) as usize
+    }
+
+    pub(crate) fn mark_index(&self) -> &MarkIndexColumn {
+        &self.cols.index.mark
     }
 
     pub(crate) fn splice_objects<O: OpLike>(&mut self, ops: &[O]) {
@@ -292,6 +439,7 @@ impl OpSet {
     }
 
     pub(crate) fn add_succ(&mut self, op_pos: &[SuccInsert]) {
+        self.mark_visible_rows_dirty(op_pos.iter().map(|i| i.pos));
         let mut succ_inc = 0;
         let mut last_pos = None;
         for i in op_pos.iter().rev() {
@@ -319,6 +467,7 @@ impl OpSet {
     }
 
     pub(crate) fn add_succ_with_undo(&mut self, op_pos: &[SuccInsert]) -> Vec<SuccUndo> {
+        self.mark_visible_rows_dirty(op_pos.iter().map(|i| i.pos));
         let mut undo = vec![];
         let mut succ_inc = 0;
         let mut last_pos = None;
@@ -473,7 +622,6 @@ impl OpSet {
         read: &ReadAt<'_>,
     ) -> usize {
         let range = self.scope_to_obj(obj);
-        let vis = VisIter::new(self, read.historical(), range.clone());
         let typ = self.object_type(obj).unwrap_or(ObjType::Map);
         if typ == ObjType::Text {
             if read.historical().is_none() {
@@ -493,10 +641,32 @@ impl OpSet {
                 .insert
                 .iter_range(range.clone())
                 .map(|pv| pv.total());
-            SkipIter::new(insert, vis).dedup().count()
+            self.count_visible_registers(insert, read.historical(), range)
         } else {
             let key = self.cols.key_str.iter_range(range.clone());
-            SkipIter::new(key, vis).dedup().count()
+            self.count_visible_registers(key, read.historical(), range)
+        }
+    }
+
+    fn count_visible_registers<I>(
+        &self,
+        registers: I,
+        clock: Option<&Clock>,
+        range: Range<usize>,
+    ) -> usize
+    where
+        I: Iterator + std::fmt::Debug + Clone,
+        I::Item: PartialEq,
+    {
+        if clock.is_some() {
+            let vis = VisIter::new(self, clock, range);
+            SkipIter::new(registers, vis).dedup().count()
+        } else {
+            // read the index directly: going through VisIter dispatches on its
+            // variant for every op, which is most of the work in this loop
+            let visible = self.cols.index.visible.iter_range(range.clone());
+            let vis = BoolColumnSkipper::new(visible, range);
+            SkipIter::new(registers, vis).dedup().count()
         }
     }
 
@@ -1404,10 +1574,13 @@ impl OpSet {
     }
 
     /// Rebuild every op index with visibility computed under `clock`,
-    /// making the indexes authoritative for reads at that visibility.
-    pub(crate) fn recompute_indexes(&mut self, clock: &Clock) {
+    /// making the indexes authoritative for reads at that visibility. Marks
+    /// dirty every op whose id or a successor's id satisfies `dirty`: a delete
+    /// has no row of its own, only a successor link on its target.
+    pub(crate) fn recompute_indexes(&mut self, clock: &Clock, dirty: impl Fn(&OpId) -> bool) {
         let mut builder = self.index_builder();
         let mut last = None;
+        let mut dirty_rows = vec![];
         for op in self.iter() {
             let next = Some((op.obj, op.elemid_or_key()));
 
@@ -1416,10 +1589,18 @@ impl OpSet {
                 last = next;
             }
 
+            if dirty(&op.id) || op.succ().any(|id| dirty(&id)) {
+                dirty_rows.push(op.pos);
+            }
             builder.process_op(&op, Some(clock));
         }
         let (indexes, _) = builder.finish();
         self.set_indexes(indexes);
+        let mut marks = self.cols.index.dirty.edit();
+        for pos in dirty_rows {
+            marks.seek(pos).replace(|_| true);
+        }
+        marks.finish();
     }
 
     pub(crate) fn succ_iter_range(&self, range: &Range<usize>) -> SuccIterIter<'_> {

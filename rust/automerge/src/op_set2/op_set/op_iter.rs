@@ -13,7 +13,6 @@ use crate::{
 
 use std::borrow::Cow;
 use std::fmt::Debug;
-use std::iter::Peekable;
 use std::ops::Range;
 
 #[derive(Clone, Debug)]
@@ -299,6 +298,10 @@ impl<'a> CtrWalker<'a> {
         let ctr = col.find_by_range(range.start as u32..range.end as u32);
         Self { ctr }
     }
+
+    pub(crate) fn next_range(&mut self) -> Option<Range<usize>> {
+        self.ctr.next_range()
+    }
 }
 
 impl Iterator for CtrWalker<'_> {
@@ -311,30 +314,87 @@ impl Iterator for CtrWalker<'_> {
     }
 }
 
+/// The rows owning a successor whose counter is in a range, ascending.
 pub(crate) struct SuccWalker<'a> {
-    acc: usize,
+    ctr: CtrWalker<'a>,
+    /// entries found but not yet mapped to rows
+    pending: Range<usize>,
     count: hexane::PrefixIter<'a, u32>,
-    ctr: Peekable<CtrWalker<'a>>,
+    /// the first row and entry of the unread part of the current run
+    row: usize,
+    entry: usize,
+    /// rows left in the current run, and the successors of each
+    left: usize,
+    per_row: usize,
 }
+
+/// Successor entries past which [`SuccWalker`] seeks the count column
+/// rather than reading its runs.
+const SUCC_SEEK: usize = 256;
 
 impl<'a> SuccWalker<'a> {
     pub(crate) fn new(op_set: &'a OpSet, range: Range<usize>) -> Self {
-        let ctr = CtrWalker::new(&op_set.cols.succ_ctr, range).peekable();
+        let ctr = CtrWalker::new(&op_set.cols.succ_ctr, range);
         let count = op_set.cols.succ_count.iter();
-        Self { acc: 0, count, ctr }
+        Self {
+            ctr,
+            pending: 0..0,
+            count,
+            row: 0,
+            entry: 0,
+            left: 0,
+            per_row: 0,
+        }
+    }
+
+    fn next_entries(&mut self) -> Option<Range<usize>> {
+        loop {
+            if self.pending.is_empty() {
+                self.pending = self.ctr.next_range()?;
+            }
+            self.pending.start = self.pending.start.max(self.entry);
+            if !self.pending.is_empty() {
+                return Some(std::mem::replace(&mut self.pending, 0..0));
+            }
+        }
+    }
+
+    /// `e` must be past every row returned so far.
+    fn row_of(&mut self, e: usize) -> Option<usize> {
+        loop {
+            let run_end = self.entry + self.per_row * self.left;
+            if e < run_end {
+                let i = (e - self.entry) / self.per_row;
+                let row = self.row + i;
+                self.row += i + 1;
+                self.left -= i + 1;
+                self.entry += self.per_row * (i + 1);
+                return Some(row);
+            }
+            self.row += self.left;
+            self.entry = run_end;
+            self.left = 0;
+            if e - self.entry > SUCC_SEEK {
+                let found = self.count.advance_prefix((e - self.entry) as u64)?;
+                self.row = found.pos + 1;
+                self.entry = found.pv.total() as usize;
+                return Some(found.pos);
+            }
+            let run = self.count.next_run()?;
+            self.left = run.count;
+            self.per_row = run.value.value as usize;
+        }
     }
 }
 
 impl Iterator for SuccWalker<'_> {
     type Item = usize;
     fn next(&mut self) -> Option<usize> {
-        while self.ctr.peek()? < &self.acc {
-            self.ctr.next();
-        }
-        let delta = *self.ctr.peek()? - self.acc;
-        let c = self.count.advance_prefix(delta as u64)?;
-        self.acc = c.pv.total() as usize;
-        Some(c.pos)
+        let mut entries = self.next_entries()?;
+        let row = self.row_of(entries.start)?;
+        entries.start += 1;
+        self.pending = entries;
+        Some(row)
     }
 }
 
@@ -347,6 +407,7 @@ impl<'a> OpIdIter<'a> {
         self.actor.pos()
     }
 
+    #[inline]
     pub(crate) fn maybe_try_next(&mut self) -> Result<Option<OpId>, ReadOpError> {
         let actor = self.actor.next();
         let ctr = self.ctr.next();
@@ -397,6 +458,7 @@ impl Shiftable for OpIdIter<'_> {
 impl Iterator for OpIdIter<'_> {
     type Item = OpId;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.maybe_try_next().ok().flatten()
     }
@@ -1030,6 +1092,28 @@ impl<'a> SuccIterIter<'a> {
         }
     }
 
+    // In place: moving `SuccCursors` for every op dominates a historical scan.
+    pub(crate) fn next_deleted_in(&mut self, clock: &crate::clock::Clock) -> Option<bool> {
+        let num_succ = self.count.next()?.value;
+        let mut deleted = false;
+        for _ in 0..num_succ {
+            let counter = self.ctr.next()?;
+            let actor = self.actor.next()?;
+            let inc = self.incs.next()?;
+            let id = OpId::new(counter.into(), actor.into());
+            deleted |= inc.is_none() && clock.covers(&id);
+        }
+        Some(deleted)
+    }
+
+    pub(crate) fn skip_next(&mut self) -> Option<()> {
+        let num_succ = self.count.next()?.value as usize;
+        self.actor.advance_by(num_succ);
+        self.ctr.advance_by(num_succ);
+        self.incs.advance_by(num_succ);
+        Some(())
+    }
+
     #[inline(never)]
     pub(crate) fn try_next(&mut self) -> Result<SuccCursors<'a>, ReadOpError> {
         let num_succ = self
@@ -1068,6 +1152,29 @@ impl<'a> SuccIterIter<'a> {
             ctr: self.ctr.suspend(),
             incs: self.incs.suspend(),
         }
+    }
+}
+
+impl hexane::Shiftable for SuccIterIter<'_> {
+    fn get_pos(&self) -> usize {
+        self.count.pos()
+    }
+
+    fn get_max(&self) -> usize {
+        self.count.end_pos()
+    }
+
+    // the sub-columns follow the count column's prefix
+    fn set_max(&mut self, pos: usize) {
+        self.count.set_max(pos);
+    }
+
+    fn shift(&mut self, range: Range<usize>) {
+        self.count.shift(range);
+        let sub_start = self.count.total() as usize;
+        self.actor.advance_to(sub_start);
+        self.ctr.advance_to(sub_start);
+        self.incs.advance_to(sub_start);
     }
 }
 

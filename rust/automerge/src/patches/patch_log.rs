@@ -663,16 +663,6 @@ impl PatchLog {
         patch_builder.take_patches()
     }
 
-    pub(crate) fn truncate(&mut self) {
-        self.active = true;
-        self.events.clear();
-        self.expose.clear();
-        self.completed_patches.clear();
-        self.binding = Binding::Actors(self.binding.take_actors());
-        self.path_hint = 0;
-        self.path_map = Default::default();
-    }
-
     pub(crate) fn branch(&mut self) -> Self {
         Self {
             active: self.active,

@@ -989,21 +989,6 @@ impl<'a> SuccCursors<'a> {
         SuccIncCursors(self)
     }
 
-    /// The next successor and its increment value, read in place: what
-    /// [`Self::with_inc`] yields, without moving the cursors.
-    pub(crate) fn next_with_inc(&mut self) -> Option<(OpId, Option<i64>)> {
-        if self.len == 0 {
-            None
-        } else {
-            let counter = self.succ_counter.next()?;
-            let actor = self.succ_actor.next()?;
-            self.len -= 1;
-            let inc = self.inc_values.next()?;
-            let id = OpId::new(counter as u64, u64::from(actor) as usize);
-            Some((id, inc))
-        }
-    }
-
     /// Return the last successor id in this slice.
     ///
     /// Seeks to it via hexane's `nth`, which jumps by slab index and skips
@@ -1055,8 +1040,16 @@ impl ExactSizeIterator for SuccCursors<'_> {
 impl Iterator for SuccIncCursors<'_> {
     type Item = (OpId, Option<i64>);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next_with_inc()
+        if self.0.len == 0 {
+            return None;
+        }
+        let counter = self.0.succ_counter.next()?;
+        let actor = self.0.succ_actor.next()?;
+        self.0.len -= 1;
+        let inc = self.0.inc_values.next()?;
+        Some((OpId::new(counter.into(), actor.into()), inc))
     }
 }
 

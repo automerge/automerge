@@ -253,7 +253,6 @@ fn assert_incremental_patches(doc: &mut AutoCommit, view: &mut automerge::hydrat
 }
 
 #[test]
-#[ignore = "bug: to be fixed in a future PR"]
 fn incremental_patches_for_text_replacing_a_marked_block() {
     let mut doc = doc_with(1, TextEncoding::UnicodeCodePoint);
     let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
@@ -277,7 +276,6 @@ fn incremental_patches_for_text_replacing_a_marked_block() {
 }
 
 #[test]
-#[ignore = "bug: to be fixed in a future PR"]
 fn incremental_patches_for_an_increment_of_conflicting_counters() {
     let mut a = doc_with(1, TextEncoding::UnicodeCodePoint);
     a.put(ROOT, "a", 0).unwrap();
@@ -292,7 +290,6 @@ fn incremental_patches_for_an_increment_of_conflicting_counters() {
 }
 
 #[test]
-#[ignore = "bug: to be fixed in a future PR"]
 fn incremental_patches_for_an_empty_string_in_merged_text() {
     let mut a = doc_with(2, TextEncoding::Utf8CodeUnit);
     let first = a.put_object(ROOT, "first", ObjType::Text).unwrap();

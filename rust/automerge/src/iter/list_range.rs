@@ -77,6 +77,15 @@ impl<'a> ListDiff<'a> {
         })
     }
 
+    /// Diff a range that starts inside a list: `index` is the list index at
+    /// the range's start.
+    pub(crate) fn starting_at(mut self, start: usize) -> Self {
+        if let ListDiffInner::Reading { index, .. } = &mut self.0 {
+            *index = start;
+        }
+        self
+    }
+
     #[inline]
     const fn empty() -> Self {
         Self(ListDiffInner::Empty)

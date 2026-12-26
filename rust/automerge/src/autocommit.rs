@@ -1,7 +1,7 @@
 use std::ops::RangeBounds;
 
 use crate::author::Author;
-use crate::automerge::view::ReadAt;
+use crate::automerge::view::{ActorBoundClock, ReadAt};
 use crate::automerge::{HistoryUpdate, SaveOptions};
 use crate::cursor::{CursorPosition, MoveCursor};
 use crate::exid::ExId;
@@ -68,6 +68,9 @@ pub struct AutoCommit {
     transaction: Option<(PatchLog, TransactionInner)>,
     patch_log: PatchLog,
     diff_cursor: ViewPoint,
+    /// The visible clock at `diff_cursor`, and whether the document was
+    /// isolated there. The op set's dirty bits were last cleared at it.
+    cursor_view: Option<(ActorBoundClock, bool)>,
     save_cursor: Vec<ChangeHash>,
     isolation: Option<Vec<ChangeHash>>,
 }
@@ -82,6 +85,7 @@ impl Default for AutoCommit {
             transaction: None,
             patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
+            cursor_view: None,
             save_cursor: Vec::new(),
             isolation: None,
         }
@@ -113,6 +117,7 @@ impl AutoCommit {
             transaction: None,
             patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
+            cursor_view: None,
             save_cursor: Vec::new(),
             isolation: None,
         }
@@ -189,6 +194,7 @@ impl AutoCommit {
             transaction: None,
             patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
+            cursor_view: None,
             save_cursor: Vec::new(),
             isolation: None,
         }
@@ -201,6 +207,7 @@ impl AutoCommit {
             transaction: None,
             patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
+            cursor_view: None,
             save_cursor: Vec::new(),
             isolation: None,
         })
@@ -219,6 +226,7 @@ impl AutoCommit {
             transaction: None,
             patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
+            cursor_view: None,
             save_cursor: Vec::new(),
             isolation: None,
         })
@@ -248,6 +256,7 @@ impl AutoCommit {
             transaction: None,
             patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
+            cursor_view: None,
             save_cursor: Vec::new(),
             isolation: None,
         })
@@ -259,6 +268,7 @@ impl AutoCommit {
         self.ensure_transaction_closed();
         self.patch_log = PatchLog::inactive();
         self.diff_cursor = ViewPoint::default();
+        self.cursor_view = None;
     }
 
     /// Sets the [`Self::diff_cursor()`] to the current [`ViewPoint`], discards any
@@ -270,10 +280,15 @@ impl AutoCommit {
     pub fn update_diff_cursor(&mut self) {
         self.ensure_transaction_closed();
         let cursor = self.view_point();
-        self.patch_log.truncate();
-        self.patch_log
-            .transition_to(&self.doc, |d| d.visible_at(&cursor))
-            .expect("AutoCommit's patch log always belongs to its document");
+        self.cursor_view = Some((
+            ActorBoundClock::new(
+                self.doc.visible_at(&cursor),
+                self.doc.causal_clock(cursor.heads()),
+                self.doc.actors(),
+            ),
+            self.isolation.is_some(),
+        ));
+        self.doc.ops_mut().clear_dirty();
         self.diff_cursor = cursor;
     }
 
@@ -396,14 +411,18 @@ impl AutoCommit {
     /// without returning its patches.
     pub fn diff_incremental(&mut self) -> Vec<Patch> {
         self.ensure_transaction_closed();
-        let patches = if self.patch_log.is_active() && !self.diff_cursor.heads().is_empty() {
-            let heads = self.get_heads();
-            self.patch_to(&heads);
-            self.patch_log.make_patches(&self.doc)
-        } else {
-            let current = self.view_point();
-            let diff_cursor = self.diff_cursor();
-            self.diff(diff_cursor, current)
+        let current = self.view_point();
+        let patches = match &self.cursor_view {
+            // the indexes, and so the dirty bits, follow the document's own
+            // heads, not an isolated view
+            Some((before, false)) if self.isolation.is_none() => {
+                self.doc.dirty_diff_patches(before)
+            }
+            Some((before, _)) => {
+                let after = self.doc.visible_at(&current);
+                self.doc.clock_diff_patches(before, after)
+            }
+            None => self.diff(ViewPoint::default(), current),
         };
         self.update_diff_cursor();
         patches
@@ -416,6 +435,7 @@ impl AutoCommit {
             transaction: self.transaction.clone(),
             patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
+            cursor_view: None,
             save_cursor: vec![],
             isolation: None,
         }
@@ -476,6 +496,7 @@ impl AutoCommit {
             transaction: self.transaction.clone(),
             patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
+            cursor_view: None,
             save_cursor: vec![],
             isolation: None,
         })

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7fd1b37577d99b001ef0b144cb07da82bff88faea23d6c8070ab187a8b45eeaa # shrinks to steps = [PutCounter { actor: 0, key: 2, base: 0 }, PutCounter { actor: 1, key: 1, base: 0 }, Merge { from: 1, to: 0 }, Increment { actor: 1, key: 1, n: 0 }, Increment { actor: 1, key: 1, n: 0 }, Merge { from: 1, to: 0 }]

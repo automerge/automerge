@@ -12,6 +12,7 @@ use crate::staging::{ChangeBatch, StagedChanges};
 use crate::types::is_valid_timestamp;
 use crate::{ActorId, AutomergeError, Change, ChangeHash, Fragment, PatchLog, PatchLogMismatch};
 
+use super::view::Mask;
 use super::{ActorMaintenance, AuthorRegistration, Automerge, History, HistoryUpdate};
 
 #[cfg(test)]
@@ -314,6 +315,7 @@ impl Automerge {
             log.transition_to(self, |doc| doc.visible_current())
                 .expect(ALIGNED);
 
+            let before = self.mask().cloned();
             let changed = self.visibility.refresh(
                 &self.write_frontier,
                 &self.change_graph,
@@ -323,7 +325,10 @@ impl Automerge {
 
             if changed {
                 let after = self.visible_current();
-                self.ops.recompute_indexes(after.clock());
+                let now = self.mask().cloned();
+                self.ops.recompute_indexes(after.clock(), |id| {
+                    Mask::toggles(before.as_ref(), now.as_ref(), id)
+                });
                 log.transition_to(self, |_| after).expect(ALIGNED);
             }
         }

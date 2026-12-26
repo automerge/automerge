@@ -4495,10 +4495,17 @@ fn incremental_list_conflict_survives_isolate_integrate_roundtrip() {
     doc.commit();
     doc.integrate();
 
+    // The isolated put has a fresh actor, so it wins the element: the net
+    // change is a conflicted put of `second`.
     let patches = doc.diff_incremental();
-    assert!(patches
-        .iter()
-        .any(|patch| matches!(patch.action, PatchAction::Conflict { prop: Prop::Seq(0) })));
+    assert!(patches.iter().any(|patch| matches!(
+        patch.action,
+        PatchAction::PutSeq {
+            index: 0,
+            conflict: true,
+            ..
+        }
+    )));
     actual.apply_patches(encoding, patches).unwrap();
 
     assert_eq!(actual, doc.hydrate(&ROOT, None).unwrap());

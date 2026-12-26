@@ -326,6 +326,16 @@ impl MarkIndexColumn {
         marks
     }
 
+    /// The marks begun and not yet ended before row `pos`.
+    pub(crate) fn opens_before(&self, pos: usize) -> impl Iterator<Item = OpId> {
+        let acc = self.data.get_prefix(pos);
+        debug_assert!(
+            acc.closes.is_empty(),
+            "running prefix at opens_before({pos}) has dangling closes"
+        );
+        acc.opens.into_iter()
+    }
+
     pub(crate) fn marks_at<'a>(
         &self,
         target: usize,

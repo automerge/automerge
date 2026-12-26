@@ -172,6 +172,33 @@ impl<'a> SpansDiff<'a> {
         self.state.encoding
     }
 
+    /// Diff a range that starts inside a text object: `index` is the text
+    /// index at the range's start, and the marks open there apply to it.
+    pub(crate) fn starting_at(mut self, index: usize) -> Self {
+        self.state.index = index;
+        for id in self.op_set.mark_index().opens_before(self.pos) {
+            let diff = match (
+                self.clock.visible_before(&id),
+                self.clock.visible_after(&id),
+            ) {
+                (true, true) => Diff::Same,
+                (true, false) => Diff::Del,
+                (false, true) => Diff::Add,
+                (false, false) => continue,
+            };
+            let Some(data) = self.op_set.mark_index().mark_data(&id) else {
+                continue;
+            };
+            let data = MarkData {
+                name: Cow::Borrowed(data.name.as_ref()),
+                value: data.value.clone(),
+            };
+            self.marks.mark_begin_diff(diff, id, data);
+        }
+        self.state.push_marks(self.marks.current());
+        self
+    }
+
     /// The op set and read position exported items resolve against.
     fn read_context(&self) -> (&'a OpSet, ReadAt<'_>) {
         (self.op_set, self.clock.read_after())

@@ -48,50 +48,30 @@ where
     /// Panics if `index > len`.
     pub fn insert(&mut self, index: usize, element: T) {
         let old_len = self.len();
-        if let Some(root) = self.root_node.as_mut() {
-            #[cfg(feature = "slow_path_assertions")]
-            root.check();
-
-            if root.is_full() {
-                let original_len = root.len();
-                let new_root = SequenceTreeNode::new();
-
-                // move new_root to root position
-                let old_root = mem::replace(root, new_root);
-
-                root.length += old_root.len();
-                root.children.push(old_root);
-                root.split_child(0);
-
-                assert_eq!(original_len, root.len());
-
-                // after splitting the root has one element and two children, find which child the
-                // index is in
-                let first_child_len = root.children[0].len();
-                let (child, insertion_index) = if first_child_len < index {
-                    (&mut root.children[1], index - (first_child_len + 1))
-                } else {
-                    (&mut root.children[0], index)
-                };
-                root.length += 1;
-                child.insert_into_non_full_node(insertion_index, element)
-            } else {
-                root.insert_into_non_full_node(index, element)
-            }
-        } else {
-            self.root_node = Some(SequenceTreeNode {
-                elements: vec![element],
-                children: Vec::new(),
-                length: 1,
-            })
-        }
+        self.root_with_room()
+            .insert_into_non_full_node(index, element);
         assert_eq!(self.len(), old_len + 1, "{:#?}", self);
     }
 
     /// Push the `element` onto the back of the sequence.
     pub fn push(&mut self, element: T) {
-        let l = self.len();
-        self.insert(l, element)
+        let old_len = self.len();
+        self.root_with_room().push_into_non_full_node(element);
+        assert_eq!(self.len(), old_len + 1, "{:#?}", self);
+    }
+
+    fn root_with_room(&mut self) -> &mut SequenceTreeNode<T> {
+        let root = self.root_node.get_or_insert_with(SequenceTreeNode::new);
+        #[cfg(feature = "slow_path_assertions")]
+        root.check();
+
+        if root.is_full() {
+            let old_root = mem::replace(root, SequenceTreeNode::new());
+            root.length = old_root.len();
+            root.children.push(old_root);
+            root.split_child(0);
+        }
+        root
     }
 
     /// Get the `element` at `index` in the sequence.
@@ -190,6 +170,21 @@ where
                 child.insert_into_non_full_node(sub_index, element);
             }
             self.length += 1;
+        }
+    }
+
+    fn push_into_non_full_node(&mut self, element: T) {
+        assert!(!self.is_full());
+        self.length += 1;
+        if self.is_leaf() {
+            self.elements.push(element);
+        } else {
+            let mut child_index = self.children.len() - 1;
+            if self.children[child_index].is_full() {
+                self.split_child(child_index);
+                child_index += 1;
+            }
+            self.children[child_index].push_into_non_full_node(element);
         }
     }
 

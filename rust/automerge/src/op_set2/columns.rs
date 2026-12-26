@@ -40,6 +40,10 @@ pub(super) struct Indexes {
     pub(super) text: hexane::PrefixColumn<Option<u32>>,
     pub(super) top: hexane::PrefixColumn<bool>,
     pub(super) visible: hexane::Column<bool>,
+    /// Rows whose visibility, `top` or value may differ from the view the
+    /// incremental diff cursor was last set at. A clean row is visible at
+    /// that view exactly when `visible` says so.
+    pub(super) dirty: hexane::Column<bool>,
     pub(super) inc: hexane::Column<Option<i64>>,
     pub(super) mark: MarkIndexColumn,
     /// Each counter op's current total.
@@ -52,6 +56,7 @@ impl Default for Indexes {
             text: hexane::PrefixColumn::new(),
             top: hexane::PrefixColumn::new(),
             visible: hexane::Column::new(),
+            dirty: hexane::Column::new(),
             inc: hexane::Column::new(),
             mark: MarkIndexColumn::new(),
             counter: CounterIndex::new(),
@@ -493,6 +498,7 @@ impl Columns {
         self.index.text.splice(pos, del, [] as [Option<u32>; 0]);
         self.index.top.splice(pos, del, [] as [bool; 0]);
         self.index.visible.splice(pos, del, [] as [bool; 0]);
+        self.index.dirty.splice(pos, del, [] as [bool; 0]);
         self.index
             .counter
             .splice(pos, del, std::iter::empty::<&O>());
@@ -571,6 +577,7 @@ impl Columns {
         self.index
             .visible
             .splice(pos, 0, ops.clone().map(O::visible));
+        self.index.dirty.splice(pos, 0, ops.clone().map(O::visible));
         self.index.counter.splice(pos, 0, ops.clone());
 
         ops.count()
