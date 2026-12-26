@@ -285,6 +285,21 @@ describe("Automerge", () => {
         )
       })
     })
+
+    it("removes the whole of a character made of several code points", () => {
+      const cases = [
+        ["Hello 🇬🇧!", "Hello!"],
+        ["ok 👍🏽", "ok 👍🏿"],
+        ["🇬🇧 one two three", "one two four"],
+      ]
+      for (const [before, after] of cases) {
+        let doc = Automerge.from({ text: before })
+        doc = Automerge.change(doc, d => {
+          Automerge.updateSpans(d, ["text"], [{ type: "text", value: after }])
+        })
+        assert.strictEqual(doc.text, after)
+      }
+    })
   })
 
   describe("allows using RawString instead of RawString in block attributes", () => {

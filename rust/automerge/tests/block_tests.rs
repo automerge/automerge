@@ -5,7 +5,7 @@ use automerge::{
     iter::Span,
     marks::{ExpandMark, Mark, UpdateSpansConfig},
     transaction::Transactable,
-    AutoCommit, ObjType, Patch, PatchAction, Prop, ReadDoc, ScalarValue, Value, ROOT,
+    AutoCommit, ObjType, Patch, PatchAction, Prop, ReadDoc, ScalarValue, TextEncoding, Value, ROOT,
 };
 use test_log::test;
 
@@ -371,6 +371,50 @@ fn update_spans_keeps_the_prefix_when_shortening_block_parents() {
         .unwrap();
 
     assert_eq!(doc.spans(&text).unwrap().collect::<Vec<_>>(), [shortened]);
+}
+
+#[test]
+fn update_spans_removes_whole_grapheme_clusters() {
+    let text_span = |text: &str| Span::Text {
+        text: text.to_string(),
+        marks: None,
+    };
+    let block = || Span::Block(hydrate_map! { "type" => "paragraph" });
+    let cases = [
+        // deleted
+        (vec![text_span("Hello 🇬🇧!")], vec![text_span("Hello!")]),
+        (vec![text_span("a\r\nb")], vec![text_span("ab")]),
+        // replaced by another cluster
+        (vec![text_span("ok 👍🏽")], vec![text_span("ok 👍🏿")]),
+        (vec![text_span("cafe\u{301}")], vec![text_span("cafe")]),
+        // replaced by a shorter run, with an edit after it
+        (
+            vec![text_span("🇬🇧🇬🇧 one two three")],
+            vec![text_span("x one two four")],
+        ),
+        // replaced by a block
+        (vec![text_span("a🇬🇧")], vec![text_span("a"), block()]),
+    ];
+    for encoding in [
+        TextEncoding::UnicodeCodePoint,
+        TextEncoding::Utf8CodeUnit,
+        TextEncoding::Utf16CodeUnit,
+        TextEncoding::GraphemeCluster,
+    ] {
+        for (before, after) in &cases {
+            let mut doc = AutoCommit::new_with_encoding(encoding);
+            let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
+            for spans in [before, after] {
+                doc.update_spans(&text, UpdateSpansConfig::default(), spans.clone())
+                    .unwrap();
+                assert_eq!(
+                    &doc.spans(&text).unwrap().collect::<Vec<_>>(),
+                    spans,
+                    "{encoding:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
