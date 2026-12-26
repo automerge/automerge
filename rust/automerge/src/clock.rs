@@ -94,6 +94,14 @@ impl Clock {
         Self(ActorIndexed::build_from(actors, counter))
     }
 
+    /// Construct a clock from each actor's slot in `slots`.
+    pub(crate) fn from_slots_of<T>(
+        slots: &ActorIndexed<T>,
+        mut counter: impl FnMut(&T) -> u32,
+    ) -> Self {
+        Self(ActorIndexed::from_slots_of(slots, |_, slot| counter(slot)))
+    }
+
     pub(crate) fn remove_actor(&mut self, removal: &ActorRemoval) {
         self.0.remove(removal);
     }
@@ -162,7 +170,7 @@ impl Clock {
     ///
     /// If the `actor` index is out of bounds of the internal vector.
     #[inline]
-    fn counter_of(&self, actor: usize) -> u32 {
+    pub(crate) fn counter_of(&self, actor: usize) -> u32 {
         self.0[actor]
     }
 

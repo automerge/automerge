@@ -7,7 +7,7 @@ use crate::error::AutomergeError;
 use crate::exid::ExId;
 use crate::types;
 use crate::types::{ElemId, ObjId, ObjMeta, ObjType, OpId, SequenceType};
-use crate::{hydrate, TextEncoding};
+use crate::TextEncoding;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -119,32 +119,6 @@ impl ChangeOp {
         }
     }
 
-    pub(crate) fn mark_data(&self) -> Option<MarkData<'static>> {
-        let name = self.bld.mark_name.as_ref()?.clone();
-        let value = self.bld.value.clone();
-        Some(MarkData { name, value })
-    }
-
-    pub(crate) fn hydrate_value_and_fix_counters(
-        &self,
-        text_encoding: TextEncoding,
-    ) -> hydrate::Value {
-        if self.bld.action == Action::Set {
-            if let ScalarValue::Counter(c) = &self.bld.value {
-                let inc: i64 = self.succ.iter().filter_map(|value| value.increment()).sum();
-                hydrate::Value::Scalar(types::ScalarValue::counter(c + inc))
-            } else {
-                hydrate::Value::Scalar(self.bld.value.to_owned())
-            }
-        } else {
-            self.bld.hydrate_value(text_encoding)
-        }
-    }
-
-    pub(crate) fn width(&self, seq_type: SequenceType, text_encoding: TextEncoding) -> usize {
-        self.bld.width(seq_type, text_encoding)
-    }
-
     pub(crate) fn visible(&self) -> bool {
         !(self.masked || self.bld.is_inc() || self.bld.is_delete() || self.has_succ())
     }
@@ -164,9 +138,6 @@ impl ChangeOp {
         )
     }
 
-    pub(crate) fn action(&self) -> Action {
-        self.bld.action
-    }
     pub(crate) fn key(&self) -> &KeyRef<'static> {
         &self.bld.key
     }
@@ -201,10 +172,7 @@ impl ChangeOp {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TxOp {
-    pub(crate) obj_type: ObjType,
-    pub(crate) index: usize,
     pub(crate) pos: usize,
-    pub(crate) noop: bool,
     /// Whether the visibility mask hides this op (the transaction's actor
     /// belongs to a masked author). Mirrors `ChangeOp::masked`: a masked
     /// op is recorded but never indexed as visible.
@@ -279,20 +247,6 @@ impl OpBuilder<'_> {
             _ => None,
         }
     }
-
-    pub(crate) fn hydrate_value(&self, text_encoding: TextEncoding) -> hydrate::Value {
-        // FIXME
-        match self.action {
-            Action::Set => hydrate::Value::Scalar(self.value.to_owned()),
-            Action::MakeMap => hydrate::Value::map(),
-            Action::MakeList => hydrate::Value::list(),
-            Action::MakeText => hydrate::Value::new(ObjType::Text, text_encoding),
-            Action::MakeTable => hydrate::Value::new(ObjType::Table, text_encoding),
-            //Action::Mark if self.mark_name.is_some() => hydrate::Value::new(&self.value, text_rep),
-            //Action::Mark => hydrate::Value::Scalar("markEnd".into()),
-            _ => panic!("cant convert op into a value"),
-        }
-    }
 }
 
 impl TxOp {
@@ -311,21 +265,17 @@ impl TxOp {
         id: OpId,
         obj: ObjMeta,
         pos: usize,
-        index: usize,
         action: ResolvedAction,
         elemid: ElemId,
         pred: Vec<OpId>,
     ) -> Self {
-        let (op_type, noop) = match action {
-            ResolvedAction::ConflictResolution(action) => (action, true),
-            ResolvedAction::VisibleUpdate(action) => (action, false),
+        let op_type = match action {
+            ResolvedAction::ConflictResolution(action) => action,
+            ResolvedAction::VisibleUpdate(action) => action,
         };
         let (action, value, expand, mark_name) = op_type.decompose();
         TxOp {
-            obj_type: obj.typ,
             pos,
-            index,
-            noop,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -351,16 +301,13 @@ impl TxOp {
         prop: String,
         pred: Vec<OpId>,
     ) -> Self {
-        let (action, noop) = match action {
-            ResolvedAction::ConflictResolution(action) => (action, true),
-            ResolvedAction::VisibleUpdate(action) => (action, false),
+        let action = match action {
+            ResolvedAction::ConflictResolution(action) => action,
+            ResolvedAction::VisibleUpdate(action) => action,
         };
         let (action, value, expand, mark_name) = action.clone().decompose();
         TxOp {
-            obj_type: obj.typ,
-            index: 0,
             pos,
-            noop,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -382,16 +329,12 @@ impl TxOp {
         id: OpId,
         obj: ObjMeta,
         pos: usize,
-        index: usize,
         _action: types::OpType,
         elemid: ElemId,
     ) -> Self {
         let (action, value, expand, mark_name) = _action.clone().decompose();
         TxOp {
-            obj_type: obj.typ,
             pos,
-            index,
-            noop: false,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -420,9 +363,6 @@ impl TxOp {
         let (action, value, expand, mark_name) = _action.clone().decompose();
         TxOp {
             pos,
-            index: 0,
-            obj_type: obj.typ,
-            noop: false,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -444,17 +384,13 @@ impl TxOp {
         id: OpId,
         obj: ObjMeta,
         pos: usize,
-        index: usize,
         obj_type: types::ObjType,
         elemid: ElemId,
     ) -> Self {
         let _action = types::OpType::Make(obj_type);
         let (action, value, expand, mark_name) = _action.clone().decompose();
         TxOp {
-            obj_type: obj.typ,
             pos,
-            index,
-            noop: false,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -475,17 +411,13 @@ impl TxOp {
     pub(crate) fn list_del<I: IntoIterator<Item = OpId>>(
         id: OpId,
         obj: ObjMeta,
-        index: usize,
         elemid: ElemId,
         pred: I,
     ) -> Self {
         let _action = types::OpType::Delete;
         let (action, value, expand, mark_name) = _action.clone().decompose();
         TxOp {
-            obj_type: obj.typ,
             pos: 0,
-            index,
-            noop: false,
             masked: false,
             undo: vec![],
             reset_range: None,
@@ -503,32 +435,8 @@ impl TxOp {
         }
     }
 
-    pub(crate) fn prop(&self) -> PropRef<'_> {
-        if let KeyRef::Map(s) = &self.bld.key {
-            PropRef::Map(s.clone())
-        } else {
-            PropRef::Seq(self.index)
-        }
-    }
-
-    pub(crate) fn hydrate_value(&self, text_encoding: TextEncoding) -> hydrate::Value {
-        self.bld.hydrate_value(text_encoding)
-    }
-
     pub(crate) fn get_increment_value(&self) -> Option<i64> {
         self.bld.get_increment_value()
-    }
-
-    pub(crate) fn is_delete(&self) -> bool {
-        self.bld.is_delete()
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        self.bld.as_str()
-    }
-
-    pub(crate) fn is_mark(&self) -> bool {
-        self.bld.is_mark()
     }
 }
 
@@ -1379,16 +1287,6 @@ impl<'a> Op<'a> {
             }
             OpType::MarkEnd(_) => ValueRef::Scalar(ScalarValue::Str(Cow::Borrowed("markEnd"))),
             _ => panic!("cant convert op into a value - {:?}", self),
-        }
-    }
-
-    pub(crate) fn hydrate_value(&self, text_encoding: TextEncoding) -> hydrate::Value {
-        match &self.action() {
-            OpType::Make(obj_type) => hydrate::Value::new(*obj_type, text_encoding),
-            OpType::Put(scalar) => hydrate::Value::Scalar(scalar.to_owned()),
-            OpType::MarkBegin(_, mark) => hydrate::Value::new(&mark.value, text_encoding),
-            OpType::MarkEnd(_) => hydrate::Value::Scalar("markEnd".into()),
-            _ => panic!("cant convert op into a value"),
         }
     }
 

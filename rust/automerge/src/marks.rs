@@ -6,8 +6,8 @@ use std::fmt;
 use std::fmt::Display;
 use std::sync::Arc;
 
-use crate::op_set2::{MarkData, Op, OpType};
-use crate::types::{Clock, ObjType, OpId, SmallHashMap};
+use crate::op_set2::MarkData;
+use crate::types::{OpId, SmallHashMap};
 use crate::value::ScalarValue;
 
 /// Marks let you store out-of-bound information about sequences.
@@ -43,12 +43,6 @@ impl Mark {
     #[expect(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.end - self.start
-    }
-
-    pub(crate) fn into_mark_set(self) -> Arc<MarkSet> {
-        let mut m = MarkSet::default();
-        m.insert(self.name, self.value);
-        Arc::new(m)
     }
 }
 
@@ -255,14 +249,6 @@ impl<'a> MarkStateMachine<'a> {
         }
     }
 
-    pub(crate) fn process(&mut self, opid: OpId, action: OpType<'a>) -> bool {
-        match action {
-            OpType::MarkBegin(_, data) => self.mark_begin(opid, data),
-            OpType::MarkEnd(_) => self.mark_end(opid),
-            _ => false,
-        }
-    }
-
     pub(crate) fn mark_begin(&mut self, id: OpId, mark: MarkData<'a>) -> bool {
         let mut result = false;
 
@@ -406,26 +392,6 @@ pub(crate) struct RichTextQueryState<'a> {
 }
 
 impl<'a> RichTextQueryState<'a> {
-    pub(crate) fn process(&mut self, op: Op<'a>, clock: Option<&Clock>) {
-        if !(clock.map(|c| c.covers(&op.id)).unwrap_or(true)) {
-            // if the op is not visible in the current clock
-            // we can ignore it
-            return;
-        }
-        match op.action() {
-            OpType::MarkBegin(_, data) => {
-                self.map.insert(op.id, data);
-            }
-            OpType::MarkEnd(_) => {
-                self.map.remove(&op.id.prev());
-            }
-            OpType::Make(ObjType::Map) => {
-                self.block = Some(op.id);
-            }
-            _ => {}
-        }
-    }
-
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&OpId, &MarkData<'a>)> {
         self.map.iter()
     }

@@ -2,16 +2,11 @@ use crate::automerge::view::ReadAt;
 use crate::clock::Clock;
 use crate::iter::tools::{BoolColumnSkipper, PeekShift, Shiftable, SkipIter, Skipper};
 use crate::marks::MarkSet;
-use crate::op_set2::op::SuccCursors;
-use crate::op_set2::types::Action;
 #[cfg(feature = "slow_path_assertions")]
 use crate::types::ObjId;
-use crate::types::OpId;
 
-use super::{
-    ActionIter, FixCounters, InsertIter, OpIdIter, OpIter, OpQueryTerm, OpSet, SuccIterIter,
-    VisIter,
-};
+use super::visible::ScanVisIter;
+use super::{FixCounters, InsertIter, OpIter, OpQueryTerm, OpSet, VisIter};
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -272,46 +267,22 @@ impl Iterator for TopIter<'_> {
 }
 
 /// The columns [`TopIter`]'s scan flavor needs: `insert` and `key_str` for
-/// group boundaries, `id`/`action`/`succ` for visibility under the clock.
+/// group boundaries, and `vis` for visibility under the clock.
 #[derive(Clone, Debug)]
 struct ScanTopIter<'a> {
     pos: usize,
-    clock: Clock,
     key_str: hexane::Iter<'a, Option<String>>,
-    id: OpIdIter<'a>,
     insert: InsertIter<'a>,
-    action: ActionIter<'a>,
-    succ: SuccIterIter<'a>,
+    vis: ScanVisIter<'a>,
 }
 
 impl<'a> ScanTopIter<'a> {
     fn new(op_set: &'a OpSet, clock: Clock, range: &Range<usize>) -> Self {
         Self {
             pos: range.start,
-            clock,
             key_str: op_set.key_str_iter_range(range),
-            id: op_set.id_iter_range(range),
             insert: op_set.insert_iter_range(range),
-            action: op_set.action_iter_range(range),
-            succ: op_set.succ_iter_range(range),
-        }
-    }
-
-    fn row(
-        &mut self,
-        pos: usize,
-        id: OpId,
-        key_str: Option<&'a str>,
-        insert: bool,
-        action: Action,
-        succ: SuccCursors<'a>,
-    ) -> ScanTopRow<'a> {
-        let visible = is_visible(id, action, succ, &self.clock);
-        ScanTopRow {
-            pos,
-            insert,
-            key_str,
-            visible,
+            vis: ScanVisIter::new(op_set, range.clone(), clock),
         }
     }
 }
@@ -320,12 +291,12 @@ impl<'a> Shiftable for ScanTopIter<'a> {
     fn shift_next(&mut self, range: Range<usize>) -> Option<ScanTopRow<'a>> {
         let pos = range.start;
         self.pos = pos + 1;
-        let id = self.id.shift_next(range.clone())?;
-        let key_str = self.key_str.shift_next(range.clone())?;
-        let insert = self.insert.shift_next(range.clone())?;
-        let action = self.action.shift_next(range.clone())?;
-        let succ = self.succ.shift_next(range)?;
-        Some(self.row(pos, id, key_str, insert, action, succ))
+        Some(ScanTopRow {
+            pos,
+            key_str: self.key_str.shift_next(range.clone())?,
+            insert: self.insert.shift_next(range.clone())?,
+            visible: self.vis.shift_visible(range)?,
+        })
     }
 }
 
@@ -335,12 +306,12 @@ impl<'a> Iterator for ScanTopIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let pos = self.pos;
         self.pos += 1;
-        let id = self.id.next()?;
-        let key_str = self.key_str.next()?;
-        let insert = self.insert.next()?;
-        let action = self.action.next()?;
-        let succ = self.succ.next()?;
-        Some(self.row(pos, id, key_str, insert, action, succ))
+        Some(ScanTopRow {
+            pos,
+            key_str: self.key_str.next()?,
+            insert: self.insert.next()?,
+            visible: self.vis.next_visible()?,
+        })
     }
 }
 
@@ -352,18 +323,6 @@ struct ScanTopRow<'a> {
     insert: bool,
     key_str: Option<&'a str>,
     visible: bool,
-}
-
-fn is_visible(id: OpId, action: Action, succ: SuccCursors<'_>, clock: &Clock) -> bool {
-    if action == Action::Increment || !clock.covers(&id) {
-        return false;
-    }
-    for (id, inc) in succ.with_inc() {
-        if inc.is_none() && clock.covers(&id) {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]

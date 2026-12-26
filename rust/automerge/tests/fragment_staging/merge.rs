@@ -3,14 +3,14 @@
 use std::collections::HashSet;
 
 use automerge::transaction::{CommitOptions, Transactable};
-use automerge::{ActorId, Automerge, AutomergeError, Change, Patch, PatchLog, ReadDoc, ROOT};
+use automerge::{ActorId, Automerge, Change, Patch, ReadDoc, ROOT};
 
 fn at_level(doc: &mut Automerge, value: i64, level: usize) -> Change {
     for time in 0..10_000 {
         let mut next = doc.clone();
         let mut tx = next.transaction();
         tx.put(ROOT, "value", value).unwrap();
-        let (hash, _) = tx.commit_with(CommitOptions::default().with_time(time));
+        let hash = tx.commit_with(CommitOptions::default().with_time(time));
         let hash = hash.unwrap();
         if next.get_fragment(hash).unwrap().level == level {
             let change = next.get_change_by_hash(&hash).unwrap();
@@ -35,15 +35,15 @@ fn assert_merge_matches_raw(
     merged: &mut Automerge,
     raw: &mut Automerge,
     source: &mut Automerge,
-    merged_log: &mut PatchLog,
-    raw_log: &mut PatchLog,
 ) -> Vec<Patch> {
     let incoming = raw.get_changes_added(source);
     assert_eq!(merged.get_changes_added(source), incoming);
     let source_before = source.save_nocompress();
     let mut view = merged.hydrate(None);
-    let heads = merged.merge_and_log_patches(source, merged_log).unwrap();
-    raw.apply_changes_log_patches(incoming, raw_log).unwrap();
+    let merged_before = merged.view_point();
+    let raw_before = raw.view_point();
+    let heads = merged.merge(source).unwrap();
+    raw.apply_changes(incoming).unwrap();
 
     assert_eq!(heads, merged.get_heads());
     assert_eq!(heads, raw.get_heads());
@@ -51,8 +51,8 @@ fn assert_merge_matches_raw(
     assert_eq!(merged.get_missing_deps(&[]), raw.get_missing_deps(&[]));
     assert_eq!(merged.save_nocompress(), raw.save_nocompress());
     assert_eq!(source.save_nocompress(), source_before);
-    let patches = merged.make_patches(merged_log);
-    assert_eq!(patches, raw.make_patches(raw_log));
+    let patches = merged.diff(merged_before, merged.view_point());
+    assert_eq!(patches, raw.diff(raw_before, raw.view_point()));
     view.apply_patches(merged.text_encoding(), patches.iter().cloned())
         .unwrap();
     assert_eq!(view, merged.hydrate(None));
@@ -78,33 +78,15 @@ fn merge_matches_raw_with_an_applied_fragment_prefix_and_repeated_delivery() {
     assert!(!incoming
         .iter()
         .any(|change| change.hash() == changes[1].hash()));
-    let mut merged_log = PatchLog::active();
-    let mut raw_log = PatchLog::active();
 
-    let patches = assert_merge_matches_raw(
-        &mut merged,
-        &mut raw,
-        &mut source,
-        &mut merged_log,
-        &mut raw_log,
-    );
+    let patches = assert_merge_matches_raw(&mut merged, &mut raw, &mut source);
     assert!(!patches.is_empty());
     assert_eq!(merged.get_heads(), source.get_heads());
     assert_eq!(merged.hydrate(None), source.hydrate(None));
     assert!(merged.get_missing_deps(&[]).is_empty());
 
     assert!(merged.get_changes_added(&source).is_empty());
-    // make_patches does not drain the log; isolate the retry's new events.
-    merged_log = PatchLog::active();
-    raw_log = PatchLog::active();
-    assert!(assert_merge_matches_raw(
-        &mut merged,
-        &mut raw,
-        &mut source,
-        &mut merged_log,
-        &mut raw_log,
-    )
-    .is_empty());
+    assert!(assert_merge_matches_raw(&mut merged, &mut raw, &mut source,).is_empty());
 }
 
 #[test]
@@ -146,30 +128,12 @@ fn merge_matches_raw_with_concurrent_fragments_and_already_staged_contents() {
         HashSet::from([b.hash(), c.hash(), d.hash(), e.hash()])
     );
     let mut raw = merged.clone();
-    let mut merged_log = PatchLog::active();
-    let mut raw_log = PatchLog::active();
 
-    assert!(!assert_merge_matches_raw(
-        &mut merged,
-        &mut raw,
-        &mut source,
-        &mut merged_log,
-        &mut raw_log,
-    )
-    .is_empty());
+    assert!(!assert_merge_matches_raw(&mut merged, &mut raw, &mut source,).is_empty());
     assert_eq!(merged.get_heads(), source.get_heads());
     assert_eq!(merged.hydrate(None), source.hydrate(None));
     assert!(merged.get_missing_deps(&[]).is_empty());
-    merged_log = PatchLog::active();
-    raw_log = PatchLog::active();
-    assert!(assert_merge_matches_raw(
-        &mut merged,
-        &mut raw,
-        &mut source,
-        &mut merged_log,
-        &mut raw_log,
-    )
-    .is_empty());
+    assert!(assert_merge_matches_raw(&mut merged, &mut raw, &mut source,).is_empty());
 }
 
 #[test]
@@ -184,14 +148,7 @@ fn empty_merge_preserves_unrelated_orphan_contents_for_later_delivery() {
     let mut raw = merged.clone();
     let before = merged.save_nocompress();
 
-    assert!(assert_merge_matches_raw(
-        &mut merged,
-        &mut raw,
-        &mut source,
-        &mut PatchLog::active(),
-        &mut PatchLog::active(),
-    )
-    .is_empty());
+    assert!(assert_merge_matches_raw(&mut merged, &mut raw, &mut source,).is_empty());
     assert_eq!(merged.save_nocompress(), before);
     assert_eq!(merged.get_missing_deps(&[]), [parent.hash()]);
 
@@ -205,36 +162,4 @@ fn empty_merge_preserves_unrelated_orphan_contents_for_later_delivery() {
     assert_eq!(merged.save_nocompress(), raw.save_nocompress());
     assert_eq!(restored.hydrate(None), merged.hydrate(None));
     assert_eq!(restored.get_heads(), merged.get_heads());
-}
-
-#[test]
-fn empty_merge_still_rejects_a_foreign_patch_log_without_mutation() {
-    let (mut source, _) = history(&[0, 0, 1]);
-    let mut merged = source.clone();
-    let mut raw = merged.clone();
-    assert!(merged.get_changes_added(&source).is_empty());
-    let before = merged.save_nocompress();
-    let source_before = source.save_nocompress();
-
-    let mut foreign = Automerge::new().with_actor(ActorId::from([99])).unwrap();
-    let mut tx = foreign.transaction_log_patches(PatchLog::active()).unwrap();
-    tx.put(ROOT, "foreign", 9).unwrap();
-    let (_, mut merged_log) = tx.commit();
-    let mut raw_log = merged_log.clone();
-    let expected_patches = foreign.make_patches(&mut merged_log.clone());
-    assert!(!expected_patches.is_empty());
-
-    let error = merged
-        .merge_and_log_patches(&mut source, &mut merged_log)
-        .unwrap_err();
-    assert!(matches!(error, AutomergeError::PatchLogMismatch(_)));
-    let error = raw
-        .apply_changes_log_patches(Vec::<Change>::new(), &mut raw_log)
-        .unwrap_err();
-    assert!(matches!(error, AutomergeError::PatchLogMismatch(_)));
-    assert_eq!(merged.save_nocompress(), before);
-    assert_eq!(raw.save_nocompress(), before);
-    assert_eq!(source.save_nocompress(), source_before);
-    assert_eq!(foreign.make_patches(&mut merged_log), expected_patches);
-    assert_eq!(foreign.make_patches(&mut raw_log), expected_patches);
 }

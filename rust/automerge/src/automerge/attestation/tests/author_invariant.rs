@@ -68,7 +68,7 @@ fn published_attested_fork_still_rejects_a_missing_or_invalid_author() {
         .unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "value", 1).unwrap();
-    let (hash, _) = tx.commit();
+    let hash = tx.commit();
     let hash = hash.unwrap();
     let sig = ed25519::Signature::from_bytes(key.sign(&signing_message(&hash)).to_bytes());
     super::insert_one(&mut doc, hash, &sig).unwrap();
@@ -91,11 +91,11 @@ fn only_the_first_commit_of_an_actor_carries_the_author_footer() {
     let mut doc = Automerge::from_config(crate::Config::default().attested(alice.clone()).unwrap());
     let mut tx = doc.transaction();
     tx.put(ROOT, "first", 1).unwrap();
-    let (first, _) = tx.commit();
+    let first = tx.commit();
     let first = doc.get_change_by_hash(&first.unwrap()).unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "second", 2).unwrap();
-    let (second, _) = tx.commit();
+    let second = tx.commit();
     let second = doc.get_change_by_hash(&second.unwrap()).unwrap();
     assert_eq!(first.author().as_ref(), Some(&alice));
     assert!(second.author().is_none());
@@ -110,7 +110,7 @@ fn same_author_fork_keeps_the_identity_and_the_old_actor_binding() {
     let actor = doc.get_actor().clone();
     let mut tx = doc.transaction();
     tx.put(ROOT, "first", 1).unwrap();
-    let (first, _) = tx.commit();
+    let first = tx.commit();
     let first = doc.get_change_by_hash(&first.unwrap()).unwrap().hash();
 
     // A same-author fork is a normal fork: fresh actor, same author and the

@@ -13,11 +13,9 @@ fn clock_heads_remove_cross_actor_ancestors_and_keep_concurrent_empty_changes() 
     doc.set_actor(ActorId::from([2])).unwrap();
     let b = doc.empty_commit(CommitOptions::default());
     doc.set_actor(ActorId::from([3])).unwrap();
-    let mut tx = doc
-        .transaction_at(crate::PatchLog::inactive(), &[])
-        .unwrap();
+    let mut tx = doc.transaction_at(&[]);
     tx.put(ROOT, "concurrent", 1).unwrap();
-    let c = tx.commit().0.unwrap();
+    let c = tx.commit().unwrap();
     let clock = doc.change_graph.seq_clock_for_heads(&[a, b, c]);
     let mut expected = vec![b, c];
     expected.sort_unstable();
@@ -39,7 +37,7 @@ fn clock_projection_excludes_later_rows_and_successors_without_replaying_changes
     tx.put(ROOT, "deleted", 1).unwrap();
     let list = tx.put_object(ROOT, "list", ObjType::List).unwrap();
     tx.insert(&list, 0, "first").unwrap();
-    let published = tx.commit().0.unwrap();
+    let published = tx.commit().unwrap();
     let expected = doc.get_change_by_hash(&published).unwrap();
     doc.set_actor(ActorId::from([1])).unwrap();
     let mut tx = doc.transaction();

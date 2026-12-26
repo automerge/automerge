@@ -9,7 +9,7 @@ use automerge::ViewPoint;
 use automerge::{
     marks::{ExpandMark, Mark},
     transaction::Transactable,
-    Author, AutoCommit, Automerge, ObjType, PatchLog, ReadDoc, ScalarValue, ROOT,
+    Author, AutoCommit, Automerge, ObjType, ReadDoc, ScalarValue, ROOT,
 };
 
 /// The view is a function of `(history, policy)`: the same history under
@@ -40,9 +40,7 @@ fn masked_local_edits_do_not_change_the_view_for_any_peer() {
 
     // Same history loaded fresh under the same policy.
     let mut fresh = Automerge::load(&a.save()).unwrap();
-    fresh
-        .mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    fresh.mask_author(alice.clone(), &epoch);
     assert_eq!(fresh.hydrate(None), before);
 
     // A peer holding the policy sees the same thing after merge.
@@ -67,8 +65,7 @@ fn masked_local_edits_roll_back_cleanly() {
         .unwrap()
         .result;
     let epoch = doc.get_heads();
-    doc.mask_author(alice, &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice, &epoch);
     let before = doc.hydrate(None);
 
     let mut tx = doc.transaction();
@@ -321,9 +318,7 @@ fn hydrate_inside_isolated_transaction_sees_isolated_view() {
     let current = doc.hydrate(None);
     assert_ne!(at_h1, current, "the two states must differ for this test");
 
-    let tx = doc
-        .transaction_at(PatchLog::inactive(), &h1)
-        .expect("a fresh patch log belongs to any document");
+    let tx = doc.transaction_at(&h1);
     let inside = tx.hydrate(ROOT, None).unwrap();
     assert_eq!(
         inside, at_h1,

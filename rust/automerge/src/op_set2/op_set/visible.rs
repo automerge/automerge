@@ -115,7 +115,7 @@ pub(crate) struct ScanVisIter<'a> {
 }
 
 impl<'a> ScanVisIter<'a> {
-    fn new(op_set: &'a OpSet, range: Range<usize>, clock: Clock) -> Self {
+    pub(super) fn new(op_set: &'a OpSet, range: Range<usize>, clock: Clock) -> Self {
         let id = op_set.id_iter_range(&range);
         let action = op_set.action_iter_range(&range);
         let succ = op_set.succ_iter_range(&range);
@@ -127,14 +127,14 @@ impl<'a> ScanVisIter<'a> {
         }
     }
 
-    fn shift_visible(&mut self, range: Range<usize>) -> Option<bool> {
+    pub(super) fn shift_visible(&mut self, range: Range<usize>) -> Option<bool> {
         let id = self.id.shift_next(range.clone())?;
         let action = self.action.shift_next(range.clone())?;
         hexane::Shiftable::shift(&mut self.succ, range);
         self.is_visible(id, action)
     }
 
-    fn next_visible(&mut self) -> Option<bool> {
+    pub(super) fn next_visible(&mut self) -> Option<bool> {
         let id = self.id.next()?;
         let action = self.action.next()?;
         self.is_visible(id, action)
@@ -177,8 +177,8 @@ pub(crate) struct DirtyVisIter<'a> {
     dirty_run: Option<(bool, usize)>,
     visible_run: Option<(bool, usize)>,
     scan: ScanVisIter<'a>,
-    /// The row `scan` reads next.
-    scan_pos: usize,
+    /// The row `scan` reads next, once its window ends at `end`.
+    scan_pos: Option<usize>,
     pending_visible: usize,
     pos: usize,
     end: usize,
@@ -195,7 +195,7 @@ impl<'a> DirtyVisIter<'a> {
             dirty_run: None,
             visible_run: None,
             scan: ScanVisIter::new(op_set, range.clone(), clock),
-            scan_pos: range.start,
+            scan_pos: Some(range.start),
             pending_visible: 0,
             pos: range.start,
             end: range.end,
@@ -225,12 +225,12 @@ impl<'a> DirtyVisIter<'a> {
     }
 
     fn dirty_row_visible(&mut self) -> Option<bool> {
-        let visible = if self.scan_pos == self.pos {
+        let visible = if self.scan_pos == Some(self.pos) {
             self.scan.next_visible()
         } else {
             self.scan.shift_visible(self.pos..self.end)
         };
-        self.scan_pos = self.pos + 1;
+        self.scan_pos = Some(self.pos + 1);
         visible
     }
 }
@@ -242,6 +242,7 @@ impl Shiftable for DirtyVisIter<'_> {
         self.visible = index.visible.iter_range(range.clone());
         self.dirty_run = None;
         self.visible_run = None;
+        self.scan_pos = None;
         self.pending_visible = 0;
         self.exhausted = false;
         self.pos = range.start;

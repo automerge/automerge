@@ -380,7 +380,7 @@ fn signing_doc(author: &Author<'static>) -> Automerge {
         .expect("benchmark author is a valid Ed25519 key")
 }
 
-fn signing_load() -> LoadOptions<'static> {
+fn signing_load() -> LoadOptions {
     LoadOptions::new().attested(receiver_author()).unwrap()
 }
 
@@ -585,7 +585,7 @@ fn incremental_series_with_sizes(
             let time = (base_chars + 1 + step * edits_per_step + edit) as i64;
             let mut tx = sim_doc.transaction();
             tx.splice_text(&sim_text, pos, 0, ".").unwrap();
-            let (hash, _) = tx.commit_with(CommitOptions::default().with_time(time));
+            let hash = tx.commit_with(CommitOptions::default().with_time(time));
             current_len += 1;
             edits.push((pos, time));
             step_hashes.push(hash.unwrap());

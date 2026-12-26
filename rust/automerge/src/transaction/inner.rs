@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::ops::Range;
-use std::sync::Arc;
 
 use crate::change_graph::ChangeGraph;
 use crate::op_set2::op_set::ResolvedAction;
@@ -12,10 +11,9 @@ use crate::author::Author;
 use crate::automerge::view::{ReadAt, VisibleClock};
 use crate::automerge::HistoryUpdate;
 use crate::exid::ExId;
-use crate::marks::{ExpandMark, Mark, MarkSet};
+use crate::marks::{ExpandMark, Mark};
 use crate::op_set2::change::build_change;
-use crate::op_set2::{Op, OpSet, PropRef, SuccInsert, TxOp};
-use crate::patches::Events;
+use crate::op_set2::{Op, OpSet, SuccInsert, TxOp};
 use crate::types::{
     ElemId, ObjMeta, OpId, ScalarValue, SequenceType, TextEncoding, HEAD, MAX_TIMESTAMP,
 };
@@ -38,8 +36,7 @@ pub(crate) struct TransactionInner {
     /// since the transaction's actor belongs to a masked author.
     ///
     /// The mask is constant while a transaction is open, so this is fixed at
-    /// creation. Masked ops are still committed but they are never logged as
-    /// visible patches.
+    /// creation. Masked ops are still committed but they are never visible.
     masked: bool,
 }
 
@@ -47,7 +44,6 @@ pub(crate) struct TransactionInner {
 struct InsertedOp {
     id: OpId,
     pos: usize,
-    index: usize,
 }
 
 impl InsertedOp {
@@ -109,13 +105,6 @@ impl TransactionInner {
         }
     }
 
-    /// Returns `true` if ops should be recorded in `patch_log`.
-    ///
-    /// The log must be active, and the ops must be visible.
-    fn logs(&self, patch_log: &Events<'_>) -> bool {
-        patch_log.is_active() && !self.masked
-    }
-
     /// Create an empty change
     pub(crate) fn empty(
         doc: &mut Automerge,
@@ -149,8 +138,7 @@ impl TransactionInner {
 
     /// Commit the operations performed in this transaction, returning the hash corresponding to
     /// the new head and whether the committed change resolved a pending write-frontier boundary
-    /// (which the caller must publish via [`Automerge::republish_mask`] once its patch log's
-    /// view has been advanced past this commit).
+    /// (which the caller must publish via [`Automerge::republish_mask`]).
     ///
     /// Returns `None` if there were no operations to commit.
     #[tracing::instrument(skip(self, doc))]
@@ -195,8 +183,7 @@ impl TransactionInner {
             tracing::trace!(commit=?hash, ?ops, deps=?change.deps(), "committing transaction");
         }
         // A locally reconstructed byte-identical change can be the pending
-        // write-frontier boundary; the caller publishes the resolved visibility
-        // once its patch log's view has moved past this commit.
+        // write-frontier boundary; the caller publishes the resolved visibility.
         let history = doc.update_history(&change);
         doc.remove_unused_actors(true);
         (hash, history)
@@ -276,7 +263,6 @@ impl TransactionInner {
     pub(crate) fn put<P: Into<Prop>, V: Into<ScalarValue>>(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         prop: P,
         value: V,
@@ -290,7 +276,7 @@ impl TransactionInner {
             (Prop::Seq(_), ObjType::Text) => Ok(()),
             _ => Err(AutomergeError::InvalidOp(obj.typ)),
         }?;
-        self.local_op(doc, patch_log, &obj, prop, value.into())?;
+        self.local_op(doc, &obj, prop, value.into())?;
         Ok(())
     }
 
@@ -310,7 +296,6 @@ impl TransactionInner {
     pub(crate) fn put_object<P: Into<Prop>>(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         prop: P,
         value: ObjType,
@@ -322,7 +307,7 @@ impl TransactionInner {
             (Prop::Seq(_), ObjType::List) => Ok(()),
             _ => Err(AutomergeError::InvalidOp(obj.typ)),
         }?;
-        self.local_op(doc, patch_log, &obj, prop, value.into())
+        self.local_op(doc, &obj, prop, value.into())
             .map(|opid| doc.id_to_exid(opid.unwrap()))
     }
 
@@ -330,26 +315,18 @@ impl TransactionInner {
         OpId::new(self.start_op.get() + self.pending_ops() as u64, self.actor)
     }
 
-    fn next_delete(&mut self, obj: ObjMeta, index: usize, elemid: ElemId, ops: &[Op<'_>]) -> TxOp {
-        let op = TxOp::list_del(
-            self.next_id(),
-            obj,
-            index,
-            elemid,
-            ops.iter().map(|op| op.id),
-        )
-        .masked(self.masked);
+    fn next_delete(&mut self, obj: ObjMeta, elemid: ElemId, ops: &[Op<'_>]) -> TxOp {
+        let op = TxOp::list_del(self.next_id(), obj, elemid, ops.iter().map(|op| op.id))
+            .masked(self.masked);
         op
     }
 
     fn insert_local_op(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         mut op: TxOp,
         succ: &[SuccInsert],
         range: Range<usize>,
-        replaced: Option<hydrate::Value>,
     ) {
         let added = doc.ops_mut().splice(op.pos, &[&op]);
 
@@ -359,8 +336,6 @@ impl TransactionInner {
             doc.ops_mut().reset_top(range.start..(range.end + added));
             op.reset_range = Some(range);
         }
-
-        self.finalize_op(doc.text_encoding(), patch_log, &op, None, replaced.as_ref());
 
         self.pending.push(op);
 
@@ -372,7 +347,6 @@ impl TransactionInner {
     pub(crate) fn insert<V: Into<ScalarValue>>(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         index: usize,
         value: V,
@@ -383,14 +357,13 @@ impl TransactionInner {
         };
         let value = value.into();
         tracing::trace!(obj=?obj, value=?value, "inserting value");
-        self.do_insert(doc, patch_log, &obj, seq_type, index, value.into())?;
+        self.do_insert(doc, &obj, seq_type, index, value.into())?;
         Ok(())
     }
 
     pub(crate) fn insert_object(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         index: usize,
         value: ObjType,
@@ -400,7 +373,7 @@ impl TransactionInner {
             return Err(AutomergeError::InvalidOp(obj.typ));
         };
         let id = self
-            .do_insert(doc, patch_log, &obj, seq_type, index, value.into())?
+            .do_insert(doc, &obj, seq_type, index, value.into())?
             .id();
         Ok(doc.ops().id_to_exid(id))
     }
@@ -408,7 +381,6 @@ impl TransactionInner {
     fn do_insert(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         obj: &ObjMeta,
         seq_type: SequenceType,
         index: usize,
@@ -420,20 +392,13 @@ impl TransactionInner {
             .ops()
             .query_insert_at(&obj.id, index, seq_type, &self.read_at(doc))?;
 
-        let marks = query.marks;
         let pos = query.pos;
-        let index = query.index;
         let elemid = query.elemid;
 
-        let op = TxOp::insert(id, *obj, pos, index, action, elemid).masked(self.masked);
-        let inserted = InsertedOp {
-            id,
-            pos: op.pos,
-            index: op.index,
-        };
+        let op = TxOp::insert(id, *obj, pos, action, elemid).masked(self.masked);
+        let inserted = InsertedOp { id, pos: op.pos };
 
         doc.ops_mut().splice(op.pos, &[&op]);
-        self.finalize_op(doc.text_encoding(), patch_log, &op, marks, None);
 
         self.pending.push(op);
 
@@ -443,7 +408,6 @@ impl TransactionInner {
     fn insert_mark_end_after(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         obj: &ObjMeta,
         begin: &InsertedOp,
         expand: bool,
@@ -453,18 +417,12 @@ impl TransactionInner {
             id,
             *obj,
             begin.pos + 1,
-            begin.index,
             OpType::MarkEnd(expand),
             ElemId(begin.id),
         )
         .masked(self.masked);
-        let inserted = InsertedOp {
-            id,
-            pos: op.pos,
-            index: op.index,
-        };
+        let inserted = InsertedOp { id, pos: op.pos };
         doc.ops_mut().splice(op.pos, &[&op]);
-        self.finalize_op(doc.text_encoding(), patch_log, &op, None, None);
         self.pending.push(op);
         inserted
     }
@@ -472,21 +430,19 @@ impl TransactionInner {
     pub(crate) fn local_op(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         obj: &ObjMeta,
         prop: Prop,
         action: OpType,
     ) -> Result<Option<OpId>, AutomergeError> {
         match prop {
-            Prop::Map(s) => self.local_map_op(doc, patch_log, obj, s, action),
-            Prop::Seq(n) => self.local_list_op(doc, patch_log, obj, n, action),
+            Prop::Map(s) => self.local_map_op(doc, obj, s, action),
+            Prop::Seq(n) => self.local_list_op(doc, obj, n, action),
         }
     }
 
     fn local_map_op(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         obj: &ObjMeta,
         prop: String,
         action: OpType,
@@ -507,8 +463,6 @@ impl TransactionInner {
             return Err(AutomergeError::MissingCounter);
         }
 
-        let increment_replacement =
-            increment_replacement(&query.ops, &resolved_action, doc.text_encoding());
         let pred = query.ops.iter().map(|op| op.id).collect();
         let op =
             TxOp::map(id, *obj, query.end_pos, resolved_action, prop, pred).masked(self.masked);
@@ -524,14 +478,7 @@ impl TransactionInner {
             .map(|op| op.add_succ_with_mask(id, inc_value, masked))
             .collect();
 
-        self.insert_local_op(
-            doc,
-            patch_log,
-            op,
-            &succ,
-            query.range,
-            increment_replacement,
-        );
+        self.insert_local_op(doc, op, &succ, query.range);
 
         Ok(Some(id))
     }
@@ -539,7 +486,6 @@ impl TransactionInner {
     fn local_list_op(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         obj: &ObjMeta,
         index: usize,
         action: OpType,
@@ -568,28 +514,9 @@ impl TransactionInner {
             return Err(AutomergeError::MissingCounter);
         }
 
-        let replaced = increment_replacement(&query.ops, &resolved_action, doc.text_encoding())
-            .or_else(|| {
-                if obj.typ == ObjType::Text {
-                    query
-                        .ops
-                        .first()
-                        .map(|op| op.hydrate_value(doc.text_encoding()))
-                } else {
-                    None
-                }
-            });
         let pred = query.ops.iter().map(|op| op.id).collect();
-        let op = TxOp::list(
-            id,
-            *obj,
-            query.end_pos,
-            query.index,
-            resolved_action,
-            eid,
-            pred,
-        )
-        .masked(self.masked);
+        let op =
+            TxOp::list(id, *obj, query.end_pos, resolved_action, eid, pred).masked(self.masked);
         let inc_value = op.get_increment_value();
         let masked = self.masked;
         let succ = query
@@ -598,7 +525,7 @@ impl TransactionInner {
             .map(|op| op.add_succ_with_mask(id, inc_value, masked))
             .collect::<Vec<_>>();
 
-        self.insert_local_op(doc, patch_log, op, &succ, query.range, replaced);
+        self.insert_local_op(doc, op, &succ, query.range);
 
         Ok(Some(id))
     }
@@ -606,20 +533,18 @@ impl TransactionInner {
     pub(crate) fn increment<P: Into<Prop>>(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         obj: &ExId,
         prop: P,
         value: i64,
     ) -> Result<(), AutomergeError> {
         let obj = self.exid_to_obj(doc, obj)?;
-        self.local_op(doc, patch_log, &obj, prop.into(), OpType::Increment(value))?;
+        self.local_op(doc, &obj, prop.into(), OpType::Increment(value))?;
         Ok(())
     }
 
     pub(crate) fn delete<P: Into<Prop>>(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         prop: P,
     ) -> Result<(), AutomergeError> {
@@ -629,7 +554,6 @@ impl TransactionInner {
             let index = prop.as_index().ok_or(AutomergeError::InvalidOp(obj.typ))?;
             self.inner_splice(
                 doc,
-                patch_log,
                 SpliceArgs {
                     obj,
                     index,
@@ -638,7 +562,7 @@ impl TransactionInner {
                 },
             )?;
         } else {
-            self.local_op(doc, patch_log, &obj, prop, OpType::Delete)?;
+            self.local_op(doc, &obj, prop, OpType::Delete)?;
         }
         Ok(())
     }
@@ -652,7 +576,6 @@ impl TransactionInner {
     pub(crate) fn splice(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         index: usize,
         del: isize,
@@ -667,7 +590,6 @@ impl TransactionInner {
             let text = values_to_splice_text(values)?;
             self.inner_splice(
                 doc,
-                patch_log,
                 SpliceArgs {
                     obj,
                     index,
@@ -678,7 +600,6 @@ impl TransactionInner {
         } else {
             self.inner_splice(
                 doc,
-                patch_log,
                 SpliceArgs {
                     obj,
                     index,
@@ -694,7 +615,6 @@ impl TransactionInner {
     pub(crate) fn splice_text(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         index: usize,
         del: isize,
@@ -706,7 +626,6 @@ impl TransactionInner {
         }
         self.inner_splice(
             doc,
-            patch_log,
             SpliceArgs {
                 obj,
                 index,
@@ -719,7 +638,6 @@ impl TransactionInner {
     fn inner_splice(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         SpliceArgs {
             obj,
             mut index,
@@ -747,9 +665,8 @@ impl TransactionInner {
 
             let inserted_width = match splice_type {
                 SpliceType::Text(t) => {
-                    let mut batch = BatchInsertion::new(self, doc, patch_log, query.pos);
-                    let SpliceResult { inserted_width } =
-                        batch.splice_text(obj, query.index, query.elemid, t, query.marks);
+                    let mut batch = BatchInsertion::new(self, doc, query.pos);
+                    let inserted_width = batch.splice_text(obj, query.elemid, t);
                     batch.finish();
                     inserted_width
                 }
@@ -759,15 +676,14 @@ impl TransactionInner {
 
                     // Batch 1: root insert ops at query.pos
                     {
-                        let mut batch = BatchInsertion::new(self, doc, patch_log, query.pos);
+                        let mut batch = BatchInsertion::new(self, doc, query.pos);
                         let mut elemid = query.elemid;
 
-                        for (i, value) in values.iter().enumerate() {
+                        for value in values.iter() {
                             let (child_obj_type, op_type) = value_to_op_type(value);
 
-                            let id = batch.append(move |pos, id| {
-                                TxOp::insert(id, obj, pos, query.index + i, op_type, elemid)
-                            });
+                            let id = batch
+                                .append(move |pos, id| TxOp::insert(id, obj, pos, op_type, elemid));
                             elemid = ElemId(id);
 
                             if let Some(obj_type) = child_obj_type {
@@ -785,7 +701,7 @@ impl TransactionInner {
                     // Batch 2: all descendants at end of OpSet
                     if !queue.is_empty() {
                         let desc_pos = doc.ops().len();
-                        let mut batch = BatchInsertion::new(self, doc, patch_log, desc_pos);
+                        let mut batch = BatchInsertion::new(self, doc, desc_pos);
                         batch_bfs(&mut batch, &mut queue)?;
                         batch.finish();
                     }
@@ -834,7 +750,7 @@ impl TransactionInner {
             }
 
             let query_elemid = query.elemid().ok_or(AutomergeError::InvalidIndex(index))?;
-            let mut op = self.next_delete(obj, delete_index, query_elemid, &query.ops);
+            let mut op = self.next_delete(obj, query_elemid, &query.ops);
             let masked = self.masked;
             let ops_pos = query
                 .ops
@@ -854,17 +770,12 @@ impl TransactionInner {
             self.pending.push(op);
         }
 
-        if deleted > 0 && self.logs(patch_log) {
-            patch_log.delete_seq(obj.id, delete_index, deleted);
-        }
-
         Ok(())
     }
 
     pub(crate) fn mark(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         mark: Mark,
         expand: ExpandMark,
@@ -888,10 +799,10 @@ impl TransactionInner {
         }
 
         let action = OpType::MarkBegin(expand.before(), mark.old_data());
-        let begin = self.do_insert(doc, patch_log, &obj, SequenceType::Text, mark.start, action)?;
+        let begin = self.do_insert(doc, &obj, SequenceType::Text, mark.start, action)?;
 
         let end = if mark.start == mark.end {
-            self.insert_mark_end_after(doc, patch_log, &obj, &begin, expand.after())
+            self.insert_mark_end_after(doc, &obj, &begin, expand.after())
         } else {
             // The mark end must be inserted *after* the begin in the op set. When
             // the mark's [start, end) range lies within a single multi-width text
@@ -908,14 +819,13 @@ impl TransactionInner {
             if end_pos > begin.pos {
                 self.do_insert(
                     doc,
-                    patch_log,
                     &obj,
                     SequenceType::Text,
                     mark.end,
                     OpType::MarkEnd(expand.after()),
                 )?
             } else {
-                self.insert_mark_end_after(doc, patch_log, &obj, &begin, expand.after())
+                self.insert_mark_end_after(doc, &obj, &begin, expand.after())
             }
         };
         // Invariant: the MarkEnd op must sort after its MarkBegin. Violating it
@@ -927,14 +837,6 @@ impl TransactionInner {
             end.pos,
             begin.pos
         );
-        if self.logs(patch_log) {
-            patch_log.mark(
-                obj.id,
-                begin.index,
-                end.index.saturating_sub(begin.index),
-                &mark.into_mark_set(),
-            );
-        }
         Ok(())
     }
 
@@ -942,7 +844,6 @@ impl TransactionInner {
     pub(crate) fn unmark(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         name: &str,
         start: usize,
@@ -950,13 +851,12 @@ impl TransactionInner {
         expand: ExpandMark,
     ) -> Result<(), AutomergeError> {
         let mark = Mark::new(name.to_string(), ScalarValue::Null, start, end);
-        self.mark(doc, patch_log, ex_obj, mark, expand)
+        self.mark(doc, ex_obj, mark, expand)
     }
 
     pub(crate) fn split_block(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_obj: &ExId,
         index: usize,
     ) -> Result<ExId, AutomergeError> {
@@ -970,24 +870,12 @@ impl TransactionInner {
                 .query_insert_at(&obj.id, index, SequenceType::Text, &self.read_at(doc))?;
 
         let pos = query.pos;
-        let index = query.index;
 
         let id = self.next_id();
 
-        let op =
-            TxOp::insert_obj(id, obj, pos, index, ObjType::Map, query.elemid).masked(self.masked);
+        let op = TxOp::insert_obj(id, obj, pos, ObjType::Map, query.elemid).masked(self.masked);
 
         doc.ops_mut().splice(op.pos, &[&op]);
-
-        if self.logs(patch_log) {
-            patch_log.insert(
-                obj.id,
-                index,
-                crate::hydrate::Value::Map(crate::hydrate::Map::default()),
-                id,
-                false,
-            );
-        }
 
         self.pending.push(op);
 
@@ -997,7 +885,6 @@ impl TransactionInner {
     pub(crate) fn join_block(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         text: &ExId,
         index: usize,
     ) -> Result<(), AutomergeError> {
@@ -1010,7 +897,7 @@ impl TransactionInner {
         // FIXME - how is this different than a normal delete?
         // 1. can only happen on a text
         // 2. it doesn't seem to validate that what its deleting is a block??
-        // --> self.local_op(doc, patch_log, &obj, Prop::Seq(index), OpType::Delete)?;
+        // --> self.local_op(doc, &obj, Prop::Seq(index), OpType::Delete)?;
 
         let target = doc
             .ops()
@@ -1034,16 +921,12 @@ impl TransactionInner {
             )
             .unwrap();
 
-        let mut op = TxOp::list_del(self.next_id(), text_obj, index, elemid, [found.op.id])
-            .masked(self.masked);
+        let mut op =
+            TxOp::list_del(self.next_id(), text_obj, elemid, [found.op.id]).masked(self.masked);
 
         let succ_pos = vec![found.op.add_succ_with_mask(op.id(), None, self.masked)];
 
         op.undo = doc.ops_mut().add_succ_with_undo(&succ_pos);
-
-        if self.logs(patch_log) {
-            patch_log.delete_seq(text_obj.id, index, 1);
-        }
 
         self.pending.push(op);
 
@@ -1053,111 +936,28 @@ impl TransactionInner {
     pub(crate) fn replace_block(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         text: &ExId,
         index: usize,
     ) -> Result<ExId, AutomergeError> {
-        self.join_block(doc, patch_log, text, index)?;
-        self.split_block(doc, patch_log, text, index)
-    }
-
-    fn finalize_op(
-        &mut self,
-        encoding: TextEncoding,
-        patch_log: &mut Events<'_>,
-        op: &TxOp,
-        marks: Option<Arc<MarkSet>>,
-        replaced: Option<&hydrate::Value>,
-    ) {
-        let obj_typ = op.obj_type;
-        let obj = op.bld.obj;
-        if self.logs(patch_log) && !op.noop {
-            if op.bld.insert {
-                if !op.is_mark() {
-                    assert!(obj_typ.is_sequence());
-                    match (obj_typ, op.prop()) {
-                        (ObjType::List, PropRef::Seq(index)) => {
-                            patch_log.insert(
-                                obj,
-                                index,
-                                op.hydrate_value(encoding),
-                                op.id(),
-                                false,
-                            );
-                        }
-                        (ObjType::Text, PropRef::Seq(index)) => {
-                            patch_log.splice(obj, index, op.as_str(), marks);
-                        }
-                        _ => {}
-                    }
-                }
-            } else if op.is_delete() {
-                match op.prop() {
-                    PropRef::Seq(index) => patch_log.delete_seq(obj, index, 1),
-                    PropRef::Map(key) => patch_log.delete_map(obj, &key),
-                }
-            } else if let Some(value) = op.get_increment_value() {
-                if let Some(replaced) = replaced {
-                    // Incrementing the visible counter also supersedes every
-                    // conflicting value in the register. An Increment patch
-                    // alone cannot clear the hydrated conflict flag, so emit
-                    // the fully materialized counter value instead.
-                    patch_log.put(obj, op.prop(), replaced.clone(), op.id(), false, false);
-                } else {
-                    patch_log.increment(obj, op.prop(), value, op.id());
-                }
-            } else if let (ObjType::Text, PropRef::Seq(index), Some(replaced)) =
-                (obj_typ, op.prop(), replaced)
-            {
-                patch_log.replace_seq(
-                    obj,
-                    index,
-                    replaced,
-                    op.hydrate_value(encoding),
-                    op.id(),
-                    false,
-                    false,
-                    SequenceType::Text,
-                    encoding,
-                    marks,
-                );
-            } else {
-                patch_log.put(
-                    obj,
-                    op.prop(),
-                    op.hydrate_value(encoding),
-                    op.id(),
-                    false,
-                    false,
-                );
-            }
-        }
+        self.join_block(doc, text, index)?;
+        self.split_block(doc, text, index)
     }
 
     pub(crate) fn update_object(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         obj: &ExId,
         new_value: &crate::hydrate::Value,
     ) -> Result<(), crate::error::UpdateObjectError> {
         let obj_meta = self.exid_to_obj(doc, obj)?;
         match (obj_meta.typ, new_value) {
-            (ObjType::Map, crate::hydrate::Value::Map(map)) => {
-                Ok(self.update_map(doc, patch_log, obj, map)?)
-            }
+            (ObjType::Map, crate::hydrate::Value::Map(map)) => Ok(self.update_map(doc, obj, map)?),
             (ObjType::List, crate::hydrate::Value::List(list)) => {
-                Ok(self.update_list(doc, patch_log, obj, list)?)
+                Ok(self.update_list(doc, obj, list)?)
             }
-            (ObjType::Text, crate::hydrate::Value::Text(new_text)) => {
-                Ok(crate::text_diff::myers_diff(
-                    doc,
-                    self,
-                    patch_log,
-                    obj,
-                    new_text.to_string().as_str(),
-                )?)
-            }
+            (ObjType::Text, crate::hydrate::Value::Text(new_text)) => Ok(
+                crate::text_diff::myers_diff(doc, self, obj, new_text.to_string().as_str())?,
+            ),
             _ => Err(crate::error::UpdateObjectError::ChangeType),
         }
     }
@@ -1165,7 +965,6 @@ impl TransactionInner {
     pub(crate) fn update_map(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         map: &crate::ObjId,
         new_value: &crate::hydrate::Map,
     ) -> Result<(), AutomergeError> {
@@ -1181,14 +980,9 @@ impl TransactionInner {
         for (key, value, id) in current_vals {
             present_keys.insert(key.clone());
             match new_value.get(&key) {
-                Some(new_value) => self.update_value(
-                    doc,
-                    patch_log,
-                    map,
-                    key.into(),
-                    new_value,
-                    Some((id, value)),
-                )?,
+                Some(new_value) => {
+                    self.update_value(doc, map, key.into(), new_value, Some((id, value)))?
+                }
                 None => {
                     delenda.insert(key.clone());
                 }
@@ -1204,12 +998,12 @@ impl TransactionInner {
             .collect::<Vec<_>>();
         additions.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         for (key, new_value) in additions {
-            self.update_value(doc, patch_log, map, key.into(), &new_value.value, None)?;
+            self.update_value(doc, map, key.into(), &new_value.value, None)?;
         }
         let mut delenda = delenda.into_iter().collect::<Vec<_>>();
         delenda.sort_unstable();
         for key in delenda {
-            self.delete(doc, patch_log, map, key)?;
+            self.delete(doc, map, key)?;
         }
         Ok(())
     }
@@ -1217,7 +1011,6 @@ impl TransactionInner {
     pub(crate) fn update_list(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         list: &crate::ObjId,
         new_value: &crate::hydrate::List,
     ) -> Result<(), AutomergeError> {
@@ -1238,7 +1031,6 @@ impl TransactionInner {
                 (Some((value, id)), Some(new_value)) => {
                     self.update_value(
                         doc,
-                        patch_log,
                         list,
                         Prop::Seq(index),
                         &new_value.value,
@@ -1249,14 +1041,7 @@ impl TransactionInner {
                     to_delete += 1;
                 }
                 (None, Some(new_value)) => {
-                    self.update_value(
-                        doc,
-                        patch_log,
-                        list,
-                        Prop::Seq(index),
-                        &new_value.value,
-                        None,
-                    )?;
+                    self.update_value(doc, list, Prop::Seq(index), &new_value.value, None)?;
                 }
                 (None, None) => {
                     break;
@@ -1265,7 +1050,7 @@ impl TransactionInner {
         }
         let new_len = new_value.len();
         for i in (new_len..new_len + to_delete).rev() {
-            self.delete(doc, patch_log, list, Prop::Seq(i))?;
+            self.delete(doc, list, Prop::Seq(i))?;
         }
         Ok(())
     }
@@ -1273,7 +1058,6 @@ impl TransactionInner {
     fn update_value(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         parent: &crate::ObjId,
         key: Prop,
         new_value: &crate::hydrate::Value,
@@ -1281,44 +1065,40 @@ impl TransactionInner {
     ) -> Result<(), AutomergeError> {
         match (old_value, new_value) {
             (Some((id, crate::Value::Object(ObjType::Map))), crate::hydrate::Value::Map(new)) => {
-                self.update_map(doc, patch_log, &id, new)
+                self.update_map(doc, &id, new)
             }
             (Some((id, crate::Value::Object(ObjType::List))), crate::hydrate::Value::List(new)) => {
-                self.update_list(doc, patch_log, &id, new)
+                self.update_list(doc, &id, new)
             }
             (Some((id, crate::Value::Object(ObjType::Text))), crate::hydrate::Value::Text(new)) => {
-                crate::text_diff::myers_diff(doc, self, patch_log, &id, new.to_string().as_str())
+                crate::text_diff::myers_diff(doc, self, &id, new.to_string().as_str())
             }
             (old, new) => {
                 // Here we are either changing the type of the existing object, or inserting an
                 // entirely new object
                 let mut make_obj = |typ: ObjType| match (&old, &key) {
-                    (None, Prop::Seq(index)) => {
-                        self.insert_object(doc, patch_log, parent, *index, typ)
-                    }
-                    _ => self.put_object(doc, patch_log, parent, key.clone(), typ),
+                    (None, Prop::Seq(index)) => self.insert_object(doc, parent, *index, typ),
+                    _ => self.put_object(doc, parent, key.clone(), typ),
                 };
                 match new {
                     crate::hydrate::Value::Map(new) => {
                         let map_id = make_obj(ObjType::Map)?;
-                        self.update_map(doc, patch_log, &map_id, new)
+                        self.update_map(doc, &map_id, new)
                     }
 
                     crate::hydrate::Value::List(new) => {
                         let list_id = make_obj(ObjType::List)?;
-                        self.update_list(doc, patch_log, &list_id, new)
+                        self.update_list(doc, &list_id, new)
                     }
 
                     crate::hydrate::Value::Text(new) => {
                         let text_id = make_obj(ObjType::Text)?;
-                        self.splice_text(doc, patch_log, &text_id, 0, 0, new.to_string().as_str())
+                        self.splice_text(doc, &text_id, 0, 0, new.to_string().as_str())
                     }
 
                     crate::hydrate::Value::Scalar(val) => match (old, &key) {
-                        (None, Prop::Seq(index)) => {
-                            self.insert(doc, patch_log, parent, *index, val.clone())
-                        }
-                        _ => self.put(doc, patch_log, parent, key.clone(), val.clone()),
+                        (None, Prop::Seq(index)) => self.insert(doc, parent, *index, val.clone()),
+                        _ => self.put(doc, parent, key.clone(), val.clone()),
                     },
                 }
             }
@@ -1339,7 +1119,6 @@ impl TransactionInner {
     pub(crate) fn batch_create_object(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         ex_parent: &ExId,
         prop: Prop,
         value: &hydrate::Value,
@@ -1367,7 +1146,6 @@ impl TransactionInner {
             (Prop::Seq(index), true) => self
                 .do_insert(
                     doc,
-                    patch_log,
                     &parent,
                     parent
                         .typ
@@ -1378,7 +1156,7 @@ impl TransactionInner {
                 )?
                 .id(),
             _ => self
-                .local_op(doc, patch_log, &parent, prop, OpType::Make(root_obj_type))?
+                .local_op(doc, &parent, prop, OpType::Make(root_obj_type))?
                 .expect("creating a new object"),
         };
 
@@ -1391,7 +1169,7 @@ impl TransactionInner {
         let mut queue: VecDeque<(ObjMeta, &hydrate::Value)> = VecDeque::new();
         queue.push_back((root_obj_meta, value));
         let insert_pos = doc.ops().len();
-        let mut batch = BatchInsertion::new(self, doc, patch_log, insert_pos);
+        let mut batch = BatchInsertion::new(self, doc, insert_pos);
 
         batch_bfs(&mut batch, &mut queue)?;
 
@@ -1404,7 +1182,6 @@ impl TransactionInner {
     pub(crate) fn batch_init_root_map(
         &mut self,
         doc: &mut Automerge,
-        patch_log: &mut Events<'_>,
         value: &hydrate::Map,
     ) -> Result<(), AutomergeError> {
         let root_meta = ObjMeta {
@@ -1413,7 +1190,7 @@ impl TransactionInner {
         };
 
         let insert_pos = doc.ops().len();
-        let mut batch = BatchInsertion::new(self, doc, patch_log, insert_pos);
+        let mut batch = BatchInsertion::new(self, doc, insert_pos);
         let mut queue: VecDeque<(ObjMeta, &hydrate::Value)> = VecDeque::new();
 
         let mut keys: Vec<_> = value.iter().collect();
@@ -1511,26 +1288,19 @@ struct SpliceArgs<'a> {
     splice_type: SpliceType<'a>,
 }
 
-struct BatchInsertion<'a, 'e> {
+struct BatchInsertion<'a> {
     inner: &'a mut TransactionInner,
     doc: &'a mut Automerge,
-    patch_log: &'a mut Events<'e>,
     pending_start: usize,
     insert_pos: usize,
 }
 
-impl<'a, 'e> BatchInsertion<'a, 'e> {
-    fn new(
-        inner: &'a mut TransactionInner,
-        doc: &'a mut Automerge,
-        patch_log: &'a mut Events<'e>,
-        start_pos: usize,
-    ) -> Self {
+impl<'a> BatchInsertion<'a> {
+    fn new(inner: &'a mut TransactionInner, doc: &'a mut Automerge, start_pos: usize) -> Self {
         let pending_start = inner.pending.len();
         Self {
             inner,
             doc,
-            patch_log,
             pending_start,
             insert_pos: start_pos,
         }
@@ -1543,20 +1313,11 @@ impl<'a, 'e> BatchInsertion<'a, 'e> {
     fn append<F: FnOnce(usize, OpId) -> TxOp>(&mut self, factory: F) -> OpId {
         let id = self.inner.next_id();
         let op = factory(self.next_pos(), id).masked(self.inner.masked);
-        self.inner
-            .finalize_op(self.doc.text_encoding(), self.patch_log, &op, None, None);
         self.inner.pending.push(op);
         id
     }
 
-    fn splice_text(
-        &mut self,
-        container: ObjMeta,
-        index: usize,
-        after: ElemId,
-        text_str: &str,
-        marks: Option<Arc<MarkSet>>,
-    ) -> SpliceResult {
+    fn splice_text(&mut self, container: ObjMeta, after: ElemId, text_str: &str) -> usize {
         let char_values: Vec<ScalarValue> = match self.doc.text_encoding() {
             // Arguably we should do this for all text, rather than just the grapheme cluster encoding.
             // However, at the time which I (Alex Good) am writing this code the existing implementation
@@ -1584,11 +1345,7 @@ impl<'a, 'e> BatchInsertion<'a, 'e> {
             self.inner.pending.push(op);
         }
 
-        if self.inner.logs(self.patch_log) {
-            self.patch_log.splice(container.id, index, text_str, marks);
-        }
-
-        SpliceResult { inserted_width }
+        inserted_width
     }
 
     fn finish(self) {
@@ -1597,10 +1354,6 @@ impl<'a, 'e> BatchInsertion<'a, 'e> {
             self.doc.ops_mut().splice(self.insert_pos, new_ops);
         }
     }
-}
-
-struct SpliceResult {
-    inserted_width: usize,
 }
 
 fn value_to_op_type(value: &hydrate::Value) -> (Option<ObjType>, OpType) {
@@ -1617,7 +1370,7 @@ fn value_to_op_type(value: &hydrate::Value) -> (Option<ObjType>, OpType) {
 /// This is the shared logic used by `batch_create_object`, `batch_init_map`,
 /// and `inner_splice` to populate the children of container objects.
 fn batch_bfs(
-    batch: &mut BatchInsertion<'_, '_>,
+    batch: &mut BatchInsertion<'_>,
     queue: &mut VecDeque<(ObjMeta, &'_ hydrate::Value)>,
 ) -> Result<(), AutomergeError> {
     while let Some((container_meta, container_value)) = queue.pop_front() {
@@ -1652,12 +1405,12 @@ fn batch_bfs(
             }
             (ObjType::List, hydrate::Value::List(list)) => {
                 let mut elemid = HEAD;
-                for (index, list_value) in list.iter().enumerate() {
+                for list_value in list.iter() {
                     let child_value = &list_value.value;
                     let (child_obj_type, op_type) = value_to_op_type(child_value);
 
                     let id = batch.append(move |pos, id| {
-                        TxOp::insert(id, container_meta, pos, index, op_type, elemid)
+                        TxOp::insert(id, container_meta, pos, op_type, elemid)
                     });
                     elemid = ElemId(id);
 
@@ -1672,7 +1425,7 @@ fn batch_bfs(
             }
             (ObjType::Text, hydrate::Value::Text(text)) => {
                 let text_str = text.to_string();
-                batch.splice_text(container_meta, 0, ElemId::head(), &text_str, None);
+                batch.splice_text(container_meta, ElemId::head(), &text_str);
             }
             _ => {
                 return Err(AutomergeError::InvalidOp(container_meta.typ));
@@ -1680,29 +1433,6 @@ fn batch_bfs(
         }
     }
     Ok(())
-}
-
-fn increment_replacement(
-    ops: &[Op<'_>],
-    action: &ResolvedAction,
-    text_encoding: TextEncoding,
-) -> Option<hydrate::Value> {
-    let increment = match action {
-        ResolvedAction::ConflictResolution(OpType::Increment(increment))
-        | ResolvedAction::VisibleUpdate(OpType::Increment(increment))
-            if ops.len() > 1 =>
-        {
-            increment
-        }
-        _ => return None,
-    };
-    let counter = ops.iter().find(|op| op.is_counter())?;
-    match counter.hydrate_value(text_encoding) {
-        hydrate::Value::Scalar(ScalarValue::Counter(counter)) => Some(hydrate::Value::scalar(
-            ScalarValue::counter(i64::from(counter) + increment),
-        )),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

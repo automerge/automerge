@@ -44,16 +44,6 @@ impl VisibleClock {
         self.0.isolate(actor)
     }
 
-    /// Add the clock slot for an actor just inserted into the actor table.
-    pub(crate) fn insert_actor(&mut self, shift: &ActorShift) {
-        self.0.insert_actor(shift, 0)
-    }
-
-    /// Drop the clock slot for an actor just removed from the actor table.
-    pub(crate) fn remove_actor(&mut self, removal: &ActorRemoval) {
-        self.0.remove_actor(removal);
-    }
-
     /// Create new, empty [`Clock`] which is the same size as this clock.
     pub(crate) fn empty_like(&self) -> Clock {
         self.0.empty_like()
@@ -62,11 +52,6 @@ impl VisibleClock {
     /// Returns `true` if any operation is covered.
     pub(crate) fn covers_something(&self) -> bool {
         self.0.covers_something()
-    }
-
-    /// Number of actor columns in this clock.
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
     }
 }
 
@@ -81,9 +66,9 @@ pub(crate) struct ActorBoundClock {
 }
 
 impl ActorBoundClock {
-    pub(crate) fn new(visible: VisibleClock, causal: Clock, actors: &ActorTable) -> Self {
+    pub(super) fn new(causal: Clock, mask: Option<&Mask>, actors: &ActorTable) -> Self {
         Self {
-            visible,
+            visible: VisibleClock::new(causal.clone(), mask),
             causal,
             actors: actors.clone(),
         }
@@ -95,13 +80,20 @@ impl ActorBoundClock {
         if &self.actors == actors {
             return (self.visible.clone(), self.causal.clone());
         }
+        // both tables are sorted
+        let mut next = 0;
+        let old_index: Vec<Option<usize>> = (0..actors.len())
+            .map(|index| {
+                let actor = &actors[index];
+                while self.actors.get(next).is_some_and(|old| old < actor) {
+                    next += 1;
+                }
+                (self.actors.get(next) == Some(actor)).then_some(next)
+            })
+            .collect();
         let remap = |clock: &Clock| {
-            let counters: Vec<u32> = clock.counters().collect();
             Clock::from_actor_fn(actors, |index| {
-                actors
-                    .get(index)
-                    .and_then(|actor| self.actors.lookup(actor))
-                    .map_or(0, |old| counters[old])
+                old_index[index].map_or(0, |old| clock.counter_of(old))
             })
         };
         (VisibleClock(remap(&self.visible.0)), remap(&self.causal))
@@ -197,8 +189,13 @@ impl<'a> ReadAt<'a> {
     ///
     /// `None` implies that indexes are authoritative, and is used for the fast path.
     pub(crate) fn historical(&self) -> Option<&Clock> {
+        self.snapshot().map(VisibleClock::clock)
+    }
+
+    /// The clock of a historical snapshot, or `None` for a current read.
+    pub(crate) fn snapshot(&self) -> Option<&VisibleClock> {
         match &self.0 {
-            Inner::At(v) => Some(v.clock()),
+            Inner::At(v) => Some(v),
             Inner::Current { .. } => None,
         }
     }
@@ -268,13 +265,8 @@ pub(crate) enum RangeView<'r, 'a> {
 }
 
 impl<'a> ClockRange<'a> {
-    /// A range between two [`VisibleClock`] points.
-    pub(crate) fn between(before: VisibleClock, after: VisibleClock) -> Self {
-        Self(RangeInner::Between(
-            before,
-            ReadAt::at(Cow::Owned(after)),
-            Before::Clock,
-        ))
+    pub(crate) fn between(before: VisibleClock, after: ReadAt<'a>) -> Self {
+        Self(RangeInner::Between(before, after, Before::Clock))
     }
 
     pub(crate) fn since_dirty_cleared(
@@ -384,12 +376,7 @@ mod tests {
     use crate::types::{ElemId, ObjId};
 
     #[test]
-    fn visible_clock_actor_migration() {
-        let mut v = VisibleClock::new(Clock::from_counters([Some(5), Some(7)]), None);
-        v.insert_actor(&ActorShift::for_test(1));
-        assert_eq!(v.clock(), &Clock::from_counters([Some(5), None, Some(7)]));
-        v.remove_actor(&ActorRemoval::for_test(0));
-        assert_eq!(v.clock(), &Clock::from_counters([None, Some(7)]));
+    fn mask_actor_migration() {
         let mut m = Mask::new(Clock::from_counters([Some(3)]));
         m.insert_actor(&ActorShift::for_test(0));
         assert_eq!(m.clock(), &Clock::from_counters([Some(u32::MAX), Some(3)]));
@@ -415,7 +402,8 @@ mod tests {
     fn descend_narrows_before_only_when_nonempty_before_lacks_parent() {
         let before = VisibleClock::new(Clock::from_counters([Some(2), Some(5)]), None);
         let after = VisibleClock::new(Clock::from_counters([Some(9), Some(9)]), None);
-        let range = ClockRange::between(before.clone(), after.clone());
+        let at = |v: &VisibleClock| ReadAt::at(Cow::Owned(v.clone()));
+        let range = ClockRange::between(before.clone(), at(&after));
         // parent covered by before: identity
         assert!(range.descend(&OpId::new(2, 0)).is_none());
         // parent not covered by before: the children's before empties out
@@ -427,7 +415,7 @@ mod tests {
         // an already-empty before cannot be narrowed further
         let empty = ClockRange::between(
             VisibleClock::new(Clock::from_counters([None, None]), None),
-            after,
+            at(&after),
         );
         assert!(empty.descend(&OpId::new(3, 0)).is_none());
         // Current never narrows. A parent absent from `after` needs no case

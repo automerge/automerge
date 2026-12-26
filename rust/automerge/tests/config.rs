@@ -41,7 +41,7 @@ fn unattested_author_configuration_does_not_infer_attestation_from_key_bytes() {
         assert!(doc.signing_requests().is_err());
         let mut tx = doc.transaction();
         tx.put(ROOT, "value", 1).unwrap();
-        let hash = tx.commit().0.unwrap();
+        let hash = tx.commit().unwrap();
         assert_eq!(doc.get_change_by_hash(&hash).unwrap().author(), author);
     }
 }

@@ -371,9 +371,9 @@ fn fallback_is_preserved_when_covering_fragment_is_blocked() {
 fn commit_at_level_two(doc: &mut Automerge, heads: &[ChangeHash], value: i64) -> ChangeHash {
     for time in 0..400_000 {
         let mut next = doc.clone();
-        let mut tx = next.transaction_at(PatchLog::inactive(), heads).unwrap();
+        let mut tx = next.transaction_at(heads);
         tx.put(ROOT, "value", value).unwrap();
-        let (h, _) = tx.commit_with(CommitOptions::default().with_time(time));
+        let h = tx.commit_with(CommitOptions::default().with_time(time));
         let h = h.unwrap();
         if h.fragment_level() >= 2 {
             *doc = next;
@@ -557,8 +557,7 @@ fn masking_the_local_author_leaves_status_and_requests_unchanged() {
         sorted(&[a, a1])
     );
 
-    doc.mask_author(author(&k), &[], &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(author(&k), &[]);
     assert!(doc.get(ROOT, "value").unwrap().is_none(), "ops hidden");
     let mask = format!("{:?}", doc.visibility.mask());
 
@@ -581,16 +580,14 @@ fn signing_requests_publish_masked_drafts_without_revealing_them() {
     append_at_level(&mut doc, None, 1, 0);
     append_at_level(&mut doc, None, 2, 1);
     let requests = doc.signing_requests().unwrap();
-    doc.mask_author(author(&k), &[], &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(author(&k), &[]);
 
     sign_requests(&mut doc, &requests, &k);
     assert!(!doc.has_unpublished_changes());
     assert!(drafts(&mut doc).is_empty());
     assert!(doc.get(ROOT, "value").unwrap().is_none(), "still masked");
 
-    doc.reveal_author(&author(&k), &mut PatchLog::inactive())
-        .unwrap();
+    doc.reveal_author(&author(&k));
     assert_eq!(doc.get(ROOT, "value").unwrap().unwrap().0.as_i64(), Some(2));
     assert!(!doc.has_unpublished_changes());
 }

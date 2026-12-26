@@ -1,4 +1,27 @@
-## Unreleased
+## 0.14.0
+
+### Breaking Changes
+
+* `PatchLog` is gone, along with `make_patches`, the `*_log_patches` methods,
+  `transaction_log_patches`, `transact_and_log_patches(_with)`,
+  `SyncDoc::receive_sync_message_log_patches`, `LoadOptions::patch_log`,
+  `Success::patch_log`, `PatchLogMismatch`, `AutomergeError::PatchLogMismatch`
+  and `SignatureRejection::PatchLog`. To see what an operation changed, take
+  the view point (or heads) before it and call `diff(&before, &after)`
+  afterwards; `AutoCommit::diff_incremental` is unchanged.
+  `Transaction::commit` now returns just the change hash,
+  `OwnedTransaction::commit` the document and the hash, `mask_author` and
+  `reveal_author` return `()`, `Automerge::transaction_at` and
+  `into_transaction` no longer take a patch log or fail, and `LoadOptions` no
+  longer has a lifetime parameter.
+* Patches describe the net change between two states of the document. Their
+  order and grouping can differ from the operation-by-operation patches the
+  patch log produced (for example a conflict may arrive as a put marked
+  `conflict: true`), but applying them still takes the old state to the new.
+  `diff_incremental` no longer makes `Conflict` patches for text, as `diff`
+  never did.
+* `Automerge::load_with` (deprecated since 0.5.2) is removed; use
+  `load_with_options`. `AutoCommit::load_with` remains.
 
 ### Fixed
 

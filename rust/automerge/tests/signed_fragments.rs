@@ -23,7 +23,7 @@ fn receiver_author() -> Author<'static> {
     key_and_author(200).1
 }
 
-fn attested_load() -> LoadOptions<'static> {
+fn attested_load() -> LoadOptions {
     LoadOptions::new().attested(receiver_author()).unwrap()
 }
 
@@ -124,7 +124,7 @@ fn automerge_withholds_fragments_until_the_commit_is_signed() {
         .unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "title", "fragments").unwrap();
-    let hash = tx.commit().0.unwrap();
+    let hash = tx.commit().unwrap();
 
     assert!(!is_published(&mut doc, &hash));
     assert!(doc.has_unpublished_changes());
@@ -242,7 +242,7 @@ fn attested_load_rejects_a_bare_snapshot_of_signed_history() {
         .unwrap();
     let mut tx = source.transaction();
     tx.put(ROOT, "k", "v").unwrap();
-    let hash = tx.commit().0.unwrap();
+    let hash = tx.commit().unwrap();
     insert_one(&mut source, hash, sign(&key, &hash)).unwrap();
 
     // An attested save is a signed snapshot that reloads in an attested document;

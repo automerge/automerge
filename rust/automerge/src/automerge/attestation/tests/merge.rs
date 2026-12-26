@@ -83,7 +83,7 @@ fn empty_documents_of_different_modes_cannot_merge() {
 }
 
 #[test]
-fn mode_mismatch_merge_leaves_both_documents_and_patch_logs_untouched() {
+fn mode_mismatch_merge_leaves_both_documents_and_views_untouched() {
     let k = key(1);
     let mut signed = signing_doc(&k, 1);
     let mut unsigned = Automerge::new().with_actor(ActorId::from([2])).unwrap();
@@ -93,18 +93,18 @@ fn mode_mismatch_merge_leaves_both_documents_and_patch_logs_untouched() {
     let d = append_at_level(&mut signed, None, 2, 0);
     let u = append_at_level(&mut unsigned, None, 3, 0);
 
-    let mut log = PatchLog::active();
+    let view_before = signed.view_point();
     assert!(matches!(
-        signed.merge_and_log_patches(&mut unsigned, &mut log),
+        signed.merge(&mut unsigned),
         Err(AutomergeError::Signing(AttestationError::MergeModeMismatch))
     ));
-    assert!(signed.make_patches(&mut log).is_empty());
-    let mut log = PatchLog::active();
+    assert!(signed.diff(view_before, signed.view_point()).is_empty());
+    let view_before = unsigned.view_point();
     assert!(matches!(
-        unsigned.merge_and_log_patches(&mut signed, &mut log),
+        unsigned.merge(&mut signed),
         Err(AutomergeError::Signing(AttestationError::MergeModeMismatch))
     ));
-    assert!(unsigned.make_patches(&mut log).is_empty());
+    assert!(unsigned.diff(view_before, unsigned.view_point()).is_empty());
 
     assert_eq!(signed.get_heads(), [d]);
     assert_eq!(unsigned.get_heads(), [u]);
@@ -142,15 +142,13 @@ fn merge_transfers_the_published_prefix_and_logs_patches() {
     let (mut source, a, _) = source_with_published_draft_and_pending(&k);
     let mut receiver = signing_doc(&rk, 2);
 
-    let mut log = PatchLog::active();
-    let heads = receiver
-        .merge_and_log_patches(&mut source, &mut log)
-        .unwrap();
+    let view_before = receiver.view_point();
+    let heads = receiver.merge(&mut source).unwrap();
 
     assert_eq!(heads, [a]);
     assert_eq!(receiver.get_heads(), [a]);
     assert!(is_published(&mut receiver, &a));
-    assert!(!receiver.make_patches(&mut log).is_empty());
+    assert!(!receiver.diff(view_before, receiver.view_point()).is_empty());
 }
 
 #[test]
@@ -194,14 +192,9 @@ fn repeating_a_merge_applies_and_logs_nothing() {
     let mut receiver = signing_doc(&rk, 2);
     assert_eq!(receiver.merge(&mut source).unwrap(), [a]);
 
-    let mut log = PatchLog::active();
-    assert_eq!(
-        receiver
-            .merge_and_log_patches(&mut source, &mut log)
-            .unwrap(),
-        [a]
-    );
-    assert!(receiver.make_patches(&mut log).is_empty());
+    let view_before = receiver.view_point();
+    assert_eq!(receiver.merge(&mut source).unwrap(), [a]);
+    assert!(receiver.diff(view_before, receiver.view_point()).is_empty());
 }
 
 #[test]
@@ -234,16 +227,14 @@ fn proof_only_merge_publishes_a_shared_draft_without_new_hashes() {
     sign_doc(&mut source, a, &k);
     assert!(!is_published(&mut receiver, &a));
 
-    let mut log = PatchLog::active();
-    let heads = receiver
-        .merge_and_log_patches(&mut source, &mut log)
-        .unwrap();
+    let view_before = receiver.view_point();
+    let heads = receiver.merge(&mut source).unwrap();
     assert_eq!(heads, [a]);
     assert!(is_published(&mut receiver, &a));
     assert!(drafts(&mut receiver).is_empty());
     assert!(requests(&mut receiver).is_empty());
     assert!(!receiver.has_unpublished_changes());
-    assert!(receiver.make_patches(&mut log).is_empty());
+    assert!(receiver.diff(view_before, receiver.view_point()).is_empty());
     assert_eq!(verified_signature_count(&mut receiver), 1);
 }
 
@@ -261,7 +252,7 @@ fn full_canonical_group_with_receiver_known_members_applies_and_patches_once() {
     let d = {
         let mut tx = receiver.transaction();
         tx.put(ROOT, "draft", 50).unwrap();
-        tx.commit().0.unwrap()
+        tx.commit().unwrap()
     };
 
     sign_doc(&mut source, c, &k);
@@ -270,10 +261,8 @@ fn full_canonical_group_with_receiver_known_members_applies_and_patches_once() {
     assert_eq!(verified_signature_count(&mut source), 2);
     assert!(!source.has_unpublished_changes());
 
-    let mut log = PatchLog::active();
-    let heads = receiver
-        .merge_and_log_patches(&mut source, &mut log)
-        .unwrap();
+    let view_before = receiver.view_point();
+    let heads = receiver.merge(&mut source).unwrap();
     let mut expected = source.get_heads();
     expected.push(d);
     expected.sort();
@@ -281,20 +270,15 @@ fn full_canonical_group_with_receiver_known_members_applies_and_patches_once() {
     for hash in [a, b, c] {
         assert!(is_published(&mut receiver, &hash));
     }
-    assert!(!receiver.make_patches(&mut log).is_empty());
+    assert!(!receiver.diff(view_before, receiver.view_point()).is_empty());
     assert!(!is_published(&mut receiver, &d));
     assert_eq!(drafts(&mut receiver), [d]);
     assert_eq!(requests(&mut receiver), [d]);
     assert_eq!(receiver.get(ROOT, "draft").unwrap().unwrap().0, 50.into());
 
-    let mut log = PatchLog::active();
-    assert_eq!(
-        receiver
-            .merge_and_log_patches(&mut source, &mut log)
-            .unwrap(),
-        expected
-    );
-    assert!(receiver.make_patches(&mut log).is_empty());
+    let view_before = receiver.view_point();
+    assert_eq!(receiver.merge(&mut source).unwrap(), expected);
+    assert!(receiver.diff(view_before, receiver.view_point()).is_empty());
 
     // The replacement cover's proof is complete: an empty peer is reachable
     // from either the source or the merged receiver.
@@ -315,11 +299,11 @@ fn unattested_merge_is_unchanged() {
     let mut b = Automerge::new().with_actor(ActorId::from([2])).unwrap();
     let ha = append_at_level(&mut a, None, 1, 0);
     let hb = append_at_level(&mut b, None, 2, 0);
-    let mut log = PatchLog::active();
+    let view_before = a.view_point();
     let mut expected = vec![ha, hb];
     expected.sort();
-    assert_eq!(a.merge_and_log_patches(&mut b, &mut log).unwrap(), expected);
-    assert!(!a.make_patches(&mut log).is_empty());
+    assert_eq!(a.merge(&mut b).unwrap(), expected);
+    assert!(!a.diff(view_before, a.view_point()).is_empty());
     assert_eq!(a.merge(&mut b).unwrap(), expected);
     assert_eq!(b.merge(&mut a).unwrap(), expected);
     assert!(!a.attestation.is_attested());

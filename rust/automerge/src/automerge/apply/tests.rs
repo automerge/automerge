@@ -7,14 +7,14 @@ use crate::staging::StagedGroup;
 use crate::storage::{ChunkType, Header};
 use crate::transaction::{CommitOptions, Transactable};
 use crate::types::MAX_TIMESTAMP;
-use crate::{ActorId, Automerge, AutomergeError, Change, Fragment, PatchLog, ReadDoc, ROOT};
+use crate::{ActorId, Automerge, AutomergeError, Change, Fragment, ReadDoc, ROOT};
 
 fn at_level(doc: &mut Automerge, value: i64, level: usize) -> Change {
     for time in 0..10_000 {
         let mut next = doc.clone();
         let mut tx = next.transaction();
         tx.put(ROOT, "value", value).unwrap();
-        let (hash, _) = tx.commit_with(CommitOptions::default().with_time(time));
+        let hash = tx.commit_with(CommitOptions::default().with_time(time));
         let hash = hash.unwrap();
         if hash.fragment_level() == level {
             let change = next.get_change_by_hash(&hash).unwrap();
@@ -51,28 +51,23 @@ fn grouped_import_matches_raw_order_and_patches_with_an_applied_prefix() {
     let mut raw = grouped.clone();
     let incoming = grouped.get_changes_added(&source);
     assert_eq!(incoming.len(), 2);
-    let mut grouped_log = PatchLog::active();
-    let mut raw_log = PatchLog::active();
 
     // Repeat the original delivery: even fully applied descriptors are checked,
     // but must not leave grouping behind or emit duplicate patches.
     for _ in 0..2 {
+        let grouped_before = grouped.view_point();
+        let raw_before = raw.view_point();
         grouped
-            .apply_changes_with_fragments_log_patches(
-                incoming.clone(),
-                vec![fragment.clone()],
-                &mut grouped_log,
-            )
+            .apply_changes_with_fragments(incoming.clone(), vec![fragment.clone()])
             .unwrap();
-        raw.apply_changes_batch_log_patches(incoming.clone(), &mut raw_log)
-            .unwrap();
+        raw.apply_changes_batch(incoming.clone()).unwrap();
         assert_eq!(grouped.get_heads(), source.get_heads());
         assert_eq!(grouped.get_heads(), raw.get_heads());
         assert_eq!(grouped.hydrate(None), raw.hydrate(None));
         assert_eq!(grouped.save_nocompress(), raw.save_nocompress());
         assert_eq!(
-            grouped.make_patches(&mut grouped_log),
-            raw.make_patches(&mut raw_log)
+            grouped.diff(grouped_before, grouped.view_point()),
+            raw.diff(raw_before, raw.view_point())
         );
         assert!(grouped.staged.is_empty());
         assert!(grouped.staged.groups().is_empty());
@@ -104,10 +99,9 @@ fn grouped_import_keeps_blocked_fragment_while_applying_ready_loose_history() {
     let mut receiver = Automerge::new();
     // Deliberately not causal order; missing a blocks b/c, not the loose root.
     receiver
-        .apply_changes_with_fragments_log_patches(
+        .apply_changes_with_fragments(
             [changes[2].clone(), ready.clone(), changes[1].clone()],
             vec![loose, fragment.clone()],
-            &mut PatchLog::inactive(),
         )
         .unwrap();
     assert_eq!(receiver.get_heads(), [ready.hash()]);
@@ -139,11 +133,7 @@ fn grouping_is_processed_when_all_supplied_contents_are_already_staged() {
     // empty validated batch, but that must not bypass processing grouping.
     for delivery in [contents.clone(), Vec::new()] {
         receiver
-            .apply_changes_with_fragments_log_patches(
-                delivery,
-                vec![fragment.clone()],
-                &mut PatchLog::inactive(),
-            )
+            .apply_changes_with_fragments(delivery, vec![fragment.clone()])
             .unwrap();
         assert_eq!(
             receiver.staged.iter().collect::<Vec<_>>(),
@@ -153,37 +143,6 @@ fn grouping_is_processed_when_all_supplied_contents_are_already_staged() {
         assert!(receiver.get_heads().is_empty());
         assert_eq!(receiver.get_missing_deps(&[]), [changes[0].hash()]);
     }
-}
-
-#[test]
-fn grouped_import_rejects_a_foreign_patch_log_before_mutating_staging() {
-    let (source, changes) = history(&[0, 0, 1]);
-    let fragment = source.get_fragment(changes[2].hash()).unwrap();
-    let mut receiver = Automerge::new();
-    receiver.apply_changes([changes[2].clone()]).unwrap();
-    let before = receiver.save_nocompress();
-
-    let mut foreign = Automerge::new().with_actor(ActorId::from([99])).unwrap();
-    let mut log = PatchLog::active();
-    let mut tx = foreign.transaction_log_patches(log).unwrap();
-    tx.put(ROOT, "foreign", 9).unwrap();
-    let (_, returned_log) = tx.commit();
-    log = returned_log;
-    let expected_patches = foreign.make_patches(&mut log.clone());
-    assert!(!expected_patches.is_empty());
-
-    let error = receiver
-        .apply_changes_with_fragments_log_patches(changes[..2].to_vec(), vec![fragment], &mut log)
-        .unwrap_err();
-    assert!(matches!(error, AutomergeError::PatchLogMismatch(_)));
-    assert_eq!(receiver.save_nocompress(), before);
-    assert!(receiver.get_heads().is_empty());
-    assert_eq!(receiver.staged.iter().collect::<Vec<_>>(), [&changes[2]]);
-    assert!(receiver.staged.groups().is_empty());
-    assert_eq!(foreign.make_patches(&mut log), expected_patches);
-
-    receiver.apply_changes(changes[..2].to_vec()).unwrap();
-    assert_eq!(receiver.get_heads(), source.get_heads());
 }
 
 #[test]
@@ -199,14 +158,13 @@ fn inconsistent_group_descriptors_assert_before_insertion_or_application() {
     let before = receiver.save_nocompress();
     let before_view = receiver.hydrate(None);
     let before_ops = receiver.ops.len();
-    let mut log = PatchLog::active();
+    let view_before = receiver.view_point();
 
     let failure = catch_unwind(AssertUnwindSafe(|| {
         receiver
-            .apply_changes_with_fragments_log_patches(
+            .apply_changes_with_fragments(
                 changes[..2].to_vec(),
                 vec![fragment.clone(), inconsistent],
-                &mut log,
             )
             .unwrap();
     }))
@@ -227,7 +185,7 @@ fn inconsistent_group_descriptors_assert_before_insertion_or_application() {
     assert!(receiver.get_heads().is_empty());
     assert_eq!(receiver.staged.iter().collect::<Vec<_>>(), [&changes[2]]);
     assert!(receiver.staged.groups().is_empty());
-    assert!(receiver.make_patches(&mut log).is_empty());
+    assert!(receiver.diff(view_before, receiver.view_point()).is_empty());
 }
 
 #[test]
@@ -244,14 +202,10 @@ fn queued_sequence_conflict_rejects_the_whole_grouped_batch() {
     let mut receiver = Automerge::new();
     receiver.apply_changes([pending.clone()]).unwrap();
     let before = receiver.save_nocompress();
-    let mut log = PatchLog::active();
+    let view_before = receiver.view_point();
 
     let error = receiver
-        .apply_changes_with_fragments_log_patches(
-            [prefix[0].clone(), alternative.clone()],
-            vec![fragment],
-            &mut log,
-        )
+        .apply_changes_with_fragments([prefix[0].clone(), alternative.clone()], vec![fragment])
         .unwrap_err();
     assert!(
         matches!(error, AutomergeError::DuplicateSeqNumber(seq, actor)
@@ -261,16 +215,13 @@ fn queued_sequence_conflict_rejects_the_whole_grouped_batch() {
     assert!(receiver.get_heads().is_empty());
     assert_eq!(receiver.staged.iter().collect::<Vec<_>>(), [&pending]);
     assert!(receiver.staged.groups().is_empty());
-    assert!(receiver.make_patches(&mut log).is_empty());
+    assert!(receiver.diff(view_before, receiver.view_point()).is_empty());
 }
 
-/// A log bound to a strict prefix of the document's actors must survive every
-/// mutation phase of `apply_prepared_changes`: new actor insertion (which shifts
-/// actor indices), and a write-frontier visibility transition
-/// resolved by the batch. Mismatch is decided before any mutation; later
-/// migrations onto a superset of actors are infallible.
+/// A batch that inserts new actors and resolves a write-frontier boundary
+/// still diffs from the view before it.
 #[test]
-fn compatible_log_survives_actor_insertion_and_visibility_transition() {
+fn batch_with_new_actors_and_resolved_boundary_diffs_from_prior_view() {
     use crate::Author;
 
     let author_a = Author::from(vec![0xaa]);
@@ -281,17 +232,14 @@ fn compatible_log_survives_actor_insertion_and_visibility_transition() {
             .unwrap();
     let a1 = at_level(&mut source, 1, 0);
 
-    // Receiver has only actor 1 applied; its log was bound before actor 2 existed.
+    // Receiver has only actor 1 applied.
     let mut receiver = Automerge::new();
     receiver.apply_changes([a1.clone()]).unwrap();
-    let mut log = PatchLog::active();
-    receiver.log_current_state(crate::types::ObjMeta::root(), &mut log, true);
 
     // Pending boundary: masking author_b from `a1` before author_b's first
     // change exists makes the incoming batch resolve the boundary.
-    receiver
-        .mask_author(author_b.clone(), &[a1.hash()], &mut log)
-        .unwrap();
+    receiver.mask_author(author_b.clone(), &[a1.hash()]);
+    let view_before = receiver.view_point();
 
     source = source
         .fork_with_author(Some(author_b))
@@ -306,17 +254,12 @@ fn compatible_log_survives_actor_insertion_and_visibility_transition() {
         .unwrap();
     let a2 = at_level(&mut source, 3, 0);
 
-    // An empty batch is a no-op with a compatible log.
-    receiver
-        .apply_changes_batch_log_patches(Vec::<Change>::new(), &mut log)
-        .unwrap();
-    receiver
-        .apply_changes_batch_log_patches([b1, a2], &mut log)
-        .unwrap();
+    receiver.apply_changes_batch(Vec::<Change>::new()).unwrap();
+    receiver.apply_changes_batch([b1, a2]).unwrap();
     assert_eq!(receiver.get_heads(), source.get_heads());
     assert_eq!(receiver.actors().len(), 2);
     receiver.assert_no_unused_actors(true);
-    let patches = receiver.make_patches(&mut log);
+    let patches = receiver.diff(view_before, receiver.view_point());
     assert!(!patches.is_empty());
     // Masked author's contribution is invisible; the visible view is a's.
     assert_eq!(receiver.get(ROOT, "value").unwrap().unwrap().0, 3.into());

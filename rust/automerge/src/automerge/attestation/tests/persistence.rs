@@ -10,7 +10,7 @@ use crate::{AutoCommit, AutomergeError, LoadOptions, OnPartialLoad, Signature};
 
 use super::*;
 
-fn load_opts(seed: u8) -> LoadOptions<'static> {
+fn load_opts(seed: u8) -> LoadOptions {
     LoadOptions::new().attested(author(&key(seed))).unwrap()
 }
 
@@ -436,14 +436,12 @@ fn assert_tampered_snapshot_rejected(
     let draft = append_at_level(&mut receiver, None, 7, 0);
     let heads_before = receiver.get_heads();
     let published_before = is_published(&mut receiver, &published);
-    let mut log = PatchLog::active();
-    assert!(receiver
-        .load_incremental_log_patches(bytes, &mut log)
-        .is_err());
+    let view_before = receiver.view_point();
+    assert!(receiver.load_incremental(bytes).is_err());
     assert_eq!(receiver.get_heads(), heads_before);
     assert_eq!(is_published(&mut receiver, &published), published_before);
     assert!(!is_published(&mut receiver, &draft));
-    assert!(receiver.make_patches(&mut log).is_empty());
+    assert!(receiver.diff(view_before, receiver.view_point()).is_empty());
     for hash in absent {
         assert!(receiver.get_change_by_hash(hash).is_none());
     }
@@ -548,7 +546,7 @@ fn string_migration_under_attested_load_is_new_local_unpublished_work() {
         .unwrap();
     let mut tx = doc.transaction();
     tx.put(ROOT, "s", "hello").unwrap();
-    let a = tx.commit().0.unwrap();
+    let a = tx.commit().unwrap();
     sign_doc(&mut doc, a, &k);
     let bytes = doc.save();
 
@@ -663,7 +661,6 @@ fn fully_published_multi_actor_history() -> (Automerge, SigningKey, [ChangeHash;
     tx.put(ROOT, "msg", "hello").unwrap();
     let a2 = tx
         .commit_with(CommitOptions::default().with_message("with a message"))
-        .0
         .unwrap();
     let a3 = alice.empty_commit(CommitOptions::default().with_time(5));
     alice.set_actor(ActorId::from([3])).unwrap();
@@ -874,32 +871,12 @@ fn overlapping_source_and_receiver(
 }
 
 #[test]
-#[allow(deprecated)]
-fn mismatched_patch_log_rejects_a_signed_snapshot_before_mutation() {
-    let (source, mut receiver, _, _) = overlapping_source_and_receiver(&key(1));
-    let snapshot = source.save();
-
-    let mut foreign = Automerge::new().with_actor(ActorId::from([7])).unwrap();
-    append_at_level(&mut foreign, None, 1, 0);
-    let mut bad_log = PatchLog::active();
-    foreign.log_current_state(crate::types::ObjMeta::root(), &mut bad_log, true);
-    let heads_before = receiver.get_heads();
-    assert!(matches!(
-        receiver.load_incremental_log_patches(&snapshot, &mut bad_log),
-        Err(AutomergeError::PatchLogMismatch(_))
-    ));
-    assert_eq!(receiver.get_heads(), heads_before);
-}
-
-#[test]
 fn signed_snapshot_merges_into_a_receiver_without_disturbing_its_draft() {
     let (source, mut receiver, [a, b, c], d) = overlapping_source_and_receiver(&key(1));
     let snapshot = source.save();
 
-    let mut log = PatchLog::active();
-    let applied = receiver
-        .load_incremental_log_patches(&snapshot, &mut log)
-        .unwrap();
+    let view_before = receiver.view_point();
+    let applied = receiver.load_incremental(&snapshot).unwrap();
     assert!(applied > 0);
     let mut expected = source.get_heads();
     expected.push(d);
@@ -911,7 +888,7 @@ fn signed_snapshot_merges_into_a_receiver_without_disturbing_its_draft() {
     assert!(!is_published(&mut receiver, &d));
     assert!(receiver.has_unpublished_changes());
     assert_eq!(requested_hashes(&mut receiver), [d]);
-    assert!(!receiver.make_patches(&mut log).is_empty());
+    assert!(!receiver.diff(view_before, receiver.view_point()).is_empty());
 }
 
 #[test]

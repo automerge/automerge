@@ -11,7 +11,7 @@ mod properties;
 fn append(document: &mut Automerge, value: i64) -> Change {
     let mut tx = document.transaction();
     tx.put(ROOT, "value", value).unwrap();
-    let (hash, _) = tx.commit();
+    let hash = tx.commit();
     document.get_change_by_hash(&hash.unwrap()).unwrap()
 }
 

@@ -29,7 +29,6 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::num::NonZeroUsize;
 use std::ops::{Range, RangeBounds};
-use std::sync::Arc;
 
 mod counter_index;
 mod found_op;
@@ -691,10 +690,7 @@ impl OpSet {
             elemid = self.elemid_at(pos, range.end)?.0;
         }
 
-        let marks = self.cols.index.mark.rich_text_at(pos, None);
-
         Some(QueryNth {
-            marks: MarkSet::from_query_state(&marks),
             pos: pos + 1,
             index,
             elemid,
@@ -764,14 +760,12 @@ impl OpSet {
         let tx = top_iter.advance_prefix(index.get() - 1)?;
 
         let iter = self.iter_range(&(tx.pos..range.end));
-        let marks = self.cols.index.mark.rich_text_at(tx.pos, None);
         let mut query = InsertQuery::new(
             iter,
             index.get(),
             SequenceType::List,
             self.text_encoding,
             None,
-            marks,
         );
         query.resolve(index.get() - 1).ok()
     }
@@ -800,7 +794,6 @@ impl OpSet {
                         seq_type,
                         self.text_encoding,
                         read.historical_slow().cloned(),
-                        Default::default()
                     )
                     .resolve(0)
                     .as_ref()
@@ -814,7 +807,6 @@ impl OpSet {
             seq_type,
             self.text_encoding,
             read.historical_slow().cloned(),
-            Default::default(),
         )
         .resolve(0)
     }
@@ -1143,6 +1135,38 @@ impl OpSet {
             op,
             index,
             visible: false,
+        })
+    }
+
+    /// The rows of mark ops inside `ranges`, which must ascend, each with the
+    /// id of the op which began the mark. Costs time in the number of runs of
+    /// equal actions, not of rows.
+    pub(crate) fn mark_rows<'a>(
+        &'a self,
+        ranges: &'a [Range<usize>],
+    ) -> impl Iterator<Item = (usize, OpId)> + 'a {
+        use hexane::Shiftable;
+
+        let mut actions = self.cols.action.iter();
+        let mut ids = self.id_iter();
+        let mut names = self.cols.mark_name.iter();
+        let rows = ranges.iter().flat_map(move |range| {
+            actions.shift(range.clone());
+            let mut rows = vec![];
+            let mut pos = range.start;
+            while let Some(run) = actions.next_run() {
+                if run.value == Action::Mark {
+                    rows.extend(pos..pos + run.count);
+                }
+                pos += run.count;
+            }
+            rows
+        });
+        rows.filter_map(move |pos| {
+            let id = ids.seek_to(pos)?;
+            let begins = names.seek_to(pos)?.is_some();
+            let begin = if begins { id } else { id.prev() };
+            Some((pos, begin))
         })
     }
 
@@ -1559,6 +1583,10 @@ impl OpSet {
         ValueIter::new(meta, value_raw)
     }
 
+    pub(crate) fn id_iter(&self) -> OpIdIter<'_> {
+        OpIdIter::new(self.cols.id_actor.iter(), self.cols.id_ctr.iter())
+    }
+
     pub(crate) fn id_iter_range(&self, range: &Range<usize>) -> OpIdIter<'_> {
         OpIdIter::new(
             self.cols.id_actor.iter_range(range.clone()),
@@ -1752,7 +1780,6 @@ pub(crate) struct Parent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct QueryNth {
-    pub(crate) marks: Option<Arc<MarkSet>>,
     pub(crate) pos: usize,
     pub(crate) index: usize,
     pub(crate) elemid: ElemId,

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::transaction::Transactable;
-use crate::{Author, Config, PatchLog, ViewPoint, WriteFrontier, ROOT};
+use crate::{Author, Config, ViewPoint, WriteFrontier, ROOT};
 
 fn author(tag: &str) -> Author<'static> {
     Author::try_from(tag).unwrap()
@@ -58,16 +58,14 @@ fn following_is_visible_at_its_heads() {
 
     // Adding a write-frontier does not change the visible equality
     let mut doc = doc;
-    doc.mask_author(alice, &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice, &epoch);
     assert_eq!(doc.visible_at(&at), doc.visible(&heads));
 }
 
 #[test]
 fn an_equal_write_frontier_resolves_to_the_document() {
     let (mut doc, alice, epoch) = doc_with_history();
-    doc.mask_author(alice, &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice, &epoch);
     let at = doc.view_point();
     assert!(matches!(doc.resolve_mask(&at), ResolvedMask::Document));
     assert_eq!(doc.visible_at(&at), doc.visible(at.heads()));
@@ -91,8 +89,7 @@ fn an_equal_write_frontier_is_order_independent() {
     tx.commit();
     two.push(doc.get_heads()[0]);
 
-    doc.mask_author(alice.clone(), &two, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice.clone(), &two);
     let mut reversed = two.clone();
     reversed.reverse();
     let at = ViewPoint::new(doc.get_heads()).with_write_frontier(frontier(&[(alice, reversed)]));
@@ -115,8 +112,7 @@ fn an_empty_write_frontier_against_a_masked_document_hides_nothing() {
     let view = doc.view_point();
     assert!(view.write_frontier().is_some_and(|wf| wf.is_empty()));
 
-    doc.mask_author(alice, &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice, &epoch);
     assert!(doc.mask().is_some());
 
     match doc.resolve_mask(&view) {
@@ -140,8 +136,7 @@ fn a_different_write_frontier_hides_ops_the_document_shows() {
 #[test]
 fn different_policy_with_an_equal_mask_collapses_to_the_document() {
     let (mut doc, alice, epoch) = doc_with_history();
-    doc.mask_author(alice.clone(), &epoch, &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(alice.clone(), &epoch);
     // `carol` has no actor and no changes in this document, so adding her to
     // the policy cannot restrict anything: the derived mask equals the
     // document's even though the policies differ.

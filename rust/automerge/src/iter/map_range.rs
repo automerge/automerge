@@ -1,9 +1,9 @@
-use super::tools::{Diff, DiffIter, ExIdPromise, Shiftable, Unshift};
+use super::tools::{Diff, DiffIter, ExIdPromise, Shiftable, Unshift, WinnerReader};
 use crate::automerge::view::{ClockRange, ReadAt};
 use crate::exid::ExId;
-use crate::op_set2::op_set::{ActionIter, OpIdIter, OpSet, ValueIter};
-use crate::op_set2::types::{Action, ScalarValue, ValueRef};
-use crate::patches::{winner_unchanged, Events};
+use crate::op_set2::op_set::{ActionIter, OpSet};
+use crate::op_set2::types::{Action, ValueRef};
+use crate::patches::{winner_unchanged, PatchAccumulator};
 use crate::types::{ObjId, OpId, TextEncoding};
 
 use std::borrow::Cow;
@@ -62,14 +62,7 @@ impl<'a> MapDiffItem<'a> {
             maybe_exid,
         }
     }
-    fn update(&mut self, expose: bool) {
-        self.expose |= expose;
-        if self.expose && self.diff == Diff::Same {
-            self.diff = Diff::Add;
-        }
-    }
-
-    pub(crate) fn log(self, obj: ObjId, log: &mut Events<'_>, encoding: TextEncoding) {
+    pub(crate) fn log(self, obj: ObjId, log: &mut PatchAccumulator, encoding: TextEncoding) {
         match self.diff {
             Diff::Add => log.put_map(
                 obj,
@@ -83,7 +76,7 @@ impl<'a> MapDiffItem<'a> {
                 conflict: self.conflict,
                 counter_delta: winner_unchanged::CounterDelta::new(self.inc),
             }
-            .emit_map(obj, self.key, self.id, self.value.hydrate(encoding), log),
+            .emit_map(obj, self.key, self.id, || self.value.hydrate(encoding), log),
             Diff::Del => log.delete_map(obj, self.key),
         }
     }
@@ -113,95 +106,77 @@ impl<'a> Iterator for MapRange<'a> {
 
 #[derive(Clone, Default, Debug)]
 struct MapIter<'a> {
-    id: OpIdIter<'a>,
     key_str: hexane::Iter<'a, Option<String>>,
     action: ActionIter<'a>,
-    value: ValueIter<'a>,
 }
 
 impl Shiftable for MapIter<'_> {
     fn shift_next(&mut self, range: Range<usize>) -> Option<<Self as Iterator>::Item> {
-        let id = self.id.shift_next(range.clone());
         let key = self.key_str.shift_next(range.clone());
-        let action = self.action.shift_next(range.clone());
-        let value = self.value.shift_next(range);
-        let pos = self.id.pos() - 1;
+        let action = self.action.shift_next(range);
+        let pos = self.key_str.pos() - 1;
         Some(MapEntry {
+            pos,
             key: key??,
             action: action?,
-            value: value?,
-            id: id?,
-            pos,
         })
     }
 }
 
 #[derive(Clone, Debug)]
 struct MapEntry<'a> {
-    id: OpId,
     pos: usize,
     key: &'a str,
     action: Action,
-    value: ScalarValue<'a>,
-}
-
-impl<'a> MapEntry<'a> {
-    fn diff_item(
-        self,
-        value: ValueRef<'a>,
-        inc: i64,
-        mut diff: Diff,
-        conflict: winner_unchanged::Conflict,
-        expose: bool,
-    ) -> MapDiffItem<'a> {
-        let key = self.key;
-        let pos = self.pos;
-        let id = self.id;
-        if expose && diff == Diff::Same {
-            diff = Diff::Add;
-        }
-        MapDiffItem {
-            diff,
-            key,
-            value,
-            inc,
-            conflict,
-            expose,
-            id,
-            pos,
-        }
-    }
 }
 
 impl<'a> Iterator for MapIter<'a> {
     type Item = MapEntry<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let id = self.id.next()?;
         let key = self.key_str.next()??;
         let action = self.action.next()?;
-        let value = self.value.next()?;
-        let pos = self.id.pos() - 1;
-        Some(MapEntry {
-            id,
-            pos,
-            key,
-            action,
-            value,
-        })
+        let pos = self.key_str.pos() - 1;
+        Some(MapEntry { pos, key, action })
     }
 
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        let id = self.id.nth(n)?;
         let key = self.key_str.nth(n)??;
         let action = self.action.nth(n)?;
-        let value = self.value.nth(n)?;
-        let pos = self.id.pos() - 1;
-        Some(MapEntry {
+        let pos = self.key_str.pos() - 1;
+        Some(MapEntry { pos, key, action })
+    }
+}
+
+/// A register's winner whose id and value are yet to be read.
+#[derive(Clone, Debug)]
+struct Winner<'a> {
+    diff: Diff,
+    map: MapEntry<'a>,
+    conflict: winner_unchanged::Conflict,
+    expose: bool,
+}
+
+impl<'a> Winner<'a> {
+    fn read(
+        self,
+        reader: &mut WinnerReader<'a>,
+        clock: &ClockRange<'_>,
+    ) -> Option<MapDiffItem<'a>> {
+        let MapEntry { pos, key, action } = self.map;
+        let (id, value, inc) = reader.read(pos, action, clock)?;
+        let diff = match self.diff {
+            Diff::Same if self.expose => Diff::Add,
+            diff => diff,
+        };
+        Some(MapDiffItem {
+            diff,
             key,
-            action,
-            value,
             id,
+            value,
+            inc,
+            conflict: self.conflict,
+            expose: self.expose || (diff == Diff::Add && clock.predates(&id)),
             pos,
         })
     }
@@ -226,7 +201,7 @@ pub(crate) struct MapDiff<'a>(MapDiffInner<'a>);
 enum MapDiffInner<'a> {
     Empty,
     Reading {
-        op_set: &'a OpSet,
+        reader: Box<WinnerReader<'a>>,
         iter: Box<Unshift<DiffIter<'a, MapIter<'a>>>>,
         clock: ClockRange<'a>,
     },
@@ -237,7 +212,7 @@ impl<'a> Iterator for MapDiff<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let Self(MapDiffInner::Reading {
-            op_set,
+            reader,
             iter,
             clock,
         }) = self
@@ -247,44 +222,33 @@ impl<'a> Iterator for MapDiff<'a> {
         let mut last_is_same = false;
         let mut num_new = 0;
         let mut num_old = 0;
-        let mut expose;
-        let mut last_visible: Option<Self::Item> = None;
+        let mut last_visible: Option<Winner<'a>> = None;
 
         while let Some((diff, map)) = iter.next() {
             match diff {
-                Diff::Del => {
-                    expose = last_is_same;
-                    num_old += 1;
-                }
+                Diff::Del => num_old += 1,
                 Diff::Same => {
                     last_is_same = true;
                     num_new += 1;
                     num_old += 1;
-                    expose = false;
                 }
                 Diff::Add => {
                     last_is_same = false;
                     num_new += 1;
-                    expose = clock.predates(&map.id);
                 }
             }
-            let value;
-            let inc;
-            if let ScalarValue::Counter(c) = &map.value {
-                let (inc1, inc2) = op_set.get_increment_diff_at_pos(map.pos, clock);
-                inc = inc2 - inc1;
-                value = ValueRef::from_action_value(map.action, ScalarValue::Counter(*c + inc2));
-            } else {
-                value = ValueRef::from_action_value(map.action, map.value.clone());
-                inc = 0;
-            }
-
+            let expose = diff.is_del() && last_is_same;
             let conflict = winner_unchanged::Conflict::new(num_old > 1, num_new > 1);
 
             if let Some((next_diff, next_map)) = iter.peek() {
                 if next_map.key == map.key {
                     if diff.is_visible() && next_diff.is_del() {
-                        last_visible = Some(map.diff_item(value, inc, diff, conflict, expose));
+                        last_visible = Some(Winner {
+                            diff,
+                            map,
+                            conflict,
+                            expose,
+                        });
                     }
                     continue;
                 }
@@ -293,16 +257,21 @@ impl<'a> Iterator for MapDiff<'a> {
             if diff.is_del() {
                 if let Some(mut last) = last_visible.take() {
                     let newly_visible = last.diff == Diff::Same;
-                    last.update(expose || newly_visible);
+                    last.expose |= expose || newly_visible;
                     // Deleting the winning value exposes `last`, so its put
                     // patch must describe the conflict state after deletion,
                     // not merely whether the conflict is newly created.
                     last.conflict = last.conflict.with_after(num_new > 1);
-                    return Some(last);
+                    return last.read(reader, clock);
                 }
             }
-            let item = map.diff_item(value, inc, diff, conflict, expose);
-            return Some(item);
+            let winner = Winner {
+                diff,
+                map,
+                conflict,
+                expose,
+            };
+            return winner.read(reader, clock);
         }
         None
     }
@@ -312,21 +281,15 @@ impl<'a> MapDiff<'a> {
     pub(crate) fn new(op_set: &'a OpSet, range: Range<usize>, clock: ClockRange<'a>) -> Self {
         let key_str = op_set.key_str_iter_range(&range);
         let action = op_set.action_iter_range(&range);
-        let value = op_set.value_iter_range(&range);
-        let id = op_set.id_iter_range(&range);
+        let reader = Box::new(WinnerReader::new(op_set, range.start));
 
-        let map_iter = MapIter {
-            id,
-            key_str,
-            value,
-            action,
-        };
+        let map_iter = MapIter { key_str, action };
 
         let skip = DiffIter::new(op_set, map_iter, clock.clone(), range);
         let iter = Box::new(Unshift::new(skip));
 
         Self(MapDiffInner::Reading {
-            op_set,
+            reader,
             iter,
             clock,
         })
@@ -342,16 +305,16 @@ impl<'a> MapDiff<'a> {
         self.next()
     }
 
-    fn shift(&mut self, range: Range<usize>) {
+    pub(crate) fn shift(&mut self, range: Range<usize>) {
         if let MapDiffInner::Reading { ref mut iter, .. } = self.0 {
             iter.shift(range);
         }
     }
 
     fn op_set(&self) -> Option<&'a OpSet> {
-        match self.0 {
+        match &self.0 {
             MapDiffInner::Empty => None,
-            MapDiffInner::Reading { op_set, .. } => Some(op_set),
+            MapDiffInner::Reading { reader, .. } => Some(reader.op_set()),
         }
     }
 }

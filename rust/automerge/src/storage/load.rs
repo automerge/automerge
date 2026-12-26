@@ -198,7 +198,7 @@ mod tests {
             .unwrap();
         let mut tx = doc.transaction();
         tx.put(ROOT, "a", i64::from(actor)).unwrap();
-        let hash = tx.commit().0.unwrap();
+        let hash = tx.commit().unwrap();
         doc.get_change_by_hash(&hash).unwrap()
     }
 
@@ -233,7 +233,7 @@ mod tests {
 
         let mut tx = doc.transaction();
         tx.put(ROOT, "later", 2).unwrap();
-        let head = tx.commit().0.unwrap();
+        let head = tx.commit().unwrap();
         let later = doc.get_change_by_hash(&head).unwrap();
         let signatures = framed(ChunkType::Signatures, &[0]);
         let stream = [
@@ -303,7 +303,7 @@ mod tests {
 
         let mut tx = doc.transaction();
         tx.put(ROOT, "text", "compressible".repeat(1000)).unwrap();
-        let hash = tx.commit().0.unwrap();
+        let hash = tx.commit().unwrap();
         let mut change = doc.get_change_by_hash(&hash).unwrap();
         let compressed = change.bytes().into_owned();
         assert!(matches!(
@@ -335,12 +335,12 @@ mod tests {
         let mut doc = Automerge::new().with_actor(ActorId::from(vec![1])).unwrap();
         let mut tx = doc.transaction();
         tx.put(ROOT, "first", 1).unwrap();
-        let first = tx.commit().0.unwrap();
+        let first = tx.commit().unwrap();
         let snapshot = doc.save();
         let loose = doc.get_change_by_hash(&first).unwrap();
         let mut tx = doc.transaction();
         tx.put(ROOT, "later", 2).unwrap();
-        let later_hash = tx.commit().0.unwrap();
+        let later_hash = tx.commit().unwrap();
         let later = doc.get_change_by_hash(&later_hash).unwrap();
         let signed_later = [
             later.raw_bytes(),
@@ -592,7 +592,7 @@ mod tests {
         let mut doc = Automerge::new();
         let mut tx = doc.transaction();
         tx.put(ROOT, "a", 1).unwrap();
-        let hash = tx.commit().0.unwrap();
+        let hash = tx.commit().unwrap();
         let change = doc.get_change_by_hash(&hash).unwrap();
         let mut bytes = change.raw_bytes().to_vec();
 

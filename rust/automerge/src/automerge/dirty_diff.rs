@@ -1,12 +1,12 @@
+use rustc_hash::FxHashMap;
 use std::ops::Range;
 
-use crate::iter::{DiffIter, ListDiff, MapDiff, SpansDiff};
-use crate::op_set2::types::Action;
-use crate::patches::{Events, PatchLog};
-use crate::types::{ObjId, ObjMeta, ObjType};
+use crate::iter::{ListDiff, MapDiff, SpansDiff};
+use crate::patches::PatchAccumulator;
+use crate::types::{ObjId, ObjType, OpId};
 use crate::Patch;
 
-use super::view::{ActorBoundClock, ClockRange, VisibleClock};
+use super::view::{ActorBoundClock, ClockRange};
 use super::Automerge;
 
 #[derive(Debug, Clone)]
@@ -20,38 +20,14 @@ impl Automerge {
     /// Patches from `before` to the current state. `before` must be the view
     /// the op set's dirty bits were last cleared at.
     pub(crate) fn dirty_diff_patches(&self, before: &ActorBoundClock) -> Vec<Patch> {
-        let mut log = PatchLog::active();
-        self.log_dirty_diff(before, &mut log.events());
-        log.make_patches(self)
-    }
-
-    /// Patches from `before` to `after`, comparing the two clocks over the
-    /// whole document.
-    pub(crate) fn clock_diff_patches(
-        &self,
-        before: &ActorBoundClock,
-        after: VisibleClock,
-    ) -> Vec<Patch> {
-        let clock = ClockRange::between(before.for_actors(self.actors()).0, after.clone());
-        let mut log = PatchLog::active();
-        log.record(
-            self,
-            |events| {
-                DiffIter::log(self, ObjMeta::root(), clock, events, true);
-            },
-            |_| after,
-        )
-        .expect("a fresh patch log belongs to any document");
-        log.make_patches(self)
-    }
-
-    /// Log the changes from `before` to the current state, walking only the
-    /// registers that hold dirty rows. `before` must be the view the dirty
-    /// bits were last cleared at.
-    pub(crate) fn log_dirty_diff(&self, before: &ActorBoundClock, log: &mut Events<'_>) {
+        let mut patches = PatchAccumulator::new(None);
+        let log = &mut patches;
         let encoding = self.text_encoding();
         let ops = self.ops();
         let clock = ClockRange::since_dirty_cleared(before, self.read_current(), self.actors());
+        let mut maps = None;
+        let mut lists = None;
+        let mut texts = None;
         for (object, range) in self.dirty_ranges_by_object() {
             let obj = object.obj;
             match object.typ {
@@ -60,7 +36,9 @@ impl Automerge {
                         ops.map_range_is_on_key_boundaries(&range, object.range.clone()),
                         "dirty range {range:?} splits a key register",
                     );
-                    for item in MapDiff::new(ops, range, clock.clone()) {
+                    let maps = maps.get_or_insert_with(|| MapDiff::new(ops, 0..0, clock.clone()));
+                    maps.shift(range);
+                    for item in maps {
                         item.log(obj, log, encoding);
                     }
                 }
@@ -70,27 +48,33 @@ impl Automerge {
                         "dirty range {range:?} splits a list register",
                     );
                     let index = ops.list_index_at(object.range.start, range.start);
-                    for item in ListDiff::new(ops, range, clock.clone()).starting_at(index) {
+                    let lists =
+                        lists.get_or_insert_with(|| ListDiff::new(ops, 0..0, clock.clone()));
+                    lists.shift(range, index);
+                    for item in lists {
                         item.log(obj, log, encoding);
                     }
                 }
                 ObjType::Text => {
                     let index = ops.text_index_at(object.range.start, range.start);
-                    let spans =
-                        SpansDiff::new(ops, range, clock.clone(), encoding).starting_at(index);
-                    for item in spans {
+                    let texts = texts
+                        .get_or_insert_with(|| SpansDiff::new(ops, 0..0, clock.clone(), encoding));
+                    texts.shift(range, index);
+                    for item in texts {
                         item.log(obj, log);
                     }
                 }
             }
         }
+        patches.make_patches(self)
     }
 
     /// Clean registers between nearby ones are included.
     fn dirty_ranges_by_object(&self) -> Vec<(DirtyObject, Range<usize>)> {
         let mut object: Option<DirtyObject> = None;
         let mut ranges = Vec::new();
-        for dirty in self.ops().dirty_runs() {
+        let dirty: Vec<_> = self.ops().dirty_runs().collect();
+        for dirty in &dirty {
             let mut start = dirty.start;
             while start < dirty.end {
                 let object = match &object {
@@ -103,7 +87,7 @@ impl Automerge {
                 start = end;
             }
         }
-        self.widen_to_mark_extents(&mut ranges);
+        self.widen_to_mark_extents(&dirty, &mut ranges);
         normalize(ranges)
     }
 
@@ -140,34 +124,30 @@ impl Automerge {
     }
 
     /// A dirty mark changes the formatting of its whole span, so the span
-    /// must be diffed too. A mark's begin and end change together, so each
-    /// text object's span from its first dirty mark row to its last covers
-    /// every changed mark. The rows are found by action rather than in the
-    /// mark index, which leaves out marks the write-frontier hides.
-    fn widen_to_mark_extents(&self, ranges: &mut Vec<(DirtyObject, Range<usize>)>) {
-        let mut extents: Vec<(DirtyObject, Range<usize>)> = Vec::new();
-        for dirty in self.ops().dirty_runs() {
-            let actions = self.ops().action_iter_range(&dirty);
-            for (pos, action) in dirty.clone().zip(actions) {
-                if action != Action::Mark {
-                    continue;
-                }
-                match extents.last_mut() {
-                    Some((object, extent)) if object.range.contains(&pos) => extent.end = pos + 1,
-                    _ => {
-                        let object = self.dirty_object_at(pos);
-                        if object.typ == ObjType::Text {
-                            extents.push((object, pos..pos + 1));
-                        }
-                    }
-                }
+    /// must be diffed too. A mark's begin and end change together, so both
+    /// are among the `dirty` rows.
+    fn widen_to_mark_extents(
+        &self,
+        dirty: &[Range<usize>],
+        ranges: &mut Vec<(DirtyObject, Range<usize>)>,
+    ) {
+        let mut half_seen: FxHashMap<OpId, usize> = FxHashMap::default();
+        let mut object: Option<DirtyObject> = None;
+        for (pos, id) in self.ops().mark_rows(dirty) {
+            let Some(other) = half_seen.remove(&id) else {
+                half_seen.insert(id, pos);
+                continue;
+            };
+            let object = match &object {
+                Some(o) if o.range.contains(&pos) => o.clone(),
+                _ => object.insert(self.dirty_object_at(pos)).clone(),
+            };
+            if object.typ == ObjType::Text {
+                let extent = self
+                    .ops()
+                    .expand_to_seq_register_boundaries(other..pos + 1, object.range.clone());
+                ranges.push((object, extent));
             }
-        }
-        for (object, extent) in extents {
-            let extent = self
-                .ops()
-                .expand_to_seq_register_boundaries(extent, object.range.clone());
-            ranges.push((object, extent));
         }
     }
 }

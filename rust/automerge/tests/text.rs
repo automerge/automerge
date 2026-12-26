@@ -902,7 +902,7 @@ fn incorrect_patches_produced_when_isolating_and_integrating() {
     // Pop the patches - this is necessary to make the test work
     let _ignored_patches = doc.diff_incremental();
 
-    // Make sure the document has a clean patch log
+    // Make sure the document has no pending transaction
     doc.commit();
 
     let mut hydrated = doc.hydrate(&ROOT, None).unwrap();

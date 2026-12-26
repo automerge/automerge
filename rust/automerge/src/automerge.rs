@@ -24,7 +24,7 @@ use crate::exid::ExId;
 use crate::hydrate;
 use crate::iter::{DiffIter, DocIter, Keys, ListRange, MapRange, Spans, Values};
 use crate::marks::{Mark, MarkAccumulator, MarkSet};
-use crate::patches::{Patch, PatchLog};
+use crate::patches::{Patch, PatchAccumulator};
 use crate::staging::StagedChanges;
 use crate::storage::document::ReconstructError;
 use crate::storage::{
@@ -42,13 +42,15 @@ use attestation::AttestationState;
 use author::AuthorRegistration;
 use history::History;
 use std::borrow::Cow;
-use view::{ClockRange, Mask, ReadAt, VisibleClock};
+use view::{ActorBoundClock, ClockRange, Mask, ReadAt, VisibleClock};
 
 mod actor;
 mod apply;
 pub mod attestation;
 mod author;
 pub(crate) mod current_state;
+#[cfg(test)]
+mod diff_paths_tests;
 mod dirty_diff;
 #[cfg(test)]
 mod dirty_diff_tests;
@@ -125,18 +127,17 @@ pub enum StringMigration {
 }
 
 #[derive(Debug)]
-pub struct LoadOptions<'a> {
+pub struct LoadOptions {
     on_partial_load: OnPartialLoad,
     verification_mode: VerificationMode,
     string_migration: StringMigration,
-    patch_log: Option<&'a mut PatchLog>,
     text_encoding: TextEncoding,
     author: DocumentAuthor<'static>,
     write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
 }
 
-impl<'a> LoadOptions<'a> {
-    pub fn new() -> LoadOptions<'static> {
+impl LoadOptions {
+    pub fn new() -> LoadOptions {
         LoadOptions::default()
     }
 
@@ -156,16 +157,6 @@ impl<'a> LoadOptions<'a> {
     pub fn verification_mode(self, verification_mode: VerificationMode) -> Self {
         Self {
             verification_mode,
-            ..self
-        }
-    }
-
-    /// A [`PatchLog`] to log the changes required to materialize the current state of the
-    ///
-    /// The default is to not log patches
-    pub fn patch_log(self, patch_log: &'a mut PatchLog) -> Self {
-        Self {
-            patch_log: Some(patch_log),
             ..self
         }
     }
@@ -254,12 +245,11 @@ impl<'a> LoadOptions<'a> {
     }
 }
 
-impl std::default::Default for LoadOptions<'static> {
+impl std::default::Default for LoadOptions {
     fn default() -> Self {
         Self {
             on_partial_load: OnPartialLoad::Error,
             verification_mode: VerificationMode::Check,
-            patch_log: None,
             string_migration: StringMigration::NoMigration,
             text_encoding: TextEncoding::platform_default(),
             author: DocumentAuthor::Unset,
@@ -273,10 +263,10 @@ impl std::default::Default for LoadOptions<'static> {
 /// ## Creating, loading, merging and forking documents
 ///
 /// A new document can be created with [`Self::new()`], which will create a document with a random
-/// [`ActorId`]. Existing documents can be loaded with [`Self::load()`], or [`Self::load_with()`].
+/// [`ActorId`]. Existing documents can be loaded with [`Self::load()`], or [`Self::load_with_options()`].
 ///
 /// If you have two documents and you want to merge the changes from one into the other you can use
-/// [`Self::merge()`] or [`Self::merge_and_log_patches()`].
+/// [`Self::merge()`].
 ///
 /// If you have a document you want to split into two concurrent threads of execution you can use
 /// [`Self::fork()`]. If you want to split a document from ealier in its history you can use
@@ -640,23 +630,7 @@ impl Automerge {
         &mut self,
         write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
     ) {
-        self.set_write_frontier_log_patches(write_frontier, &mut PatchLog::inactive())
-            .expect("a fresh patch log belongs to any document");
-    }
-
-    /// Like [`Automerge::set_write_frontier`], but records the visibility
-    /// transition from the old policy to the new one in `log`.
-    ///
-    /// Returns [`PatchLogMismatch`] if the log's actors are incompatible with
-    /// this document, without changing write-frontier.
-    ///
-    /// [`PatchLogMismatch`]: crate::PatchLogMismatch
-    pub fn set_write_frontier_log_patches(
-        &mut self,
-        write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
-        log: &mut PatchLog,
-    ) -> Result<(), crate::PatchLogMismatch> {
-        self.republish_mask(log, |policy| *policy = WriteFrontier::from(write_frontier))
+        self.republish_mask(|policy| *policy = WriteFrontier::from(write_frontier))
     }
 
     /// Get the current author of this document.
@@ -675,54 +649,25 @@ impl Automerge {
     /// Changes beyond a masked author's write-frontier — including this
     /// document's own author — are still recorded and synced but hidden.
     /// Positions in sequence operations refer to the visible document.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PatchLogMismatch`] if the log's actors are incompatible with
-    /// this document, without changing the write frontier.
-    ///
-    /// [`PatchLogMismatch`]: crate::PatchLogMismatch
-    pub fn mask_author(
-        &mut self,
-        author: Author<'static>,
-        from: &[ChangeHash],
-        log: &mut PatchLog,
-    ) -> Result<(), crate::PatchLogMismatch> {
-        self.republish_mask(log, |policy| policy.mask_author(author, from.to_vec()))
+    pub fn mask_author(&mut self, author: Author<'static>, from: &[ChangeHash]) {
+        self.republish_mask(|policy| policy.mask_author(author, from.to_vec()))
     }
 
     /// Reveal the `author`, restoring their changes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PatchLogMismatch`] if the log's actors are incompatible with
-    /// this document, without changing the write-frontier.
-    ///
-    /// [`PatchLogMismatch`]: crate::PatchLogMismatch
-    pub fn reveal_author(
-        &mut self,
-        author: &Author<'static>,
-        log: &mut PatchLog,
-    ) -> Result<(), crate::PatchLogMismatch> {
-        self.republish_mask(log, |policy| policy.reveal_author(author))
+    pub fn reveal_author(&mut self, author: &Author<'static>) {
+        self.republish_mask(|policy| policy.reveal_author(author))
     }
 
     /// Apply `update` to the write-frontier policy and publish the result.
     ///
-    /// Re-derives the visibility from the updated policy, rebuilds the op-set
-    /// indexes under the new mask, and records the change from the current
-    /// visibility to the new one as a single transition in `log`. If the
-    /// derived mask is unchanged, the rebuild and transition are skipped.
+    /// Re-derives the visibility from the updated policy and rebuilds the
+    /// op-set indexes under the new mask. If the derived mask is unchanged,
+    /// the rebuild is skipped.
     ///
     /// This is the only path that changes visibility in a way that affects
     /// existing ops. The other writers of `visibility`, actor registration and
     /// actor column shifts, only touch actors that have no ops yet.
-    pub(crate) fn republish_mask(
-        &mut self,
-        log: &mut PatchLog,
-        update: impl FnOnce(&mut WriteFrontier),
-    ) -> Result<(), crate::PatchLogMismatch> {
-        log.transition_to(self, |d| d.visible_current())?;
+    pub(crate) fn republish_mask(&mut self, update: impl FnOnce(&mut WriteFrontier)) {
         update(&mut self.write_frontier);
         let before = self.mask().cloned();
         let changed = self.visibility.refresh(
@@ -731,20 +676,13 @@ impl Automerge {
             &self.authors,
             &self.ops.actors,
         );
-        // An update that leaves the mask as it was (e.g. setting an empty
-        // policy on a document that had none, or re-witnessing a resolved
-        // boundary) changes no visibility: the indexes are already correct
-        // and the first transition already bound the log, so the expensive
-        // reindex can be skipped.
         if changed {
             let after = self.visible_current();
             let now = self.mask().cloned();
             self.ops.recompute_indexes(after.clock(), |id| {
                 Mask::toggles(before.as_ref(), now.as_ref(), id)
             });
-            log.transition_to(self, |_| after)?;
         }
-        Ok(())
     }
 
     /// The active visibility mask, if any author is masked.
@@ -902,38 +840,14 @@ impl Automerge {
 
     /// Start a transaction.
     pub fn transaction(&mut self) -> Transaction<'_> {
-        let patch_log = PatchLog::inactive();
         let args = self.transaction_args(None);
-        Transaction::new(self, args, patch_log)
-    }
-
-    /// Start a transaction which records changes in a [`PatchLog`]
-    ///
-    /// Returns [`PatchLogMismatch`](crate::PatchLogMismatch) if `patch_log` does not belong to
-    /// this document. This probably means a patch log created for one document was reused with
-    /// another document.
-    pub fn transaction_log_patches(
-        &mut self,
-        mut patch_log: PatchLog,
-    ) -> Result<Transaction<'_>, crate::PatchLogMismatch> {
-        let args = self.transaction_args(None);
-        patch_log.begin_transaction(self, &args)?;
-        Ok(Transaction::new(self, args, patch_log))
+        Transaction::new(self, args)
     }
 
     /// Start a transaction isolated at a given heads
-    ///
-    /// Returns [`PatchLogMismatch`](crate::PatchLogMismatch) if `patch_log` does not belong to
-    /// this document. This probably means a patch log created for one document was reused with
-    /// another document.
-    pub fn transaction_at(
-        &mut self,
-        mut patch_log: PatchLog,
-        heads: &[ChangeHash],
-    ) -> Result<Transaction<'_>, crate::PatchLogMismatch> {
+    pub fn transaction_at(&mut self, heads: &[ChangeHash]) -> Transaction<'_> {
         let args = self.transaction_args(Some(heads));
-        patch_log.begin_transaction(self, &args)?;
-        Ok(Transaction::new(self, args, patch_log))
+        Transaction::new(self, args)
     }
 
     /// Start a transaction that owns the document, consuming `self`.
@@ -942,20 +856,9 @@ impl Automerge {
     /// boundary or in a struct that requires `'static`). The document is returned when the
     /// transaction is committed or rolled back.
     ///
-    /// # Arguments
-    /// * `patch_log` - An optional [`PatchLog`] to log the changes in this transaction to
-    /// * `heads` - An optional set of heads to isolate this transaction at, or `None` to use the
-    ///   current heads of the document
-    ///
-    /// Returns [`PatchLogMismatch`](crate::PatchLogMismatch) if `patch_log` does not belong to
-    /// this document. This probably means a patch log created for one document was reused with
-    /// another document.
-    pub fn into_transaction(
-        self,
-        patch_log: Option<PatchLog>,
-        heads: Option<&[ChangeHash]>,
-    ) -> Result<OwnedTransaction, crate::PatchLogMismatch> {
-        OwnedTransaction::new(self, patch_log, heads)
+    /// `heads` isolates the transaction at those heads; `None` uses the current heads.
+    pub fn into_transaction(self, heads: Option<&[ChangeHash]>) -> OwnedTransaction {
+        OwnedTransaction::new(self, heads)
     }
 
     pub(crate) fn transaction_args(&mut self, heads: Option<&[ChangeHash]>) -> TransactionArgs {
@@ -1049,75 +952,13 @@ impl Automerge {
         let result = f(&mut tx);
         match result {
             Ok(result) => {
-                let (hash, patch_log) = if let Some(c) = c {
+                let hash = if let Some(c) = c {
                     let commit_options = c(&result);
                     tx.commit_with(commit_options)
                 } else {
                     tx.commit()
                 };
-                Ok(Success {
-                    result,
-                    hash,
-                    patch_log,
-                })
-            }
-            Err(error) => Err(Failure {
-                error,
-                cancelled: tx.rollback(),
-            }),
-        }
-    }
-
-    /// Run a transaction on this document in a closure, collecting patches, automatically handling commit or rollback
-    /// afterwards.
-    ///
-    /// The collected patches are available in the return value of [`Transaction::commit()`]
-    pub fn transact_and_log_patches<F, O, E>(&mut self, f: F) -> transaction::Result<O, E>
-    where
-        F: FnOnce(&mut Transaction<'_>) -> Result<O, E>,
-    {
-        self.transact_and_log_patches_with_impl(None::<&dyn Fn(&O) -> CommitOptions>, f)
-    }
-
-    /// Like [`Self::transact_and_log_patches()`] but with a function for generating the commit options
-    pub fn transact_and_log_patches_with<F, O, E, C>(
-        &mut self,
-        c: C,
-        f: F,
-    ) -> transaction::Result<O, E>
-    where
-        F: FnOnce(&mut Transaction<'_>) -> Result<O, E>,
-        C: FnOnce(&O) -> CommitOptions,
-    {
-        self.transact_and_log_patches_with_impl(Some(c), f)
-    }
-
-    fn transact_and_log_patches_with_impl<F, O, E, C>(
-        &mut self,
-        c: Option<C>,
-        f: F,
-    ) -> transaction::Result<O, E>
-    where
-        F: FnOnce(&mut Transaction<'_>) -> Result<O, E>,
-        C: FnOnce(&O) -> CommitOptions,
-    {
-        let mut tx = self
-            .transaction_log_patches(PatchLog::active())
-            .expect("new patch log should not mismatch");
-        let result = f(&mut tx);
-        match result {
-            Ok(result) => {
-                let (hash, history) = if let Some(c) = c {
-                    let commit_options = c(&result);
-                    tx.commit_with(commit_options)
-                } else {
-                    tx.commit()
-                };
-                Ok(Success {
-                    result,
-                    hash,
-                    patch_log: history,
-                })
+                Ok(Success { result, hash })
             }
             Err(error) => Err(Failure {
                 error,
@@ -1131,7 +972,6 @@ impl Automerge {
     /// The main reason to do this is if you want to create a "merge commit", which is a change
     /// that has all the current heads of the document as dependencies.
     pub fn empty_commit(&mut self, opts: CommitOptions) -> ChangeHash {
-        // No patch log is recorded for an empty change, so migrate a throwaway one.
         let args = self.transaction_args(None);
         Transaction::empty(self, args, opts)
     }
@@ -1405,38 +1245,9 @@ impl Automerge {
     ///
     /// # Arguments
     /// * `data` - The data to load
-    /// * `on_error` - What to do if the document is only partially loaded. This can happen if some
-    ///                prefix of `data` contains valid data.
-    /// * `mode` - Whether to verify the head hashes after loading
-    /// * `patch_log` - A [`PatchLog`] to log the changes required to materialize the current state of
-    ///                 the document once loaded
-    #[deprecated(since = "0.5.2", note = "Use `load_with_options` instead")]
-    #[tracing::instrument(skip(data), err)]
-    pub fn load_with(
-        data: &[u8],
-        on_error: OnPartialLoad,
-        mode: VerificationMode,
-        patch_log: &mut PatchLog,
-    ) -> Result<Self, AutomergeError> {
-        Self::load_with_options(
-            data,
-            LoadOptions::new()
-                .on_partial_load(on_error)
-                .verification_mode(mode)
-                .patch_log(patch_log),
-        )
-    }
-
-    /// Load a document, with options
-    ///
-    /// # Arguments
-    /// * `data` - The data to load
     /// * `options` - The options to use when loading
     #[tracing::instrument(skip(data), err)]
-    pub fn load_with_options(
-        data: &[u8],
-        options: LoadOptions<'_>,
-    ) -> Result<Self, AutomergeError> {
+    pub fn load_with_options(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
         Self::load_with_options_and_mark_validation(
             data,
             options,
@@ -1471,7 +1282,7 @@ impl Automerge {
 
     fn load_with_options_and_mark_validation(
         data: &[u8],
-        mut options: LoadOptions<'_>,
+        mut options: LoadOptions,
         mark_order: load::MarkOrderValidation,
     ) -> Result<Self, AutomergeError> {
         let author = match std::mem::take(&mut options.author) {
@@ -1563,16 +1374,10 @@ impl Automerge {
             document.convert_scalar_strings_to_text()?;
         }
         // For non-document bodies the write frontier was not passed through
-        // `reconstruct`. Apply it before logging current-state patches so the
-        // logged state is masked.
+        // `reconstruct`.
         if let Some(write_frontier) = write_frontier.take() {
             if !write_frontier.is_empty() {
                 document.set_write_frontier(write_frontier);
-            }
-        }
-        if let Some(patch_log) = options.patch_log {
-            if patch_log.is_active() {
-                document.log_current_state(ObjMeta::root(), patch_log, true);
             }
         }
         Ok(document)
@@ -1580,7 +1385,7 @@ impl Automerge {
 
     fn load_attested_with_options(
         data: &[u8],
-        options: LoadOptions<'_>,
+        options: LoadOptions,
     ) -> Result<Self, AutomergeError> {
         let mut document = Self::from_config(Config {
             author: options.author,
@@ -1591,7 +1396,7 @@ impl Automerge {
             match reader.load_groups() {
                 load::LoadedGroups::Complete(groups) => {
                     let groups = document.expand_signed_snapshots(groups)?;
-                    document.admit_loaded_groups(groups, &mut PatchLog::inactive())?;
+                    document.admit_loaded_groups(groups)?;
                     if document.attestation.has_pending_groups()
                         && options.on_partial_load == OnPartialLoad::Error
                     {
@@ -1626,7 +1431,7 @@ impl Automerge {
                         loaded.pop();
                     }
                     let loaded = document.expand_signed_snapshots(loaded)?;
-                    document.admit_loaded_groups(loaded, &mut PatchLog::inactive())?;
+                    document.admit_loaded_groups(loaded)?;
                 }
             }
         }
@@ -1636,19 +1441,7 @@ impl Automerge {
         if !options.write_frontier.is_empty() {
             document.set_write_frontier(options.write_frontier);
         }
-        if let Some(patch_log) = options.patch_log {
-            if patch_log.is_active() {
-                document.log_current_state(ObjMeta::root(), patch_log, true);
-            }
-        }
         Ok(document)
-    }
-
-    /// Create the patches from a [`PatchLog`]
-    ///
-    /// See the documentation for [`PatchLog`] for more details on this
-    pub fn make_patches(&self, patch_log: &mut PatchLog) -> Vec<Patch> {
-        patch_log.make_patches(self)
     }
 
     /// Get a set of [`Patch`]es which materialize the current state of the document
@@ -1657,9 +1450,9 @@ impl Automerge {
     ///
     /// [diff]: Self::diff()
     pub fn current_state(&self) -> Vec<Patch> {
-        let mut patch_log = PatchLog::active();
-        self.log_current_state(ObjMeta::root(), &mut patch_log, true);
-        patch_log.make_patches(self)
+        let mut patches = PatchAccumulator::new(None);
+        self.log_current_state(ObjMeta::root(), &mut patches, true);
+        patches.make_patches(self)
     }
 
     /// Load an incremental save of a document.
@@ -1670,18 +1463,7 @@ impl Automerge {
     /// The return value is the number of ops which were applied, this is not useful and will
     /// change in future.
     pub fn load_incremental(&mut self, data: &[u8]) -> Result<usize, AutomergeError> {
-        self.load_incremental_log_patches(data, &mut PatchLog::inactive())
-    }
-
-    /// Like [`Self::load_incremental()`] but log the changes to the current state of the document
-    /// to [`PatchLog`]
-    pub fn load_incremental_log_patches(
-        &mut self,
-        data: &[u8],
-        patch_log: &mut PatchLog,
-    ) -> Result<usize, AutomergeError> {
         if self.attestation.is_attested() {
-            patch_log.validate(&self.ops.actors)?;
             let groups =
                 match storage::load::ChunkGroupReader::new(storage::parse::Input::new(data))
                     .load_groups()
@@ -1691,7 +1473,7 @@ impl Automerge {
                 };
             let groups = self.expand_signed_snapshots(groups)?;
             let start = self.ops.len();
-            self.admit_loaded_groups(groups, patch_log)?;
+            self.admit_loaded_groups(groups)?;
             return Ok(self.ops.len() - start);
         }
         if self.is_empty() {
@@ -1709,14 +1491,6 @@ impl Automerge {
             };
             doc.select_actor(self.actor_id().clone())?;
             doc.set_write_frontier(self.get_write_frontier());
-            // Finish the log's pending segment against the OLD document
-            // before it is replaced: its observed view and events name this
-            // document's actors and views, which cannot be resolved once
-            // `self` is the loaded document.
-            patch_log.transition_to(self, |d| d.visible_current())?;
-            if patch_log.is_active() {
-                doc.log_current_state(ObjMeta::root(), patch_log, true);
-            }
             *self = doc;
             return Ok(self.ops.len());
         }
@@ -1739,7 +1513,7 @@ impl Automerge {
             }
         };
         let start = self.ops.len();
-        self.apply_changes_log_patches(changes, patch_log)?;
+        self.apply_changes(changes)?;
         let delta = self.ops.len() - start;
         Ok(delta)
     }
@@ -1747,20 +1521,12 @@ impl Automerge {
     pub(crate) fn log_current_state(
         &self,
         obj: ObjMeta,
-        patch_log: &mut PatchLog,
+        patches: &mut PatchAccumulator,
         recursive: bool,
     ) {
-        let path_map = patch_log
-            .record(
-                self,
-                |events| {
-                    let clock = ClockRange::to(self.read_current());
-                    DiffIter::log(self, obj, clock, events, recursive)
-                },
-                |d| d.visible_current(),
-            )
-            .expect("patch log actors must match the document when binding a view");
-        patch_log.path_hint(path_map);
+        let clock = ClockRange::to(self.read_current());
+        let path_map = DiffIter::log(self, obj, clock, patches, recursive);
+        patches.path_hint(path_map);
     }
 
     fn seq_for_actor(&self, actor: &ActorId) -> u64 {
@@ -1810,34 +1576,10 @@ impl Automerge {
         I::Item: TryInto<crate::LoadedGroup>,
         AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
     {
-        self.apply_changes_log_patches(changes, &mut PatchLog::inactive())
-    }
-
-    /// Like [`Self::apply_changes()`] but log the resulting changes to the current state of the
-    /// document to `patch_log`
-    pub fn apply_changes_log_patches<I>(
-        &mut self,
-        changes: I,
-        patch_log: &mut PatchLog,
-    ) -> Result<(), AutomergeError>
-    where
-        I: IntoIterator,
-        I::Item: TryInto<crate::LoadedGroup>,
-        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
-    {
-        self.apply_changes_batch_log_patches(changes, patch_log)
+        self.apply_changes_batch(changes)
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
-    ///
-    /// Both documents must agree on attestation; see
-    /// [`Self::merge_and_log_patches`] for the attested contract.
-    pub fn merge(&mut self, other: &mut Self) -> Result<Vec<ChangeHash>, AutomergeError> {
-        self.merge_and_log_patches(other, &mut PatchLog::inactive())
-    }
-
-    /// Takes all the changes in `other` which are not in `self` and applies them whilst logging
-    /// the resulting changes to the current state of the document to `patch_log`
     ///
     /// Unattested documents merge all applied history as before. When both
     /// documents are attested, only the source's *published*
@@ -1864,21 +1606,17 @@ impl Automerge {
     ///
     /// Mixing an unattested document with an attested one in either
     /// direction fails with [`AttestationError::MergeModeMismatch`] before any
-    /// document or log mutation, even when both documents are empty.
+    /// document mutation, even when both documents are empty.
     ///
     /// [`AttestationError::MergeModeMismatch`]: crate::signature::error::AttestationError::MergeModeMismatch
-    pub fn merge_and_log_patches(
-        &mut self,
-        other: &mut Self,
-        patch_log: &mut PatchLog,
-    ) -> Result<Vec<ChangeHash>, AutomergeError> {
+    pub fn merge(&mut self, other: &mut Self) -> Result<Vec<ChangeHash>, AutomergeError> {
         self.try_guard_mode(other)?;
         if self.attestation.is_attested() {
             let mut groups = other.published_groups(&self.published_heads());
             // Oldest first so admission resolves causal context in one pass.
             groups.reverse();
             let groups = groups.into_iter().map(crate::LoadedGroup::from).collect();
-            self.admit_loaded_groups(groups, patch_log)?;
+            self.admit_loaded_groups(groups)?;
             return Ok(self.get_heads());
         }
         // TODO: Make this fallible and figure out how to do this transactionally
@@ -1898,7 +1636,7 @@ impl Automerge {
         };
 
         tracing::trace!(changes=?changes.iter().map(|c| c.hash()).collect::<Vec<_>>(), "merging new changes");
-        self.apply_changes_with_fragments_log_patches(changes, fragments, patch_log)?;
+        self.apply_changes_with_fragments(changes, fragments)?;
         Ok(self.get_heads())
     }
 
@@ -2101,8 +1839,24 @@ impl Automerge {
         self.get_change_by_hash(&hash)
     }
 
-    pub(crate) fn clock_range(&self, before: &ViewPoint, after: &ViewPoint) -> ClockRange<'static> {
-        ClockRange::between(self.visible_at(before), self.visible_at(after))
+    pub(crate) fn clock_range(&self, before: &ViewPoint, after: &ViewPoint) -> ClockRange<'_> {
+        ClockRange::between(self.visible_at(before), self.read_at(Some(after)))
+    }
+
+    /// No transaction may be open.
+    pub(crate) fn diff_range(
+        &self,
+        obj: ObjMeta,
+        clock: ClockRange<'_>,
+        recursive: bool,
+    ) -> Vec<Patch> {
+        let mut patches = PatchAccumulator::new(clock.read_after().snapshot().cloned());
+        DiffIter::log(self, obj, clock, &mut patches, recursive);
+        patches.make_patches(self)
+    }
+
+    pub(crate) fn causal_clock(&self, heads: &[ChangeHash]) -> Clock {
+        self.change_graph.clock_at(heads)
     }
 
     /// The clock a read at `heads` observes: causal(heads) ∩ mask.
@@ -2110,12 +1864,8 @@ impl Automerge {
     /// The mask is always the document's *currently derived* one. Use
     /// [`Automerge::visible_at`] when a [`ViewPoint`] may have its own
     /// write-frontier.
-    pub(crate) fn causal_clock(&self, heads: &[ChangeHash]) -> Clock {
-        self.change_graph.clock_at(heads)
-    }
-
     pub(crate) fn visible(&self, heads: &[ChangeHash]) -> VisibleClock {
-        VisibleClock::new(self.change_graph.clock_at(heads), self.mask())
+        VisibleClock::new(self.causal_clock(heads), self.mask())
     }
 
     /// The clock a read at `at` observes: causal(at.heads()) ∩ mask, where the
@@ -2182,7 +1932,29 @@ impl Automerge {
 
     /// The visible clock at the current heads.
     pub(crate) fn visible_current(&self) -> VisibleClock {
-        self.visible(&self.get_heads())
+        VisibleClock::new(self.causal_current(), self.mask())
+    }
+
+    pub(crate) fn causal_current(&self) -> Clock {
+        self.change_graph.current_clock()
+    }
+
+    /// The view keeps its meaning while the actor table changes.
+    pub(crate) fn bind_clock(&self, causal: Clock) -> ActorBoundClock {
+        ActorBoundClock::new(causal, self.mask(), self.actors())
+    }
+
+    /// Whether the dirty bits, last cleared at `cleared`, hold what a diff
+    /// from `before` to `after` would find.
+    pub(crate) fn reads_dirty_bits(
+        &self,
+        cleared: &ActorBoundClock,
+        before: &ViewPoint,
+        after: &ViewPoint,
+    ) -> bool {
+        self.read_at(Some(after)).snapshot().is_none()
+            && matches!(self.resolve_mask(before), ResolvedMask::Document)
+            && self.visible(before.heads()) == cleared.for_actors(self.actors()).0
     }
 
     /// Return a [`ReadAt`] that depends on the provided [`ViewPoint`].
@@ -2220,7 +1992,7 @@ impl Automerge {
     /// given clock is the current visible clock.
     ///
     /// Use this only for a view that was fully resolved against the committed
-    /// document, such as a patch log's observed view. Do not use it while a
+    /// document, such as the view a diff ends at. Do not use it while a
     /// transaction is open or for an isolation scope: in both cases the indexes
     /// can include ops that the clock does not, so the fast path would expose
     /// them. Use [`Self::read_scoped`] there instead.
@@ -2454,20 +2226,8 @@ impl Automerge {
     /// `before` and `after` view points.  If the arguments are reverse it will observe the same
     /// changes in the opposite order.
     pub fn diff(&self, before: impl Into<ViewPoint>, after: impl Into<ViewPoint>) -> Vec<Patch> {
-        let before = before.into();
-        let after = after.into();
-        let clock = self.clock_range(&before, &after);
-        let mut patch_log = PatchLog::active();
-        patch_log
-            .record(
-                self,
-                |events| {
-                    DiffIter::log(self, ObjMeta::root(), clock, events, true);
-                },
-                |d| d.visible_at(&after),
-            )
-            .expect("a fresh patch log belongs to any document");
-        patch_log.make_patches(self)
+        let clock = self.clock_range(&before.into(), &after.into());
+        self.diff_range(ObjMeta::root(), clock, true)
     }
 
     /// Create patches representing the change in the current state of an object
@@ -2493,20 +2253,8 @@ impl Automerge {
         recursive: bool,
     ) -> Result<Vec<Patch>, AutomergeError> {
         let obj = self.exid_to_obj(obj.as_ref())?;
-        let before = before.into();
-        let after = after.into();
-        let clock = self.clock_range(&before, &after);
-        let mut patch_log = PatchLog::active();
-        patch_log
-            .record(
-                self,
-                |events| {
-                    DiffIter::log(self, obj, clock, events, recursive);
-                },
-                |d| d.visible_at(&after),
-            )
-            .expect("a fresh patch log belongs to any document");
-        Ok(patch_log.make_patches(self))
+        let clock = self.clock_range(&before.into(), &after.into());
+        Ok(self.diff_range(obj, clock, recursive))
     }
 
     /// EXPERIMENTAL: Return the fragments covering the document history at
@@ -2679,7 +2427,6 @@ impl Automerge {
         // found them. This is not necessarily a topological sort, but should usually be close.
         added_change_hashes.reverse();
 
-        // safe to unwrap here b/c added_changes all came from the change_graph
         other.get_changes_by_hashes(added_change_hashes).unwrap()
     }
 

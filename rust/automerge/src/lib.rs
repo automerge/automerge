@@ -96,13 +96,9 @@
 //!
 //! Often you will have some state which represents the "current" state of the document. E.g. some
 //! text in a UI which is a view of a text object in the document. Rather than re-rendering this
-//! text every single time a change comes in you can use a [`PatchLog`] to capture incremental
-//! changes made to the document and then use [`Automerge::make_patches()`] to get a set of patches
-//! to apply to the materialized state.
-//!
-//! Many of the methods on [`Automerge`], [`crate::sync::SyncDoc`] and
-//! [`crate::transaction::Transactable`] have a `*_log_patches()` variant which allow you to pass in
-//! a [`PatchLog`] to collect these incremental changes.
+//! text every single time a change comes in you can use [`Automerge::diff()`] to get the patches
+//! between two view points, or [`AutoCommit::diff_incremental()`] to get the patches since you
+//! last asked, and apply them to the materialized state.
 //!
 //! ## Serde serialization
 //!
@@ -318,11 +314,11 @@ pub use config::{Config, ForkOptions};
 pub use cursor::{Cursor, CursorPosition, MoveCursor, OpCursor};
 pub use error::InvalidActorId;
 pub use error::InvalidChangeHashSlice;
-pub use error::{AttestationAuthorError, AutomergeError, PatchLogMismatch};
+pub use error::{AttestationAuthorError, AutomergeError};
 pub use exid::{ExId as ObjId, ObjIdFromBytesError};
 pub use legacy::Change as ExpandedChange;
 pub use op_set2::{ChangeMetadata, Parent, Parents, ScalarValue as ScalarValueRef, ValueRef};
-pub use patches::{Patch, PatchAction, PatchLog};
+pub use patches::{Patch, PatchAction};
 pub use read::{ReadDoc, Stats};
 pub use sequence_tree::SequenceTree;
 pub use signature::{

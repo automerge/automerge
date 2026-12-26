@@ -19,7 +19,7 @@ fn at_level(doc: &mut Automerge, value: i64, level: usize) -> Change {
         let mut next = doc.clone();
         let mut tx = next.transaction();
         tx.put(ROOT, "value", value).unwrap();
-        let (hash, _) = tx.commit_with(CommitOptions::default().with_time(time));
+        let hash = tx.commit_with(CommitOptions::default().with_time(time));
         let hash = hash.unwrap();
         if hash.fragment_level() == level {
             let change = next.get_change_by_hash(&hash).unwrap();

@@ -1,5 +1,5 @@
-//! Property test for the patch-stream contract for internally held
-//! [`PatchLog`]s.
+//! Property test for the patch-stream contract of
+//! [`AutoCommit::diff_incremental`].
 //!
 //! A materialized view maintained by only applying the patches emitted by
 //! [`Automerge::diff_incremental`] must always equl the document's actual
@@ -97,8 +97,8 @@ fn gen_op() -> impl Strategy<Value = Op> {
 fn run(ops: Vec<Op>) -> Result<(), TestCaseError> {
     let mut uniq = 0u32;
 
-    // Set up: a document with a text object, then activate the patch log the
-    // way the JS wrapper does.
+    // Set up: a document with a text object, then start tracking the diff
+    // cursor the way the JS wrapper does.
     let mut doc = AutoCommit::new().with_actor(actor(128, &mut uniq)).unwrap();
     let txt = doc.put_object(&ROOT, "text", ObjType::Text).unwrap();
     doc.update_diff_cursor();

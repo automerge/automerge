@@ -181,42 +181,6 @@ fn wrong_mode_rejects_without_consuming_inputs_or_mutating() {
 }
 
 #[test]
-fn foreign_patch_log_rejects_before_processing_and_preserves_log() {
-    let k = key(7);
-    let mut doc = Automerge::from_config(crate::Config::default().attested(author(&k)).unwrap())
-        .with_actor(ActorId::from([1]))
-        .unwrap();
-    let a = append_at_level(&mut doc, None, 1, 0);
-    let before = doc.save_nocompress();
-
-    let mut foreign = Automerge::new().with_actor(ActorId::from([99])).unwrap();
-    let mut log = PatchLog::active();
-    let mut tx = foreign.transaction_log_patches(log).unwrap();
-    tx.put(ROOT, "foreign", 9).unwrap();
-    log = tx.commit().1;
-    let expected = foreign.make_patches(&mut log.clone());
-    assert!(!expected.is_empty());
-
-    let mut consumed = 0usize;
-    let inputs = std::iter::from_fn(|| {
-        consumed += 1;
-        Some((a, sig(&k, &a)))
-    })
-    .take(1);
-    let outcome = doc.insert_signatures_log_patches(inputs, &mut log);
-    assert!(matches!(
-        outcome,
-        SignatureBatchOutcome::Rejected {
-            error: SignatureRejection::PatchLog(_)
-        }
-    ));
-    assert_eq!(consumed, 0);
-    assert_eq!(doc.save_nocompress(), before);
-    assert!(!is_published(&mut doc, &a));
-    assert_eq!(foreign.make_patches(&mut log), expected);
-}
-
-#[test]
 fn autocommit_checks_mode_before_closing_pending_transaction() {
     let mut unsigned = AutoCommit::new().with_actor(ActorId::from([1])).unwrap();
     unsigned.put(ROOT, "value", 1).unwrap();
@@ -235,8 +199,7 @@ fn autocommit_checks_mode_before_closing_pending_transaction() {
     assert_eq!(unsigned.get_heads().len(), 1);
     assert_ne!(unsigned.get_heads(), [a]);
 
-    // An attested document: the pending transaction is closed, then the batch runs
-    // and patches for incoming completion are collected normally.
+    // An attested document: the pending transaction is closed, then the batch runs.
     let k = key(7);
     let mut signed =
         AutoCommit::from_config(crate::Config::default().attested(author(&k)).unwrap())
@@ -257,15 +220,15 @@ fn autocommit_checks_mode_before_closing_pending_transaction() {
 fn local_publication_applies_causally_enabled_pending_group_with_patches() {
     let (mut doc, k1, [a, b], [o1, o2]) = local_a_with_pending_b_and_unrelated_group();
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches([(a, sig(&k1, &a))], &mut log);
+    let view_before = doc.view_point();
+    let outcome = doc.insert_signatures([(a, sig(&k1, &a))]);
     assert!(matches!(outcome, SignatureBatchOutcome::Completed { .. }));
     assert!(matches!(insertions(&outcome)[0].result, Ok(Insert::Stored)));
     assert!(is_published(&mut doc, &a));
     assert!(is_published(&mut doc, &b));
     assert_eq!(doc.get_heads(), [b]);
     assert_eq!(doc.get(ROOT, "value").unwrap().unwrap().0, 2.into());
-    let patches = doc.make_patches(&mut log);
+    let patches = doc.diff(view_before, doc.view_point());
     assert_eq!(
         patches.len(),
         1,
@@ -290,15 +253,15 @@ fn repeating_a_published_signature_reports_duplicate_without_reapplying() {
     let heads = doc.get_heads();
     let saved = doc.save_nocompress();
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches([(a, sig(&k1, &a))], &mut log);
+    let view_before = doc.view_point();
+    let outcome = doc.insert_signatures([(a, sig(&k1, &a))]);
     assert!(matches!(
         insertions(&outcome)[0].result,
         Ok(Insert::Duplicate)
     ));
     assert_eq!(doc.get_heads(), heads);
     assert_eq!(doc.save_nocompress(), saved);
-    let again = doc.make_patches(&mut log);
+    let again = doc.diff(view_before, doc.view_point());
     assert!(again.is_empty(), "no reapply patches: {again:?}");
     assert_eq!(doc.attestation.queued_changes().count(), 1);
 }
@@ -310,15 +273,15 @@ fn empty_batch_after_publication_makes_no_further_progress() {
     let heads = doc.get_heads();
     let saved = doc.save_nocompress();
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches(std::iter::empty(), &mut log);
+    let view_before = doc.view_point();
+    let outcome = doc.insert_signatures(std::iter::empty());
     assert!(matches!(
         outcome,
         SignatureBatchOutcome::Completed { insertions } if insertions.is_empty()
     ));
     assert_eq!(doc.get_heads(), heads);
     assert_eq!(doc.save_nocompress(), saved);
-    let again = doc.make_patches(&mut log);
+    let again = doc.diff(view_before, doc.view_point());
     assert!(again.is_empty(), "no reapply patches: {again:?}");
     assert_eq!(doc.attestation.queued_changes().count(), 1);
 }
@@ -523,8 +486,8 @@ fn simultaneously_admissible_pending_equivocation_fails_publication_but_retains_
     assert_eq!(doc.load_incremental(&right).unwrap(), 0);
     assert_eq!(doc.attestation.queued_changes().count(), 2);
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches([(a, sig(&k1, &a))], &mut log);
+    let view_before = doc.view_point();
+    let outcome = doc.insert_signatures([(a, sig(&k1, &a))]);
     let SignatureBatchOutcome::PublicationFailed { insertions, error } = &outcome else {
         panic!("expected PublicationFailed, got {outcome:?}");
     };
@@ -535,7 +498,7 @@ fn simultaneously_admissible_pending_equivocation_fails_publication_but_retains_
     assert!(is_published(&mut doc, &a));
     assert_eq!(doc.get_heads(), [a]);
     assert_eq!(doc.attestation.queued_changes().count(), 2);
-    assert!(doc.make_patches(&mut log).is_empty());
+    assert!(doc.diff(view_before, doc.view_point()).is_empty());
     assert!(requested_hashes(&mut doc).is_empty());
 
     // Unchanged retry fails the same way without choosing a winner.
@@ -638,8 +601,8 @@ fn completion_continues_after_publication_only_progress_of_pending_group() {
     assert_eq!(local_drafts(&mut doc), [l, a, c]);
     let graph_len = doc.change_graph.len();
 
-    let mut log = PatchLog::active();
-    let outcome = doc.insert_signatures_log_patches([(l, sig(&k1, &l))], &mut log);
+    let view_before = doc.view_point();
+    let outcome = doc.insert_signatures([(l, sig(&k1, &l))]);
     assert!(matches!(outcome, SignatureBatchOutcome::Completed { .. }));
     assert!(is_published(&mut doc, &l));
     assert!(is_published(&mut doc, &a));
@@ -653,7 +616,7 @@ fn completion_continues_after_publication_only_progress_of_pending_group() {
         local_drafts(&mut doc).is_empty(),
         "published local tracking retired in the same call"
     );
-    assert!(doc.make_patches(&mut log).is_empty());
+    assert!(doc.diff(view_before, doc.view_point()).is_empty());
 
     // Stable: an empty follow-up changes nothing.
     let saved = doc.save_nocompress();

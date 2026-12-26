@@ -748,7 +748,7 @@ fn update_spans_uses_expand_config() {
 fn diff_emits_block_updates() {
     let mut doc = AutoCommit::new();
     let text = doc.put_object(ROOT, "text", ObjType::Text).unwrap();
-    // Disable patch log to make sure we are testing the diff not the patch log
+    // Reset the diff cursor to make sure we are testing `diff`, not `diff_incremental`
     doc.reset_diff_cursor();
     let block = doc.split_block(&text, 0).unwrap();
     let parents = doc.put_object(&block, "parents", ObjType::List).unwrap();

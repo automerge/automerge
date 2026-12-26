@@ -1,6 +1,7 @@
 use crate::automerge::view::{Before, ClockRange, RangeView};
 use crate::exid::ExId;
-use crate::op_set2::op_set::{TopIter, VisIter};
+use crate::op_set2::op_set::{OpIdIter, TopIter, ValueIter, VisIter};
+use crate::op_set2::types::{Action, ScalarValue, ValueRef};
 use crate::op_set2::OpSet;
 use crate::types::OpId;
 
@@ -58,6 +59,54 @@ impl<T: Iterator> Iterator for Unshift<T> {
 }
 
 pub(crate) trait Skipper: Iterator<Item = usize> {}
+
+/// Reads the winners a diff reports, after the walk has found them: most rows
+/// of a register with many conflicts are never decoded.
+#[derive(Clone, Debug)]
+pub(crate) struct WinnerReader<'a> {
+    op_set: &'a OpSet,
+    id: OpIdIter<'a>,
+    value: ValueIter<'a>,
+    pos: usize,
+}
+
+impl<'a> WinnerReader<'a> {
+    pub(crate) fn new(op_set: &'a OpSet, start: usize) -> Self {
+        let rest = start..op_set.len();
+        Self {
+            op_set,
+            id: op_set.id_iter_range(&rest),
+            value: op_set.value_iter_range(&rest),
+            pos: start,
+        }
+    }
+
+    pub(crate) fn op_set(&self) -> &'a OpSet {
+        self.op_set
+    }
+
+    /// The id of the op at `pos`, its value, and how far `clock` moved it if it is
+    /// a counter. Each `pos` must be past the last one.
+    pub(crate) fn read(
+        &mut self,
+        pos: usize,
+        action: Action,
+        clock: &ClockRange<'_>,
+    ) -> Option<(OpId, ValueRef<'a>, i64)> {
+        let skip = pos - self.pos;
+        self.pos = pos + 1;
+        let id = self.id.nth(skip)?;
+        let value = self.value.nth(skip)?;
+        let (value, inc) = match value {
+            ScalarValue::Counter(c) => {
+                let (before, after) = self.op_set.get_increment_diff_at_pos(pos, clock);
+                (ScalarValue::Counter(c + after), after - before)
+            }
+            value => (value, 0),
+        };
+        Some((id, ValueRef::from_action_value(action, value), inc))
+    }
+}
 
 pub(crate) trait Shiftable: Iterator + Debug {
     fn shift_next(&mut self, _range: Range<usize>) -> Option<<Self as Iterator>::Item>;

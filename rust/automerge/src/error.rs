@@ -6,10 +6,6 @@ use crate::value::DataType;
 use crate::{Change, ChangeHash, Cursor, LoadChangeError, ObjType, PatchAction};
 use thiserror::Error;
 
-#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
-#[error("patch logs cannot be shared between documents; this probably means a PatchLog created for one document was reused with another")]
-pub struct PatchLogMismatch;
-
 /// An attested document's current author is absent or cannot supply a usable
 /// Ed25519 key.
 ///
@@ -96,8 +92,6 @@ pub enum AutomergeError {
     NotAnObject,
     #[error(transparent)]
     HydrateError(#[from] HydrateError),
-    #[error(transparent)]
-    PatchLogMismatch(#[from] PatchLogMismatch),
     #[error(transparent)]
     SigningAuthor(#[from] AttestationAuthorError),
     #[error("{0}")]

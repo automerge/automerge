@@ -1,15 +1,16 @@
 use std::ops::RangeBounds;
+use std::sync::Arc;
 
 use crate::author::Author;
-use crate::automerge::view::{ActorBoundClock, ReadAt};
+use crate::automerge::view::{ActorBoundClock, ClockRange, ReadAt};
 use crate::automerge::{HistoryUpdate, SaveOptions};
 use crate::cursor::{CursorPosition, MoveCursor};
 use crate::exid::ExId;
-use crate::iter::{DiffIter, DocIter, Keys, ListRange, MapRange, Span, Spans, Values};
+use crate::iter::{DocIter, Keys, ListRange, MapRange, Span, Spans, Values};
 use crate::marks::UpdateSpansConfig;
 use crate::marks::{ExpandMark, Mark, MarkSet};
 use crate::op_set2::{ChangeMetadata, Parents};
-use crate::patches::PatchLog;
+use crate::patches::PatchAccumulator;
 use crate::sync::SyncDoc;
 use crate::transaction::{CommitOptions, Transactable};
 use crate::types::ObjMeta;
@@ -62,34 +63,27 @@ use crate::{LoadOptions, VerificationMode};
 /// ## Authors and Actors
 ///
 /// See the ["Authors and Actors"](`Automerge#authors-and-actors`) docs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AutoCommit {
     pub(crate) doc: Automerge,
-    transaction: Option<(PatchLog, TransactionInner)>,
-    patch_log: PatchLog,
+    transaction: Option<TransactionInner>,
     diff_cursor: ViewPoint,
     /// The visible clock at `diff_cursor`, and whether the document was
     /// isolated there. The op set's dirty bits were last cleared at it.
     cursor_view: Option<(ActorBoundClock, bool)>,
+    diff_memo: Option<Arc<DiffMemo>>,
     save_cursor: Vec<ChangeHash>,
     isolation: Option<Vec<ChangeHash>>,
 }
 
-/// An autocommit document with an inactive [`PatchLog`]
-///
-/// See [`AutoCommit`]
-impl Default for AutoCommit {
-    fn default() -> Self {
-        AutoCommit {
-            doc: Automerge::new(),
-            transaction: None,
-            patch_log: PatchLog::inactive(),
-            diff_cursor: ViewPoint::default(),
-            cursor_view: None,
-            save_cursor: Vec::new(),
-            isolation: None,
-        }
-    }
+/// The last diff not read from the dirty bits. A diff is a function of its
+/// arguments, the document's history, which its heads name, and its
+/// write-frontier, which `view` holds with the heads.
+#[derive(Debug)]
+struct DiffMemo {
+    args: (ExId, ViewPoint, ViewPoint, bool),
+    view: ViewPoint,
+    patches: Vec<Patch>,
 }
 
 impl AutoCommit {
@@ -115,9 +109,9 @@ impl AutoCommit {
         AutoCommit {
             doc,
             transaction: None,
-            patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
             cursor_view: None,
+            diff_memo: None,
             save_cursor: Vec::new(),
             isolation: None,
         }
@@ -129,7 +123,7 @@ impl AutoCommit {
     /// The attested check runs first: an unattested document returns
     /// [`SignatureBatchOutcome::Rejected`] with its pending transaction left
     /// open. In an attested document the pending transaction is committed, then the
-    /// batch runs with this document's patch collection.
+    /// batch runs.
     pub fn insert_signatures(
         &mut self,
         inputs: impl IntoIterator<Item = (ChangeHash, crate::signature::ed25519::Signature)>,
@@ -139,10 +133,8 @@ impl AutoCommit {
                 error: error.into(),
             };
         }
-        self.with_patch_log(|doc, log| {
-            Ok::<_, std::convert::Infallible>(doc.insert_signatures_log_patches(inputs, log))
-        })
-        .unwrap_or_else(|never| match never {})
+        self.ensure_transaction_closed();
+        self.doc.insert_signatures(inputs)
     }
 
     /// Discover the signatures the fixed local author should produce next.
@@ -192,9 +184,9 @@ impl AutoCommit {
         Self {
             doc,
             transaction: None,
-            patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
             cursor_view: None,
+            diff_memo: None,
             save_cursor: Vec::new(),
             isolation: None,
         }
@@ -205,9 +197,9 @@ impl AutoCommit {
         Ok(Self {
             doc,
             transaction: None,
-            patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
             cursor_view: None,
+            diff_memo: None,
             save_cursor: Vec::new(),
             isolation: None,
         })
@@ -224,9 +216,9 @@ impl AutoCommit {
         Ok(Self {
             doc,
             transaction: None,
-            patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
             cursor_view: None,
+            diff_memo: None,
             save_cursor: Vec::new(),
             isolation: None,
         })
@@ -246,48 +238,40 @@ impl AutoCommit {
         )
     }
 
-    pub fn load_with_options(
-        data: &[u8],
-        options: LoadOptions<'_>,
-    ) -> Result<Self, AutomergeError> {
+    pub fn load_with_options(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
         let doc = Automerge::load_with_options(data, options)?;
         Ok(Self {
             doc,
             transaction: None,
-            patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
             cursor_view: None,
+            diff_memo: None,
             save_cursor: Vec::new(),
             isolation: None,
         })
     }
 
-    /// Erases the diff cursor created by [`Self::update_diff_cursor()`] and
-    /// stops recording patches for [`Self::diff_incremental()`].
+    /// Erases the diff cursor created by [`Self::update_diff_cursor()`].
     pub fn reset_diff_cursor(&mut self) {
         self.ensure_transaction_closed();
-        self.patch_log = PatchLog::inactive();
         self.diff_cursor = ViewPoint::default();
         self.cursor_view = None;
     }
 
-    /// Sets the [`Self::diff_cursor()`] to the current [`ViewPoint`], discards any
-    /// accumulated patches, and begins recording subsequent view changes for
-    /// [`Self::diff_incremental()`]. This includes write-frontier visibility
-    /// changes and transitions into or out of isolation.
-    ///
-    /// Tracking can be disabled with [`Self::reset_diff_cursor()`].
+    /// Sets the [`Self::diff_cursor()`] to the current [`ViewPoint`], so
+    /// [`Self::diff_incremental()`] reports the changes since this view. These
+    /// include write-frontier visibility changes and transitions into or out
+    /// of isolation.
     pub fn update_diff_cursor(&mut self) {
         self.ensure_transaction_closed();
         let cursor = self.view_point();
-        self.cursor_view = Some((
-            ActorBoundClock::new(
-                self.doc.visible_at(&cursor),
-                self.doc.causal_clock(cursor.heads()),
-                self.doc.actors(),
-            ),
-            self.isolation.is_some(),
-        ));
+        self.cursor_view = (!cursor.heads().is_empty()).then(|| {
+            let causal = match &self.isolation {
+                Some(heads) => self.doc.causal_clock(heads),
+                None => self.doc.causal_current(),
+            };
+            (self.doc.bind_clock(causal), self.isolation.is_some())
+        });
         self.doc.ops_mut().clear_dirty();
         self.diff_cursor = cursor;
     }
@@ -300,9 +284,14 @@ impl AutoCommit {
         self.diff_cursor.clone()
     }
 
-    /// Generate the patches recorded in `patch_log`
-    pub fn make_patches(&self, patch_log: &mut PatchLog) -> Vec<Patch> {
-        self.doc.make_patches(patch_log)
+    fn dirty_cursor_for(&self, before: &ViewPoint, after: &ViewPoint) -> Option<&ActorBoundClock> {
+        match &self.cursor_view {
+            Some((cursor, false)) if before.heads() == self.diff_cursor.heads() => self
+                .doc
+                .reads_dirty_bits(cursor, before, after)
+                .then_some(cursor),
+            _ => None,
+        }
     }
 
     /// Compares the document at the view points `before` and `after`.
@@ -320,7 +309,7 @@ impl AutoCommit {
     /// isolation: while the document is isolated with [`Self::isolate()`], each
     /// view point is still read at its own heads, not at the isolated ones.
     ///
-    /// This comparison does not consume or use the accumulated patch log. Use
+    /// This comparison does not move the diff cursor. Use
     /// [`Self::diff_incremental()`] to update a previously observed view.
     ///
     /// Diffs generally require a sequential scan of the document's operations.
@@ -332,6 +321,7 @@ impl AutoCommit {
         self.diff_inner(ObjMeta::root(), before.into(), after.into(), true)
     }
 
+    #[inline(never)]
     fn diff_inner(
         &mut self,
         obj: ObjMeta,
@@ -345,33 +335,46 @@ impl AutoCommit {
         if before.eq_under(&after, || self.doc.write_frontier()) {
             return Vec::new();
         }
-        if before.heads().is_empty()
-            && after.eq_under(&self.doc.view_point(), || self.doc.write_frontier())
-        {
-            // The view set by `log_current_state` equals the current visible
-            // clock, so patches are generated fast: no historical clocks are
-            // needed.
-            let mut patch_log = PatchLog::active();
-            self.doc.log_current_state(obj, &mut patch_log, recursive);
-            patch_log.make_patches(&self.doc)
+        if obj.id.is_root() && recursive {
+            if let Some(cursor) = self.dirty_cursor_for(&before, &after) {
+                return self.doc.dirty_diff_patches(cursor);
+            }
+        }
+        let view = self.doc.view_point();
+        let args = (self.doc.id_to_exid(obj.id.0), before, after, recursive);
+        if let Some(memo) = &self.diff_memo {
+            if memo.args == args && memo.view == view {
+                return memo.patches.clone();
+            }
+        }
+        let patches = self.diff_uncached(obj, &args.1, &args.2, recursive);
+        self.diff_memo = Some(Arc::new(DiffMemo {
+            args,
+            view,
+            patches: patches.clone(),
+        }));
+        patches
+    }
+
+    fn diff_uncached(
+        &self,
+        obj: ObjMeta,
+        before: &ViewPoint,
+        after: &ViewPoint,
+        recursive: bool,
+    ) -> Vec<Patch> {
+        let view = self.doc.view_point();
+        if before.heads().is_empty() && after.eq_under(&view, || self.doc.write_frontier()) {
+            let mut patches = PatchAccumulator::new(None);
+            self.doc.log_current_state(obj, &mut patches, recursive);
+            patches.make_patches(&self.doc)
         } else {
-            let clock = self.doc.clock_range(&before, &after);
-            let mut patch_log = PatchLog::active();
-            patch_log
-                .record(
-                    &self.doc,
-                    |events| {
-                        DiffIter::log(&self.doc, obj, clock, events, recursive);
-                    },
-                    |d| d.visible_at(&after),
-                )
-                .expect("a fresh patch log belongs to any document");
-            patch_log.make_patches(&self.doc)
+            let clock = self.doc.clock_range(before, after);
+            self.doc.diff_range(obj, clock, recursive)
         }
     }
 
-    /// Compares view points for a given object, as in [`Self::diff()`]. The
-    /// accumulated patch log is not used or consumed.
+    /// Compares view points for a given object, as in [`Self::diff()`].
     ///
     /// `diff(before, after)` is equivalent to
     /// `diff_obj(&ROOT, before, after, true)`.
@@ -398,11 +401,10 @@ impl AutoCommit {
     /// Returns patches updating the view observed at the diff cursor to the
     /// current view, then advances the cursor and begins tracking again.
     ///
-    /// While tracking is active, this returns accumulated view transitions,
-    /// including write-frontier visibility changes even when the heads are
-    /// unchanged. Unlike [`Self::diff()`], it preserves changes from the
-    /// previously observed write-frontier state rather than comparing both
-    /// histories under today's state.
+    /// This includes write-frontier visibility changes even when the heads are
+    /// unchanged. Unlike [`Self::diff()`], it compares against the previously
+    /// observed write-frontier state rather than comparing both histories under
+    /// today's state.
     ///
     /// Before tracking starts, after [`Self::reset_diff_cursor()`], or while
     /// the cursor is still at the empty document, this falls back to a
@@ -419,8 +421,9 @@ impl AutoCommit {
                 self.doc.dirty_diff_patches(before)
             }
             Some((before, _)) => {
-                let after = self.doc.visible_at(&current);
-                self.doc.clock_diff_patches(before, after)
+                let before = before.for_actors(self.doc.actors()).0;
+                let clock = ClockRange::between(before, self.doc.read_at(Some(&current)));
+                self.doc.diff_range(ObjMeta::root(), clock, true)
             }
             None => self.diff(ViewPoint::default(), current),
         };
@@ -433,9 +436,9 @@ impl AutoCommit {
         Self {
             doc: self.doc.fork(),
             transaction: self.transaction.clone(),
-            patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
             cursor_view: None,
+            diff_memo: None,
             save_cursor: vec![],
             isolation: None,
         }
@@ -471,7 +474,7 @@ impl AutoCommit {
             .transaction
             .as_ref()
             .filter(|_| self.pending_ops() > 0)
-            .map(|(_, tx)| &self.doc.ops.actors[tx.actor_index()]);
+            .map(|tx| &self.doc.ops.actors[tx.actor_index()]);
         let prepared = self.doc.prepare_fork(options, pending_actor)?;
         self.ensure_transaction_closed();
         Ok(Self::from_document(self.doc.fork_prepared(prepared)))
@@ -494,9 +497,9 @@ impl AutoCommit {
         Ok(Self {
             doc: self.doc.fork_at(at)?,
             transaction: self.transaction.clone(),
-            patch_log: PatchLog::inactive(),
             diff_cursor: ViewPoint::default(),
             cursor_view: None,
+            diff_memo: None,
             save_cursor: vec![],
             isolation: None,
         })
@@ -581,7 +584,8 @@ impl AutoCommit {
     /// the resulting patches, then retrieve them with
     /// [`Self::diff_incremental()`].
     pub fn mask_author(&mut self, author: Author<'static>, heads: &[ChangeHash]) {
-        self.update_write_frontiers(|doc, patch_log| doc.mask_author(author, heads, patch_log))
+        self.ensure_transaction_closed();
+        self.doc.mask_author(author, heads)
     }
 
     /// Whether `author` is currently masked, e.g. so an application can
@@ -596,118 +600,53 @@ impl AutoCommit {
     /// the resulting patches, then retrieve them with
     /// [`Self::diff_incremental()`].
     pub fn reveal_author(&mut self, author: &Author<'static>) {
-        self.update_write_frontiers(|doc, patch_log| doc.reveal_author(author, patch_log))
-    }
-
-    fn update_write_frontiers(
-        &mut self,
-        update: impl FnOnce(&mut Automerge, &mut PatchLog) -> Result<(), crate::PatchLogMismatch>,
-    ) {
-        self.with_patch_log(update)
-            .expect("AutoCommit's patch log always belongs to its document");
-    }
-
-    /// Run a document mutation, recording its effect on the observed view.
-    ///
-    /// Closes any pending transaction first. When not isolated, passes the
-    /// existing patch log directly to `update`.
-    ///
-    /// When isolated, runs `update` with an inactive log and reconciles the
-    /// existing log with the isolated view before and after the mutation.
-    /// This excludes ordinary import patches while recording changes to
-    /// visibility at the isolated heads, such as write-frontier changes or
-    /// resolution of a pending write-frontier boundary.
-    ///
-    /// Reconciliation happens even if `update` returns an error, since the
-    /// mutation may have made partial progress. It does not enable inactive
-    /// patch tracking.
-    fn with_patch_log<T, E>(
-        &mut self,
-        update: impl FnOnce(&mut Automerge, &mut PatchLog) -> Result<T, E>,
-    ) -> Result<T, E> {
         self.ensure_transaction_closed();
-        if let Some(heads) = self.isolation.clone() {
-            self.patch_log
-                .transition_to(&self.doc, |d| d.visible(&heads))
-                .expect("AutoCommit's patch log always belongs to its document");
-            let result = update(&mut self.doc, &mut PatchLog::inactive());
-            // Reconcile even when an import reports an error after partial progress.
-            self.patch_log
-                .transition_to(&self.doc, |d| d.visible(&heads))
-                .expect("AutoCommit's patch log always belongs to its document");
-            result
-        } else {
-            update(&mut self.doc, &mut self.patch_log)
-        }
+        self.doc.reveal_author(author)
     }
 
     /// Pin the document's causal history to `heads`. Incoming changes are not
     /// visible until integration, but resolving a pending write-frontier
-    /// boundary can change visibility at these heads. When diff tracking is
-    /// active, these visibility changes are recorded immediately.
+    /// boundary can change visibility at these heads.
     pub fn isolate(&mut self, heads: &[ChangeHash]) {
         self.ensure_transaction_closed();
-        self.patch_to(heads);
         self.isolation = Some(heads.to_vec());
     }
 
     pub fn integrate(&mut self) {
         self.ensure_transaction_closed();
-        self.patch_to(self.doc.get_heads().as_slice());
         self.isolation = None;
     }
 
     pub(crate) fn ensure_transaction_open(&mut self) {
         if self.transaction.is_none() {
             let args = self.doc.transaction_args(self.isolation.as_deref());
-            // This is AutoCommit's internal patch log, so unlike caller-supplied PatchLogs it
-            // always belongs to this document and can never mismatch.
-            self.patch_log
-                .begin_transaction(&self.doc, &args)
-                .expect("AutoCommit's patch log always belongs to its document");
-            let inner = TransactionInner::new(args);
-            let branch = self.patch_log.branch();
-            self.transaction = Some((branch, inner));
+            self.transaction = Some(TransactionInner::new(args));
         }
     }
 
     pub(crate) fn ensure_transaction_closed(&mut self) {
-        if let Some((patch_log, tx)) = self.transaction.take() {
-            self.patch_log.merge(patch_log);
-            let (hash, history) = match tx.commit(&mut self.doc, None, None) {
-                Some((hash, history)) => (Some(hash), history),
-                None => (None, HistoryUpdate::Unchanged),
-            };
-            if self.isolation.is_some() && hash.is_some() {
-                self.isolation = hash.map(|h| vec![h])
-            }
-            let heads = self
-                .isolation
-                .clone()
-                .unwrap_or_else(|| self.doc.get_heads());
-            self.patch_log
-                .finish_transaction(&self.doc, |d| d.visible(&heads));
-            self.publish_resolved_boundary(history, &heads);
+        if let Some(tx) = self.transaction.take() {
+            self.commit_tx(tx, None, None);
         }
     }
 
-    /// If a local commit resolved a pending write-frontier boundary, publish the
-    /// new visibility. Called after the commit's op-set mutation is complete
-    /// and the internal log's view has been advanced past the commit, so the
-    /// mask-constant invariant holds; the log observes the mask change as a
-    /// diff at its own (possibly isolated) view.
-    fn publish_resolved_boundary(&mut self, history: HistoryUpdate, heads: &[ChangeHash]) {
-        if let HistoryUpdate::BoundaryResolved = history {
-            self.doc
-                .republish_mask(&mut PatchLog::inactive(), |_| {})
-                .expect("a fresh patch log belongs to any document");
-            // The internal log always belongs to this document and
-            // `finish_transaction` just realigned its actors, so this cannot
-            // mismatch.
-            self.patch_log
-                .transition_to(&self.doc, |d| d.visible(heads))
-                .expect("AutoCommit's patch log always belongs to its document");
+    fn commit_tx(
+        &mut self,
+        tx: TransactionInner,
+        message: Option<String>,
+        time: Option<i64>,
+    ) -> Option<ChangeHash> {
+        let (hash, history) = match tx.commit(&mut self.doc, message, time) {
+            Some((hash, history)) => (Some(hash), history),
+            None => (None, HistoryUpdate::Unchanged),
+        };
+        if self.isolation.is_some() && hash.is_some() {
+            self.isolation = hash.map(|h| vec![h])
         }
+        if let HistoryUpdate::BoundaryResolved = history {
+            self.doc.republish_mask(|_| {});
+        }
+        hash
     }
 
     /// Load an incremental save of a document.
@@ -718,7 +657,8 @@ impl AutoCommit {
     /// The return value is the number of ops which were applied, this is not useful and will
     /// change in future.
     pub fn load_incremental(&mut self, data: &[u8]) -> Result<usize, AutomergeError> {
-        self.with_patch_log(|doc, log| doc.load_incremental_log_patches(data, log))
+        self.ensure_transaction_closed();
+        self.doc.load_incremental(data)
     }
 
     /// Apply changes, encoded chunk groups, or already-decoded groups.
@@ -729,7 +669,8 @@ impl AutoCommit {
         I::Item: TryInto<crate::LoadedGroup>,
         AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
     {
-        self.with_patch_log(|doc, log| doc.apply_changes_log_patches(changes, log))
+        self.ensure_transaction_closed();
+        self.doc.apply_changes(changes)
     }
 
     pub fn apply_changes_batch<I>(&mut self, changes: I) -> Result<(), AutomergeError>
@@ -738,18 +679,20 @@ impl AutoCommit {
         I::Item: TryInto<crate::LoadedGroup>,
         AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
     {
-        self.with_patch_log(|doc, log| doc.apply_changes_batch_log_patches(changes, log))
+        self.ensure_transaction_closed();
+        self.doc.apply_changes_batch(changes)
     }
 
     /// Takes all the changes in `other` which are not in `self` and applies them
     ///
-    /// See [`Automerge::merge_and_log_patches`] for the attestation contract.
+    /// See [`Automerge::merge`] for the attestation contract.
     /// A mode mismatch is rejected before either document's open transaction
     /// is closed, so pending edits on both sides are left as they were.
     pub fn merge(&mut self, other: &mut AutoCommit) -> Result<Vec<ChangeHash>, AutomergeError> {
         self.doc.try_guard_mode(&other.doc)?;
         other.ensure_transaction_closed();
-        self.with_patch_log(|doc, log| doc.merge_and_log_patches(&mut other.doc, log))
+        self.ensure_transaction_closed();
+        self.doc.merge(&mut other.doc)
     }
 
     /// Save the entirety of this document in a compact form.
@@ -1012,34 +955,15 @@ impl AutoCommit {
     pub fn commit_with(&mut self, options: CommitOptions) -> Option<ChangeHash> {
         // ensure that even no changes triggers a change
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.take().unwrap();
-        self.patch_log.merge(patch_log);
-        let (hash, history) = match tx.commit(&mut self.doc, options.message, options.time) {
-            Some((hash, history)) => (Some(hash), history),
-            None => (None, HistoryUpdate::Unchanged),
-        };
-        if self.isolation.is_some() && hash.is_some() {
-            self.isolation = hash.map(|h| vec![h])
-        }
-        let heads = self
-            .isolation
-            .clone()
-            .unwrap_or_else(|| self.doc.get_heads());
-        self.patch_log
-            .finish_transaction(&self.doc, |d| d.visible(&heads));
-        self.publish_resolved_boundary(history, &heads);
-        hash
+        let tx = self.transaction.take().unwrap();
+        self.commit_tx(tx, options.message, options.time)
     }
 
     /// Remove any changes that have been made in the current transaction from the document
     pub fn rollback(&mut self) -> usize {
         self.transaction
             .take()
-            .map(|(_, tx)| {
-                let num = tx.rollback(&mut self.doc);
-                self.patch_log.abandon_transaction(self.doc.actors());
-                num
-            })
+            .map(|tx| tx.rollback(&mut self.doc))
             .unwrap_or(0)
     }
 
@@ -1053,21 +977,14 @@ impl AutoCommit {
     /// operations and a new one with no operations. The returned [`ChangeHash`] will always be the
     /// hash of the empty change.
     pub fn empty_change(&mut self, options: CommitOptions) -> ChangeHash {
-        self.with_patch_log(|doc, log| {
-            let args = doc.transaction_args(None);
-            log.begin_transaction(doc, &args)?;
-            let (result, history) =
-                TransactionInner::empty(doc, args, options.message, options.time);
-            log.finish_transaction(doc, |d| d.visible_current());
-            if let HistoryUpdate::BoundaryResolved = history {
-                // The empty change is fully recorded and the log's view has
-                // been advanced past it, so the resolved boundary's
-                // visibility can be published now.
-                doc.republish_mask(log, |_| {})?;
-            }
-            Ok::<_, crate::PatchLogMismatch>(result)
-        })
-        .expect("AutoCommit's patch log always belongs to its document")
+        self.ensure_transaction_closed();
+        let args = self.doc.transaction_args(None);
+        let (result, history) =
+            TransactionInner::empty(&mut self.doc, args, options.message, options.time);
+        if let HistoryUpdate::BoundaryResolved = history {
+            self.doc.republish_mask(|_| {});
+        }
+        result
     }
 
     /// Acquire borrowed sync access, committing pending edits only after
@@ -1111,18 +1028,12 @@ impl AutoCommit {
         }
         match (&self.isolation, &self.transaction) {
             // then look at in progress isolated transaction
-            (Some(_), Some((_, t))) => t.read_at(&self.doc),
+            (Some(_), Some(t)) => t.read_at(&self.doc),
             // then look at clock for isolation (no transaction is open, so
             // isolation at the current heads can read unscoped)
             (Some(i), None) => self.doc.read_at(Some(&ViewPoint::from(i))),
             _ => self.doc.read_current(),
         }
-    }
-
-    fn patch_to(&mut self, after: &[ChangeHash]) {
-        self.patch_log
-            .transition_to(&self.doc, |d| d.visible(after))
-            .expect("AutoCommit's patch log always belongs to its document");
     }
 
     /// Whether the peer represented by `other` has all the changes we have
@@ -1378,7 +1289,7 @@ impl Transactable for AutoCommit {
     fn pending_ops(&self) -> usize {
         self.transaction
             .as_ref()
-            .map(|(_, t)| t.pending_ops())
+            .map(|t| t.pending_ops())
             .unwrap_or(0)
     }
 
@@ -1389,14 +1300,8 @@ impl Transactable for AutoCommit {
         value: V,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.put(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            prop,
-            value,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.put(&mut self.doc, obj.as_ref(), prop, value)
     }
 
     fn put_object<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1406,14 +1311,8 @@ impl Transactable for AutoCommit {
         value: ObjType,
     ) -> Result<ExId, AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.put_object(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            prop,
-            value,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.put_object(&mut self.doc, obj.as_ref(), prop, value)
     }
 
     fn insert<O: AsRef<ExId>, V: Into<ScalarValue>>(
@@ -1423,14 +1322,8 @@ impl Transactable for AutoCommit {
         value: V,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.insert(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            index,
-            value,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.insert(&mut self.doc, obj.as_ref(), index, value)
     }
 
     fn insert_object<O: AsRef<ExId>>(
@@ -1440,14 +1333,8 @@ impl Transactable for AutoCommit {
         value: ObjType,
     ) -> Result<ExId, AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.insert_object(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            index,
-            value,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.insert_object(&mut self.doc, obj.as_ref(), index, value)
     }
 
     fn increment<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1457,14 +1344,8 @@ impl Transactable for AutoCommit {
         value: i64,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.increment(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            prop,
-            value,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.increment(&mut self.doc, obj.as_ref(), prop, value)
     }
 
     fn delete<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1473,8 +1354,8 @@ impl Transactable for AutoCommit {
         prop: P,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.delete(&mut self.doc, &mut patch_log.events(), obj.as_ref(), prop)
+        let tx = self.transaction.as_mut().unwrap();
+        tx.delete(&mut self.doc, obj.as_ref(), prop)
     }
 
     /// Splice new elements into the given sequence
@@ -1486,15 +1367,8 @@ impl Transactable for AutoCommit {
         vals: I,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.splice(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            pos,
-            del,
-            vals,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.splice(&mut self.doc, obj.as_ref(), pos, del, vals)
     }
 
     fn splice_text<O: AsRef<ExId>>(
@@ -1505,15 +1379,8 @@ impl Transactable for AutoCommit {
         text: &str,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.splice_text(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            pos,
-            del,
-            text,
-        )?;
+        let tx = self.transaction.as_mut().unwrap();
+        tx.splice_text(&mut self.doc, obj.as_ref(), pos, del, text)?;
         Ok(())
     }
 
@@ -1524,14 +1391,8 @@ impl Transactable for AutoCommit {
         expand: ExpandMark,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.mark(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            mark,
-            expand,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.mark(&mut self.doc, obj.as_ref(), mark, expand)
     }
 
     fn unmark<O: AsRef<ExId>>(
@@ -1543,16 +1404,8 @@ impl Transactable for AutoCommit {
         expand: ExpandMark,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.unmark(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            key,
-            start,
-            end,
-            expand,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.unmark(&mut self.doc, obj.as_ref(), key, start, end, expand)
     }
 
     fn split_block<'p, O>(&mut self, obj: O, index: usize) -> Result<ExId, AutomergeError>
@@ -1560,14 +1413,14 @@ impl Transactable for AutoCommit {
         O: AsRef<ExId>,
     {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.split_block(&mut self.doc, &mut patch_log.events(), obj.as_ref(), index)
+        let tx = self.transaction.as_mut().unwrap();
+        tx.split_block(&mut self.doc, obj.as_ref(), index)
     }
 
     fn join_block<O: AsRef<ExId>>(&mut self, text: O, index: usize) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.join_block(&mut self.doc, &mut patch_log.events(), text.as_ref(), index)
+        let tx = self.transaction.as_mut().unwrap();
+        tx.join_block(&mut self.doc, text.as_ref(), index)
     }
 
     fn replace_block<'p, O>(&mut self, text: O, index: usize) -> Result<ExId, AutomergeError>
@@ -1575,8 +1428,8 @@ impl Transactable for AutoCommit {
         O: AsRef<ExId>,
     {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.replace_block(&mut self.doc, &mut patch_log.events(), text.as_ref(), index)
+        let tx = self.transaction.as_mut().unwrap();
+        tx.replace_block(&mut self.doc, text.as_ref(), index)
     }
 
     fn base_heads(&self) -> Vec<ChangeHash> {
@@ -1593,8 +1446,8 @@ impl Transactable for AutoCommit {
         new_text: S,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        crate::text_diff::myers_diff(&mut self.doc, tx, &mut patch_log.events(), obj, new_text)
+        let tx = self.transaction.as_mut().unwrap();
+        crate::text_diff::myers_diff(&mut self.doc, tx, obj, new_text)
     }
 
     fn update_spans<O: AsRef<ExId>, I: IntoIterator<Item = Span>>(
@@ -1604,15 +1457,8 @@ impl Transactable for AutoCommit {
         new_text: I,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        crate::text_diff::myers_block_diff(
-            &mut self.doc,
-            tx,
-            &mut patch_log.events(),
-            text.as_ref(),
-            new_text,
-            &config,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        crate::text_diff::myers_block_diff(&mut self.doc, tx, text.as_ref(), new_text, &config)
     }
 
     fn update_object<O: AsRef<ExId>>(
@@ -1621,13 +1467,8 @@ impl Transactable for AutoCommit {
         new_value: &crate::hydrate::Value,
     ) -> Result<(), crate::error::UpdateObjectError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.update_object(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            new_value,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.update_object(&mut self.doc, obj.as_ref(), new_value)
     }
 
     fn batch_create_object<O: AsRef<ExId>, P: Into<Prop>>(
@@ -1638,15 +1479,8 @@ impl Transactable for AutoCommit {
         insert: bool,
     ) -> Result<ExId, AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.batch_create_object(
-            &mut self.doc,
-            &mut patch_log.events(),
-            obj.as_ref(),
-            prop.into(),
-            value,
-            insert,
-        )
+        let tx = self.transaction.as_mut().unwrap();
+        tx.batch_create_object(&mut self.doc, obj.as_ref(), prop.into(), value, insert)
     }
 
     fn init_root_from_hydrate(
@@ -1654,8 +1488,8 @@ impl Transactable for AutoCommit {
         value: &crate::hydrate::Map,
     ) -> Result<(), AutomergeError> {
         self.ensure_transaction_open();
-        let (patch_log, tx) = self.transaction.as_mut().unwrap();
-        tx.batch_init_root_map(&mut self.doc, &mut patch_log.events(), value)?;
+        let tx = self.transaction.as_mut().unwrap();
+        tx.batch_init_root_map(&mut self.doc, value)?;
         Ok(())
     }
 }
@@ -1676,21 +1510,10 @@ impl SyncDoc for SyncWrapper<'_> {
         sync_state: &mut sync::State,
         message: sync::Message,
     ) -> Result<(), AutomergeError> {
-        self.inner
-            .with_patch_log(|doc, log| doc.receive_sync_message_inner(sync_state, message, log))
-    }
-
-    // I dont like this function - it makes sense on automerge but not autocommit
-    // FIXME
-    fn receive_sync_message_log_patches(
-        &mut self,
-        sync_state: &mut sync::State,
-        message: sync::Message,
-        patch_log: &mut PatchLog,
-    ) -> Result<(), AutomergeError> {
+        self.inner.ensure_transaction_closed();
         self.inner
             .doc
-            .receive_sync_message_inner(sync_state, message, patch_log)
+            .receive_sync_message_inner(sync_state, message)
     }
 }
 

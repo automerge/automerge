@@ -1,6 +1,6 @@
-//! Coordinate incoming change validation, application, and patch recording.
+//! Coordinate incoming change validation and application.
 //!
-//! [`Automerge::apply_changes_batch_log_patches`] stages validated changes and
+//! [`Automerge::apply_changes_batch`] stages validated changes and
 //! applies causally ready history. Operation conversion, walking, and installation
 //! are handled by [`BatchApply`].
 
@@ -10,7 +10,7 @@ use crate::op_set2::change::batch::BatchApply;
 use crate::signature::error::AttestationError;
 use crate::staging::{ChangeBatch, StagedChanges};
 use crate::types::is_valid_timestamp;
-use crate::{ActorId, AutomergeError, Change, ChangeHash, Fragment, PatchLog, PatchLogMismatch};
+use crate::{ActorId, AutomergeError, Change, ChangeHash, Fragment};
 
 use super::view::Mask;
 use super::{ActorMaintenance, AuthorRegistration, Automerge, History, HistoryUpdate};
@@ -35,22 +35,8 @@ impl Automerge {
         I::Item: TryInto<crate::LoadedGroup>,
         AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
     {
-        self.apply_changes_batch_log_patches(changes, &mut PatchLog::inactive())
-    }
-
-    pub fn apply_changes_batch_log_patches<I>(
-        &mut self,
-        changes: I,
-        log: &mut PatchLog,
-    ) -> Result<(), AutomergeError>
-    where
-        I: IntoIterator,
-        I::Item: TryInto<crate::LoadedGroup>,
-        AutomergeError: From<<I::Item as TryInto<crate::LoadedGroup>>::Error>,
-    {
         use crate::storage::load::LoadedGroupBody;
 
-        log.validate(&self.ops.actors)?;
         let groups: Vec<crate::LoadedGroup> = changes
             .into_iter()
             .map(|item| item.try_into().map_err(AutomergeError::from))
@@ -59,7 +45,7 @@ impl Automerge {
             if groups.iter().any(|group| group.signatures.is_none()) {
                 return Err(AttestationError::UnauthenticatedChanges.into());
             }
-            self.admit_loaded_groups(groups, log)
+            self.admit_loaded_groups(groups)
         } else {
             // Unattested documents never strips a proof: decoded, parsed and encoded
             // inputs alike are rejected whole before any member is applied.
@@ -72,7 +58,7 @@ impl Automerge {
                     unreachable!("apply_changes inputs exclude snapshots")
                 }
             });
-            self.apply_changes_with_grouping(changes, Grouping::Unclassified, log)
+            self.apply_changes_with_grouping(changes, Grouping::Unclassified)
         }
     }
 
@@ -80,33 +66,26 @@ impl Automerge {
     ///
     /// Descriptors keep their full membership, including already-applied or
     /// staged members. Content validation and causal application are shared with
-    /// [`Self::apply_changes_batch_log_patches`]. Descriptor preconditions and
+    /// [`Self::apply_changes_batch`]. Descriptor preconditions and
     /// invariant assertions are those of
     /// [`crate::staging::StagedChanges::extend_with_fragments`].
-    pub(super) fn apply_changes_with_fragments_log_patches(
+    pub(super) fn apply_changes_with_fragments(
         &mut self,
         changes: impl IntoIterator<Item = Change>,
         fragments: Vec<Fragment>,
-        log: &mut PatchLog,
     ) -> Result<(), AutomergeError> {
-        self.apply_changes_with_grouping(changes, Grouping::Known(fragments), log)
+        self.apply_changes_with_grouping(changes, Grouping::Known(fragments))
     }
 
     fn apply_changes_with_grouping(
         &mut self,
         changes: impl IntoIterator<Item = Change>,
         grouping: Grouping,
-        log: &mut PatchLog,
     ) -> Result<(), AutomergeError> {
         // Unclassified or bundle-grouped contents carry no proofs, so required
         // mode rejects them outright; unattested documents skips the check.
         self.attestation
             .when_attested(|| Err(AttestationError::UnauthenticatedChanges))?;
-        // Validate the observer before staging or applying incoming changes.
-        // A rejected log leaves existing staged history and recorded events
-        // available for retry. Once validation passes, actor-table growth during
-        // apply_ready preserves compatibility for later patch-log migrations.
-        log.validate(&self.ops.actors)?;
 
         let mut seen: HashSet<ChangeHash> = self.staged.iter().map(Change::hash).collect();
         let mut actor_seqs: HashMap<ActorId, HashSet<u64>> = HashMap::new();
@@ -171,54 +150,24 @@ impl Automerge {
                     .extend_with_fragments(incoming, fragments, &self.change_graph);
             }
         }
-        self.apply_ready(log)?;
+        self.apply_ready();
         Ok(())
     }
 
-    fn apply_ready(&mut self, log: &mut PatchLog) -> Result<(), PatchLogMismatch> {
+    fn apply_ready(&mut self) {
         let mut staged = std::mem::replace(&mut self.staged, StagedChanges::new());
-        let result = (|| {
-            let prepared = staged.prepare(&self.change_graph);
-            let changes = prepared.changes().to_vec();
-            let completed = changes.iter().map(|c| c.hash()).collect::<HashSet<_>>();
-            self.apply_prepared_changes(changes, log)?;
-            staged.remove_completed(&completed, &self.change_graph);
-            Ok(())
-        })();
+        let prepared = staged.prepare(&self.change_graph);
+        let changes = prepared.changes().to_vec();
+        let completed = changes.iter().map(|c| c.hash()).collect::<HashSet<_>>();
+        self.apply_prepared_changes(changes);
+        staged.remove_completed(&completed, &self.change_graph);
         self.staged = staged;
-        result
     }
 
     /// Apply causally ordered, validated changes to actors, authors, history,
-    /// operations, visibility, and `log`.
-    ///
-    /// # Errors
-    ///
-    /// Fails only if `log` is incompatible with this document, and only before
-    /// any actor, history, operation, or visibility mutation of the document.
-    /// Once that preflight succeeds the log's actors equal the document's;
-    /// every later log operation in this method sees a document whose actor
-    /// table either grew (a superset migrates infallibly) or is unchanged.
-    /// Cleanup cannot shrink it by construction: every actor inserted above
-    /// gains a graph entry from `History::update` before `remove_unused`
-    /// runs, and `remove_unused` only drops actors without one; the debug
-    /// assertions around it check this, they do not enforce it in release
-    /// builds. A log failure after preflight is therefore an internal
-    /// invariant violation and panics after mutation, rather than returning an
-    /// error that would imply the half-applied document is usable.
-    pub(super) fn apply_prepared_changes(
-        &mut self,
-        changes: Vec<&Change>,
-        log: &mut PatchLog,
-    ) -> Result<(), PatchLogMismatch> {
+    /// operations and visibility.
+    pub(super) fn apply_prepared_changes(&mut self, changes: Vec<&Change>) {
         let mut batch = BatchApply::new(changes);
-
-        // Preflight: align the batch and log with the incoming doc, taking a
-        // snapshot of the mask before the op set mutation. This is the only
-        // fallible log operation; the document has not been mutated yet (the
-        // log itself may record a view transition on success).
-        log.transition_to(self, |d| d.visible_current())?;
-        const ALIGNED: &str = "patch log must remain compatible with the document's actors";
 
         {
             let changes: &[&Change] = batch.changes();
@@ -302,19 +251,12 @@ impl Automerge {
             "no actor renumbering between the mask snapshot and the walk"
         );
 
-        let updates = batch
-            .walk_and_record(self, log, mask0.as_ref())
-            .expect(ALIGNED);
+        let updates = batch.walk(self, mask0.as_ref());
         batch.install(&mut self.ops, updates);
 
         // If the batch witnessed a pending write-frontier boundary, publish the
-        // mask change once, as its own visibility transition between two
-        // internally consistent op-set states.
+        // mask change once, between two internally consistent op-set states.
         if resolved {
-            // Finish recording under the previous visibility.
-            log.transition_to(self, |doc| doc.visible_current())
-                .expect(ALIGNED);
-
             let before = self.mask().cloned();
             let changed = self.visibility.refresh(
                 &self.write_frontier,
@@ -329,7 +271,6 @@ impl Automerge {
                 self.ops.recompute_indexes(after.clock(), |id| {
                     Mask::toggles(before.as_ref(), now.as_ref(), id)
                 });
-                log.transition_to(self, |_| after).expect(ALIGNED);
             }
         }
 
@@ -337,6 +278,5 @@ impl Automerge {
         #[cfg(feature = "slow_path_assertions")]
         self.ops
             .assert_counter_index_matches(self.mask().map(crate::automerge::view::Mask::clock));
-        Ok(())
     }
 }

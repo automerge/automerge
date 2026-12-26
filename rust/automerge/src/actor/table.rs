@@ -1,6 +1,7 @@
 //! The set of actors known to a document, and the tokens which witness
 //! changes to it.
 use std::ops::Index;
+use std::sync::Arc;
 
 use crate::{op_set2::ActorIdx, ActorId};
 
@@ -46,7 +47,8 @@ use crate::{op_set2::ActorIdx, ActorId};
 ///   mirror the actor's indices.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ActorTable {
-    table: Vec<ActorId>,
+    // Shared so that a diff cursor keeps and compares it for free.
+    table: Arc<Vec<ActorId>>,
 }
 
 /// Returns `true` if the `table` of actors is uniquely sorted.
@@ -76,25 +78,15 @@ impl ActorTable {
         self.table.len()
     }
 
-    /// Return `true` is the table is empty.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.table.is_empty()
-    }
-
     /// Get the [`ActorId`] at the given index, returning `None` if the `index`
     /// was out of bounds.
     pub(crate) fn get(&self, index: usize) -> Option<&ActorId> {
         self.table.get(index)
     }
 
-    /// Return an [`ExactSizeIterator`] over the table of actors.
-    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &ActorId> {
-        self.table.iter()
-    }
-
     /// Return the underlying [`Vec`] of actors.
     pub(crate) fn to_vec(&self) -> Vec<ActorId> {
-        self.table.clone()
+        self.table.to_vec()
     }
 
     /// Adopt an actor list which is already in strictly increasing order.
@@ -104,7 +96,9 @@ impl ActorTable {
     /// Returns [`UnsortedActors`] if `table` was not in lexicographic order.
     pub(crate) fn from_sorted(table: Vec<ActorId>) -> Result<Self, UnsortedActors> {
         if is_uniquely_sorted(&table) {
-            Ok(Self { table })
+            Ok(Self {
+                table: Arc::new(table),
+            })
         } else {
             Err(UnsortedActors)
         }
@@ -126,7 +120,7 @@ impl ActorTable {
         match self.table.binary_search(&actor) {
             Ok(idx) => ActorInsert::Existing(idx),
             Err(idx) => {
-                self.table.insert(idx, actor);
+                Arc::make_mut(&mut self.table).insert(idx, actor);
                 ActorInsert::Inserted(ActorShift(idx))
             }
         }
@@ -139,7 +133,10 @@ impl ActorTable {
     ///
     /// Panics if `index` is out of bounds.
     pub(crate) fn remove(&mut self, idx: usize) -> (ActorId, ActorRemoval) {
-        (self.table.remove(idx), ActorRemoval(idx))
+        (
+            Arc::make_mut(&mut self.table).remove(idx),
+            ActorRemoval(idx),
+        )
     }
 }
 

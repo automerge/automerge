@@ -13,8 +13,8 @@ use std::collections::BTreeSet;
 use automerge::signature::{ed25519, parse_signing_message, signing_message, Insert};
 use automerge::transaction::{CommitOptions, Transactable};
 use automerge::{
-    ActorId, Author, Automerge, Change, ChangeHash, LoadOptions, PatchLog, ReadDoc,
-    SignatureBatchOutcome, SigningRequests, ROOT,
+    ActorId, Author, Automerge, Change, ChangeHash, LoadOptions, ReadDoc, SignatureBatchOutcome,
+    SigningRequests, ROOT,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use proptest::prelude::*;
@@ -61,7 +61,7 @@ fn hashes(doc: &Automerge) -> BTreeSet<ChangeHash> {
     doc.get_changes(&[]).iter().map(Change::hash).collect()
 }
 
-fn observer() -> LoadOptions<'static> {
+fn observer() -> LoadOptions {
     LoadOptions::new().attested(author(&key(250))).unwrap()
 }
 
@@ -100,12 +100,11 @@ fn published(doc: &Automerge) -> Automerge {
 
 fn commit(doc: &mut Automerge, heads: Option<&[ChangeHash]>, key: &str, value: i64) -> ChangeHash {
     let mut tx = match heads {
-        Some(heads) => doc.transaction_at(PatchLog::inactive(), heads).unwrap(),
+        Some(heads) => doc.transaction_at(heads),
         None => doc.transaction(),
     };
     tx.put(ROOT, key, value).unwrap();
     tx.commit_with(CommitOptions::default().with_time(value))
-        .0
         .unwrap()
 }
 
@@ -115,7 +114,7 @@ fn commit_at_level(doc: &mut Automerge, heads: Option<&[ChangeHash]>, level: usi
     for time in 0..100_000 {
         let mut next = doc.clone();
         let mut tx = match heads {
-            Some(heads) => next.transaction_at(PatchLog::inactive(), heads).unwrap(),
+            Some(heads) => next.transaction_at(heads),
             None => next.transaction(),
         };
         // Distinct value per attempt and per call site, so the put is never
@@ -129,7 +128,6 @@ fn commit_at_level(doc: &mut Automerge, heads: Option<&[ChangeHash]>, level: usi
         tx.put(ROOT, "w", level as i64).unwrap();
         let hash = tx
             .commit_with(CommitOptions::default().with_time(time))
-            .0
             .unwrap();
         if hash.0.iter().take_while(|b| **b == 0).count() == level {
             *doc = next;

@@ -18,7 +18,7 @@ use crate::automerge::view::ActorBoundClock;
 use crate::automerge::Automerge;
 
 fn cursor_at(doc: &Automerge, heads: &[ChangeHash]) -> ActorBoundClock {
-    ActorBoundClock::new(doc.visible(heads), doc.causal_clock(heads), doc.actors())
+    doc.bind_clock(doc.causal_clock(heads))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

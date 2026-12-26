@@ -1,11 +1,11 @@
 use crate::automerge::view::{ClockRange, ReadAt};
 use crate::exid::ExId;
-use crate::iter::tools::{DiffIter, ExIdPromise, Shiftable, Unshift};
+use crate::iter::tools::{DiffIter, ExIdPromise, Shiftable, Unshift, WinnerReader};
 use crate::iter::Diff;
-use crate::op_set2::op_set::{ActionIter, InsertAcc, OpIdIter, ValueIter};
-use crate::op_set2::types::{Action, ScalarValue, ValueRef};
+use crate::op_set2::op_set::{ActionIter, InsertAcc};
+use crate::op_set2::types::{Action, ValueRef};
 use crate::op_set2::OpSet;
-use crate::patches::{winner_unchanged, Events};
+use crate::patches::{winner_unchanged, PatchAccumulator};
 use crate::types::{ObjId, OpId, TextEncoding};
 
 use std::fmt::Debug;
@@ -45,7 +45,7 @@ pub(crate) struct ListDiff<'a>(ListDiffInner<'a>);
 enum ListDiffInner<'a> {
     Empty,
     Reading {
-        op_set: &'a OpSet,
+        reader: Box<WinnerReader<'a>>,
         iter: Box<Unshift<DiffIter<'a, ListIter<'a>>>>,
         index: usize,
         clock: ClockRange<'a>,
@@ -56,34 +56,19 @@ impl<'a> ListDiff<'a> {
     pub(crate) fn new(op_set: &'a OpSet, range: Range<usize>, clock: ClockRange<'a>) -> Self {
         let inserts = op_set.insert_acc_range(&range);
         let action = op_set.action_iter_range(&range);
-        let value = op_set.value_iter_range(&range);
-        let id = op_set.id_iter_range(&range);
+        let reader = Box::new(WinnerReader::new(op_set, range.start));
 
-        let list_iter = ListIter {
-            action,
-            inserts,
-            value,
-            id,
-        };
+        let list_iter = ListIter { action, inserts };
 
         let skip = DiffIter::new(op_set, list_iter, clock.clone(), range);
         let iter = Box::new(Unshift::new(skip));
 
         Self(ListDiffInner::Reading {
-            op_set,
+            reader,
             iter,
             clock,
             index: 0,
         })
-    }
-
-    /// Diff a range that starts inside a list: `index` is the list index at
-    /// the range's start.
-    pub(crate) fn starting_at(mut self, start: usize) -> Self {
-        if let ListDiffInner::Reading { index, .. } = &mut self.0 {
-            *index = start;
-        }
-        self
     }
 
     #[inline]
@@ -92,56 +77,60 @@ impl<'a> ListDiff<'a> {
     }
 
     pub(crate) fn shift_next(&mut self, range: Range<usize>) -> Option<<Self as Iterator>::Item> {
-        self.shift(range);
+        self.shift(range, 0);
         self.next()
     }
 
-    fn shift(&mut self, range: Range<usize>) {
+    /// Only moves forward. `start` is the list index at `range`.
+    pub(crate) fn shift(&mut self, range: Range<usize>, start: usize) {
         if let ListDiffInner::Reading { iter, index, .. } = &mut self.0 {
             iter.shift(range);
-            *index = 0;
+            *index = start;
         }
     }
 
     fn op_set(&self) -> Option<&'a OpSet> {
-        match self.0 {
+        match &self.0 {
             ListDiffInner::Empty => None,
-            ListDiffInner::Reading { op_set, .. } => Some(op_set),
+            ListDiffInner::Reading { reader, .. } => Some(reader.op_set()),
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct ListState {
-    num_old: usize,
-    num_new: usize,
+/// An element's winner whose id and value are yet to be read.
+#[derive(Debug, Clone)]
+struct Winner {
+    diff: Diff,
+    list: List,
+    conflict: winner_unchanged::Conflict,
     expose: bool,
-    inc: i64,
+    existed: bool,
 }
 
-impl ListState {
-    fn diff_item<'a>(
-        &self,
-        id: OpId,
-        value: ValueRef<'a>,
+impl Winner {
+    fn read<'a>(
+        self,
+        reader: &mut WinnerReader<'a>,
         index: usize,
-        mut diff: Diff,
-    ) -> ListDiffItem<'a> {
-        if self.expose && diff == Diff::Same {
-            diff = Diff::Add;
-        }
-        let update = diff == Diff::Add && self.num_old > 0;
-        let conflict = winner_unchanged::Conflict::new(self.num_old > 1, self.num_new > 1);
-        ListDiffItem {
+        clock: &ClockRange<'_>,
+    ) -> Option<ListDiffItem<'a>> {
+        let List { action, pos, .. } = self.list;
+        let (id, value, inc) = reader.read(pos, action, clock)?;
+        let diff = match self.diff {
+            Diff::Same if self.expose => Diff::Add,
+            diff => diff,
+        };
+        let added = diff == Diff::Add;
+        Some(ListDiffItem {
             diff,
-            value,
-            inc: self.inc,
             index,
-            update,
-            conflict,
-            expose: self.expose,
             id,
-        }
+            value,
+            inc,
+            conflict: self.conflict,
+            update: added && self.existed,
+            expose: self.expose || (added && clock.predates(&id)),
+        })
     }
 }
 
@@ -150,7 +139,7 @@ impl<'a> Iterator for ListDiff<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let Self(ListDiffInner::Reading {
-            op_set,
+            reader,
             iter,
             index,
             clock,
@@ -159,60 +148,58 @@ impl<'a> Iterator for ListDiff<'a> {
             return None;
         };
         let mut last_is_same = false;
-        let mut last_visible: Option<Self::Item> = None;
-        let mut state = ListState::default();
+        let mut num_old = 0;
+        let mut num_new = 0;
+        let mut last_visible: Option<Winner> = None;
 
         while let Some((diff, list)) = iter.next() {
             if list.action == Action::Mark {
                 continue;
             }
             match diff {
-                Diff::Del => {
-                    state.num_old += 1;
-                    state.expose = last_is_same;
-                }
+                Diff::Del => num_old += 1,
                 Diff::Same => {
                     last_is_same = true;
-                    state.num_old += 1;
-                    state.num_new += 1;
-                    state.expose = false;
+                    num_old += 1;
+                    num_new += 1;
                 }
                 Diff::Add => {
                     last_is_same = false;
-                    state.num_new += 1;
-                    state.expose = clock.predates(&list.id);
+                    num_new += 1;
                 }
             }
-
-            let value = if let ScalarValue::Counter(c) = &list.value {
-                let (inc1, inc2) = op_set.get_increment_diff_at_pos(list.pos, clock);
-                state.inc = inc2 - inc1;
-                ValueRef::from_action_value(list.action, ScalarValue::Counter(*c + inc2))
-            } else {
-                state.inc = 0;
-                ValueRef::from_action_value(list.action, list.value.clone())
+            let expose = diff.is_del() && last_is_same;
+            let inserts = list.inserts;
+            let winner = Winner {
+                diff,
+                list,
+                conflict: winner_unchanged::Conflict::new(num_old > 1, num_new > 1),
+                expose,
+                existed: num_old > 0,
             };
 
             if let Some((next_diff, next_list)) = iter.peek() {
-                if next_list.inserts == list.inserts {
+                if next_list.inserts == inserts {
                     if diff.is_visible() && next_diff.is_del() {
-                        last_visible = Some(state.diff_item(list.id, value, *index, diff));
+                        last_visible = Some(winner);
                     }
                     continue;
                 }
             }
 
-            let item = match last_visible {
+            let winner = match last_visible {
                 Some(mut last) if diff.is_del() => {
                     let newly_visible = last.diff == Diff::Same;
-                    last.update(state.expose || newly_visible);
+                    last.expose |= expose || newly_visible;
+                    last.existed = true;
                     // Deleting the winning value exposes `last`, so its put
                     // patch must carry the remaining register's conflict state.
-                    last.conflict = last.conflict.with_after(state.num_new > 1);
+                    last.conflict = last.conflict.with_after(num_new > 1);
                     last
                 }
-                _ => state.diff_item(list.id, value, *index, diff),
+                _ => winner,
             };
+            let item = winner.read(reader, *index, clock)?;
             if item.diff.is_visible() {
                 *index += 1;
             }
@@ -245,7 +232,7 @@ impl<'a> ListDiffItem<'a> {
         }
     }
 
-    pub(crate) fn log(self, obj: ObjId, log: &mut Events<'_>, encoding: TextEncoding) {
+    pub(crate) fn log(self, obj: ObjId, log: &mut PatchAccumulator, encoding: TextEncoding) {
         let Self {
             diff,
             update,
@@ -267,25 +254,14 @@ impl<'a> ListDiffItem<'a> {
                 }
             }
             Diff::Same => {
-                let elem = winner_unchanged::Seq::List {
-                    after: value.hydrate(encoding),
-                };
                 winner_unchanged::Facts {
                     conflict,
                     counter_delta: winner_unchanged::CounterDelta::new(inc),
                 }
-                .emit_sequence(obj, index, id, elem, log);
+                .emit_list(obj, index, id, || value.hydrate(encoding), log);
             }
             Diff::Del => log.delete_seq(obj, index, 1),
         }
-    }
-
-    fn update(&mut self, expose: bool) {
-        self.expose |= expose;
-        if self.expose && self.diff == Diff::Same {
-            self.diff = Diff::Add;
-        }
-        self.update = true;
     }
 }
 
@@ -308,63 +284,53 @@ impl<'a> ListRange<'a> {
 
 #[derive(Clone, Default, Debug)]
 struct ListIter<'a> {
-    id: OpIdIter<'a>,
     inserts: InsertAcc<'a>,
     action: ActionIter<'a>,
-    value: ValueIter<'a>,
 }
 
 impl Shiftable for ListIter<'_> {
     fn shift_next(&mut self, range: Range<usize>) -> Option<<Self as Iterator>::Item> {
-        let id = self.id.shift_next(range.clone());
         let action = self.action.shift_next(range.clone());
-        let value = self.value.shift_next(range.clone());
         let inserts = self.inserts.shift_next(range)?.total();
-        let pos = self.id.pos() - 1;
-        Some(List::new(inserts, action?, value?, id?, pos))
+        let pos = self.inserts.pos() - 1;
+        Some(List {
+            inserts,
+            action: action?,
+            pos,
+        })
     }
 }
 
 #[derive(Clone, Debug)]
-struct List<'a> {
+struct List {
     inserts: usize,
     action: Action,
-    value: ScalarValue<'a>,
-    id: OpId,
     pos: usize,
 }
 
-impl<'a> List<'a> {
-    fn new(inserts: usize, action: Action, value: ScalarValue<'a>, id: OpId, pos: usize) -> Self {
-        Self {
-            inserts,
-            action,
-            value,
-            id,
-            pos,
-        }
-    }
-}
-
-impl<'a> Iterator for ListIter<'a> {
-    type Item = List<'a>;
+impl Iterator for ListIter<'_> {
+    type Item = List;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let id = self.id.next()?;
         let inserts = self.inserts.next()?.total();
         let action = self.action.next()?;
-        let value = self.value.next()?;
-        let pos = self.id.pos() - 1;
-        Some(List::new(inserts, action, value, id, pos))
+        let pos = self.inserts.pos() - 1;
+        Some(List {
+            inserts,
+            action,
+            pos,
+        })
     }
 
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        let id = self.id.nth(n)?;
         let inserts = self.inserts.nth(n)?.total();
         let action = self.action.nth(n)?;
-        let value = self.value.nth(n)?;
-        let pos = self.id.pos() - 1;
-        Some(List::new(inserts, action, value, id, pos))
+        let pos = self.inserts.pos() - 1;
+        Some(List {
+            inserts,
+            action,
+            pos,
+        })
     }
 }
 
@@ -384,7 +350,7 @@ impl<'a> ListRange<'a> {
     }
 
     pub(crate) fn shift_next(&mut self, range: Range<usize>) -> Option<<Self as Iterator>::Item> {
-        self.iter.shift(range);
+        self.iter.shift(range, 0);
         self.next()
     }
 }

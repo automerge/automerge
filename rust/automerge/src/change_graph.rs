@@ -264,6 +264,15 @@ impl ChangeGraph {
             .unwrap_or(0) as u64
     }
 
+    /// The clock at the current heads.
+    pub(crate) fn current_clock(&self) -> Clock {
+        Clock::from_slots_of(&self.seq_index, |changes| {
+            changes
+                .last()
+                .map_or(0, |node| self.max_ops[node.0 as usize])
+        })
+    }
+
     pub(crate) fn seq_for_actor(&self, actor: usize) -> u64 {
         self.seq_index
             .get(actor)

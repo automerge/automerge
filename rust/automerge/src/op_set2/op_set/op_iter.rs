@@ -447,6 +447,21 @@ impl<'a> OpIdIter<'a> {
     }
 }
 
+impl hexane::Shiftable for OpIdIter<'_> {
+    fn get_pos(&self) -> usize {
+        self.actor.pos()
+    }
+
+    fn get_max(&self) -> usize {
+        self.actor.end_pos()
+    }
+
+    fn set_max(&mut self, pos: usize) {
+        self.actor.set_max(pos);
+        self.ctr.set_max(pos);
+    }
+}
+
 impl Shiftable for OpIdIter<'_> {
     fn shift_next(&mut self, range: Range<usize>) -> Option<OpId> {
         let actor_idx = self.actor.shift_next(range.clone())?;
@@ -1051,18 +1066,6 @@ impl SuccIterIterState {
 }
 
 impl<'a> SuccIterIter<'a> {
-    pub(crate) fn shift_next(&mut self, range: Range<usize>) -> Option<<Self as Iterator>::Item> {
-        let pv = self.count.shift_next(range)?;
-        let num_succ = pv.value as usize;
-        let sub_start = pv.prefix() as usize;
-
-        self.actor.advance_to(sub_start);
-        self.ctr.advance_to(sub_start);
-        self.incs.advance_to(sub_start);
-
-        Some(self.take(num_succ))
-    }
-
     /// The cursors over the next `num_succ` successors; moves past them.
     #[inline(always)]
     fn take(&mut self, num_succ: usize) -> SuccCursors<'a> {

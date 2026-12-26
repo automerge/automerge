@@ -9,7 +9,7 @@ use crate::storage::ChunkType;
 use crate::transaction::{CommitOptions, Transactable};
 use crate::{
     ActorId, Author, Automerge, AutomergeError, Change, ChangeHash, ExpandedChange, LoadOptions,
-    OnPartialLoad, PatchLog, ReadDoc, ROOT,
+    OnPartialLoad, ReadDoc, ViewPoint, ROOT,
 };
 
 use super::{author, framed, key, sign_doc};
@@ -30,11 +30,11 @@ fn append_at_level(
     for time in 0..10_000 {
         let mut next = doc.clone();
         let mut tx = match heads {
-            Some(heads) => next.transaction_at(PatchLog::inactive(), heads).unwrap(),
+            Some(heads) => next.transaction_at(heads),
             None => next.transaction(),
         };
         tx.put(ROOT, prop, value).unwrap();
-        let (hash, _) = tx.commit_with(CommitOptions::default().with_time(time));
+        let hash = tx.commit_with(CommitOptions::default().with_time(time));
         let hash = hash.unwrap();
         if hash.fragment_level() == level {
             *doc = next;
@@ -53,7 +53,7 @@ fn new_receiver() -> Automerge {
     )
 }
 
-fn attested_load() -> LoadOptions<'static> {
+fn attested_load() -> LoadOptions {
     LoadOptions::new().attested(author(&key(200))).unwrap()
 }
 
@@ -123,14 +123,13 @@ fn signed_fragment_stream_loads_the_whole_history_with_published_proofs() {
     let encoded = sender.bundle_fragments(sender.fragments(..));
     assert_eq!(encoded.len(), 2);
 
-    let mut log = PatchLog::active();
-    let mut loaded =
-        Automerge::load_with_options(&encoded.concat(), attested_load().patch_log(&mut log))
-            .unwrap();
+    let mut loaded = Automerge::load_with_options(&encoded.concat(), attested_load()).unwrap();
 
     assert_eq!(loaded.get_heads(), sender.get_heads());
     assert_eq!(loaded.hydrate(None), sender.hydrate(None));
-    assert!(!loaded.make_patches(&mut log).is_empty());
+    assert!(!loaded
+        .diff(ViewPoint::default(), loaded.view_point())
+        .is_empty());
     for hash in [a1, b1, a2] {
         assert!(loaded.try_attested().unwrap().is_published(&hash));
     }

@@ -4,7 +4,7 @@ use automerge::signature::{ed25519, signing_message};
 use automerge::transaction::{CommitOptions, Transactable};
 use automerge::{
     ActorId, Author, AutoCommit, Automerge, AutomergeError, Change, ChangeHash, LoadOptions,
-    LoadedGroup, PatchLog, ReadDoc, ROOT,
+    LoadedGroup, ReadDoc, ROOT,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -55,7 +55,6 @@ fn signed_history() -> (Automerge, Vec<Vec<u8>>, Vec<ChangeHash>) {
             tx.put(ROOT, "value", value).unwrap();
             let hash = tx
                 .commit_with(CommitOptions::default().with_time(time))
-                .0
                 .unwrap();
             if hash.0[0] != 0 {
                 doc = trial;
@@ -151,31 +150,25 @@ fn apply_changes_still_accepts_bare_changes_in_an_unattested_document() {
 }
 
 #[test]
-fn decoded_groups_keep_boundaries_and_patch_logging() {
+fn decoded_groups_keep_boundaries_and_patches() {
     let (source, wire, hashes) = signed_history();
     let groups: Vec<LoadedGroup> = wire
         .iter()
         .map(|b| b.as_slice().try_into().unwrap())
         .collect();
     let mut target = receiver();
-    let mut log = PatchLog::active();
+    let empty = target.view_point();
     // The child group stays pending, with its own attached evidence, across calls.
-    target
-        .apply_changes_log_patches([groups[1].clone()], &mut log)
-        .unwrap();
+    target.apply_changes([groups[1].clone()]).unwrap();
     assert!(target.get_heads().is_empty());
-    assert!(target.make_patches(&mut log).is_empty());
-    target
-        .apply_changes_batch_log_patches([groups[0].clone()], &mut log)
-        .unwrap();
+    assert!(target.diff(empty.clone(), target.view_point()).is_empty());
+    target.apply_changes_batch([groups[0].clone()]).unwrap();
     assert_eq!(target.get_heads(), source.get_heads());
-    assert!(!target.make_patches(&mut log).is_empty());
+    assert!(!target.diff(empty, target.view_point()).is_empty());
     assert!(is_published(&target, &hashes[1]));
-    let mut retry_log = PatchLog::active();
-    target
-        .apply_changes_log_patches(groups, &mut retry_log)
-        .unwrap(); // Idempotent redelivery.
-    assert!(target.make_patches(&mut retry_log).is_empty());
+    let before_retry = target.view_point();
+    target.apply_changes(groups).unwrap(); // Idempotent redelivery.
+    assert!(target.diff(before_retry, target.view_point()).is_empty());
     target.apply_changes(Vec::<LoadedGroup>::new()).unwrap();
 }
 

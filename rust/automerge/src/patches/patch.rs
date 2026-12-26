@@ -10,9 +10,8 @@ use crate::sequence_tree::SequenceTree;
 
 /// A change to the current state of the document
 ///
-/// [`Patch`]es are obtained from a [`PatchLog`](super::PatchLog) which has been passed to any of
-/// the various methods which mutate a document and add incremental changes to the
-/// [`PatchLog`](super::PatchLog)
+/// [`Patch`]es are obtained by diffing two views of a document, e.g. with
+/// [`crate::Automerge::diff`] or [`crate::AutoCommit::diff_incremental`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Patch {
     /// The object this patch modifies

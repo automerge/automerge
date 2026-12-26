@@ -1,7 +1,7 @@
 use super::SampledBenchmark;
 use benchmark_battery::automerge::transaction::Transactable;
 use benchmark_battery::automerge::Automerge;
-use benchmark_battery::automerge::{PatchLog, ReadDoc, ScalarValue, ROOT};
+use benchmark_battery::automerge::{ReadDoc, ScalarValue, ROOT};
 use benchmark_battery::{hidden, list_splice_100, masked, rand};
 use std::hint::black_box;
 
@@ -90,7 +90,7 @@ fn list_update_at() -> Box<dyn FnMut()> {
     Box::new(move || {
         let pos = rand() % len;
         let h = rand() % heads.len();
-        let mut tx = doc.transaction_at(PatchLog::null(), &heads[h]).unwrap();
+        let mut tx = doc.transaction_at(&heads[h]);
         tx.put(&list, pos, "x").unwrap();
         tx.commit();
         heads.push(doc.get_heads());
@@ -141,7 +141,7 @@ fn list_splice_index_at() -> Box<dyn FnMut()> {
     tx.commit();
     Box::new(move || {
         let pos = rand() % len;
-        let mut tx = doc.transaction_at(PatchLog::null(), &heads).unwrap();
+        let mut tx = doc.transaction_at(&heads);
         tx.insert(&list, pos, "x").unwrap();
         tx.commit();
     })

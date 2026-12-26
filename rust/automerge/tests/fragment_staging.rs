@@ -2,7 +2,7 @@
 #![allow(deprecated)]
 
 use automerge::transaction::Transactable;
-use automerge::{ActorId, Automerge, Change, PatchLog, ReadDoc, ROOT};
+use automerge::{ActorId, Automerge, Change, ReadDoc, ROOT};
 
 #[path = "fragment_staging/merge.rs"]
 mod merge;
@@ -10,7 +10,7 @@ mod merge;
 fn put(doc: &mut Automerge, value: i64) -> Change {
     let mut tx = doc.transaction();
     tx.put(ROOT, "value", value).unwrap();
-    let (hash, _) = tx.commit();
+    let hash = tx.commit();
     doc.get_change_by_hash(&hash.unwrap()).unwrap()
 }
 
@@ -49,38 +49,35 @@ fn subset_bundle_matches_raw_delivery_patches_and_duplicate_retry() {
     let decoded = bundle.to_changes().unwrap();
     let mut bundled = Automerge::new();
     let mut raw = Automerge::new();
-    let mut bundled_log = PatchLog::active();
-    let mut raw_log = PatchLog::active();
 
     for _ in 0..2 {
-        bundled
-            .load_incremental_log_patches(bundle.bytes(), &mut bundled_log)
-            .unwrap();
-        raw.apply_changes_log_patches(decoded.clone(), &mut raw_log)
-            .unwrap();
+        let bundled_before = bundled.view_point();
+        let raw_before = raw.view_point();
+        bundled.load_incremental(bundle.bytes()).unwrap();
+        raw.apply_changes(decoded.clone()).unwrap();
         assert_eq!(bundled.get_heads(), raw.get_heads());
         assert_eq!(bundled.hydrate(None), raw.hydrate(None));
         assert_eq!(bundled.get_missing_deps(&[]), [b.hash()]);
         assert_eq!(raw.get_missing_deps(&[]), [b.hash()]);
         assert_eq!(bundled.save_nocompress(), raw.save_nocompress());
         assert_eq!(
-            bundled.make_patches(&mut bundled_log),
-            raw.make_patches(&mut raw_log)
+            bundled.diff(bundled_before, bundled.view_point()),
+            raw.diff(raw_before, raw.view_point())
         );
     }
 
-    bundled
-        .load_incremental_log_patches(b.raw_bytes(), &mut bundled_log)
-        .unwrap();
-    raw.apply_changes_log_patches([b], &mut raw_log).unwrap();
+    let bundled_before = bundled.view_point();
+    let raw_before = raw.view_point();
+    bundled.load_incremental(b.raw_bytes()).unwrap();
+    raw.apply_changes([b]).unwrap();
     assert_eq!(bundled.get_heads(), source.get_heads());
     assert_eq!(raw.get_heads(), source.get_heads());
     assert_eq!(bundled.hydrate(None), source.hydrate(None));
     assert_eq!(raw.hydrate(None), source.hydrate(None));
     assert_eq!(bundled.save_nocompress(), raw.save_nocompress());
     assert_eq!(
-        bundled.make_patches(&mut bundled_log),
-        raw.make_patches(&mut raw_log)
+        bundled.diff(bundled_before, bundled.view_point()),
+        raw.diff(raw_before, raw.view_point())
     );
     assert!(bundled.get_missing_deps(&[]).is_empty());
     assert!(raw.get_missing_deps(&[]).is_empty());

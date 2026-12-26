@@ -4,7 +4,7 @@ use crate::iter::tools::{Diff, DiffIter, Unshift};
 use crate::marks::{MarkSet, MarkSetIter, MarkStateMachine};
 use crate::op_set2::op_set::{ActionValueIter, MarkInfoIter, OpIdIter, OpSet, TopIter};
 use crate::op_set2::types::{Action, MarkData, ScalarValue};
-use crate::patches::Events;
+use crate::patches::PatchAccumulator;
 use crate::types::{ObjId, OpId, TextEncoding};
 use crate::value;
 
@@ -21,7 +21,7 @@ pub(crate) struct SpanDiff {
 }
 
 impl SpanDiff {
-    pub(crate) fn log(self, obj: ObjId, log: &mut Events<'_>) {
+    pub(crate) fn log(self, obj: ObjId, log: &mut PatchAccumulator) {
         match (self.diff, self.span) {
             (Diff::Add, SpanInternal::Text(text, index, marks)) => {
                 log.splice(obj, index, &text, marks.export());
@@ -159,12 +159,17 @@ impl<'a> SpansDiff<'a> {
         }
     }
 
-    pub(crate) fn shift_next(&mut self, range: Range<usize>) -> Option<<Self as Iterator>::Item> {
+    fn reset(&mut self, range: Range<usize>, index: usize) {
         self.mark_info.set_max(range.end);
         self.op_id.set_max(range.end);
         self.action_value.shift(self.op_set, &self.clock, range);
         self.marks = Default::default();
         self.state = SpanState::empty(self.state.encoding);
+        self.state.index = index;
+    }
+
+    pub(crate) fn shift_next(&mut self, range: Range<usize>) -> Option<<Self as Iterator>::Item> {
+        self.reset(range, 0);
         self.next()
     }
 
@@ -172,11 +177,12 @@ impl<'a> SpansDiff<'a> {
         self.state.encoding
     }
 
-    /// Diff a range that starts inside a text object: `index` is the text
-    /// index at the range's start, and the marks open there apply to it.
-    pub(crate) fn starting_at(mut self, index: usize) -> Self {
-        self.state.index = index;
-        for id in self.op_set.mark_index().opens_before(self.pos) {
+    /// Only moves forward. `index` is the text index at the start of `range`, and
+    /// the marks open there apply to it.
+    pub(crate) fn shift(&mut self, range: Range<usize>, index: usize) {
+        let start = range.start;
+        self.reset(range, index);
+        for id in self.op_set.mark_index().opens_before(start) {
             let diff = match (
                 self.clock.visible_before(&id),
                 self.clock.visible_after(&id),
@@ -196,7 +202,6 @@ impl<'a> SpansDiff<'a> {
             self.marks.mark_begin_diff(diff, id, data);
         }
         self.state.push_marks(self.marks.current());
-        self
     }
 
     /// The op set and read position exported items resolve against.

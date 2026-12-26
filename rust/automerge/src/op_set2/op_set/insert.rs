@@ -1,18 +1,16 @@
 use crate::{
     error::AutomergeError,
-    marks::{MarkSet, RichTextQueryState},
     types::{Clock, ElemId, OpId, SequenceType},
     TextEncoding,
 };
 
-use super::{Action, Op, OpIter, OpType, QueryNth};
+use super::{Op, OpIter, OpType, QueryNth};
 
 use std::fmt::Debug;
 
 #[derive(Clone, Debug)]
 pub(crate) struct InsertQuery<'a> {
     iter: OpIter<'a>,
-    marks: RichTextQueryState<'a>,
     seq_type: SequenceType,
     text_encoding: TextEncoding,
     clock: Option<Clock>,
@@ -28,7 +26,6 @@ impl<'a> InsertQuery<'a> {
         seq_type: SequenceType,
         text_encoding: TextEncoding,
         clock: Option<Clock>,
-        marks: RichTextQueryState<'a>,
     ) -> Self {
         let mut candidates = vec![];
         let last_visible_cursor = None;
@@ -37,7 +34,6 @@ impl<'a> InsertQuery<'a> {
         };
         Self {
             iter,
-            marks,
             seq_type,
             text_encoding,
             target,
@@ -97,7 +93,6 @@ impl<'a> InsertQuery<'a> {
         let mut last_width = None;
         let mut done = index >= self.target;
         let mut pos = self.iter.pos();
-        let mut post_marks = vec![];
         while let Some(mut op) = self.iter.next() {
             let op_pos = op.pos;
             if op.is_inc() {
@@ -115,19 +110,12 @@ impl<'a> InsertQuery<'a> {
             let cursor = op.cursor().unwrap();
             if done {
                 self.identify_valid_insertion_spot(&op, cursor, visible);
-                if visible {
-                    if op.action == Action::Mark {
-                        post_marks.push(op);
-                    } else if !self.candidates.is_empty() {
-                        break;
-                    }
+                if visible && !op.is_mark() && !self.candidates.is_empty() {
+                    break;
                 }
-            } else if visible {
-                if !op.is_mark() {
-                    self.last_visible_cursor = Some(cursor);
-                    last_width = Some(op.width(self.seq_type, self.text_encoding));
-                }
-                self.marks.process(op, None);
+            } else if visible && !op.is_mark() {
+                self.last_visible_cursor = Some(cursor);
+                last_width = Some(op.width(self.seq_type, self.text_encoding));
             }
             pos = op_pos;
         }
@@ -140,22 +128,14 @@ impl<'a> InsertQuery<'a> {
         if !done {
             Err(AutomergeError::InvalidIndex(self.target))
         } else if let Some(loc) = self.candidates.pop() {
-            // process all the marks before the final pos
-            for op in post_marks {
-                if op.pos < loc.pos {
-                    self.marks.process(op, None);
-                }
-            }
             Ok(QueryNth {
                 pos: loc.pos,
-                marks: MarkSet::from_query_state(&self.marks),
                 elemid: loc.cursor,
                 index,
             })
         } else if let Some(cursor) = self.last_visible_cursor {
             Ok(QueryNth {
                 pos: pos + 1,
-                marks: MarkSet::from_query_state(&self.marks),
                 elemid: cursor,
                 index,
             })

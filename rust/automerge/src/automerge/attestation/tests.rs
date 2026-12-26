@@ -4,7 +4,7 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use crate::signature::{ed25519, signing_message, Insert};
 use crate::transaction::{CommitOptions, Transactable};
-use crate::{ActorId, Author, Automerge, Change, ChangeHash, PatchLog, ReadDoc, ROOT};
+use crate::{ActorId, Author, Automerge, Change, ChangeHash, ReadDoc, ROOT};
 
 use super::error;
 use crate::{SignatureBatchOutcome, SignatureInsertError};
@@ -149,11 +149,11 @@ pub(super) fn append_at_level(
     for time in 0..10_000 {
         let mut next = doc.clone();
         let mut tx = match heads {
-            Some(heads) => next.transaction_at(PatchLog::inactive(), heads).unwrap(),
+            Some(heads) => next.transaction_at(heads),
             None => next.transaction(),
         };
         tx.put(ROOT, "value", value).unwrap();
-        let (hash, _) = tx.commit_with(CommitOptions::default().with_time(time));
+        let hash = tx.commit_with(CommitOptions::default().with_time(time));
         let hash = hash.unwrap();
         if hash.fragment_level() == level {
             *doc = next;
@@ -408,7 +408,7 @@ fn signing_requests_omit_an_injected_non_local_change_with_the_local_author() {
         .unwrap();
     let mut tx = remote.transaction();
     tx.put(ROOT, "sneaky", "forged").unwrap();
-    let remote_hash = tx.commit().0.unwrap();
+    let remote_hash = tx.commit().unwrap();
     let remote_change = remote.get_change_by_hash(&remote_hash).unwrap();
 
     // Even if an unverified non-local change bearing `alice`'s author somehow
@@ -456,7 +456,7 @@ fn a_local_commit_depending_on_injected_history_is_requested_but_never_publishes
         .unwrap();
     let mut tx = remote.transaction();
     tx.put(ROOT, "sneaky", "forged").unwrap();
-    let remote_hash = tx.commit().0.unwrap();
+    let remote_hash = tx.commit().unwrap();
     let remote_change = remote.get_change_by_hash(&remote_hash).unwrap();
     let mut doc = Automerge::from_config(crate::Config::default().attested(alice).unwrap())
         .with_actor(ActorId::from([1]))

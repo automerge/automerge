@@ -89,7 +89,7 @@ use crate::signature::error::AttestationError;
 use crate::signature::Insert;
 use crate::signature::{ed25519, Signature, SignatureStore};
 use crate::storage::signatures::{HashEntries, SignaturesChunk};
-use crate::{AttestationAuthorError, Author, Change, ChangeHash, Fragment, PatchLog};
+use crate::{AttestationAuthorError, Author, Change, ChangeHash, Fragment};
 use error::InsertSignature;
 
 use super::Automerge;
@@ -652,33 +652,30 @@ impl Automerge {
     pub(crate) fn admit_loaded_groups(
         &mut self,
         groups: Vec<crate::LoadedGroup>,
-        log: &mut PatchLog,
     ) -> Result<(), crate::AutomergeError> {
-        log.validate(&self.ops.actors)?;
         if groups.is_empty() {
             return Ok(());
         }
-        self.admit_attested_groups(groups, log)
+        self.admit_attested_groups(groups)
     }
 
-    fn retry_pending_groups(&mut self, log: &mut PatchLog) -> Result<(), crate::AutomergeError> {
+    fn retry_pending_groups(&mut self) -> Result<(), crate::AutomergeError> {
         if !self.attestation.has_pending_groups() {
             return Ok(());
         }
-        self.admit_attested_groups(Vec::new(), log)
+        self.admit_attested_groups(Vec::new())
     }
 
     fn admit_attested_groups(
         &mut self,
         groups: Vec<crate::LoadedGroup>,
-        log: &mut PatchLog,
     ) -> Result<(), crate::AutomergeError> {
         let prepared = self
             .try_with_attestation(|attested| attested.admit_with_pending(groups))
             .expect("signed admission requires an attested document")?;
         let changes = prepared.changes();
         if !changes.is_empty() {
-            self.apply_prepared_changes(changes, log)?;
+            self.apply_prepared_changes(changes);
         }
         // Graph/actor mutation ended; use a fresh aligned view for publication.
         self.try_with_attestation(|mut attested| prepared.complete(&mut attested))
@@ -697,42 +694,24 @@ impl Automerge {
         &mut self,
         inputs: impl IntoIterator<Item = (ChangeHash, ed25519::Signature)>,
     ) -> SignatureBatchOutcome {
-        self.insert_signatures_log_patches(inputs, &mut PatchLog::inactive())
-    }
-
-    /// Like [`Self::insert_signatures`], recording any incoming groups applied
-    /// by completion into `log`.
-    pub fn insert_signatures_log_patches(
-        &mut self,
-        inputs: impl IntoIterator<Item = (ChangeHash, ed25519::Signature)>,
-        log: &mut PatchLog,
-    ) -> SignatureBatchOutcome {
         let insertions = match self.try_with_attestation(|mut attested| {
-            log.validate(&attested.ops.actors)?;
-            Ok::<_, crate::PatchLogMismatch>(
-                inputs
-                    .into_iter()
-                    .map(|(hash, signature)| SignatureInsertOutcome {
-                        hash,
-                        signature,
-                        result: attested.receive_signature(&hash, &signature),
-                    })
-                    .collect(),
-            )
+            inputs
+                .into_iter()
+                .map(|(hash, signature)| SignatureInsertOutcome {
+                    hash,
+                    signature,
+                    result: attested.receive_signature(&hash, &signature),
+                })
+                .collect()
         }) {
             Err(error) => {
                 return SignatureBatchOutcome::Rejected {
                     error: error.into(),
                 }
             }
-            Ok(Err(error)) => {
-                return SignatureBatchOutcome::Rejected {
-                    error: error.into(),
-                }
-            }
-            Ok(Ok(insertions)) => insertions,
+            Ok(insertions) => insertions,
         };
-        match self.complete_publication(log) {
+        match self.complete_publication() {
             Ok(()) => SignatureBatchOutcome::Completed { insertions },
             Err(error) => SignatureBatchOutcome::PublicationFailed { insertions, error },
         }
@@ -751,17 +730,14 @@ impl Automerge {
     /// Local publication is attempted first and always retained. Incoming
     /// retry failures surface as [`PublicationError`] with everything done so
     /// far kept.
-    pub(super) fn complete_publication(
-        &mut self,
-        log: &mut PatchLog,
-    ) -> Result<(), PublicationError> {
+    pub(super) fn complete_publication(&mut self) -> Result<(), PublicationError> {
         loop {
             self.with_attestation(|mut attested| attested.publish_local());
             let before = self.attestation.pending_group_count();
             if before == 0 {
                 return Ok(());
             }
-            self.retry_pending_groups(log)
+            self.retry_pending_groups()
                 .map_err(PublicationError::Admission)?;
             if self.attestation.pending_group_count() == before {
                 return Ok(());

@@ -3,24 +3,25 @@ use automerge::transaction::Transactable;
 use automerge::Automerge;
 use automerge::AutomergeError;
 use automerge::ROOT;
-use automerge::{Patch, PatchAction, PatchLog};
+use automerge::{Patch, PatchAction};
 
 fn main() {
     let mut doc = Automerge::new();
 
     // a simple scalar change in the root object
-    let mut result = doc
-        .transact_and_log_patches_with::<_, _, AutomergeError, _>(
-            |_result| CommitOptions::default(),
-            |tx| {
-                tx.put(ROOT, "hello", "world").unwrap();
-                Ok(())
-            },
-        )
-        .unwrap();
-    get_changes(&doc, doc.make_patches(&mut result.patch_log));
+    let before = doc.get_heads();
+    doc.transact_with::<_, _, AutomergeError, _>(
+        |_result| CommitOptions::default(),
+        |tx| {
+            tx.put(ROOT, "hello", "world").unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    get_changes(&doc, doc.diff(&before, doc.get_heads()));
 
-    let mut tx = doc.transaction_log_patches(PatchLog::active()).unwrap();
+    let before = doc.get_heads();
+    let mut tx = doc.transaction();
     let map = tx
         .put_object(ROOT, "my new map", automerge::ObjType::Map)
         .unwrap();
@@ -35,8 +36,8 @@ fn main() {
     tx.insert(&list, 1, "woo").unwrap();
     let m = tx.insert_object(&list, 2, automerge::ObjType::Map).unwrap();
     tx.put(&m, "hi", 2).unwrap();
-    let (_heads3, mut patch_log) = tx.commit_with(CommitOptions::default());
-    let patches = doc.make_patches(&mut patch_log);
+    tx.commit_with(CommitOptions::default());
+    let patches = doc.diff(&before, doc.get_heads());
     get_changes(&doc, patches);
 }
 

@@ -32,12 +32,11 @@ fn commit_with_time(
     time: i64,
 ) -> ChangeHash {
     let mut tx = match heads {
-        Some(heads) => doc.transaction_at(PatchLog::inactive(), heads).unwrap(),
+        Some(heads) => doc.transaction_at(heads),
         None => doc.transaction(),
     };
     tx.put(ROOT, prop, value).unwrap();
     tx.commit_with(CommitOptions::default().with_time(time))
-        .0
         .unwrap()
 }
 

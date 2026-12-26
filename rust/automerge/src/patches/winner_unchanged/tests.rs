@@ -60,11 +60,6 @@ fn zero_counter_delta_never_increments() {
 }
 
 #[test]
-fn empty_counter_delta_is_zero() {
-    assert_eq!(CounterDelta::empty(), CounterDelta::new(0));
-}
-
-#[test]
 fn unchanged_scalar_with_persisting_conflict_is_unchanged() {
     assert_eq!(encoding(true, true, 0), Encoding::Unchanged);
 }
