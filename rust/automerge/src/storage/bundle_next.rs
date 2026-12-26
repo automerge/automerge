@@ -7,6 +7,9 @@ mod changes;
 mod ops;
 mod read;
 #[cfg(test)]
+mod row_tests;
+mod rows;
+#[cfg(test)]
 mod tests;
 mod wire;
 mod write;
@@ -136,6 +139,20 @@ impl BundleNext {
         })
     }
 
+    /// Whether the bundle whose content is `data` depends on nothing outside
+    /// it. False if `data` is damaged.
+    pub(crate) fn lists_no_deps(data: &[u8]) -> bool {
+        let mut c = Cursor(data);
+        let mut skip_members = || {
+            c.actors()?;
+            c.named()?;
+            c.skip_section()?;
+            c.skip_section()?;
+            Ok::<_, ParseError>(c.0.is_empty())
+        };
+        skip_members().unwrap_or(false)
+    }
+
     pub(crate) fn checksum_valid(&self) -> bool {
         self.checksum_valid
     }
@@ -247,6 +264,12 @@ impl<'a> Cursor<'a> {
                 Err(_) => Err(ParseError::Invalid("named hash index out of range")),
             })
             .collect()
+    }
+
+    fn skip_section(&mut self) -> Result<(), ParseError> {
+        self.uleb()?;
+        let len = self.uleb()?;
+        self.take(len >> 1).map(drop)
     }
 
     fn section(&mut self) -> Result<(usize, std::borrow::Cow<'a, [u8]>), ParseError> {

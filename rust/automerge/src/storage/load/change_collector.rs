@@ -10,6 +10,10 @@ pub(crate) enum Error {
     IncorrectMaxOp,
     #[error("missing ops")]
     MissingOps,
+    #[error("two ops share an id")]
+    DuplicateOp,
+    #[error(transparent)]
+    OutOfMemory(#[from] crate::op_set2::change::OutOfMemory),
     #[error("missing ops")]
     MissingDep(#[from] crate::change_graph::MissingDep),
 }

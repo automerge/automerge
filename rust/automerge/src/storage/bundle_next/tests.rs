@@ -100,6 +100,21 @@ fn a_bundle_save_loads_as_the_same_document() {
 }
 
 #[test]
+fn a_bundle_loads_as_the_document_its_changes_make() {
+    let doc = busy_doc();
+    let bytes = save(&doc);
+    let (_, Chunk::BundleNext(bundle)) = Chunk::parse(Input::new(&bytes)).unwrap() else {
+        panic!("expected a bundle");
+    };
+    let mut applied = Automerge::new();
+    applied.apply_changes(bundle.to_changes().unwrap()).unwrap();
+    let loaded = Automerge::load(&bytes).unwrap();
+    assert_same(&loaded, &applied);
+    assert_eq!(save(&loaded), save(&applied));
+    loaded.ops().debug_cmp(applied.ops());
+}
+
+#[test]
 fn the_default_save_is_still_a_document_chunk() {
     assert_eq!(chunk_type(&busy_doc().save()), ChunkType::Document);
 }
@@ -205,6 +220,22 @@ fn a_damaged_bundle_is_an_error_and_never_a_panic() {
     }
 }
 
+/// Hashes don't cover the order of rows or the actors nothing uses.
+#[test]
+fn a_damaged_whole_history_loads_as_the_same_document_or_not_at_all() {
+    let whole = include_bytes!("../../../tests/fixtures/bundle_next_whole.automerge");
+    let header = Header::parse::<crate::storage::chunk::error::Header>(Input::new(whole));
+    let body = &whole[header.unwrap().1.len()..];
+    let expected = Automerge::load(whole).unwrap();
+    for at in 0..body.len() {
+        let mut damaged = body.to_vec();
+        damaged[at] ^= 1 << (at % 8);
+        if let Ok(loaded) = Automerge::load(&reframed(&damaged)) {
+            assert_same(&loaded, &expected);
+        }
+    }
+}
+
 #[test]
 fn a_bad_checksum_is_rejected() {
     let mut bytes = save(&busy_doc());
@@ -286,6 +317,36 @@ fn an_op_count_beyond_the_members_ops_is_an_error() {
         bundle.to_changes().unwrap_err().to_string(),
         "the ops are not those of the members"
     );
+}
+
+/// One change, of one op that puts to `a` in the root.
+fn one_put(object: [u8; 4], max_op: &[u8]) -> Vec<u8> {
+    let mut changes = vec![127, 0, 127, 1, 127];
+    changes.extend_from_slice(max_op);
+    changes.extend_from_slice(&[127, 1, 127, 0]);
+    let mut ops = object.to_vec();
+    ops.extend_from_slice(&[127, 1, b'a', 127, 0, 127, 1, 1, 127, 1]);
+
+    // one actor, and one named hash
+    let mut body = vec![1, 1, 9, 1, 127, 0];
+    body.extend_from_slice(&[0; 32]);
+    for section in [changes, ops] {
+        body.extend_from_slice(&[1, (section.len() as u8) << 1]);
+        body.extend_from_slice(&section);
+    }
+    reframed(&body)
+}
+
+#[test]
+fn an_id_for_the_root_or_an_op_id_out_of_range_is_an_error() {
+    let error = |bytes: &[u8]| format!("{:?}", Automerge::load(bytes).unwrap_err());
+    let no_object = [0, 1, 0, 1];
+    let honest = error(&one_put(no_object, &[1]));
+    assert!(honest.contains("a named hash"), "{honest}");
+    let root = error(&one_put([127, 0, 127, 0], &[1]));
+    assert!(root.contains("the root object has an id"), "{root}");
+    let out_of_range = error(&one_put(no_object, &[255, 255, 255, 255, 15]));
+    assert!(out_of_range.contains("bad max op"), "{out_of_range}");
 }
 
 #[test]

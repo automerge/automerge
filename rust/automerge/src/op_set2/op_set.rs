@@ -1575,6 +1575,19 @@ impl OpSet {
         }
     }
 
+    pub(crate) fn from_columns(
+        cols: Columns,
+        actors: ActorTable,
+        text_encoding: TextEncoding,
+    ) -> Self {
+        OpSet {
+            actors,
+            cols,
+            obj_info: ObjIndex::default(),
+            text_encoding,
+        }
+    }
+
     fn from_parts(
         cols: RawColumns<Uncompressed>,
         data: &[u8],
@@ -1582,15 +1595,7 @@ impl OpSet {
         text_encoding: TextEncoding,
     ) -> Result<Self, PackError> {
         let cols = Columns::load(cols.as_map(), data, &actors)?;
-
-        let op_set = OpSet {
-            actors,
-            cols,
-            obj_info: ObjIndex::default(),
-            text_encoding,
-        };
-
-        Ok(op_set)
+        Ok(Self::from_columns(cols, actors, text_encoding))
     }
 
     /// In wire order.
@@ -1772,12 +1777,12 @@ impl OpSet {
         data: &[u8],
         doc: &OpSet,
     ) -> Result<Self, ReadOpError> {
-        Ok(OpSet {
-            actors: doc.actors.clone(),
-            cols: Columns::load(raw.as_map(), data, &doc.actors)?,
-            obj_info: ObjIndex::default(),
-            text_encoding: doc.text_encoding,
-        })
+        let cols = Columns::load(raw.as_map(), data, &doc.actors)?;
+        Ok(Self::from_columns(
+            cols,
+            doc.actors.clone(),
+            doc.text_encoding,
+        ))
     }
 
     pub(crate) fn succ_entries(&self) -> usize {

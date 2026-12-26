@@ -1305,6 +1305,44 @@ impl Automerge {
             }
             return Ok(doc);
         }
+        let mut write_frontier = Some(std::mem::take(&mut options.write_frontier));
+        let is_simple = options.on_partial_load == OnPartialLoad::Error
+            && write_frontier.as_ref().is_some_and(HashMap::is_empty);
+        let largest_first = is_simple
+            .then(|| load::largest_history_first(data))
+            .flatten()
+            .and_then(|data| {
+                Self::load_history(&data, &options, &mut write_frontier, mark_order).ok()
+            })
+            .filter(|document| document.staged.is_empty());
+        let mut document = match largest_first {
+            Some(document) => document,
+            None => Self::load_history(data, &options, &mut write_frontier, mark_order)?,
+        };
+        // A migration produces local history. Establish the configured identity
+        // first so its initial actor binding agrees with later local changes.
+        document.attestation = AttestationState::Unattested { author };
+        if let StringMigration::ConvertToText = options.string_migration {
+            document.convert_scalar_strings_to_text()?;
+        }
+        // For non-document bodies the write frontier was not passed through
+        // `reconstruct`.
+        if let Some(write_frontier) = write_frontier.take() {
+            if !write_frontier.is_empty() {
+                document.set_write_frontier(write_frontier);
+            }
+        }
+        Ok(document)
+    }
+
+    /// The changes in `data`, which must not be empty. Takes `write_frontier`
+    /// only if `data` starts with a snapshot.
+    fn load_history(
+        data: &[u8],
+        options: &LoadOptions,
+        write_frontier: &mut Option<HashMap<Author<'static>, Vec<ChangeHash>>>,
+        mark_order: load::MarkOrderValidation,
+    ) -> Result<Self, AutomergeError> {
         tracing::trace!("loading first chunk group");
         let mut reader = storage::load::ChunkGroupReader::new(parse::Input::new(data));
         let first_group = reader
@@ -1315,9 +1353,8 @@ impl Automerge {
 
         // Snapshot reconstruction consumes the write frontier. For other
         // bodies, apply it after loading the changes below.
-        let mut write_frontier = Some(options.write_frontier);
-        let initial = first_group.initialize_with::<Automerge, AutomergeError>(|document| {
-            match document.reconstruct(
+        let initial = first_group.initialize_with::<Automerge, AutomergeError>(|snapshot| {
+            match snapshot.reconstruct(
                 options.verification_mode,
                 options.text_encoding,
                 write_frontier.take().unwrap_or_default(),
@@ -1331,21 +1368,19 @@ impl Automerge {
                 Err(ReconstructError::AuthorOnNonInitialSeq(seq, actor)) => {
                     Err(AutomergeError::AuthorOnNonInitialSeq(seq, actor))
                 }
+                Err(ReconstructError::Bundle(e)) => {
+                    Err(load::Error::InvalidBundleChange(Box::new(e)).into())
+                }
                 Err(e) => Err(load::Error::InflateDocument(Box::new(e)).into()),
             }
         })?;
         let (mut document, pending_changes, from_snapshot) = match initial {
-            load::InitialLoad::Document(document) => (document, Vec::new(), true),
+            load::InitialLoad::Snapshot(document) => (document, Vec::new(), true),
             load::InitialLoad::Changes(changes) => (
                 Self::new_with_encoding(options.text_encoding),
                 changes,
                 false,
             ),
-            load::InitialLoad::History(changes) => {
-                let mut document = Self::new_with_encoding(options.text_encoding);
-                document.apply_changes(changes)?;
-                (document, Vec::new(), true)
-            }
         };
         tracing::trace!("loading remaining chunk groups");
         match reader.load_changes(options.text_encoding, &document.change_graph, mark_order) {
@@ -1370,19 +1405,6 @@ impl Automerge {
                 if options.on_partial_load == OnPartialLoad::Error {
                     return Err(error.into());
                 }
-            }
-        }
-        // A migration produces local history. Establish the configured identity
-        // first so its initial actor binding agrees with later local changes.
-        document.attestation = AttestationState::Unattested { author };
-        if let StringMigration::ConvertToText = options.string_migration {
-            document.convert_scalar_strings_to_text()?;
-        }
-        // For non-document bodies the write frontier was not passed through
-        // `reconstruct`.
-        if let Some(write_frontier) = write_frontier.take() {
-            if !write_frontier.is_empty() {
-                document.set_write_frontier(write_frontier);
             }
         }
         Ok(document)

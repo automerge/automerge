@@ -1,6 +1,11 @@
+use std::cmp::Reverse;
+
 use crate::{
     change::Change,
-    storage::{parse, signatures::HashEntries},
+    storage::{
+        chunk::error::Header as HeaderError, parse, signatures::HashEntries, BundleNext, ChunkType,
+        Header,
+    },
 };
 
 pub(crate) mod change_collector;
@@ -190,6 +195,33 @@ pub(crate) enum LoadedGroups<'a> {
     },
 }
 
+/// `data` with the chunk of its largest whole history before the others, or
+/// `None` if it is already or `data` has a damaged header.
+pub(crate) fn largest_history_first(data: &[u8]) -> Option<Vec<u8>> {
+    let mut histories = Vec::new();
+    let mut start = 0;
+    while start < data.len() {
+        let input = parse::Input::new(&data[start..]);
+        let (input, (_, chunk_type)) = Header::parse_prefix::<HeaderError>(input).ok()?;
+        let (input, len) = parse::leb128_u64::<parse::leb128::Error>(input).ok()?;
+        let (rest, body) = parse::take_n::<HeaderError>(len as usize, input).ok()?;
+        let end = data.len() - rest.unconsumed_bytes().len();
+        if matches!(chunk_type, ChunkType::Document | ChunkType::BundleNext) {
+            histories.push((start..end, chunk_type, body));
+        }
+        start = end;
+    }
+    if histories.iter().all(|(range, ..)| range.start == 0) {
+        return None;
+    }
+    histories.sort_by_key(|(range, ..)| Reverse(range.len()));
+    let (largest, ..) = histories.into_iter().find(|(_, chunk_type, body)| {
+        *chunk_type == ChunkType::Document || BundleNext::lists_no_deps(body)
+    })?;
+    let (before, after) = (&data[..largest.start], &data[largest.end..]);
+    (largest.start > 0).then(|| [&data[largest], before, after].concat())
+}
+
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
@@ -234,6 +266,38 @@ mod tests {
             &current,
             MarkOrderValidation::Validate,
         )
+    }
+
+    #[test]
+    fn the_largest_whole_history_comes_first() {
+        use super::largest_history_first;
+        use crate::{SaveFormat, SaveOptions};
+
+        for format in [SaveFormat::Document, SaveFormat::BundleNext] {
+            let save = |doc: &Automerge| {
+                doc.save_with_options(SaveOptions {
+                    format,
+                    ..Default::default()
+                })
+            };
+            let mut doc = Automerge::new();
+            doc.apply_changes([change(1)]).unwrap();
+            let early = save(&doc);
+            let heads = doc.get_heads();
+            doc.apply_changes([change(2), change(3)]).unwrap();
+            let whole = save(&doc);
+            let part = doc.save_after(&heads);
+
+            let data = [change(4).raw_bytes(), &early, &whole, &part].concat();
+            let reordered = [&whole, change(4).raw_bytes(), &early, &part].concat();
+            assert_eq!(largest_history_first(&data), Some(reordered.clone()));
+            assert_eq!(largest_history_first(&reordered), None);
+            assert_eq!(largest_history_first(&data[..data.len() - 1]), None);
+
+            let loaded = Automerge::load(&data).unwrap();
+            doc.apply_changes([change(4)]).unwrap();
+            assert_eq!(loaded.get_heads(), doc.get_heads());
+        }
     }
 
     #[test]

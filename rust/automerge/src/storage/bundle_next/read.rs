@@ -1,16 +1,20 @@
 use std::borrow::Cow;
-
-use rustc_hash::FxHashMap;
+use std::collections::HashMap;
 
 use crate::actor::ActorList;
+use crate::change_graph::{ChangeGraphCols, GraphColumns};
 use crate::op_set2::change::{BuildChangeMetadata, ChangeCollector};
+use crate::op_set2::columns::Columns;
 use crate::op_set2::meta::ValueMeta;
-use crate::op_set2::op::{Op, OpBuilder};
-use crate::op_set2::types::{Action, ActorIdx, KeyRef};
-use crate::op_set2::{ReadOpError, ScalarValue};
-use crate::types::{ElemId, ObjId, OpId};
-use crate::Change;
+use crate::op_set2::op::Op;
+use crate::op_set2::op_set::MappedColumn;
+use crate::op_set2::types::{Action, ActorIdx};
+use crate::op_set2::{OpSet, ScalarValue};
+use crate::storage::document::{assemble, ReconstructError};
+use crate::types::OpId;
+use crate::{Author, Automerge, Change, ChangeHash, TextEncoding};
 
+use super::rows::RowCheck;
 use super::wire::{self, put, saturating_usize, ChangeCol, OpCol, SectionColumns};
 use super::{BundleNext, ParseError};
 
@@ -67,59 +71,73 @@ impl SectionColumns<ChangeCol> for ChangeColumns {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct OpColumns {
-    obj_actor: hexane::Column<Option<ActorIdx>>,
-    obj_ctr: hexane::Column<Option<u32>>,
-    key_str: hexane::Column<Option<String>>,
-    id_actor: hexane::Column<ActorIdx>,
-    id_ctr: hexane::DeltaColumn<u32>,
-    insert: hexane::Column<bool>,
-    action: hexane::Column<Action>,
-    value_meta: hexane::PrefixColumn<ValueMeta>,
-    value: Vec<u8>,
-    pred_count: hexane::PrefixColumn<u32>,
-    pred_actor: hexane::Column<ActorIdx>,
-    pred_ctr: hexane::DeltaColumn<u32>,
-    key_actor: hexane::Column<Option<ActorIdx>>,
-    key_ctr: hexane::DeltaColumn<Option<u32>>,
-    succ_count: hexane::PrefixColumn<u32>,
-    succ_actor: hexane::Column<ActorIdx>,
-    succ_ctr: hexane::DeltaColumn<u32>,
-    expand: hexane::Column<bool>,
-    mark_name: hexane::Column<Option<String>>,
+    pub(super) cols: Columns,
+    preds: ExternalPreds,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ExternalPreds {
+    count: hexane::PrefixColumn<u32>,
+    actor: hexane::Column<ActorIdx>,
+    ctr: hexane::DeltaColumn<u32>,
 }
 
 impl SectionColumns<OpCol> for OpColumns {
     fn load(&mut self, col: OpCol, n: usize, d: &[u8]) -> Result<usize, hexane::PackError> {
         use hexane::{Column, DeltaColumn, PrefixColumn};
         Ok(match col {
-            OpCol::ObjActor => put(&mut self.obj_actor, Column::load_exactly_n(n, d)?),
-            OpCol::ObjCtr => put(&mut self.obj_ctr, Column::load_exactly_n(n, d)?),
-            OpCol::KeyStr => put(&mut self.key_str, Column::load_exactly_n(n, d)?),
-            OpCol::IdActor => put(&mut self.id_actor, Column::load_exactly_n(n, d)?),
-            OpCol::IdCtr => put(&mut self.id_ctr, DeltaColumn::load_exactly_n(n, d)?),
-            OpCol::Insert => put(&mut self.insert, Column::load_exactly_n(n, d)?),
-            OpCol::Action => put(&mut self.action, Column::load_exactly_n(n, d)?),
-            OpCol::ValueMeta => put(&mut self.value_meta, PrefixColumn::load_exactly_n(n, d)?),
-            OpCol::Value => put(&mut self.value, take_raw(n, d)?),
-            OpCol::PredCount => put(&mut self.pred_count, PrefixColumn::load_exactly_n(n, d)?),
-            OpCol::PredActor => put(&mut self.pred_actor, Column::load_exactly_n(n, d)?),
-            OpCol::PredCtr => put(&mut self.pred_ctr, DeltaColumn::load_exactly_n(n, d)?),
-            OpCol::KeyActor => put(&mut self.key_actor, Column::load_exactly_n(n, d)?),
-            OpCol::KeyCtr => put(&mut self.key_ctr, DeltaColumn::load_exactly_n(n, d)?),
+            OpCol::ObjActor => put(
+                &mut self.cols.obj_actor,
+                MappedColumn::load_exactly_n(n, d)?,
+            ),
+            OpCol::ObjCtr => put(&mut self.cols.obj_ctr, Column::load_exactly_n(n, d)?),
+            OpCol::KeyStr => put(&mut self.cols.key_str, Column::load_exactly_n(n, d)?),
+            OpCol::IdActor => put(&mut self.cols.id_actor, MappedColumn::load_exactly_n(n, d)?),
+            OpCol::IdCtr => put(&mut self.cols.id_ctr, DeltaColumn::load_exactly_n(n, d)?),
+            OpCol::Insert => put(&mut self.cols.insert, PrefixColumn::load_exactly_n(n, d)?),
+            OpCol::Action => put(&mut self.cols.action, Column::load_exactly_n(n, d)?),
+            OpCol::ValueMeta => put(
+                &mut self.cols.value_meta,
+                PrefixColumn::load_exactly_n(n, d)?,
+            ),
+            OpCol::Value => {
+                let (raw, len) = take_raw(n, d)?;
+                put(&mut self.cols.value, (hexane::RawColumn::load(&raw)?, len))
+            }
+            OpCol::PredCount => put(&mut self.preds.count, PrefixColumn::load_exactly_n(n, d)?),
+            OpCol::PredActor => put(&mut self.preds.actor, Column::load_exactly_n(n, d)?),
+            OpCol::PredCtr => put(&mut self.preds.ctr, DeltaColumn::load_exactly_n(n, d)?),
+            OpCol::KeyActor => put(
+                &mut self.cols.key_actor,
+                MappedColumn::load_exactly_n(n, d)?,
+            ),
+            OpCol::KeyCtr => put(&mut self.cols.key_ctr, DeltaColumn::load_exactly_n(n, d)?),
             OpCol::Hint => hexane::DeltaColumn::<Option<i64>>::load_exactly_n(n, d)?.1,
-            OpCol::SuccCount => put(&mut self.succ_count, PrefixColumn::load_exactly_n(n, d)?),
-            OpCol::SuccActor => put(&mut self.succ_actor, Column::load_exactly_n(n, d)?),
-            OpCol::SuccCtr => put(&mut self.succ_ctr, DeltaColumn::load_exactly_n(n, d)?),
-            OpCol::Expand => put(&mut self.expand, Column::load_exactly_n(n, d)?),
-            OpCol::MarkName => put(&mut self.mark_name, Column::load_exactly_n(n, d)?),
+            OpCol::SuccCount => put(
+                &mut self.cols.succ_count,
+                PrefixColumn::load_exactly_n(n, d)?,
+            ),
+            OpCol::SuccActor => put(
+                &mut self.cols.succ_actor,
+                MappedColumn::load_exactly_n(n, d)?,
+            ),
+            OpCol::SuccCtr => put(&mut self.cols.succ_ctr, DeltaColumn::load_exactly_n(n, d)?),
+            OpCol::Expand => put(&mut self.cols.expand, Column::load_exactly_n(n, d)?),
+            OpCol::MarkName => put(&mut self.cols.mark_name, Column::load_exactly_n(n, d)?),
         })
     }
 
     fn total(&self, col: OpCol) -> usize {
         match col {
-            OpCol::ValueMeta => saturating_usize(self.value_meta.get_prefix(self.value_meta.len())),
-            OpCol::PredCount => saturating_usize(self.pred_count.get_prefix(self.pred_count.len())),
-            OpCol::SuccCount => saturating_usize(self.succ_count.get_prefix(self.succ_count.len())),
+            OpCol::ValueMeta => {
+                saturating_usize(self.cols.value_meta.get_prefix(self.cols.value_meta.len()))
+            }
+            OpCol::PredCount => {
+                saturating_usize(self.preds.count.get_prefix(self.preds.count.len()))
+            }
+            OpCol::SuccCount => {
+                saturating_usize(self.cols.succ_count.get_prefix(self.cols.succ_count.len()))
+            }
             col => unreachable!("{col:?} is not summed"),
         }
     }
@@ -194,7 +212,7 @@ impl ChangeColumns {
                 .ok_or(ParseError::Invalid("bad sequence number"))?;
             let max_op = u64::try_from(max_op)
                 .ok()
-                .filter(|m| *m <= u32::MAX.into())
+                .filter(|m| *m < u32::MAX.into())
                 .ok_or(ParseError::Invalid("bad max op"))?;
             let start_op = (max_op + 1)
                 .checked_sub(num_ops)
@@ -220,122 +238,86 @@ impl ChangeColumns {
         }
         Ok(out)
     }
+
+    /// Whether each member has its actor's previous one in its history. Only
+    /// for members that depend on nothing else.
+    fn check_actor_chains(&self, num_actors: usize) -> Result<(), ParseError> {
+        let deps: Vec<usize> = self.deps.iter().map(|d| d as usize).collect();
+        let mut ends = Vec::with_capacity(self.len() + 1);
+        ends.push(0);
+        for count in self.dep_count.iter() {
+            ends.push(ends[ends.len() - 1] + count.value as usize);
+        }
+        // Where the row of members before each starts, all in its history: with
+        // many actors, an actor's last may be far back.
+        let mut row_starts: Vec<usize> = Vec::with_capacity(self.len());
+        let mut latest = vec![None; num_actors];
+        let mut seen_by = vec![0; self.len()];
+        let mut pending = Vec::new();
+        for (member, actor) in self.actor.iter().enumerate() {
+            row_starts.push(match member.checked_sub(1) {
+                Some(last) if deps[ends[member]..ends[member + 1]].contains(&last) => {
+                    row_starts[last]
+                }
+                _ => member,
+            });
+            let Some(previous) = latest[usize::from(actor)].replace(member) else {
+                continue;
+            };
+            pending.push(member);
+            loop {
+                let Some(next) = pending.pop() else {
+                    return Err(ParseError::Invalid("a member skips its actor's last"));
+                };
+                if row_starts[next] <= previous {
+                    break;
+                }
+                for &dep in &deps[ends[next]..ends[next + 1]] {
+                    // Deps precede members, so no path leads on from before it.
+                    if dep >= previous && seen_by[dep] != member {
+                        seen_by[dep] = member;
+                        pending.push(dep);
+                    }
+                }
+            }
+            pending.clear();
+        }
+        Ok(())
+    }
+
+    /// Only for columns that have given [`Self::metadata`].
+    fn into_graph_columns(self) -> GraphColumns {
+        GraphColumns {
+            actors: self.actor.iter().collect(),
+            seq: self.seq.iter().map(|s| s as u32).collect(),
+            max_ops: self.max_op.iter().map(|m| m as u32).collect(),
+            deps_count: self.dep_count.iter().map(|c| c.value).collect(),
+            deps: self.deps.iter().map(|d| d as u32).collect(),
+            timestamps: self.timestamp,
+            messages: self.message,
+            extra_meta: self.extra_meta,
+            extra: self.extra,
+        }
+    }
 }
 
 impl OpColumns {
     pub(super) fn load(rows: usize, wire: &[u8], num_actors: usize) -> Result<Self, ParseError> {
-        let mut cols = Self::default();
-        wire::load_section(&wire::OP_COLS, rows, wire, &mut cols)?;
-        for column in [&cols.id_actor, &cols.pred_actor, &cols.succ_actor] {
-            check_actors(column.iter().runs().map(|r| Some(r.value)), num_actors)?;
+        let mut ops = Self::default();
+        wire::load_section(&wire::OP_COLS, rows, wire, &mut ops)?;
+        let cols = &ops.cols;
+        let preds = ops.preds.actor.iter().runs().map(|r| Some(r.value));
+        check_actors(preds, num_actors)?;
+        for column in [&cols.id_actor, &cols.succ_actor] {
+            check_actors(column.runs().map(|r| Some(r.value)), num_actors)?;
         }
         for column in [&cols.obj_actor, &cols.key_actor] {
-            check_actors(column.iter().runs().map(|r| r.value), num_actors)?;
+            check_actors(column.runs().map(|r| r.value), num_actors)?;
         }
-        Ok(cols)
-    }
-
-    fn len(&self) -> usize {
-        self.id_actor.len()
-    }
-
-    /// Every op of the members, with all its predecessors.
-    fn ops(&self) -> Result<Vec<OpBuilder<'_>>, ParseError> {
-        struct Delete<'a> {
-            obj: ObjId,
-            key: KeyRef<'a>,
-            pred: Vec<OpId>,
+        // Reads take this for the root, but indexes take it for another object.
+        if cols.obj_ctr.iter().runs().any(|r| r.value == Some(0)) {
+            return Err(ParseError::Invalid("the root object has an id"));
         }
-
-        fn ids<'a>(
-            actors: &'a hexane::Column<ActorIdx>,
-            counters: &'a hexane::DeltaColumn<u32>,
-        ) -> impl Iterator<Item = Result<OpId, ReadOpError>> + 'a {
-            actors
-                .iter()
-                .zip(counters.iter())
-                .map(|(a, c)| OpId::try_load(Some(a), Some(c.into())))
-        }
-
-        let mut external = ids(&self.pred_actor, &self.pred_ctr);
-        let mut succ = ids(&self.succ_actor, &self.succ_ctr);
-        let mut values = &self.value[..];
-        // every successor starts out as a delete, until its row turns up
-        let mut deletes: FxHashMap<OpId, Delete<'_>> = FxHashMap::default();
-        let mut ops = Vec::new();
-
-        let ids = self.id_actor.iter().zip(self.id_ctr.iter());
-        let objs = self.obj_actor.iter().zip(self.obj_ctr.iter());
-        let keys = self
-            .key_str
-            .iter()
-            .zip(self.key_actor.iter())
-            .zip(self.key_ctr.iter());
-        let actions = self.action.iter().zip(self.value_meta.iter());
-        let flags = self.insert.iter().zip(self.expand.iter());
-        let counts = self.pred_count.iter().zip(self.succ_count.iter());
-        let rows = ids
-            .zip(objs)
-            .zip(keys)
-            .zip(actions)
-            .zip(flags)
-            .zip(self.mark_name.iter())
-            .zip(counts);
-        for ((((((id, obj), key), (action, meta)), (insert, expand)), mark_name), counts) in rows {
-            let id = OpId::try_load(Some(id.0), Some(id.1.into()))?;
-            let obj = ObjId::try_load(obj.0, obj.1.map(i64::from))?;
-            let ((key_str, key_actor), key_ctr) = key;
-            let key = KeyRef::try_load(key_str, key_actor, key_ctr.map(i64::from))?;
-            let (raw, rest) = values.split_at(meta.value.length());
-            values = rest;
-            let (pred_count, succ_count) = counts;
-            let pred = external
-                .by_ref()
-                .take(pred_count.value as usize)
-                .collect::<Result<Vec<_>, _>>()?;
-            for s in succ.by_ref().take(succ_count.value as usize) {
-                deletes
-                    .entry(s?)
-                    .or_insert_with(|| Delete {
-                        obj,
-                        key: match insert {
-                            true => KeyRef::Seq(ElemId(id)),
-                            false => key.clone(),
-                        },
-                        pred: Vec::new(),
-                    })
-                    .pred
-                    .push(id);
-            }
-            let value = ScalarValue::from_raw(meta.value, raw)
-                .map_err(|_| ReadOpError::MissingValue("value"))?;
-            if action == Action::Increment
-                && !matches!(value, ScalarValue::Int(_) | ScalarValue::Uint(_))
-            {
-                return Err(ParseError::Invalid("an increment by a non-number"));
-            }
-            ops.push(OpBuilder {
-                id,
-                obj,
-                action,
-                key,
-                value,
-                insert,
-                expand,
-                mark_name: mark_name.map(Cow::Borrowed),
-                pred,
-            });
-        }
-        for op in &mut ops {
-            if let Some(d) = deletes.remove(&op.id) {
-                op.pred.extend(d.pred);
-                op.pred.sort_unstable();
-            }
-        }
-        ops.extend(deletes.into_iter().map(|(id, mut d)| {
-            d.pred.sort_unstable();
-            Op::del(id, d.obj, d.key).build(d.pred)
-        }));
         Ok(ops)
     }
 }
@@ -352,37 +334,59 @@ fn check_actors(
 
 const OPS_MISMATCH: ParseError = ParseError::Invalid("the ops are not those of the members");
 
-/// Checks that `ops` are exactly the ops the members say they have. Building
-/// the changes allocates what the metadata asks for and trusts that each op
-/// is there once.
-fn check_op_ids(
-    metadata: &[BuildChangeMetadata<'_>],
-    ops: &[OpBuilder<'_>],
-) -> Result<(), ParseError> {
+fn check_op_spans(metadata: &[BuildChangeMetadata<'_>]) -> Result<(), ParseError> {
     let mut spans: Vec<_> = metadata
         .iter()
         .map(|c| (c.actor, c.start_op, c.max_op))
         .collect();
     spans.sort_unstable();
-    if spans
+    match spans
         .windows(2)
         .any(|w| w[0].0 == w[1].0 && w[0].2 >= w[1].1)
     {
-        return Err(ParseError::Invalid("two members share an op id"));
+        true => Err(ParseError::Invalid("two members share an op id")),
+        false => Ok(()),
     }
-    let mut ids: Vec<_> = ops.iter().map(|o| (o.id.actor(), o.id.counter())).collect();
-    ids.sort_unstable();
-    let mut ids = ids.into_iter();
-    for (actor, start, max) in spans {
-        for counter in start..=max {
-            if ids.next() != Some((actor, counter)) {
-                return Err(OPS_MISMATCH);
-            }
+}
+
+/// The members of `changes` with their ops, the rows of `ops`, each passed to
+/// `check` first. If `hashing`, only the hashes are kept.
+fn collect<'a>(
+    changes: &'a ChangeColumns,
+    ops: &'a OpSet,
+    preds: &ExternalPreds,
+    hashing: bool,
+    mut check: impl FnMut(&Op<'a>) -> Result<(), ParseError>,
+) -> Result<ChangeCollector<'a>, ParseError> {
+    // before building rows, or members, that a few bytes may have claimed
+    let (rows, claimed) = (ops.len() as u64, changes.num_ops());
+    if rows > claimed || claimed > rows.saturating_add(ops.succ_entries() as u64) {
+        return Err(OPS_MISMATCH);
+    }
+    let metadata = changes.metadata()?;
+    check_op_spans(&metadata)?;
+    let mut collector = ChangeCollector::try_from_change_meta(metadata, &ops.actors)
+        .map_err(|e| ParseError::Rebuild(Box::new(e)))?;
+    if hashing {
+        collector = collector.hashing(true);
+    }
+    let mut counts = preds.count.iter();
+    let mut preds = preds.actor.iter().zip(preds.ctr.iter());
+    collector.process_ops_with(ops, |op, out| {
+        if op.action == Action::Increment
+            && !matches!(op.value, ScalarValue::Int(_) | ScalarValue::Uint(_))
+        {
+            return Err(ParseError::Invalid("an increment by a non-number"));
         }
-    }
-    match ids.next() {
-        Some(_) => Err(OPS_MISMATCH),
-        None => Ok(()),
+        let count = counts.next().map_or(0, |c| c.value as usize);
+        for (actor, ctr) in preds.by_ref().take(count) {
+            out.push(OpId::try_load(Some(actor), Some(ctr.into()))?);
+        }
+        check(op)
+    })?;
+    match collector.has_every_op() {
+        true => Ok(collector),
+        false => Err(OPS_MISMATCH),
     }
 }
 
@@ -390,25 +394,93 @@ impl BundleNext {
     /// The members, in topological order, each hash the bundle names having
     /// been checked against the change it names.
     pub(crate) fn to_changes(&self) -> Result<Vec<Change>, ParseError> {
-        // before building rows that a few bytes may have claimed
-        if self.ops.len() as u64 > self.changes.num_ops() {
-            return Err(OPS_MISMATCH);
-        }
-        let metadata = self.changes.metadata()?;
-        let ops = self.ops.ops()?;
-        check_op_ids(&metadata, &ops)?;
         let actors = ActorList::from_stored(self.actors.clone()).into_table()?;
-        let mut collector = ChangeCollector::try_from_change_meta(metadata, &actors)
+        let encoding = TextEncoding::platform_default();
+        let ops = OpSet::from_columns(self.ops.cols.clone(), actors, encoding);
+        let changes = collect(&self.changes, &ops, &self.ops.preds, false, |_| Ok(()))?
+            .unbundle(&self.deps)
             .map_err(|e| ParseError::Rebuild(Box::new(e)))?;
-        for op in ops {
-            collector.add(op);
-        }
-        let changes = collector
-            .unbundle(&actors, &self.deps)
-            .map_err(|e| ParseError::Rebuild(Box::new(e)))?;
-        if self.named.iter().any(|(i, h)| changes[*i].hash() != *h) {
-            return Err(ParseError::Invalid("a named hash is not its member's"));
-        }
+        check_hashes(&self.named, |i| changes[i].hash())?;
         Ok(changes)
+    }
+
+    /// The document whose whole history this is, every hash the bundle names
+    /// having been checked.
+    ///
+    /// Panics if the members depend on changes outside the bundle.
+    pub(crate) fn reconstruct(
+        self,
+        text_encoding: TextEncoding,
+        write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
+    ) -> Result<Automerge, ReconstructError> {
+        assert!(self.is_closed(), "not the whole of a history");
+        let OpColumns { cols, preds } = self.ops;
+        if !preds.ctr.is_empty() {
+            return Err(ParseError::Invalid("a predecessor that is not a member").into());
+        }
+        let actors = ActorList::from_stored(self.actors).into_table()?;
+        let ops = OpSet::from_columns(cols, actors, text_encoding);
+        let mut rows = RowCheck::new();
+        let collector = collect(&self.changes, &ops, &preds, true, |op| rows.check(op))?;
+        rows.finish()?;
+        self.changes.check_actor_chains(ops.actors.len())?;
+        let changes = collector.collect_hashes()?;
+        check_hashes(&self.named, |i| changes.hashes[i])?;
+        let columns = self.changes.into_graph_columns();
+        let graph = ChangeGraphCols::from_columns(columns, changes.heads.clone(), &ops.actors)?;
+        assemble(ops, graph, changes, write_frontier)
+    }
+}
+
+fn check_hashes(
+    named: &[(usize, ChangeHash)],
+    hash: impl Fn(usize) -> ChangeHash,
+) -> Result<(), ParseError> {
+    match named.iter().all(|(i, h)| hash(*i) == *h) {
+        true => Ok(()),
+        false => Err(ParseError::Invalid("a named hash is not its member's")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Members given as their actor and deps.
+    fn chains(members: &[(u32, &[i64])]) -> Result<(), String> {
+        let columns = ChangeColumns {
+            actor: members.iter().map(|(actor, _)| ActorIdx(*actor)).collect(),
+            dep_count: members.iter().map(|(_, deps)| deps.len() as u32).collect(),
+            deps: members
+                .iter()
+                .flat_map(|(_, deps)| *deps)
+                .copied()
+                .collect(),
+            ..Default::default()
+        };
+        columns.check_actor_chains(3).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_member_must_have_its_actors_previous_one_in_its_history() {
+        assert_eq!(chains(&[(0, &[]), (1, &[]), (0, &[0]), (1, &[1])]), Ok(()));
+        // through another actor's, and past one that leads elsewhere
+        let merged: &[(u32, &[i64])] = &[
+            (0, &[]),
+            (1, &[]),
+            (2, &[0, 1]),
+            (1, &[2]),
+            (2, &[2]),
+            (0, &[3, 4]),
+        ];
+        assert_eq!(chains(merged), Ok(()));
+
+        let skips = Err("a member skips its actor's last".to_string());
+        assert_eq!(chains(&[(1, &[]), (0, &[0]), (0, &[])]), skips);
+        assert_eq!(chains(&[(1, &[]), (0, &[0]), (0, &[0])]), skips);
+        assert_eq!(
+            chains(&[(0, &[]), (0, &[0]), (1, &[0]), (1, &[2]), (0, &[3])]),
+            skips
+        );
     }
 }

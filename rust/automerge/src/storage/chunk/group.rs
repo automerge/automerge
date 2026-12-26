@@ -9,6 +9,7 @@
 //! An unclassified tail is reported separately from the preceding group.
 //! Yielding a group does not establish that no trailing signatures were lost.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use crate::change::Change;
@@ -17,13 +18,14 @@ use crate::storage::chunk;
 use crate::storage::document::ReconstructError;
 use crate::storage::load::{
     Error as LoadError, LoadedChanges, LoadedGroup, LoadedGroupBody, LoadedGroups,
-    MarkOrderValidation,
+    MarkOrderValidation, VerificationMode,
 };
 use crate::storage::parse;
 use crate::storage::parse::Input;
 use crate::storage::signatures::{HashEntries, SignaturesChunk};
 use crate::storage::{Bundle, BundleNext, Chunk, ChunkType, Document, Header};
-use crate::types::TextEncoding;
+use crate::types::{ChangeHash, TextEncoding};
+use crate::{Author, Automerge};
 
 type GroupResult<'a> = Result<Option<ReadChunkGroup<'a>>, Error<'a>>;
 type Transition<'a> = ControlFlow<Output<'a>, AssemblyState<'a>>;
@@ -162,14 +164,34 @@ impl ChunkGroup<'_> {
     }
 }
 
+/// The whole of a document's history, in columns.
+pub(crate) enum Snapshot<'a> {
+    Document(Box<Document<'a>>),
+    Bundle(Box<BundleNext>),
+}
+
+impl Snapshot<'_> {
+    /// `mode` is only for document chunks: a bundle's hashes are always
+    /// checked.
+    pub(crate) fn reconstruct(
+        self,
+        mode: VerificationMode,
+        text_encoding: TextEncoding,
+        write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
+    ) -> Result<Automerge, ReconstructError> {
+        match self {
+            Self::Document(document) => document.reconstruct(mode, text_encoding, write_frontier),
+            Self::Bundle(bundle) => bundle.reconstruct(text_encoding, write_frontier),
+        }
+    }
+}
+
 /// The result of reading the first chunk group for document initialization.
 pub(crate) enum InitialLoad<T> {
     /// A document reconstructed from a snapshot.
-    Document(T),
+    Snapshot(T),
     /// Changes to apply to a newly created document.
     Changes(Vec<Change>),
-    /// A snapshot in the form of changes, which lack no dependency.
-    History(Vec<Change>),
 }
 
 /// A complete chunk group together with its starting position in the input.
@@ -185,11 +207,11 @@ pub(crate) struct ReadChunkGroup<'a> {
 }
 
 impl<'a> ReadChunkGroup<'a> {
-    /// Initialize from the first chunk group, using `from_document` to
+    /// Initialize from the first chunk group, using `from_snapshot` to
     /// reconstruct a document snapshot.
     ///
-    /// For a document body, invokes the callback and returns
-    /// [`InitialLoad::Document`]. For a change, compressed change, or bundle,
+    /// For a document, or a bundle that depends on nothing else, invokes the
+    /// callback and returns [`InitialLoad::Snapshot`]. For any other body,
     /// returns [`InitialLoad::Changes`] without invoking the callback.
     ///
     /// Consumes the group. Paired signatures are rejected, since this is the
@@ -201,7 +223,7 @@ impl<'a> ReadChunkGroup<'a> {
     /// reconstruction or bundle expansion fails.
     pub(crate) fn initialize_with<T, E>(
         self,
-        from_document: impl FnOnce(Document<'a>) -> Result<T, E>,
+        from_snapshot: impl FnOnce(Snapshot<'a>) -> Result<T, E>,
     ) -> Result<InitialLoad<T>, E>
     where
         E: From<LoadError>,
@@ -219,16 +241,18 @@ impl<'a> ReadChunkGroup<'a> {
                     .map_err(|e| LoadError::InvalidBundleChange(e.into()))?;
                 Ok(InitialLoad::Changes(changes))
             }
+            ChunkBody::BundleNext(bundle) if bundle.is_closed() => {
+                from_snapshot(Snapshot::Bundle(bundle)).map(InitialLoad::Snapshot)
+            }
             ChunkBody::BundleNext(bundle) => {
                 let changes = bundle
                     .to_changes()
                     .map_err(|e| LoadError::InvalidBundleChange(e.into()))?;
-                Ok(match bundle.is_closed() {
-                    true => InitialLoad::History(changes),
-                    false => InitialLoad::Changes(changes),
-                })
+                Ok(InitialLoad::Changes(changes))
             }
-            ChunkBody::Document(document) => from_document(document).map(InitialLoad::Document),
+            ChunkBody::Document(document) => {
+                from_snapshot(Snapshot::Document(Box::new(document))).map(InitialLoad::Snapshot)
+            }
         }
     }
 
@@ -823,7 +847,7 @@ mod tests {
         };
         assert!(matches!(
             read.initialize_with::<_, LoadError>(|_| Ok(42)),
-            Ok(InitialLoad::Document(42))
+            Ok(InitialLoad::Snapshot(42))
         ));
         let Some(Ok(read)) = ChunkGroupReader::new(Input::new(&bytes)).next() else {
             panic!("expected snapshot group");

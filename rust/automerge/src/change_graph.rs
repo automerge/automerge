@@ -9,9 +9,13 @@ use crate::actor::{ActorIndexed, ActorRefs, ActorRemoval, ActorShift, ActorTable
 use crate::storage::BundleMetadata;
 use crate::{
     author::{Author, Authors},
+    change::decode_author_footer,
     clock::{Clock, SeqClock},
     error::AutomergeError,
-    op_set2::{change::BuildChangeMetadata, ActorIdx, ValueMeta},
+    op_set2::{
+        change::{BuildChangeMetadata, CollectedHashes},
+        ActorIdx, ValueMeta,
+    },
     storage::columns::compression::Uncompressed,
     storage::columns::BadColumnLayout,
     storage::document::ReconstructError as LoadError,
@@ -58,6 +62,20 @@ pub(crate) struct ChangeGraph {
 }
 
 pub(crate) struct ChangeGraphCols(ChangeGraph);
+
+/// The columns a graph is loaded from, a row for each change.
+pub(crate) struct GraphColumns {
+    pub(crate) actors: Vec<ActorIdx>,
+    pub(crate) seq: Vec<u32>,
+    pub(crate) max_ops: Vec<u32>,
+    pub(crate) deps_count: Vec<u32>,
+    /// Each change's deps, as rows before its own.
+    pub(crate) deps: Vec<u32>,
+    pub(crate) timestamps: hexane::DeltaColumn<i64>,
+    pub(crate) messages: hexane::Column<Option<String>>,
+    pub(crate) extra_meta: hexane::PrefixColumn<ValueMeta>,
+    pub(crate) extra: Vec<u8>,
+}
 
 const CACHE_STEP: u32 = 16;
 
@@ -1248,43 +1266,46 @@ impl ChangeGraphCols {
 
     pub(crate) fn finalize(
         self,
-        changes: &[Change],
+        changes: CollectedHashes,
+        actor_table: &ActorTable,
         authors: &mut Authors,
     ) -> Result<ChangeGraph, LoadError> {
         let mut graph = self.0;
-        debug_assert_eq!(changes.len(), graph.len());
-        debug_assert!(graph.hashes.is_empty());
+        assert_eq!(changes.hashes.len(), graph.len());
 
         // The encoded change columns only contain each change's maximum op.
         // `load()` estimates op counts from dependencies, but that is ambiguous
         // for an isolated actor whose first change can start above counter 1.
-        // Reconstruction has the verified changes, so use their exact lengths.
-        graph.num_ops = changes.iter().map(|change| change.len() as u64).collect();
+        // Reconstruction counted the ops.
+        graph.num_ops = changes.num_ops.into_iter().collect();
 
-        for c in changes {
-            let hash = c.hash();
-            let idx = graph.hashes.len();
-            let node_idx = NodeIdx(idx as u32);
-            graph.nodes_by_hash.insert(hash, node_idx);
-            graph.hashes.push(hash);
-            if let Some(author) = c.author() {
+        for ((actor, seq), meta) in graph
+            .actors
+            .iter()
+            .zip(&graph.seq)
+            .zip(graph.extra_bytes_meta.iter())
+        {
+            let actor = usize::from(*actor);
+            let extra = &graph.extra_bytes_raw[meta.prefix() as usize..meta.total() as usize];
+            match decode_author_footer(extra) {
                 // Honest encoders only carry the author footer on seq=1; the
                 // apply path rejects anything else. Loading must reject it
                 // too: skipping the footer would leave the ops unattributed
                 // (so masking could never hide them) while Change::author
                 // still reports the author.
-                if c.seq() != 1 {
-                    return Err(LoadError::AuthorOnNonInitialSeq(
-                        c.seq(),
-                        c.actor_id().clone(),
-                    ));
+                Some(_) if *seq != 1 => {
+                    let actor = actor_table[actor].clone();
+                    return Err(LoadError::AuthorOnNonInitialSeq((*seq).into(), actor));
                 }
-                authors.assign_author(author.into_owned(), graph.actors[idx].into())?;
-            } else if c.seq() == 1 {
-                authors.assign_identity(None, graph.actors[idx].into())?;
+                Some(author) => authors.assign_author(author.into_owned(), actor)?,
+                None if *seq == 1 => authors.assign_identity(None, actor)?,
+                None => {}
             }
         }
 
+        let nodes = (0..).map(NodeIdx);
+        graph.nodes_by_hash = changes.hashes.iter().copied().zip(nodes).collect();
+        graph.hashes = changes.hashes;
         for n in 0..(graph.len() as u32) {
             if (n + 1) % CACHE_STEP == 0 {
                 graph.cache_clock(NodeIdx(n));
@@ -1300,26 +1321,58 @@ impl ChangeGraphCols {
     pub(crate) fn load(doc: &Document<'_>, actor_table: &ActorTable) -> Result<Self, LoadError> {
         use ids::*;
 
-        let num_actors = actor_table.len();
         let meta = doc.change_meta();
         let bytes = doc.change_bytes();
 
-        let actor_bytes = meta.bytes(ACTOR_COL_SPEC, bytes);
-        let seq_bytes = meta.bytes(SEQ_COL_SPEC, bytes);
-        let max_op_bytes = meta.bytes(MAX_OP_COL_SPEC, bytes);
-        let time_bytes = meta.bytes(TIME_COL_SPEC, bytes);
-        let message_bytes = meta.bytes(MESSAGE_COL_SPEC, bytes);
-        let deps_count_bytes = meta.bytes(DEPS_COUNT_COL_SPEC, bytes);
-        let deps_val_bytes = meta.bytes(DEPS_VAL_COL_SPEC, bytes);
-        let extra_meta_bytes = meta.bytes(EXTRA_META_COL_SPEC, bytes);
+        let actors: Vec<ActorIdx> =
+            hexane::try_decoder::<ActorIdx>(meta.bytes(ACTOR_COL_SPEC, bytes))?.collect();
+        let opts = hexane::LoadOpts::new().with_length(actors.len());
+        let deltas = |spec| hexane::DeltaDecoder::<u32>::try_new(meta.bytes(spec, bytes));
 
-        let extra_bytes_raw = meta.bytes(EXTRA_VAL_COL_SPEC, bytes).to_vec();
+        let columns = GraphColumns {
+            seq: deltas(SEQ_COL_SPEC)?.collect(),
+            max_ops: deltas(MAX_OP_COL_SPEC)?.collect(),
+            deps_count: hexane::try_decoder::<u32>(meta.bytes(DEPS_COUNT_COL_SPEC, bytes))?
+                .collect(),
+            deps: deltas(DEPS_VAL_COL_SPEC)?.collect(),
+            timestamps: hexane::DeltaColumn::load_with(
+                meta.bytes(TIME_COL_SPEC, bytes),
+                opts.with_fill(0i64),
+            )?,
+            messages: hexane::Column::load_with(
+                meta.bytes(MESSAGE_COL_SPEC, bytes),
+                opts.with_fill(None),
+            )?,
+            extra_meta: hexane::PrefixColumn::load_with(
+                meta.bytes(EXTRA_META_COL_SPEC, bytes),
+                opts,
+            )?,
+            extra: meta.bytes(EXTRA_VAL_COL_SPEC, bytes).to_vec(),
+            actors,
+        };
+        Self::from_columns(columns, doc.heads().iter().copied().collect(), actor_table)
+    }
 
-        let actors: ActorRefs<Vec<ActorIdx>> =
-            ActorRefs(hexane::try_decoder::<ActorIdx>(actor_bytes)?.collect());
-        let max_ops: Vec<u32> = hexane::DeltaDecoder::<u32>::try_new(max_op_bytes)?.collect();
+    pub(crate) fn from_columns(
+        columns: GraphColumns,
+        heads: BTreeSet<ChangeHash>,
+        actor_table: &ActorTable,
+    ) -> Result<Self, LoadError> {
+        use ids::*;
+
+        let GraphColumns {
+            actors,
+            seq,
+            max_ops,
+            deps_count,
+            deps,
+            timestamps,
+            messages,
+            extra_meta,
+            extra,
+        } = columns;
+        let num_actors = actor_table.len();
         let max_op = max_ops.iter().copied().max().unwrap_or(0);
-        let seq: Vec<u32> = hexane::DeltaDecoder::<u32>::try_new(seq_bytes)?.collect();
 
         if let Some(a) = actors.iter().copied().map(usize::from).max() {
             if a >= num_actors {
@@ -1328,14 +1381,6 @@ impl ChangeGraphCols {
         }
 
         let len = actors.len();
-        let opts = hexane::LoadOpts::new().with_length(len);
-
-        let timestamps = hexane::DeltaColumn::<i64>::load_with(time_bytes, opts.with_fill(0i64))?;
-        let messages =
-            hexane::Column::<Option<String>>::load_with(message_bytes, opts.with_fill(None))?;
-        let extra_bytes_meta =
-            hexane::PrefixColumn::<ValueMeta>::load_with(extra_meta_bytes, opts)?;
-
         if max_ops.len() != len {
             return Err(LoadError::InvalidColumnLength(MAX_OP_COL_SPEC));
         }
@@ -1360,9 +1405,7 @@ impl ChangeGraphCols {
 
         let mut parents = Vec::with_capacity(len);
         let mut edges = vec![];
-
-        let deps_count: Vec<u32> = hexane::try_decoder::<u32>(deps_count_bytes)?.collect();
-        let mut deps_val_iter = hexane::DeltaDecoder::<u32>::try_new(deps_val_bytes)?;
+        let mut deps = deps.into_iter();
 
         let mut num_ops_vec = Vec::with_capacity(len);
         for (i, d) in deps_count.iter().enumerate() {
@@ -1376,7 +1419,7 @@ impl ChangeGraphCols {
             parents.push(Some(EdgeIdx::new(edges.len())));
             let mut last_max_op = 0;
             for e in 0..d {
-                let dep = deps_val_iter
+                let dep = deps
                     .next()
                     .ok_or(LoadError::InvalidColumnLength(DEPS_VAL_COL_SPEC))?;
                 let target = NodeIdx(dep);
@@ -1392,8 +1435,6 @@ impl ChangeGraphCols {
         }
         let num_ops: hexane::Column<u64> = num_ops_vec.into_iter().collect();
 
-        let heads = doc.heads().iter().copied().collect();
-
         if parents.len() != len {
             return Err(LoadError::InvalidColumnLength(DEPS_COUNT_COL_SPEC));
         }
@@ -1407,7 +1448,7 @@ impl ChangeGraphCols {
         Ok(ChangeGraphCols(ChangeGraph {
             edges,
             hashes,
-            actors,
+            actors: ActorRefs(actors),
             parents,
             seq,
             max_ops,
@@ -1415,8 +1456,8 @@ impl ChangeGraphCols {
             num_ops,
             timestamps,
             messages,
-            extra_bytes_meta,
-            extra_bytes_raw,
+            extra_bytes_meta: extra_meta,
+            extra_bytes_raw: extra,
             heads,
             nodes_by_hash,
             clock_cache,
@@ -1484,53 +1525,49 @@ mod tests {
         assert_eq!(clock, expected_clock);
     }
 
-    /// A DOCUMENT chunk carrying an author footer on a seq!=1 change must
-    /// fail to load, exactly like the same change applied directly
-    /// (`AutomergeError::AuthorOnNonInitialSeq`). Skipping the footer would
-    /// leave the ops unattributed — unhideable by masking — while
-    /// `Change::author` still reports the author. Such bytes cannot be built
-    /// through the public API (both the encoder and the apply path enforce
-    /// the invariant), so the guard is pinned at the reconstruction level:
-    /// real document columns, with the forged footer spliced into the
-    /// decoded change list that `reconstruct` hands to `finalize`.
-    #[test]
-    fn finalize_rejects_author_footer_at_non_initial_seq() {
-        use crate::storage::{parse::Input, Chunk};
-        use crate::{Author, ExpandedChange};
+    /// The error in making a graph of `changes` from its columns.
+    fn finalize_error(changes: &[Change], authors: &mut Authors, actors: &ActorTable) -> LoadError {
+        let mut graph = ChangeGraph::new(actors);
+        graph.add_nodes(changes.iter().map(|c| (c, 0)));
+        let collected = CollectedHashes {
+            hashes: changes.iter().map(Change::hash).collect(),
+            num_ops: changes.iter().map(|c| c.len() as u64).collect(),
+            heads: BTreeSet::new(),
+        };
+        let graph = ChangeGraphCols(graph).finalize(collected, actors, authors);
+        graph.expect_err("the changes are malformed")
+    }
 
-        // A real two-change document from a single actor.
+    fn two_changes() -> (Vec<Change>, ActorTable) {
         let mut doc = AutoCommit::new();
         doc.put(ROOT, "k1", "v1").unwrap();
         doc.commit();
         doc.put(ROOT, "k2", "v2").unwrap();
         doc.commit();
-        let saved = doc.save();
-        let (_, chunk) = Chunk::parse(Input::new(&saved)).unwrap();
-        let Chunk::Document(document) = chunk else {
-            panic!("expected a document chunk");
-        };
-        let actors = document.actors().clone().into_table().unwrap();
-        let cols = ChangeGraphCols::load(&document, &actors).unwrap();
+        let changes = doc.get_changes(&[]);
+        let actors = ActorTable::from_actors([changes[0].actor_id().clone()]);
+        (changes, actors)
+    }
 
-        // Forge the seq=2 change: re-encode it with an author footer in
-        // extra_bytes, the same encoding transaction/inner.rs::extra_bytes
-        // writes (Footer::Author discriminant 1, then a LEB128 length).
-        let author = Author::try_from("ffff").unwrap();
-        let mut changes = doc.get_changes(&[]);
-        changes.sort_by_key(Change::seq);
-        assert_eq!(changes.len(), 2);
-        let mut expanded: ExpandedChange = (&changes[1]).into();
-        expanded.extra_bytes = vec![1, author.as_bytes().len() as u8];
-        expanded.extra_bytes.extend_from_slice(author.as_bytes());
-        let forged: Change = expanded.into();
-        assert_eq!(forged.seq(), 2);
-        assert!(forged.author().is_some());
-        let forged_changes = vec![changes[0].clone(), forged];
+    /// An author footer on a seq!=1 change must fail to load, exactly like
+    /// the same change applied directly
+    /// (`AutomergeError::AuthorOnNonInitialSeq`). Skipping the footer would
+    /// leave the ops unattributed, so unhideable by masking, while
+    /// `Change::author` still reports the author.
+    #[test]
+    fn finalize_rejects_author_footer_at_non_initial_seq() {
+        use crate::ExpandedChange;
 
-        let mut authors = Authors::new(&actors);
-        let err = cols
-            .finalize(&forged_changes, &mut authors)
-            .expect_err("an author footer at seq 2 must fail the load");
+        let (mut changes, actors) = two_changes();
+        // the encoding transaction/inner.rs::extra_bytes writes: the
+        // Footer::Author discriminant, then a LEB128 length
+        let mut forged: ExpandedChange = (&changes[1]).into();
+        forged.extra_bytes = vec![1, 2, 0xff, 0xff];
+        changes[1] = forged.into();
+        assert_eq!(changes[1].seq(), 2);
+        assert!(changes[1].author().is_some());
+
+        let err = finalize_error(&changes, &mut Authors::new(&actors), &actors);
         assert!(
             matches!(err, LoadError::AuthorOnNonInitialSeq(2, _)),
             "expected AuthorOnNonInitialSeq(2, _), got {err:?}"
@@ -1539,30 +1576,17 @@ mod tests {
 
     #[test]
     fn finalize_rejects_conflicting_initial_actor_identities() {
-        use crate::storage::{parse::Input, Chunk};
         use crate::ExpandedChange;
 
-        let mut doc = AutoCommit::new();
-        doc.put(ROOT, "one", 1).unwrap();
-        doc.commit();
-        doc.put(ROOT, "two", 2).unwrap();
-        doc.commit();
-        let saved = doc.save();
-        let (_, Chunk::Document(document)) = Chunk::parse(Input::new(&saved)).unwrap() else {
-            panic!("expected document");
-        };
-        let actors = document.actors().clone().into_table().unwrap();
-        let cols = ChangeGraphCols::load(&document, &actors).unwrap();
-        let mut changes = doc.get_changes(&[]);
-        changes.sort_by_key(Change::seq);
+        let (mut changes, actors) = two_changes();
         let mut forged: ExpandedChange = (&changes[1]).into();
         forged.seq = 1;
         forged.extra_bytes = vec![1, 1, 9];
         changes[1] = forged.into();
         let mut authors = Authors::new(&actors);
         assert!(matches!(
-            cols.finalize(&changes, &mut authors),
-            Err(LoadError::AuthorConflict(_))
+            finalize_error(&changes, &mut authors, &actors),
+            LoadError::AuthorConflict(_)
         ));
         assert!(
             authors.get_authors().is_empty(),

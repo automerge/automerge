@@ -160,6 +160,14 @@ where
         Ok(Self::from_logical(hexane::Column::load_with(data, opts)?))
     }
 
+    pub(crate) fn load_exactly_n(
+        n: usize,
+        data: &[u8],
+    ) -> Result<(Self, usize), hexane::PackError> {
+        let (col, len) = hexane::Column::load_exactly_n(n, data)?;
+        Ok((Self::from_logical(col), len))
+    }
+
     pub(crate) fn actor_map(&self) -> &Arc<ActorMap> {
         &self.map
     }
@@ -213,6 +221,11 @@ where
             iter: self.col.iter_range(range),
             map: &self.map,
         }
+    }
+
+    pub(crate) fn runs(&self) -> impl Iterator<Item = hexane::Run<T>> + '_ {
+        let mut iter = self.iter();
+        std::iter::from_fn(move || iter.next_run())
     }
 
     pub(crate) fn push(&mut self, value: T)

@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::Write;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::num::NonZero;
+use std::ops::Range;
 
 use super::super::types::{Action, ActorIdx};
 use super::super::ValueMeta;
@@ -16,11 +16,11 @@ use crate::author::Authors;
 use crate::change_graph::{ChangeGraph, ChangeGraphCols};
 use crate::error::AutomergeError;
 use crate::op_set2::change::{write_change_ops, GetHash};
-use crate::op_set2::op_set::{IndexBuilder, MarkOrderValidator};
+use crate::op_set2::op_set::MarkOrderValidator;
 use crate::storage::bundle::BundleChange;
 use crate::storage::change::{Change as StoredChange, Verified};
 use crate::storage::load::change_collector::Error;
-use crate::storage::{ChunkType, Header};
+use crate::storage::{hash_parts, ChunkType, Header};
 use crate::{
     change::Change,
     op_set2::{ChangeMetadata, KeyRef, Op, OpBuilder, OpSet, ReadOpError},
@@ -31,27 +31,15 @@ use crate::{
 #[error("out of memory")]
 pub(crate) struct OutOfMemory;
 
-// TODO: the most memory efficient version of the ChangeCollector
-// would consume a change_meta_iter and an op_iter and itself be an iterator
-// that emits Change's.  This iterator could then be fed into a
-// ChangeGraph::from_iter()
-//
-// change_iter would only be read from when an op is found with no associated
-// change builder.  When a change_builder gets its last op and is emitted
-//
-// As ChangeBuilders are only allocated as needed and freed when finished then
-// no aditional memory would need to be allocated if all ops in the document are
-// in change order.  As all objects are in change order and all ops within a
-// register are in change order, most ops should fit this pattern.
-//
-// The worst case scenario for this implementation would be the current memory usage
-
 pub(crate) struct ChangeCollector<'a> {
     mapper: ActorMapper<'a>,
     changes: Vec<BuildChangeMetadata<'a>>,
     pub(crate) builders: Vec<ChangeBuilder<'a>>,
     last: Option<(ObjId, KeyRef<'a>)>,
     preds: SmallHashMap<OpId, Vec<OpId>>,
+    hashing: Option<Box<HashCursor>>,
+    error: Option<Error>,
+    ops_added: u64,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -83,15 +71,19 @@ pub(crate) struct ChangeBuilder<'a> {
     seq: u64,
     change: usize,
     start_op: u64,
+    num_ops: u64,
+    received: u64,
     encoder: OpEncoderStrategy<'a>,
 }
 
 #[derive(Debug, Default)]
 enum OpEncoderStrategy<'a> {
+    #[default]
+    Unstarted,
     Ops(VecEncoder<'a>),
     Enc(Box<ProgressiveEncoder<'a>>),
-    #[default]
-    Null, // this can be removed if we can consume the builder on finnish
+    /// The encoding of a change after its dependency hashes, and its op count.
+    Tail(Box<[u8]>, u64),
 }
 
 impl<'a> OpEncoderStrategy<'a> {
@@ -99,7 +91,7 @@ impl<'a> OpEncoderStrategy<'a> {
         let ops_size = num_ops * size_of::<Option<OpBuilder<'_>>>();
         let enc_size = size_of::<ProgressiveEncoder<'_>>();
         if ops_size > enc_size {
-            Self::Enc(Box::new(ProgressiveEncoder::new(num_ops as u64)))
+            Self::Enc(Box::default())
         } else {
             Self::Ops(VecEncoder::new(num_ops as u64))
         }
@@ -116,68 +108,42 @@ impl<'a> OpEncoderStrategy<'a> {
         }
     }
 
-    fn num_ops(&self) -> u64 {
-        match self {
-            Self::Ops(v) => v.num_ops(),
-            Self::Enc(e) => e.num_ops,
-            Self::Null => 0,
-        }
-    }
-
-    fn add(&mut self, index: usize, op: OpBuilder<'a>) {
+    fn add(&mut self, index: usize, op: OpBuilder<'a>) -> Result<(), Error> {
         match self {
             Self::Ops(v) => v.add(index, op),
             Self::Enc(e) => e.add(index, op),
-            Self::Null => (),
+            Self::Unstarted => return Err(Error::InvalidState),
+            Self::Tail(..) => return Err(Error::DuplicateOp),
         }
+        Ok(())
     }
 
-    fn into_change_cols(
-        self,
-        change: &BuildChangeMetadata<'_>,
-        mapper: &mut ActorMapper<'_>,
-    ) -> Result<ChangeCols, Error> {
-        mapper.reset();
+    fn is_complete(&self, num_ops: u64) -> bool {
         match self {
-            Self::Ops(mut v) => v.finish(change, mapper),
-            Self::Enc(e) => Ok(e.finish(change, mapper)),
-            Self::Null => Err(Error::InvalidState),
+            Self::Ops(v) => v.data.iter().all(Option::is_some),
+            Self::Enc(e) => e.len as u64 == num_ops && e.stray.is_empty(),
+            Self::Unstarted => num_ops == 0,
+            Self::Tail(_, len) => *len == num_ops,
         }
     }
 
-    fn finish<G>(
+    fn into_tail(
         self,
         change: &BuildChangeMetadata<'_>,
-        graph: &G,
         mapper: &mut ActorMapper<'_>,
-    ) -> Result<StoredChange<'static, Verified>, Error>
-    where
-        G: GetHash,
-    {
-        let cols = self.into_change_cols(change, mapper)?;
-        let num_ops = cols.num_ops as usize;
+        mut data: Vec<u8>,
+    ) -> Result<ChangeTail, Error> {
+        mapper.reset();
+        let cols = match self {
+            Self::Ops(mut v) => v.finish(change, mapper)?,
+            Self::Enc(e) => e.finish(change, mapper),
+            Self::Unstarted | Self::Tail(..) => return Err(Error::InvalidState),
+        };
         let start_op = cols.start_op.unwrap_or(change.max_op + 1);
-        let ops_meta = cols.meta;
-        let col_data = cols.data;
-        let actor = cols.actor;
-        let other_actors = cols.other_actors;
 
-        let mut data = Vec::with_capacity(col_data.len());
+        data.reserve(cols.data.len() + change.extra.len() + 64);
 
-        leb128::write::unsigned(&mut data, change.deps.len() as u64).unwrap();
-
-        // FIXME missing value here is changes out of order error
-        let deps: Vec<_> = change
-            .deps
-            .iter()
-            .map(|i| graph.get_hash(*i as usize).unwrap())
-            .collect();
-
-        for hash in &deps {
-            data.write_all(hash.as_bytes()).unwrap();
-        }
-
-        length_prefixed_bytes(&actor, &mut data);
+        length_prefixed_bytes(&cols.actor, &mut data);
 
         leb128::write::unsigned(&mut data, change.seq).unwrap();
         leb128::write::unsigned(&mut data, start_op).unwrap();
@@ -185,60 +151,108 @@ impl<'a> OpEncoderStrategy<'a> {
 
         length_prefixed_bytes(change.message_str(), &mut data);
 
-        leb128::write::unsigned(&mut data, other_actors.len() as u64).unwrap();
+        leb128::write::unsigned(&mut data, cols.other_actors.len() as u64).unwrap();
 
-        for actor in other_actors.iter() {
+        for actor in cols.other_actors.iter() {
             length_prefixed_bytes(actor, &mut data);
         }
 
-        ops_meta.raw_columns().write(&mut data);
+        cols.meta.raw_columns().write(&mut data);
 
         let ops_data_start = data.len();
-        let ops_data = ops_data_start..(ops_data_start + col_data.len());
+        let ops_data = ops_data_start..(ops_data_start + cols.data.len());
 
-        data.extend(col_data);
+        data.extend(cols.data);
         let extra_bytes = data.len()..(data.len() + change.extra.len());
-        if !change.extra.is_empty() {
-            data.extend(change.extra.as_ref());
-        }
+        data.extend(change.extra.as_ref());
 
-        let header = Header::new(ChunkType::Change, &data);
+        Ok(ChangeTail {
+            data,
+            actor: cols.actor,
+            other_actors: cols.other_actors,
+            start_op,
+            ops_meta: cols.meta,
+            ops_data,
+            extra_bytes,
+            num_ops: cols.num_ops,
+        })
+    }
+}
 
-        let mut bytes = Vec::with_capacity(header.len() + data.len());
+/// What of a change can be written before its dependency hashes are known.
+struct ChangeTail {
+    data: Vec<u8>,
+    actor: ActorId,
+    other_actors: Vec<ActorId>,
+    start_op: u64,
+    ops_meta: crate::storage::change::ChangeOpsColumns,
+    ops_data: Range<usize>,
+    extra_bytes: Range<usize>,
+    num_ops: u64,
+}
+
+impl ChangeTail {
+    fn into_change(
+        self,
+        change: &BuildChangeMetadata<'_>,
+        deps: Vec<ChangeHash>,
+    ) -> StoredChange<'static, Verified> {
+        let header = Header::new(ChunkType::Change, &self.data);
+
+        let mut bytes = Vec::with_capacity(header.len() + self.data.len());
         header.write(&mut bytes);
-        bytes.extend(data);
+        bytes.extend(self.data);
 
-        let ops_data = shift_range(ops_data, header.len());
-        let extra_bytes = shift_range(extra_bytes, header.len());
+        let ops_data = shift_range(self.ops_data, header.len());
+        let extra_bytes = shift_range(self.extra_bytes, header.len());
 
-        Ok(StoredChange {
+        StoredChange {
             bytes: Cow::Owned(bytes),
             header,
             dependencies: deps,
-            actor,
-            other_actors,
+            actor: self.actor,
+            other_actors: self.other_actors,
             seq: change.seq,
-            start_op: NonZero::new(start_op).unwrap(),
+            start_op: NonZero::new(self.start_op).unwrap(),
             timestamp: change.timestamp,
             message: change.message.as_ref().map(|s| s.to_string()),
-            ops_meta,
+            ops_meta: self.ops_meta,
             ops_data,
             extra_bytes,
-            num_ops,
+            num_ops: self.num_ops as usize,
             _phantom: PhantomData,
-        })
+        }
     }
+}
+
+fn deps_prefix(
+    change: &BuildChangeMetadata<'_>,
+    graph: &impl GetHash,
+) -> Result<(Vec<u8>, Vec<ChangeHash>), Error> {
+    let deps: Vec<_> = change
+        .deps
+        .iter()
+        .map(|i| graph.get_hash(*i as usize).ok_or(Error::ChangesOutOfOrder))
+        .collect::<Result<_, _>>()?;
+    let mut data = Vec::with_capacity(1 + deps.len() * 32);
+    leb128::write::unsigned(&mut data, deps.len() as u64).unwrap();
+    for hash in &deps {
+        data.extend_from_slice(hash.as_bytes());
+    }
+    Ok((data, deps))
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VecEncoder<'a> {
     data: Vec<Option<OpBuilder<'a>>>,
+    has_duplicate: bool,
 }
 
 impl<'a> VecEncoder<'a> {
     fn new(num_ops: u64) -> Self {
         Self {
             data: vec![None; num_ops as usize],
+            has_duplicate: false,
         }
     }
 
@@ -247,16 +261,14 @@ impl<'a> VecEncoder<'a> {
         let mut data = Vec::new();
         data.try_reserve(num_ops).map_err(|_| OutOfMemory)?;
         data.extend(std::iter::repeat_n(None, num_ops));
-        Ok(Self { data })
-    }
-
-    fn num_ops(&self) -> u64 {
-        self.data.len() as u64
+        Ok(Self {
+            data,
+            has_duplicate: false,
+        })
     }
 
     fn add(&mut self, index: usize, op: OpBuilder<'a>) {
-        assert!(self.data[index].is_none());
-        self.data[index] = Some(op);
+        self.has_duplicate |= self.data[index].replace(op).is_some();
     }
 
     fn finish(
@@ -264,6 +276,9 @@ impl<'a> VecEncoder<'a> {
         change: &BuildChangeMetadata<'_>,
         mapper: &mut ActorMapper<'_>,
     ) -> Result<ChangeCols, Error> {
+        if self.has_duplicate {
+            return Err(Error::DuplicateOp);
+        }
         let start_pos = self.data.iter().position(|op| op.is_some()).unwrap_or(0);
         let ops = &self.data[start_pos..];
         if ops.iter().any(|o| o.is_none()) {
@@ -297,7 +312,6 @@ impl<'a> VecEncoder<'a> {
 pub(crate) struct ProgressiveEncoder<'a> {
     pub(crate) len: usize,
     pub(crate) start_op: Option<u64>,
-    pub(crate) num_ops: u64,
     actors: Vec<bool>,
     /// slot `i` holds op `len + i`; grown only while at least half full
     window: VecDeque<Option<OpBuilder<'a>>>,
@@ -323,13 +337,6 @@ pub(crate) struct ProgressiveEncoder<'a> {
 }
 
 impl<'a> ProgressiveEncoder<'a> {
-    fn new(num_ops: u64) -> Self {
-        ProgressiveEncoder {
-            num_ops,
-            ..Default::default()
-        }
-    }
-
     fn process_actor(&mut self, actor: usize) {
         if actor >= self.actors.len() {
             self.actors.resize(actor + 1, false);
@@ -546,28 +553,160 @@ impl<'a> ProgressiveEncoder<'a> {
 }
 
 impl<'a> ChangeBuilder<'a> {
-    pub(crate) fn finish<G>(
+    fn new(change: usize, meta: &BuildChangeMetadata<'_>) -> Self {
+        ChangeBuilder {
+            actor: meta.actor,
+            seq: meta.seq,
+            change,
+            start_op: meta.start_op,
+            num_ops: meta.num_ops() as u64,
+            received: 0,
+            encoder: OpEncoderStrategy::Unstarted,
+        }
+    }
+
+    fn max_op(&self) -> u64 {
+        self.start_op + self.num_ops - 1
+    }
+
+    fn start(&mut self) -> Result<(), Error> {
+        if matches!(self.encoder, OpEncoderStrategy::Unstarted) {
+            if self.received > 0 {
+                // hashed already, with an op for each of its ids
+                return Err(Error::DuplicateOp);
+            }
+            self.encoder = OpEncoderStrategy::try_new(self.num_ops as usize)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `op` was the change's last.
+    fn add(&mut self, op: OpBuilder<'a>) -> Result<bool, Error> {
+        self.start()?;
+        let index = (op.id.counter() - self.start_op) as usize;
+        self.encoder.add(index, op)?;
+        self.received += 1;
+        Ok(self.received == self.num_ops)
+    }
+
+    fn take_tail(
         &mut self,
         change: &BuildChangeMetadata<'_>,
-        graph: &G,
         mapper: &mut ActorMapper<'_>,
-    ) -> Result<StoredChange<'static, Verified>, Error>
-    where
-        G: GetHash,
-    {
-        let encoder = std::mem::take(&mut self.encoder);
-        encoder.finish(change, graph, mapper)
+        prefix: Vec<u8>,
+    ) -> Result<ChangeTail, Error> {
+        self.start()?;
+        std::mem::take(&mut self.encoder).into_tail(change, mapper, prefix)
     }
 
-    pub(crate) fn max_op(&self) -> u64 {
-        self.start_op + self.encoder.num_ops() - 1
+    fn finish(
+        &mut self,
+        change: &BuildChangeMetadata<'_>,
+        graph: &impl GetHash,
+        mapper: &mut ActorMapper<'_>,
+    ) -> Result<StoredChange<'static, Verified>, Error> {
+        let (prefix, deps) = deps_prefix(change, graph)?;
+        let tail = self.take_tail(change, mapper, prefix)?;
+        Ok(tail.into_change(change, deps))
+    }
+}
+
+struct HashCursor {
+    order: OrderCheck,
+    /// whether changes must have every op their metadata says they have
+    exact: bool,
+    collected: CollectedHashes,
+}
+
+#[derive(Default)]
+pub(crate) struct CollectedHashes {
+    pub(crate) hashes: Vec<ChangeHash>,
+    pub(crate) num_ops: Vec<u64>,
+    pub(crate) heads: BTreeSet<ChangeHash>,
+}
+
+impl HashCursor {
+    // Inlined, it slows the loop over the ops.
+    #[inline(never)]
+    fn hash(
+        &mut self,
+        change: &BuildChangeMetadata<'_>,
+        builder: &mut ChangeBuilder<'_>,
+        mapper: &mut ActorMapper<'_>,
+    ) -> Result<(), Error> {
+        self.order.check(change)?;
+        self.check_complete(builder)?;
+        let collected = &mut self.collected;
+        let (prefix, deps) = deps_prefix(change, &collected.hashes)?;
+        let (hash, num_ops) = match &builder.encoder {
+            OpEncoderStrategy::Tail(tail, num_ops) => {
+                let hash = hash_parts(ChunkType::Change, &[&prefix[..], tail]);
+                let num_ops = *num_ops;
+                builder.encoder = OpEncoderStrategy::Unstarted;
+                (hash, num_ops)
+            }
+            _ => {
+                let tail = builder.take_tail(change, mapper, prefix)?;
+                (hash_parts(ChunkType::Change, &[&tail.data]), tail.num_ops)
+            }
+        };
+        for dep in &deps {
+            collected.heads.remove(dep);
+        }
+        collected.heads.insert(hash);
+        collected.hashes.push(hash);
+        collected.num_ops.push(num_ops);
+        Ok(())
     }
 
-    pub(crate) fn add(&mut self, op: OpBuilder<'a>) {
-        let counter = op.id.counter();
-        let index = (counter - self.start_op) as usize;
+    fn encode_early(
+        &self,
+        change: &BuildChangeMetadata<'_>,
+        builder: &mut ChangeBuilder<'_>,
+        mapper: &mut ActorMapper<'_>,
+    ) -> Result<(), Error> {
+        // the few ops of a small one take less than its encoding
+        if matches!(builder.encoder, OpEncoderStrategy::Enc(_)) {
+            self.check_complete(builder)?;
+            let tail = builder.take_tail(change, mapper, Vec::new())?;
+            builder.encoder = OpEncoderStrategy::Tail(tail.data.into(), tail.num_ops);
+        }
+        Ok(())
+    }
 
-        self.encoder.add(index, op);
+    fn check_complete(&self, builder: &ChangeBuilder<'_>) -> Result<(), Error> {
+        if self.exact && !builder.encoder.is_complete(builder.num_ops) {
+            return Err(Error::MissingOps);
+        }
+        Ok(())
+    }
+}
+
+struct OrderCheck {
+    max_ops: Vec<u64>,
+    seq: Vec<u64>,
+}
+
+impl OrderCheck {
+    fn new(num_actors: usize) -> Self {
+        OrderCheck {
+            max_ops: vec![0; num_actors],
+            seq: vec![0; num_actors],
+        }
+    }
+
+    fn check(&mut self, change: &BuildChangeMetadata<'_>) -> Result<(), Error> {
+        let actor = change.actor;
+        let seq = self.seq.get_mut(actor).ok_or(Error::MissingActor)?;
+        *seq += 1;
+        if *seq != change.seq {
+            return Err(Error::ChangesOutOfOrder);
+        }
+        if change.start_op == 0 || change.max_op < self.max_ops[actor] {
+            return Err(Error::IncorrectMaxOp);
+        }
+        self.max_ops[actor] = change.max_op;
+        Ok(())
     }
 }
 
@@ -590,20 +729,47 @@ impl<'a> ChangeCollector<'a> {
         op_set: &'a OpSet,
         mark_order: &mut MarkOrderValidator,
     ) -> Result<(), ReadOpError> {
+        self.process_ops_with(op_set, |op, _| {
+            mark_order.process_op(op);
+            Ok(())
+        })
+    }
+
+    /// Calls `visit` with each op before adding it. `visit` may push preds that
+    /// the op set's successors don't show.
+    pub(crate) fn process_ops_with<E: From<ReadOpError>>(
+        &mut self,
+        op_set: &'a OpSet,
+        mut visit: impl FnMut(&Op<'a>, &mut Vec<OpId>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut iter = op_set.iter();
+        let mut other_preds = Vec::new();
 
         while let Some(op) = iter.try_next()? {
             let op_id = op.id;
             let op_succ = op.succ();
 
-            mark_order.process_op(&op);
-            self.process_op(op);
+            visit(&op, &mut other_preds)?;
+            self.process_op_with(op, &mut other_preds);
 
             for id in op_succ {
                 self.process_succ(op_id, id);
             }
         }
         Ok(())
+    }
+
+    /// Each op once.
+    pub(crate) fn has_every_op(&mut self) -> bool {
+        self.flush_deletes();
+        self.advance(true);
+        let claimed = self.changes.iter().map(|c| c.num_ops() as u64).sum::<u64>();
+        let is_complete = |b: &ChangeBuilder<'_>| b.encoder.is_complete(b.num_ops);
+        claimed == self.ops_added
+            && match self.hashing {
+                Some(_) => !matches!(self.error, Some(Error::MissingOps | Error::DuplicateOp)),
+                None => self.builders.iter().all(is_complete),
+            }
     }
 
     pub(crate) fn from_bundle_changes(
@@ -623,13 +789,7 @@ impl<'a> ChangeCollector<'a> {
             .try_reserve(changes.len())
             .map_err(|_| OutOfMemory)?;
         for (index, e) in changes.iter().enumerate() {
-            builders.push(ChangeBuilder {
-                actor: e.actor,
-                seq: e.seq,
-                change: index,
-                start_op: e.start_op,
-                encoder: OpEncoderStrategy::try_new(e.num_ops())?,
-            })
+            builders.push(ChangeBuilder::new(index, e));
         }
 
         builders.sort_unstable_by(|a, b| a.actor.cmp(&b.actor).then(a.seq.cmp(&b.seq)));
@@ -647,7 +807,21 @@ impl<'a> ChangeCollector<'a> {
             builders,
             last: None,
             preds: SmallHashMap::default(),
+            hashing: None,
+            error: None,
+            ops_added: 0,
         })
+    }
+
+    /// If `exact`, a change that lacks some of its ops is an error.
+    pub(crate) fn hashing(mut self, exact: bool) -> Self {
+        self.hashing = Some(Box::new(HashCursor {
+            order: OrderCheck::new(self.mapper.actors.len()),
+            exact,
+            collected: CollectedHashes::default(),
+        }));
+        self.advance(false);
+        self
     }
 
     pub(crate) fn from_change_meta(
@@ -797,31 +971,79 @@ impl<'a> ChangeCollector<'a> {
     }
 
     pub(crate) fn process_op(&mut self, op: Op<'a>) {
+        self.process_op_with(op, &mut Vec::new());
+    }
+
+    fn process_op_with(&mut self, op: Op<'a>, other_preds: &mut Vec<OpId>) {
         let next = Some((op.obj, op.elemid_or_key()));
         let flush = self.last != next;
 
-        self.process_op_internal(op, flush);
+        if flush {
+            self.flush_deletes();
+        }
+
+        let mut pred = self.preds.remove(&op.id).unwrap_or_default();
+        if !other_preds.is_empty() {
+            pred.append(other_preds);
+            pred.sort_unstable();
+        }
+
+        self.add(op.build(pred));
 
         if flush {
             self.last = next;
         }
     }
 
-    fn process_op_internal(&mut self, op: Op<'a>, flush: bool) {
-        if flush {
-            self.flush_deletes();
+    pub(crate) fn add(&mut self, op: OpBuilder<'a>) {
+        self.ops_added += 1;
+        let Some(index) = self.builders_index(op.id) else {
+            return;
+        };
+        match self.builders[index].add(op) {
+            Ok(false) => {}
+            Ok(true) => self.complete(index),
+            Err(e) => self.fail(e),
         }
-
-        let pred = self.preds.remove(&op.id).unwrap_or_default();
-
-        let op = op.build(pred);
-
-        self.add(op);
     }
 
-    pub(crate) fn add(&mut self, op: OpBuilder<'a>) {
-        if let Some(index) = self.builders_index(op.id) {
-            self.builders[index].add(op);
+    fn take_error(&mut self) -> Result<(), Error> {
+        self.error.take().map_or(Ok(()), Err)
+    }
+
+    fn fail(&mut self, error: Error) {
+        self.error.get_or_insert(error);
+    }
+
+    fn complete(&mut self, index: usize) {
+        let Some(cursor) = &self.hashing else {
+            return;
+        };
+        let builder = &mut self.builders[index];
+        if builder.change == cursor.collected.hashes.len() {
+            self.advance(false);
+        } else {
+            let change = &self.changes[builder.change];
+            if let Err(e) = cursor.encode_early(change, builder, &mut self.mapper) {
+                self.fail(e);
+            }
+        }
+    }
+
+    /// If `force`, hashes changes that still lack ops too.
+    fn advance(&mut self, force: bool) {
+        let Some(cursor) = &mut self.hashing else {
+            return;
+        };
+        while self.error.is_none() {
+            let Some(change) = self.changes.get(cursor.collected.hashes.len()) else {
+                break;
+            };
+            let builder = &mut self.builders[change.builder];
+            if !force && builder.received < builder.num_ops {
+                break;
+            }
+            self.error = cursor.hash(change, builder, &mut self.mapper).err();
         }
     }
 
@@ -842,31 +1064,19 @@ impl<'a> ChangeCollector<'a> {
 
     pub(crate) fn flush_deletes(&mut self) {
         if let Some((obj, key)) = self.last.take() {
-            for (id, pred) in &self.preds {
-                let op = Op::del(*id, obj, key.clone());
-                let op = op.build(pred.to_vec());
-                if let Some(index) = self.builders_index(op.id) {
-                    self.builders[index].add(op);
-                }
+            if self.preds.is_empty() {
+                return;
             }
-            self.preds.clear();
+            // Not drained: that takes time in proportion to the most it ever held.
+            for (id, pred) in std::mem::take(&mut self.preds) {
+                self.add(Op::del(id, obj, key.clone()).build(pred));
+            }
         }
     }
 
-    pub(crate) fn finish(self, change_graph: &ChangeGraph) -> Result<Vec<Change>, Error> {
-        self.finish_inner(change_graph, None)
-    }
-
-    fn finish_inner(
-        mut self,
-        graph: &ChangeGraph,
-        index: Option<&mut IndexBuilder>,
-    ) -> Result<Vec<Change>, Error> {
+    pub(crate) fn finish(mut self, graph: &ChangeGraph) -> Result<Vec<Change>, Error> {
         self.flush_deletes();
-
-        if let Some(i) = index {
-            i.flush()
-        }
+        self.take_error()?;
 
         let mut changes = Vec::with_capacity(self.changes.len());
 
@@ -885,12 +1095,9 @@ impl<'a> ChangeCollector<'a> {
         Ok(changes)
     }
 
-    pub(crate) fn unbundle(
-        mut self,
-        actors: &ActorTable,
-        deps: &[ChangeHash],
-    ) -> Result<Vec<Change>, Error> {
-        let num_actors = actors.len();
+    pub(crate) fn unbundle(mut self, deps: &[ChangeHash]) -> Result<Vec<Change>, Error> {
+        self.take_error()?;
+        let num_actors = self.mapper.actors.len();
         let num_changes = self.changes.len();
         let mut changes = Vec::with_capacity(num_changes);
 
@@ -908,57 +1115,28 @@ impl<'a> ChangeCollector<'a> {
         Ok(changes)
     }
 
-    pub(crate) fn collect(mut self, op_set: &OpSet) -> Result<CollectedChanges, Error> {
+    pub(crate) fn collect(mut self) -> Result<Vec<Change>, Error> {
         self.flush_deletes();
+        self.take_error()?;
 
-        let num_actors = op_set.actors.len();
-        let mut max_ops = vec![0; num_actors];
-        let mut seq = vec![0; num_actors];
+        let mut order = OrderCheck::new(self.mapper.actors.len());
         let mut changes = Vec::with_capacity(self.changes.len());
-        let mut heads = BTreeSet::new();
-
-        for change in self.changes.into_iter() {
-            let actor = change.actor;
-
-            if actor >= num_actors {
-                return Err(Error::MissingActor);
-            }
-
-            if seq[actor] + 1 != change.seq {
-                return Err(Error::ChangesOutOfOrder);
-            }
-
-            seq[actor] = change.seq;
-
-            let builder = change.builder;
-            let max_op = change.max_op;
-
-            if change.start_op == 0 || max_op < max_ops[actor] {
-                return Err(Error::IncorrectMaxOp);
-            }
-
-            max_ops[actor] = max_op;
-
-            let change = self.builders[builder].finish(&change, &changes, &mut self.mapper)?;
-
-            let hash = change.hash();
-
-            for dep in change.dependencies() {
-                heads.remove(dep);
-            }
-
-            heads.insert(hash);
-
-            changes.push(Change::from(change));
+        for change in &self.changes {
+            order.check(change)?;
+            let built = self.builders[change.builder].finish(change, &changes, &mut self.mapper)?;
+            changes.push(Change::from(built));
         }
-
-        Ok(CollectedChanges { changes, heads })
+        Ok(changes)
     }
-}
 
-pub(crate) struct CollectedChanges {
-    pub(crate) changes: Vec<Change>,
-    pub(crate) heads: BTreeSet<ChangeHash>,
+    /// Like [`Self::collect`], but without holding the changes. Panics unless
+    /// [`Self::hashing`] came before the ops.
+    pub(crate) fn collect_hashes(mut self) -> Result<CollectedHashes, Error> {
+        self.flush_deletes();
+        self.advance(true);
+        self.take_error()?;
+        Ok(self.hashing.expect("the changes were hashed").collected)
+    }
 }
 
 struct BundleDeps<'a> {

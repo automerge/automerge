@@ -7,7 +7,7 @@ use super::{parse, shift_range, ChunkType, Header, RawColumns};
 use crate::actor::ActorList;
 use crate::author::Authors;
 use crate::change_graph::{ChangeGraph, ChangeGraphCols};
-use crate::op_set2::change::{ChangeCollector, CollectedChanges, OutOfMemory};
+use crate::op_set2::change::{ChangeCollector, CollectedHashes, OutOfMemory};
 use crate::op_set2::op_set::MarkOrderValidator;
 use crate::op_set2::{OpSet, ReadOpError};
 use crate::storage::columns::compression::Uncompressed;
@@ -369,14 +369,14 @@ impl<'a> Document<'a> {
 
     fn verify_changes(
         &self,
-        cc: &CollectedChanges,
+        cc: &CollectedHashes,
         mode: VerificationMode,
     ) -> Result<(), ReconstructError> {
         if mode == VerificationMode::Check && !self.heads().iter().eq(cc.heads.iter()) {
             let expected_heads: BTreeSet<_> = self.heads().iter().cloned().collect();
             tracing::error!(?expected_heads, ?cc.heads, "mismatching heads");
             Err(ReconstructError::MismatchingHeads(MismatchedHeads {
-                changes: cc.changes.clone(),
+                num_changes: cc.hashes.len(),
                 expected_heads,
                 derived_heads: cc.heads.clone(),
             }))
@@ -391,29 +391,18 @@ impl<'a> Document<'a> {
         text_encoding: TextEncoding,
         write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
     ) -> Result<Automerge, ReconstructError> {
-        let mut op_set = OpSet::load(self, text_encoding)?;
+        let op_set = OpSet::load(self, text_encoding)?;
         let change_cols = ChangeGraphCols::load(self, &op_set.actors)?;
 
-        let indexes = op_set.build_indexes()?;
-
         let mut mark_order_validator = MarkOrderValidator::default();
-        let mut change_collector = ChangeCollector::try_new(&change_cols, &op_set)?;
+        let mut change_collector = ChangeCollector::try_new(&change_cols, &op_set)?.hashing(false);
         change_collector.process_ops(&op_set, &mut mark_order_validator)?;
 
-        let changes = change_collector.collect(&op_set)?;
+        let changes = change_collector.collect_hashes()?;
 
         self.verify_changes(&changes, mode)?;
 
-        op_set.set_indexes(indexes);
-
-        let mut authors = Authors::new(&op_set.actors);
-        let change_graph = change_cols.finalize(&changes.changes, &mut authors)?;
-
-        debug_assert_eq!(changes.changes.len(), change_graph.len());
-
-        debug_assert!(op_set.validate_top_index());
-
-        let doc = Automerge::from_parts(op_set, change_graph, authors, write_frontier);
+        let doc = assemble(op_set, change_cols, changes, write_frontier)?;
 
         if let Some(err) = mark_order_validator.take_error() {
             Err(ReconstructError::InvalidMarkOrderDoc {
@@ -435,7 +424,7 @@ impl<'a> Document<'a> {
         let mut mark_order = MarkOrderValidator::default();
         let mut change_collector = ChangeCollector::try_new(&change_cols, &op_set)?;
         change_collector.process_ops(&op_set, &mut mark_order)?;
-        let changes = change_collector.collect(&op_set)?.changes;
+        let changes = change_collector.collect()?;
         if let Some(err) = mark_order.take_error() {
             return Err(ReconstructError::InvalidMarkOrderChanges {
                 changes,
@@ -444,6 +433,30 @@ impl<'a> Document<'a> {
         }
         Ok(changes)
     }
+}
+
+/// The document made of `op_set` and `change_cols`, given the hashes
+/// of its changes.
+pub(crate) fn assemble(
+    mut op_set: OpSet,
+    change_cols: ChangeGraphCols,
+    changes: CollectedHashes,
+    write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
+) -> Result<Automerge, ReconstructError> {
+    let indexes = op_set.build_indexes()?;
+    op_set.set_indexes(indexes);
+
+    let mut authors = Authors::new(&op_set.actors);
+    let change_graph = change_cols.finalize(changes, &op_set.actors, &mut authors)?;
+
+    debug_assert!(op_set.validate_top_index());
+
+    Ok(Automerge::from_parts(
+        op_set,
+        change_graph,
+        authors,
+        write_frontier,
+    ))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -490,10 +503,12 @@ pub(crate) enum ReconstructError {
     },
     #[error(transparent)]
     OutOfMemory(#[from] OutOfMemory),
+    #[error(transparent)]
+    Bundle(#[from] super::bundle_next::ParseError),
 }
 
 pub(crate) struct MismatchedHeads {
-    changes: Vec<Change>,
+    num_changes: usize,
     expected_heads: BTreeSet<ChangeHash>,
     derived_heads: BTreeSet<ChangeHash>,
 }
@@ -501,7 +516,7 @@ pub(crate) struct MismatchedHeads {
 impl std::fmt::Debug for MismatchedHeads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MismatchedHeads")
-            .field("changes", &self.changes.len())
+            .field("changes", &self.num_changes)
             .field("expected_heads", &self.expected_heads)
             .field("derived_heads", &self.derived_heads)
             .finish()

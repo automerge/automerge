@@ -315,7 +315,7 @@ impl BundleStorage<'_, Verified> {
             collector.add(op);
         }
         let bundle = collector
-            .unbundle(&actors, &self.deps)
+            .unbundle(&self.deps)
             .map_err(|e| ParseError::Unbundle(Box::new(e)))?;
         Ok(bundle)
     }

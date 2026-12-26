@@ -17,10 +17,16 @@ pub(crate) mod batch;
 pub(crate) mod collector;
 pub(crate) mod manifold_ops;
 
-pub(crate) use collector::{BuildChangeMetadata, ChangeCollector, CollectedChanges, OutOfMemory};
+pub(crate) use collector::{BuildChangeMetadata, ChangeCollector, CollectedHashes, OutOfMemory};
 
 pub(crate) trait GetHash {
     fn get_hash(&self, index: usize) -> Option<ChangeHash>;
+}
+
+impl GetHash for Vec<ChangeHash> {
+    fn get_hash(&self, index: usize) -> Option<ChangeHash> {
+        self.get(index).copied()
+    }
 }
 
 impl GetHash for Vec<crate::Change> {

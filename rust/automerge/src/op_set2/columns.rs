@@ -16,23 +16,23 @@ use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
-pub(super) struct Columns {
-    pub(super) id_actor: MappedColumn<ActorIdx>,
-    pub(super) id_ctr: hexane::DeltaColumn<u32>,
-    pub(super) obj_actor: MappedColumn<Option<ActorIdx>>,
-    pub(super) obj_ctr: hexane::Column<Option<u32>>,
-    pub(super) key_actor: MappedColumn<Option<ActorIdx>>,
-    pub(super) key_ctr: hexane::DeltaColumn<Option<u32>>,
-    pub(super) key_str: hexane::Column<Option<String>>,
-    pub(super) succ_count: hexane::PrefixColumn<u32>,
-    pub(super) succ_actor: MappedColumn<ActorIdx>,
-    pub(super) succ_ctr: hexane::DeltaColumn<u32>,
-    pub(super) insert: hexane::PrefixColumn<bool>,
-    pub(super) action: hexane::Column<Action>,
-    pub(super) value_meta: hexane::PrefixColumn<ValueMeta>,
-    pub(super) value: hexane::RawColumn,
-    pub(super) mark_name: hexane::Column<Option<String>>,
-    pub(super) expand: hexane::Column<bool>,
+pub(crate) struct Columns {
+    pub(crate) id_actor: MappedColumn<ActorIdx>,
+    pub(crate) id_ctr: hexane::DeltaColumn<u32>,
+    pub(crate) obj_actor: MappedColumn<Option<ActorIdx>>,
+    pub(crate) obj_ctr: hexane::Column<Option<u32>>,
+    pub(crate) key_actor: MappedColumn<Option<ActorIdx>>,
+    pub(crate) key_ctr: hexane::DeltaColumn<Option<u32>>,
+    pub(crate) key_str: hexane::Column<Option<String>>,
+    pub(crate) succ_count: hexane::PrefixColumn<u32>,
+    pub(crate) succ_actor: MappedColumn<ActorIdx>,
+    pub(crate) succ_ctr: hexane::DeltaColumn<u32>,
+    pub(crate) insert: hexane::PrefixColumn<bool>,
+    pub(crate) action: hexane::Column<Action>,
+    pub(crate) value_meta: hexane::PrefixColumn<ValueMeta>,
+    pub(crate) value: hexane::RawColumn,
+    pub(crate) mark_name: hexane::Column<Option<String>>,
+    pub(crate) expand: hexane::Column<bool>,
     pub(super) index: Indexes,
 }
 
