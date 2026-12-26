@@ -1,7 +1,7 @@
 //! Update the change graph, heads, and author associations together.
 //!
-//! Borrow the matching document fields with [`History::new`], then record a
-//! change through [`History::update`]. The returned [`HistoryUpdate`] tells the
+//! Borrow the matching document fields with [`History::new`], then record
+//! changes through [`History::update`]. The returned [`HistoryUpdate`] tells the
 //! caller whether it must publish a resolved write-frontier boundary.
 
 use std::collections::HashSet;
@@ -49,31 +49,34 @@ impl<'a> History<'a> {
         }
     }
 
-    /// Record a change and report whether it resolves a pending boundary.
+    /// Record `changes` and report whether one resolves a pending boundary.
     ///
-    /// The actor must exist and dependencies must already be in the graph.
-    pub(super) fn update(&mut self, change: &Change) -> HistoryUpdate {
-        self.update_heads(change);
+    /// Their actors must exist and their dependencies come before them.
+    pub(super) fn update(&mut self, changes: &[&Change]) -> HistoryUpdate {
+        let with_actors: Vec<_> = changes
+            .iter()
+            .map(|change| {
+                let actor = self.actors.lookup(change.actor_id());
+                (
+                    *change,
+                    actor.expect("the change's actor is in the document"),
+                )
+            })
+            .collect();
+        self.graph.add_changes(&with_actors, self.authors);
 
-        let actor_index = self
-            .actors
-            .lookup(change.actor_id())
-            .expect("Change's actor not already in the document");
-
-        let hash = self
-            .graph
-            .add_change(change, actor_index, self.authors)
-            .expect("Change's deps should already be in the document");
-
-        self.attestation
-            .change_added(self.graph, self.authors, &hash);
+        for change in changes {
+            self.update_heads(change);
+            self.attestation
+                .change_added(self.graph, self.authors, &change.hash());
+        }
 
         // Report the boundary without publishing visibility before operations
         // have reached a consistent state.
-        if self.visibility.is_pending(&hash) {
-            HistoryUpdate::BoundaryResolved
-        } else {
-            HistoryUpdate::Unchanged
+        let resolves = |change: &&Change| self.visibility.is_pending(&change.hash());
+        match changes.iter().any(resolves) {
+            true => HistoryUpdate::BoundaryResolved,
+            false => HistoryUpdate::Unchanged,
         }
     }
 

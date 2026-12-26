@@ -487,6 +487,8 @@ pub(crate) enum ReconstructError {
     InvalidTimestamp(i64),
     #[error("max_op is lower than start_op")]
     InvalidMaxOp,
+    #[error("dependency on change {0}, which is not in the document")]
+    InvalidDep(u32),
     #[error("author provided for change with non-initial sequence number: {0}")]
     AuthorOnNonInitialSeq(u64, ActorId),
     #[error(transparent)]

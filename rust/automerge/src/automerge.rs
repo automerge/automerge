@@ -2165,7 +2165,7 @@ impl Automerge {
             &self.visibility,
             &mut self.attestation,
         )
-        .update(change);
+        .update(&[change]);
         let has_recorded_author = self
             .ops
             .actors

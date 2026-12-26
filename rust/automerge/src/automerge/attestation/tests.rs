@@ -426,7 +426,7 @@ fn signing_requests_omit_an_injected_non_local_change_with_the_local_author() {
         &doc.visibility,
         &mut doc.attestation,
     )
-    .update(&remote_change);
+    .update(&[&remote_change]);
 
     assert!(requested_hashes(&mut doc).is_empty());
     assert!(!doc.has_unpublished_changes());
@@ -470,7 +470,7 @@ fn a_local_commit_depending_on_injected_history_is_requested_but_never_publishes
         &doc.visibility,
         &mut doc.attestation,
     )
-    .update(&remote_change);
+    .update(&[&remote_change]);
 
     // Local signatures are requested even when publication is blocked by
     // injected history. The imported hash never becomes eligible.

@@ -20,28 +20,28 @@ use crate::{
     storage::columns::BadColumnLayout,
     storage::document::ReconstructError as LoadError,
     storage::{Columns, Document, RawColumn, RawColumns},
-    types::{is_valid_timestamp, OpId},
+    types::{is_valid_timestamp, OpId, SmallHashMap},
     Change, ChangeHash,
 };
 
-mod boundary_memo;
-use boundary_memo::BoundaryMemo;
 mod fragment;
 use fragment::FragmentCache;
 mod members;
 
 /// The graph of changes
 ///
-/// This is a sort of adjacency list based representation, except that instead of using linked
-/// lists, we keep all the edges and nodes in two vecs and reference them by index which plays nice
-/// with the cache
+/// Changes are nodes numbered in the order they were added, parents before children, and each of
+/// their properties is a column indexed by node.
 #[derive(Debug, Clone)]
 pub(crate) struct ChangeGraph {
-    edges: Vec<Edge>,
     hashes: Vec<ChangeHash>,
     /// Each change's actor, indexed by change.
     actors: ActorRefs<Vec<ActorIdx>>,
-    parents: Vec<Option<EdgeIdx>>,
+    /// Every change's parents, in node order.
+    parents: Vec<NodeIdx>,
+    /// Where each change's parents end in `parents`; they start where those of
+    /// the change before end.
+    parents_end: Vec<u32>,
     seq: Vec<u32>,
     /// A mapping from a [`NodeIdx`] to the maximum op-counter in a given
     /// commit.
@@ -53,11 +53,11 @@ pub(crate) struct ChangeGraph {
     extra_bytes_meta: hexane::PrefixColumn<ValueMeta>,
     extra_bytes_raw: Vec<u8>,
     heads: BTreeSet<ChangeHash>,
-    nodes_by_hash: HashMap<ChangeHash, NodeIdx>,
-    clock_cache: HashMap<NodeIdx, SeqClock>,
+    nodes_by_hash: SmallHashMap<ChangeHash, NodeIdx>,
+    /// The clock of every [`CACHE_STEP`]th change.
+    clock_cache: SmallHashMap<NodeIdx, SeqClock>,
     /// Each actor's changes, in `seq` order.
     seq_index: ActorIndexed<Vec<NodeIdx>>,
-    boundary_memo: BoundaryMemo,
     fragment_cache: FragmentCache,
 }
 
@@ -79,6 +79,17 @@ pub(crate) struct GraphColumns {
 
 const CACHE_STEP: u32 = 16;
 
+/// A copy of `clock`, in one of `spare` if there is any.
+fn copied(spare: &mut Vec<SeqClock>, clock: &SeqClock) -> SeqClock {
+    match spare.pop() {
+        Some(mut row) => {
+            row.copy_from(clock);
+            row
+        }
+        None => clock.clone(),
+    }
+}
+
 #[derive(Hash, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct NodeIdx(u32);
 
@@ -88,26 +99,6 @@ impl Add<usize> for NodeIdx {
     fn add(self, other: usize) -> Self {
         NodeIdx(self.0 + other as u32)
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct EdgeIdx(NonZeroU32);
-
-impl EdgeIdx {
-    fn new(value: usize) -> Self {
-        EdgeIdx(NonZeroU32::new(value as u32 + 1).unwrap())
-    }
-    fn get(&self) -> usize {
-        self.0.get() as usize - 1
-    }
-}
-
-#[derive(PartialEq, Debug, Clone)]
-struct Edge {
-    // Edges are always child -> parent so we only store the target, the child is implicit
-    // as you get the edge from the child
-    target: NodeIdx,
-    next: Option<EdgeIdx>,
 }
 
 /// The index of an actor if they are freshly inserted into the [`ChangeGraph`],
@@ -136,8 +127,7 @@ impl ChangeGraph {
     /// An empty graph tracking the actors in `actors`.
     pub(crate) fn new(actors: &ActorTable) -> Self {
         Self {
-            edges: Vec::new(),
-            nodes_by_hash: HashMap::new(),
+            nodes_by_hash: SmallHashMap::default(),
             hashes: Vec::new(),
             actors: ActorRefs::default(),
             max_ops: Vec::new(),
@@ -145,14 +135,14 @@ impl ChangeGraph {
             num_ops: hexane::Column::new(),
             seq: Vec::new(),
             parents: Vec::new(),
+            parents_end: Vec::new(),
             messages: hexane::Column::new(),
             timestamps: hexane::DeltaColumn::new(),
             extra_bytes_meta: hexane::PrefixColumn::new(),
             extra_bytes_raw: Vec::new(),
             heads: BTreeSet::new(),
-            clock_cache: HashMap::new(),
+            clock_cache: SmallHashMap::default(),
             seq_index: ActorIndexed::new(actors),
-            boundary_memo: BoundaryMemo::default(),
             fragment_cache: FragmentCache::new(actors),
         }
     }
@@ -346,16 +336,12 @@ impl ChangeGraph {
                 .is_some_and(|covered| u64::from(covered.get()) >= latest_seq)
     }
 
-    fn deps_iter(&self) -> impl Iterator<Item = NodeIdx> + '_ {
-        self.node_ids().flat_map(|n| self.parents(n))
-    }
-
     fn num_deps(&self) -> impl Iterator<Item = usize> + '_ {
-        self.node_ids().map(|n| self.parents(n).count())
+        self.node_ids().map(|n| self.parents(n).len())
     }
 
     fn node_ids(&self) -> impl Iterator<Item = NodeIdx> {
-        let end = self.hashes.len() as u32;
+        let end = self.len() as u32;
         (0..end).map(NodeIdx)
     }
 
@@ -374,8 +360,10 @@ impl ChangeGraph {
         let message = self.messages.save_to_unless(out, None);
 
         let num_deps = hexane::Encoder::<usize>::encode_to(out, self.num_deps());
-        let deps =
-            hexane::DeltaEncoder::<usize>::encode_to(out, self.deps_iter().map(|n| n.0 as usize));
+        let deps = hexane::DeltaEncoder::<usize>::encode_to(
+            out,
+            self.parents.iter().map(|n| n.0 as usize),
+        );
 
         // FIXME - we could eliminate this column if empty but meta isnt all null
         let meta = self.extra_bytes_meta.save_to(out);
@@ -832,7 +820,6 @@ impl ChangeGraph {
         self.messages.extend(iter.clone().map(|(c, _)| c.message()));
         self.extra_bytes_meta
             .extend(iter.clone().map(|(c, _)| ValueMeta::from(c.extra_bytes())));
-        self.parents.extend(std::iter::repeat_n(None, iter.len()));
         for (c, _) in iter {
             self.extra_bytes_raw.extend_from_slice(c.extra_bytes());
         }
@@ -968,30 +955,38 @@ impl ChangeGraph {
         })
     }
 
-    fn cache_fragments(&mut self) {
-        for n in 0..self.hashes.len() {
-            self.cache_fragment(NodeIdx(n as u32))
+    fn fill_caches(&mut self, from: usize) {
+        self.cache_clocks_from(from);
+        for n in from as u32..self.len() as u32 {
+            self.cache_fragment(NodeIdx(n));
         }
     }
 
-    /// Find maximal equal-or-higher-level strict ancestors of the head. This must
-    /// consult the change DAG, not the covering cache: a concurrent, higher-level
-    /// fragment may have removed an ancestor's standalone cache entry.
-    fn fragment_boundary(&mut self, head: NodeIdx, level: usize) -> Vec<NodeIdx> {
-        let graph = boundary_memo::Graph {
-            hashes: &self.hashes,
-            parents: &self.parents,
-            edges: &self.edges,
-        };
-        let hits = self.boundary_memo.first_hits(&graph, head, level);
-        let boundary = self.maximal_nodes(hits);
+    fn level(&self, node: NodeIdx) -> usize {
+        self.hashes[node.0 as usize].fragment_level()
+    }
+
+    /// The nearest strict ancestors of `head` at `level` or above, less those
+    /// in another's ancestry. `clock` is the clock of `head`.
+    fn fragment_boundary(&self, head: NodeIdx, clock: &SeqClock, level: usize) -> Vec<NodeIdx> {
+        // The nearest by each actor is enough: an actor's earlier changes are
+        // ancestors of its later ones.
+        let candidates = self.fragment_cache.leveled().filter_map(|(actor, nodes)| {
+            let covered = clock.get_for_actor(&actor)?.get();
+            let end = nodes.partition_point(|n| self.seq[n.0 as usize] <= covered);
+            nodes[..end]
+                .iter()
+                .rev()
+                .copied()
+                .find(|n| *n != head && self.level(*n) >= level)
+        });
+        let boundary = self.maximal_nodes(candidates.collect());
         #[cfg(feature = "slow_path_assertions")]
         assert_eq!(boundary, self.fragment_boundary_slow(head, level));
         boundary
     }
 
-    /// Read-only boundary discovery for historical reconstruction and checking
-    /// the memo. Never consult the compacted covering cache for boundaries.
+    #[cfg(feature = "slow_path_assertions")]
     fn fragment_boundary_slow(&self, head: NodeIdx, level: usize) -> Vec<NodeIdx> {
         let mut pending: Vec<_> = self.parents(head).collect();
         let mut seen = HashSet::new();
@@ -1000,7 +995,7 @@ impl ChangeGraph {
             if !seen.insert(node) {
                 continue;
             }
-            if self.hashes[node.0 as usize].fragment_level() >= level {
+            if self.level(node) >= level {
                 boundary.push(node);
             } else {
                 pending.extend(self.parents(node));
@@ -1010,103 +1005,114 @@ impl ChangeGraph {
     }
 
     fn cache_fragment(&mut self, head: NodeIdx) {
-        let hash = &self.hashes[head.0 as usize];
-        let level = hash.fragment_level();
+        let level = self.level(head);
         if level == 0 {
             return;
         }
-        let deps = self.fragment_boundary(head, level);
-        let candidate = self.fragment_cache.candidate(self, head, deps);
-        self.fragment_cache.install(candidate);
+        let candidate = self.fragment_cache.candidate(self, head, level);
+        let actor = self.actors[head.0 as usize].into();
+        self.fragment_cache.install(actor, candidate);
     }
 
-    pub(crate) fn add_change(
-        &mut self,
-        change: &Change,
-        actor: usize,
-        authors: &mut Authors,
-    ) -> Result<ChangeHash, MissingDep> {
-        let hash = change.hash();
+    /// Panics unless each change is its actor's next and comes after its deps.
+    pub(crate) fn add_changes(&mut self, changes: &[(&Change, usize)], authors: &mut Authors) {
+        let base = self.len();
+        self.add_nodes(changes.iter().copied());
+        for (i, (change, actor)) in changes.iter().enumerate() {
+            let (hash, actor) = (change.hash(), *actor);
+            let node_idx = NodeIdx((base + i) as u32);
 
-        if self.nodes_by_hash.contains_key(&hash) {
-            return Ok(hash);
+            self.max_op = std::cmp::max(self.max_op, change.max_op() as u32);
+            self.hashes.push(hash);
+            debug_assert!(!self.nodes_by_hash.contains_key(&hash));
+            self.nodes_by_hash.insert(hash, node_idx);
+            self.update_heads(change);
+
+            if change.seq() == 1 {
+                authors
+                    .assign_identity(change.author().map(Author::into_owned), actor)
+                    .expect("initial change must match the actor's author association");
+            } else {
+                assert!(change.author().is_none());
+            }
+
+            assert!(actor < self.seq_index.len());
+            assert_eq!(self.seq_index[actor].len() + 1, change.seq() as usize);
+            self.seq_index.as_mut_slice()[actor].push(node_idx);
+
+            self.parents
+                .extend(change.deps().iter().map(|h| self.nodes_by_hash[h]));
+            self.parents_end.push(self.parents.len() as u32);
         }
+        self.fill_caches(base);
+    }
 
-        for h in change.deps().iter() {
-            if !self.nodes_by_hash.contains_key(h) {
-                return Err(MissingDep(*h));
+    /// Caches the clock of every [`CACHE_STEP`]th change from `base` on.
+    ///
+    /// A row is kept only until its change's last child, so memory is bounded
+    /// by the graph's width. Costs a [`Self::calculate_clock`] for each parent
+    /// from before `base`.
+    fn cache_clocks_from(&mut self, base: usize) {
+        let cached = |n: usize| (n as u32 + 1).is_multiple_of(CACHE_STEP);
+        let Some(last) = (base..self.len()).rev().find(|n| cached(*n)) else {
+            return;
+        };
+        let mut children = vec![0u32; last + 1 - base];
+        let mut earlier = SmallHashMap::default();
+        for n in base..=last {
+            for parent in self.parents(NodeIdx(n as u32)) {
+                match (parent.0 as usize).checked_sub(base) {
+                    Some(row) => children[row] += 1,
+                    None => {
+                        earlier
+                            .entry(parent)
+                            .or_insert_with(|| self.calculate_clock([parent].into()));
+                    }
+                }
             }
         }
 
-        let node_idx = NodeIdx(self.hashes.len() as u32);
-
-        self.add_nodes([(change, actor)].into_iter());
-
-        self.max_op = std::cmp::max(self.max_op, change.max_op() as u32);
-        self.hashes.push(hash);
-        debug_assert!(!self.nodes_by_hash.contains_key(&hash));
-        self.nodes_by_hash.insert(hash, node_idx);
-        self.update_heads(change);
-
-        if change.seq() == 1 {
-            authors
-                .assign_identity(change.author().map(Author::into_owned), actor)
-                .expect("initial change must match the actor's author association");
-        } else {
-            assert!(change.author().is_none());
-        }
-
-        assert!(actor < self.seq_index.len());
-        assert_eq!(self.seq_index[actor].len() + 1, change.seq() as usize);
-        self.seq_index.as_mut_slice()[actor].push(node_idx);
-
-        for parent_hash in change.deps().iter() {
-            self.add_parent(node_idx, parent_hash);
-        }
-
-        if (node_idx + 1).0.is_multiple_of(CACHE_STEP) {
-            self.cache_clock(node_idx);
-        }
-
-        self.cache_fragment(node_idx);
-
-        Ok(hash)
-    }
-
-    fn cache_clock(&mut self, node_idx: NodeIdx) -> SeqClock {
-        let mut clock = self.fragment_cache.empty_clock();
-        let mut to_visit = BTreeSet::from([node_idx]);
-
-        self.calculate_clock_inner(&mut clock, &mut to_visit, CACHE_STEP as usize * 2);
-
-        for n in to_visit {
-            let sub = self.cache_clock(n);
-            SeqClock::merge(&mut clock, &sub);
-        }
-
-        self.clock_cache.insert(node_idx, clock.clone());
-
-        clock
-    }
-
-    fn add_parent(&mut self, child_idx: NodeIdx, parent_hash: &ChangeHash) {
-        debug_assert!(self.nodes_by_hash.contains_key(parent_hash));
-        let parent_idx = *self.nodes_by_hash.get(parent_hash).unwrap();
-        let new_edge_idx = EdgeIdx::new(self.edges.len());
-        self.edges.push(Edge {
-            target: parent_idx,
-            next: None,
-        });
-
-        let child = &mut self.parents[child_idx.0 as usize];
-        if let Some(edge_idx) = child {
-            let mut edge = &mut self.edges[edge_idx.get()];
-            while let Some(next) = edge.next {
-                edge = &mut self.edges[next.get()];
+        let empty = self.fragment_cache.empty_clock();
+        let mut rows: Vec<Option<SeqClock>> = vec![None; children.len()];
+        let mut spare: Vec<SeqClock> = Vec::new();
+        for n in base..=last {
+            let node = NodeIdx(n as u32);
+            let mut clock: Option<SeqClock> = None;
+            for parent in self.parents(node) {
+                let row = (parent.0 as usize).checked_sub(base);
+                if let Some(row) = row {
+                    children[row] -= 1;
+                    if children[row] == 0 {
+                        let last_use = rows[row].take().expect("a parent precedes its children");
+                        match &mut clock {
+                            Some(clock) => {
+                                SeqClock::merge(clock, &last_use);
+                                spare.push(last_use);
+                            }
+                            None => clock = Some(last_use),
+                        }
+                        continue;
+                    }
+                }
+                let shared = match row {
+                    Some(row) => rows[row].as_ref().expect("a parent precedes its children"),
+                    None => &earlier[&parent],
+                };
+                match &mut clock {
+                    Some(clock) => SeqClock::merge(clock, shared),
+                    None => clock = Some(copied(&mut spare, shared)),
+                }
             }
-            edge.next = Some(new_edge_idx);
-        } else {
-            *child = Some(new_edge_idx);
+            let mut clock = clock.unwrap_or_else(|| copied(&mut spare, &empty));
+            clock.include(self.actors[n].into(), self.clock_data_for(node));
+            if cached(n) {
+                self.clock_cache.insert(node, clock.clone());
+            }
+            if children[n - base] == 0 {
+                spare.push(clock);
+            } else {
+                rows[n - base] = Some(clock);
+            }
         }
     }
 
@@ -1118,22 +1124,16 @@ impl ChangeGraph {
         })
     }
 
-    fn parents(&self, node_idx: NodeIdx) -> impl Iterator<Item = NodeIdx> + '_ {
-        let mut edge_idx = self.parents[node_idx.0 as usize];
-        std::iter::from_fn(move || {
-            let this_edge_idx = edge_idx?;
-            let edge = &self.edges[this_edge_idx.get()];
-            edge_idx = edge.next;
-            Some(edge.target)
-        })
+    fn parents(&self, node_idx: NodeIdx) -> impl ExactSizeIterator<Item = NodeIdx> + '_ {
+        let i = node_idx.0 as usize;
+        let start = i.checked_sub(1).map_or(0, |prev| self.parents_end[prev]);
+        self.parents[start as usize..self.parents_end[i] as usize]
+            .iter()
+            .copied()
     }
 
     pub(crate) fn hash(&self, node: NodeIdx) -> ChangeHash {
         self.hashes[node.0 as usize]
-    }
-
-    fn level(&self, node: NodeIdx) -> usize {
-        self.hash(node).fragment_level()
     }
 
     pub(crate) fn nodes_within(&self, clock: &SeqClock) -> BTreeSet<NodeIdx> {
@@ -1190,40 +1190,26 @@ impl ChangeGraph {
 
     fn calculate_clock(&self, mut to_visit: BTreeSet<NodeIdx>) -> SeqClock {
         let mut clock = self.fragment_cache.empty_clock();
+        // The cached clocks merged so far: they account for all of a covered
+        // change's ancestors, not only for the change.
+        let mut covered = self.fragment_cache.empty_clock();
 
-        self.calculate_clock_inner(&mut clock, &mut to_visit, usize::MAX);
-
-        assert!(to_visit.is_empty());
-
-        clock
-    }
-
-    fn calculate_clock_inner(
-        &self,
-        clock: &mut SeqClock,
-        to_visit: &mut BTreeSet<NodeIdx>,
-        limit: usize,
-    ) {
-        let mut visited = BTreeSet::new();
-
-        while let Some(idx) = to_visit.pop_last() {
-            assert!(!visited.contains(&idx));
-            assert!(visited.len() <= self.hashes.len());
-            visited.insert(idx);
-
-            let actor = self.actors[idx.0 as usize];
-            let data = self.clock_data_for(idx);
-            clock.include(actor.into(), data);
-
-            if let Some(cached) = self.clock_cache.get(&idx) {
-                SeqClock::merge(clock, cached);
+        while let Some(node) = to_visit.pop_last() {
+            let actor = usize::from(self.actors[node.0 as usize]);
+            let seq = self.clock_data_for(node);
+            if covered.get_for_actor(&actor) >= seq.and_then(NonZeroU32::new) {
+                continue;
+            }
+            if let Some(cached) = self.clock_cache.get(&node) {
+                SeqClock::merge(&mut clock, cached);
+                SeqClock::merge(&mut covered, cached);
             } else {
-                to_visit.extend(self.parents(idx).filter(|p| !visited.contains(p)));
-                if visited.len() > limit {
-                    break;
-                }
+                clock.include(actor, seq);
+                to_visit.extend(self.parents(node));
             }
         }
+
+        clock
     }
 
     pub(crate) fn remove_ancestors(
@@ -1306,13 +1292,7 @@ impl ChangeGraphCols {
         let nodes = (0..).map(NodeIdx);
         graph.nodes_by_hash = changes.hashes.iter().copied().zip(nodes).collect();
         graph.hashes = changes.hashes;
-        for n in 0..(graph.len() as u32) {
-            if (n + 1) % CACHE_STEP == 0 {
-                graph.cache_clock(NodeIdx(n));
-            }
-        }
-
-        graph.cache_fragments();
+        graph.fill_caches(0);
 
         Ok(graph)
     }
@@ -1403,53 +1383,47 @@ impl ChangeGraphCols {
             seq_index.as_mut_slice()[actor].push(NodeIdx(i as u32));
         }
 
-        let mut parents = Vec::with_capacity(len);
-        let mut edges = vec![];
-        let mut deps = deps.into_iter();
-
-        let mut num_ops_vec = Vec::with_capacity(len);
-        for (i, d) in deps_count.iter().enumerate() {
-            let d = *d as usize;
-            if d == 0 {
-                num_ops_vec.push(max_ops[i] as u64);
-                parents.push(None);
-                continue;
-            }
-
-            parents.push(Some(EdgeIdx::new(edges.len())));
-            let mut last_max_op = 0;
-            for e in 0..d {
-                let dep = deps
-                    .next()
-                    .ok_or(LoadError::InvalidColumnLength(DEPS_VAL_COL_SPEC))?;
-                let target = NodeIdx(dep);
-                let next = EdgeIdx::new(edges.len() + 1);
-                let next = if e + 1 == d { None } else { Some(next) };
-                last_max_op = std::cmp::max(last_max_op, max_ops[dep as usize]);
-                edges.push(Edge { target, next })
-            }
-            if last_max_op > max_ops[i] {
-                return Err(LoadError::InvalidMaxOp);
-            }
-            num_ops_vec.push(max_ops[i] as u64 - last_max_op as u64);
-        }
-        let num_ops: hexane::Column<u64> = num_ops_vec.into_iter().collect();
-
-        if parents.len() != len {
+        if deps_count.len() != len {
             return Err(LoadError::InvalidColumnLength(DEPS_COUNT_COL_SPEC));
         }
 
+        let mut parents: Vec<NodeIdx> = deps.into_iter().map(NodeIdx).collect();
+        let mut parents_end = Vec::with_capacity(len);
+        let mut num_ops_vec = Vec::with_capacity(len);
+        let mut start = 0;
+        for (count, max_op) in deps_count.into_iter().zip(&max_ops) {
+            let mut last_max_op = 0;
+            let end = start + count as usize;
+            for dep in parents
+                .get(start..end)
+                .ok_or(LoadError::InvalidColumnLength(DEPS_VAL_COL_SPEC))?
+            {
+                let dep_max_op = max_ops
+                    .get(dep.0 as usize)
+                    .ok_or(LoadError::InvalidDep(dep.0))?;
+                last_max_op = std::cmp::max(last_max_op, *dep_max_op);
+            }
+            let num_ops = max_op
+                .checked_sub(last_max_op)
+                .ok_or(LoadError::InvalidMaxOp)?;
+            num_ops_vec.push(num_ops as u64);
+            parents_end.push(end as u32);
+            start = end;
+        }
+        parents.truncate(start);
+        let num_ops: hexane::Column<u64> = num_ops_vec.into_iter().collect();
+
         // blank - to be filled out later
-        let clock_cache = HashMap::default();
+        let clock_cache = SmallHashMap::default();
         let hashes = vec![];
-        let nodes_by_hash = HashMap::new();
+        let nodes_by_hash = SmallHashMap::default();
         let fragment_cache = FragmentCache::new(actor_table);
 
         Ok(ChangeGraphCols(ChangeGraph {
-            edges,
             hashes,
             actors: ActorRefs(actors),
             parents,
+            parents_end,
             seq,
             max_ops,
             max_op,
@@ -1462,7 +1436,6 @@ impl ChangeGraphCols {
             nodes_by_hash,
             clock_cache,
             seq_index,
-            boundary_memo: BoundaryMemo::default(),
             fragment_cache,
         }))
     }
@@ -1489,6 +1462,82 @@ mod tests {
     use super::*;
 
     mod filtered;
+
+    #[test]
+    fn cached_clocks_match_an_uncached_walk() {
+        let mut builder = TestGraphBuilder::new();
+        let actors: Vec<_> = (0..4).map(|_| builder.actor()).collect();
+        let mut last: Vec<_> = actors.iter().map(|a| builder.change(a, 1, &[])).collect();
+        for i in 0..60 {
+            let (a, b) = (i % 4, i * 7 % 3);
+            for _ in 0..i % 6 {
+                last[a] = builder.change(&actors[a], 1, &[last[a]]);
+            }
+            let deps: BTreeSet<_> = [last[a], last[b]].into();
+            last[b] = builder.change(&actors[b], 1, &Vec::from_iter(deps));
+        }
+        let graph = builder.build();
+
+        let mut uncached = graph.clone();
+        uncached.clock_cache.clear();
+        for base in [0, 1, 15, 16, 40, graph.len()] {
+            let mut swept = uncached.clone();
+            swept.cache_clocks_from(base);
+            let step = CACHE_STEP as usize;
+            assert_eq!(
+                swept.clock_cache.len(),
+                graph.len() / step - base / step,
+                "from {base}"
+            );
+            for n in 0..graph.len() as u32 {
+                let clock = uncached.calculate_clock([NodeIdx(n)].into());
+                assert_eq!(swept.calculate_clock([NodeIdx(n)].into()), clock);
+                if let Some(cached) = swept.clock_cache.get(&NodeIdx(n)) {
+                    assert_eq!(*cached, clock);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dep_outside_the_columns_is_refused() {
+        let actors = ActorTable::from_actors([ActorId::from([1u8])]);
+        let load = |dep| {
+            let columns = GraphColumns {
+                actors: vec![ActorIdx(0), ActorIdx(0)],
+                seq: vec![1, 2],
+                max_ops: vec![1, 2],
+                deps_count: vec![0, 1],
+                deps: vec![dep],
+                timestamps: [0, 0].into_iter().collect(),
+                messages: [None::<String>, None].into_iter().collect(),
+                extra_meta: [ValueMeta::from(&[][..]); 2].into_iter().collect(),
+                extra: vec![],
+            };
+            ChangeGraphCols::from_columns(columns, BTreeSet::new(), &actors)
+        };
+        assert!(load(0).is_ok());
+        assert!(matches!(load(2), Err(LoadError::InvalidDep(2))));
+    }
+
+    #[test]
+    fn deps_past_the_counts_are_dropped() {
+        let actors = ActorTable::from_actors([ActorId::from([1u8])]);
+        let columns = GraphColumns {
+            actors: vec![ActorIdx(0), ActorIdx(0)],
+            seq: vec![1, 2],
+            max_ops: vec![1, 2],
+            deps_count: vec![0, 1],
+            deps: vec![0, 1, 7],
+            timestamps: [0, 0].into_iter().collect(),
+            messages: [None::<String>, None].into_iter().collect(),
+            extra_meta: [ValueMeta::from(&[][..]); 2].into_iter().collect(),
+            extra: vec![],
+        };
+        let graph = ChangeGraphCols::from_columns(columns, BTreeSet::new(), &actors).unwrap();
+        assert_eq!(graph.0.parents, [NodeIdx(0)]);
+    }
+
     /// A witness is available only for an actor with no changes.
     #[test]
     fn fresh_actor_witnesses_only_actors_without_changes() {
@@ -1760,8 +1809,7 @@ mod tests {
             *seq = seq.checked_add(1).unwrap();
             let hash = change.hash();
             self.graph
-                .add_change(&change, actor_idx, &mut authors)
-                .unwrap();
+                .add_changes(&[(&change, actor_idx)], &mut authors);
             self.changes.push(change);
             hash
         }
@@ -1771,7 +1819,7 @@ mod tests {
             let mut graph = ChangeGraph::new(&self.actors);
             for change in &self.changes {
                 let actor_idx = self.index(change.actor_id());
-                graph.add_change(change, actor_idx, &mut authors).unwrap();
+                graph.add_changes(&[(change, actor_idx)], &mut authors);
             }
             graph
         }

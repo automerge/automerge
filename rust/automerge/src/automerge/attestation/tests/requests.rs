@@ -43,7 +43,7 @@ fn inject_applied_change(doc: &mut Automerge, change: &Change, actor: ActorId) {
         &doc.visibility,
         &mut doc.attestation,
     )
-    .update(change);
+    .update(&[change]);
 }
 
 #[test]

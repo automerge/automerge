@@ -193,8 +193,9 @@ impl<'a> Members<'a> {
             to.actor.append(graph.actors[i]);
             to.seq.append(graph.seq[i].into());
             to.max_op.append(graph.max_ops[i].into());
-            to.dep_count.append(graph.parents(*n).count() as u32);
-            for dep in graph.parents(*n) {
+            let deps = graph.parents(*n);
+            to.dep_count.append(deps.len() as u32);
+            for dep in deps {
                 let place = self.place(dep).expect("the history is closed");
                 to.deps.append(place as i64);
             }

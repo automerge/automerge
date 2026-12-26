@@ -40,6 +40,11 @@ impl SeqClock {
         Self(ActorIndexed::new_like(&self.0))
     }
 
+    /// Panics unless `other` covers the same actors.
+    pub(crate) fn copy_from(&mut self, other: &Self) {
+        self.0.as_mut_slice().copy_from_slice(&other.0);
+    }
+
     /// Derive a [`Clock`] over the same actors, mapping each actor's `seq`
     /// to an op counter with `f`.
     pub(crate) fn map_to_clock(
@@ -72,9 +77,7 @@ impl SeqClock {
 
     pub(crate) fn merge(a: &mut Self, b: &Self) {
         for (a, b) in std::iter::zip(a.0.as_mut_slice().iter_mut(), b.0.iter()) {
-            if *a < *b {
-                *a = *b;
-            }
+            *a = (*a).max(*b);
         }
     }
 

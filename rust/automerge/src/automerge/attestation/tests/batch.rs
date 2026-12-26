@@ -91,7 +91,7 @@ fn graft_applied_change(receiver: &mut Automerge, source: &Automerge, hash: &Cha
         &receiver.visibility,
         &mut receiver.attestation,
     )
-    .update(&change);
+    .update(&[&change]);
 }
 
 #[test]

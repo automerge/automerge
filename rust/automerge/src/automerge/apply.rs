@@ -239,21 +239,16 @@ impl Automerge {
         // Mark whether a pending boundary has been resolved by any of the
         // incoming changes. If resolved is true, the mask is published after
         // the op set is consistent again.
-        let resolved = {
-            let mut history = History::new(
-                &mut self.change_graph,
-                &mut self.deps,
-                &mut self.authors,
-                &self.ops.actors,
-                &self.visibility,
-                &mut self.attestation,
-            );
-            let mut resolved = false;
-            for change in batch.changes() {
-                resolved |= matches!(history.update(change), HistoryUpdate::BoundaryResolved);
-            }
-            resolved
-        };
+        let history = History::new(
+            &mut self.change_graph,
+            &mut self.deps,
+            &mut self.authors,
+            &self.ops.actors,
+            &self.visibility,
+            &mut self.attestation,
+        )
+        .update(batch.changes());
+        let resolved = matches!(history, HistoryUpdate::BoundaryResolved);
 
         let into_empty = self.ops.len() == 0;
         if let Some(batch_ops) = batch_ops {
