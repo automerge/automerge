@@ -4,6 +4,7 @@ use crate::storage::{parse, Header};
 use crate::types::{ActorId, ChangeHash};
 
 mod changes;
+mod held;
 mod hint;
 mod ops;
 mod read;
@@ -11,7 +12,7 @@ mod read;
 mod row_tests;
 mod rows;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod walk;
 mod wire;
 mod write;
@@ -20,9 +21,12 @@ pub(crate) use changes::ChangeWriter;
 pub(crate) use ops::{OpWriter, UsedActors};
 #[cfg(test)]
 pub(crate) use read::reopen_unchecked;
-pub(crate) use write::{encode_each, encode_history, hashes_to_name};
+pub(crate) use read::OpColumns;
+pub(crate) use write::{encode_each, encode_history, gather, gather_ops, hashes_to_name};
 
 const HASH: usize = 32;
+
+type ActorSeq = (ActorId, u64);
 
 /// A type-5 chunk: a set of changes in columnar form, for documents that do
 /// not keep every change's hash.
@@ -51,8 +55,9 @@ pub(crate) struct BundleNext {
     /// `(member index, hash)`, the signed ones first.
     named: Vec<(usize, ChangeHash)>,
     changes: read::ChangeColumns,
-    ops: read::OpColumns,
+    ops: OpColumns,
     deps: Vec<ChangeHash>,
+    dep_ids: Vec<ActorSeq>,
     signatures: Option<HashEntries>,
 }
 
@@ -98,8 +103,8 @@ impl BundleNext {
         let (rows, wire) = c.section()?;
         let changes = read::ChangeColumns::load(rows, &wire, actors.len())?;
         let (rows, wire) = c.section()?;
-        let ops = read::OpColumns::load(rows, &wire, actors.len())?;
-        let mut deps = match c.0.is_empty() {
+        let ops = OpColumns::load(rows, wire.into_owned(), actors.len())?;
+        let mut external = match c.0.is_empty() {
             true => Vec::new(),
             false => {
                 let external = c.external(&actors)?;
@@ -123,10 +128,11 @@ impl BundleNext {
         }
 
         let (num_deps, is_head) = changes.deps_and_heads(named.len())?;
-        if num_deps > deps.len() {
+        if num_deps > external.len() {
             return Err(ParseError::Invalid("dep index out of range"));
         }
-        deps.truncate(num_deps);
+        external.truncate(num_deps);
+        let (dep_ids, deps) = external.into_iter().unzip();
         check_named(&named, signatures.len(), is_head)?;
         let signatures = (!signatures.is_empty())
             .then(|| HashEntries::canonicalize(named.iter().map(|(_, h)| *h).zip(signatures)))
@@ -139,8 +145,26 @@ impl BundleNext {
             changes,
             ops,
             deps,
+            dep_ids,
             signatures,
         })
+    }
+
+    /// The hashes that a bundle names, heads included, read from the `data`
+    /// of its chunk without the columns. `None` if it has signatures or this
+    /// much of it is malformed.
+    pub(crate) fn peek_named(data: &[u8]) -> Option<Vec<ChangeHash>> {
+        let mut c = Cursor(data);
+        let actors = c.actors().ok()?;
+        let named = c.named().ok()?;
+        for _ in 0..2 {
+            c.skip_section().ok()?;
+        }
+        if !c.0.is_empty() {
+            c.external(&actors).ok()?;
+        }
+        let is_whole = c.0.is_empty() && !named.is_empty();
+        is_whole.then(|| named.into_iter().map(|(_, hash)| hash).collect())
     }
 
     /// Whether the bundle whose content is `data` depends on nothing outside
@@ -164,6 +188,45 @@ impl BundleNext {
     /// The hashes the members depend on but the bundle does not carry.
     pub(crate) fn deps(&self) -> &[ChangeHash] {
         &self.deps
+    }
+
+    pub(crate) fn dep_ids(&self) -> impl Iterator<Item = (&ActorId, u64, ChangeHash)> {
+        let ids = self.dep_ids.iter().zip(&self.deps);
+        ids.map(|((actor, seq), hash)| (actor, *seq, *hash))
+    }
+
+    pub(crate) fn num_changes(&self) -> usize {
+        self.changes.len()
+    }
+
+    pub(crate) fn num_ops(&self) -> u64 {
+        self.changes.num_ops()
+    }
+
+    pub(crate) fn actors(&self) -> &[ActorId] {
+        &self.actors
+    }
+
+    /// Each actor that has a member, with the sequence number of its first.
+    pub(crate) fn first_seqs(&self) -> impl Iterator<Item = (&ActorId, u64)> {
+        let mut first = vec![None; self.actors.len()];
+        for (actor, seq) in self.changes.ids() {
+            first[actor].get_or_insert(seq);
+        }
+        std::iter::zip(&self.actors, first).filter_map(|(actor, seq)| Some((actor, seq?)))
+    }
+
+    /// Whether the bundle has or builds on a change of `actor` from `seq` on.
+    pub(crate) fn refers_to(&self, actor: &ActorId, seq: u64) -> bool {
+        let is_after = |(a, s): (usize, u64)| s >= seq && self.actors[a] == *actor;
+        let is_known = self.actors.binary_search(actor).is_ok();
+        (is_known && self.changes.ids().any(is_after))
+            || self.dep_ids.iter().any(|(a, s)| *s >= seq && a == actor)
+    }
+
+    /// The hashes the bundle names, with their members' places.
+    pub(crate) fn named(&self) -> &[(usize, ChangeHash)] {
+        &self.named
     }
 
     /// The hashes the bundle names, which include those of all its heads.
@@ -293,9 +356,8 @@ impl<'a> Cursor<'a> {
         Ok((rows, inflated.into()))
     }
 
-    /// The external hashes. The change ids that come with them are for
-    /// documents that lack hashes, and only checked for form.
-    fn external(&mut self, actors: &[ActorId]) -> Result<Vec<ChangeHash>, ParseError> {
+    /// Each external hash, with its change's id.
+    fn external(&mut self, actors: &[ActorId]) -> Result<Vec<(ActorSeq, ChangeHash)>, ParseError> {
         let n = self.count(HASH)?;
         if n == 0 {
             return Ok(Vec::new());
@@ -308,6 +370,12 @@ impl<'a> Cursor<'a> {
         if actor_indexes.iter().any(|a| *a >= num_actors) || seqs.iter().any(|s| *s <= 0) {
             return Err(ParseError::Invalid("bad external change id"));
         }
-        self.hashes(n)
+        let actor = |i: u64| match actors.get(i as usize) {
+            Some(actor) => actor.clone(),
+            None => missing[i as usize - actors.len()].clone(),
+        };
+        let actors = actor_indexes.into_iter().map(actor);
+        let ids = actors.zip(seqs.into_iter().map(|seq| seq as u64));
+        Ok(ids.zip(self.hashes(n)?).collect())
     }
 }

@@ -33,29 +33,29 @@ const MARK_NAME_COL_ID: ColumnId = ColumnId::new(10);
 const HINT_COL_ID: ColumnId = ColumnId::new(12);
 
 #[rustfmt::skip]
-mod specs {
+pub(crate) mod specs {
     use super::*;
 
-    pub(super) const OBJ_ACTOR:  ColumnSpec = ColumnSpec::new_actor(OBJ_COL_ID);
-    pub(super) const OBJ_CTR:    ColumnSpec = ColumnSpec::new_integer(OBJ_COL_ID);
-    pub(super) const KEY_ACTOR:  ColumnSpec = ColumnSpec::new_actor(KEY_COL_ID);
-    pub(super) const KEY_CTR:    ColumnSpec = ColumnSpec::new_delta(KEY_COL_ID);
-    pub(super) const KEY_STR:    ColumnSpec = ColumnSpec::new_string(KEY_COL_ID);
-    pub(super) const ID_ACTOR:   ColumnSpec = ColumnSpec::new_actor(ID_COL_ID);
-    pub(super) const ID_CTR:     ColumnSpec = ColumnSpec::new_delta(ID_COL_ID);
-    pub(super) const INSERT:     ColumnSpec = ColumnSpec::new_boolean(INSERT_COL_ID);
-    pub(super) const ACTION:     ColumnSpec = ColumnSpec::new_integer(ACTION_COL_ID);
-    pub(super) const VALUE_META: ColumnSpec = ColumnSpec::new_value_metadata(VAL_COL_ID);
-    pub(super) const VALUE:      ColumnSpec = ColumnSpec::new_value(VAL_COL_ID);
-    pub(super) const PRED_COUNT: ColumnSpec = ColumnSpec::new_group(PRED_COL_ID);
-    pub(super) const PRED_ACTOR: ColumnSpec = ColumnSpec::new_actor(PRED_COL_ID);
-    pub(super) const PRED_CTR:   ColumnSpec = ColumnSpec::new_delta(PRED_COL_ID);
-    pub(super) const SUCC_COUNT: ColumnSpec = ColumnSpec::new_group(SUCC_COL_ID);
-    pub(super) const SUCC_ACTOR: ColumnSpec = ColumnSpec::new_actor(SUCC_COL_ID);
-    pub(super) const SUCC_CTR:   ColumnSpec = ColumnSpec::new_delta(SUCC_COL_ID);
-    pub(super) const EXPAND:     ColumnSpec = ColumnSpec::new_boolean(EXPAND_COL_ID);
-    pub(super) const MARK_NAME:  ColumnSpec = ColumnSpec::new_string(MARK_NAME_COL_ID);
-    pub(super) const HINT:       ColumnSpec = ColumnSpec::new_delta(HINT_COL_ID);
+    pub(crate) const OBJ_ACTOR:  ColumnSpec = ColumnSpec::new_actor(OBJ_COL_ID);
+    pub(crate) const OBJ_CTR:    ColumnSpec = ColumnSpec::new_integer(OBJ_COL_ID);
+    pub(crate) const KEY_ACTOR:  ColumnSpec = ColumnSpec::new_actor(KEY_COL_ID);
+    pub(crate) const KEY_CTR:    ColumnSpec = ColumnSpec::new_delta(KEY_COL_ID);
+    pub(crate) const KEY_STR:    ColumnSpec = ColumnSpec::new_string(KEY_COL_ID);
+    pub(crate) const ID_ACTOR:   ColumnSpec = ColumnSpec::new_actor(ID_COL_ID);
+    pub(crate) const ID_CTR:     ColumnSpec = ColumnSpec::new_delta(ID_COL_ID);
+    pub(crate) const INSERT:     ColumnSpec = ColumnSpec::new_boolean(INSERT_COL_ID);
+    pub(crate) const ACTION:     ColumnSpec = ColumnSpec::new_integer(ACTION_COL_ID);
+    pub(crate) const VALUE_META: ColumnSpec = ColumnSpec::new_value_metadata(VAL_COL_ID);
+    pub(crate) const VALUE:      ColumnSpec = ColumnSpec::new_value(VAL_COL_ID);
+    pub(crate) const PRED_COUNT: ColumnSpec = ColumnSpec::new_group(PRED_COL_ID);
+    pub(crate) const PRED_ACTOR: ColumnSpec = ColumnSpec::new_actor(PRED_COL_ID);
+    pub(crate) const PRED_CTR:   ColumnSpec = ColumnSpec::new_delta(PRED_COL_ID);
+    pub(crate) const SUCC_COUNT: ColumnSpec = ColumnSpec::new_group(SUCC_COL_ID);
+    pub(crate) const SUCC_ACTOR: ColumnSpec = ColumnSpec::new_actor(SUCC_COL_ID);
+    pub(crate) const SUCC_CTR:   ColumnSpec = ColumnSpec::new_delta(SUCC_COL_ID);
+    pub(crate) const EXPAND:     ColumnSpec = ColumnSpec::new_boolean(EXPAND_COL_ID);
+    pub(crate) const MARK_NAME:  ColumnSpec = ColumnSpec::new_string(MARK_NAME_COL_ID);
+    pub(crate) const HINT:       ColumnSpec = ColumnSpec::new_delta(HINT_COL_ID);
 }
 
 #[derive(Default)]
@@ -270,14 +270,12 @@ pub(crate) struct TailRun {
     pub(crate) last_insert: Option<OpId>,
 }
 
-fn op_id(actor: ActorIdx, ctr: i64) -> OpId {
-    OpId::new(ctr as u64, usize::from(actor))
-}
-
 /// Forward-only reader over manifold op columns, decoding only what the
 /// manifold reads.
 #[derive(Clone)]
 pub(crate) struct ManifoldOps<'a> {
+    /// The document's index of each actor, where the columns have others.
+    actors: Option<&'a [usize]>,
     pub(crate) pos: usize,
     pub(crate) len: usize,
     succ_entries: usize,
@@ -322,6 +320,7 @@ impl<'a> ManifoldOps<'a> {
         frag: &'a crate::op_set2::OpSet,
     ) -> Self {
         let mut s = ManifoldOps {
+            actors: None,
             pos: 0,
             len: frag.len(),
             succ_entries: frag.succ_entries(),
@@ -402,6 +401,19 @@ impl<'a> ManifoldOps<'a> {
         s
     }
 
+    pub(crate) fn with_actors(mut self, actors: Option<&'a [usize]>) -> Self {
+        self.actors = actors;
+        self
+    }
+
+    fn op_id(&self, actor: ActorIdx, ctr: i64) -> OpId {
+        let actor = usize::from(actor);
+        OpId::new(
+            ctr as u64,
+            self.actors.map_or(actor, |actors| actors[actor]),
+        )
+    }
+
     pub(crate) fn with_mask(mut self, mask: Option<&'a crate::clock::Clock>) -> Self {
         self.mask = mask;
         self
@@ -413,13 +425,13 @@ impl<'a> ManifoldOps<'a> {
 
         let actor = self.id_actor.next().flatten().expect("id actor");
         let ctr = self.id_ctr.next().flatten().expect("id ctr");
-        let id = op_id(actor, ctr);
+        let id = self.op_id(actor, ctr);
 
         let oa = self.obj_actor.next().flatten();
         let oc = self.obj_ctr.next().flatten();
         self.cur_obj_raw = (oa, oc);
         let obj = match (oa, oc) {
-            (Some(a), Some(c)) if c > 0 => ObjId(op_id(a, c as i64)),
+            (Some(a), Some(c)) if c > 0 => ObjId(self.op_id(a, c as i64)),
             _ => ObjId::root(),
         };
 
@@ -431,7 +443,7 @@ impl<'a> ManifoldOps<'a> {
             None => {
                 let e = match (ka, kc) {
                     (None, Some(0)) | (None, None) => ElemId(OpId::new(0, 0)),
-                    (Some(a), Some(c)) => ElemId(op_id(a, c)),
+                    (Some(a), Some(c)) => ElemId(self.op_id(a, c)),
                     _ => panic!("invalid elem key"),
                 };
                 ManifoldKey::Seq(e)
@@ -446,7 +458,7 @@ impl<'a> ManifoldOps<'a> {
         for _ in 0..n_pred {
             let pa = self.pred_actor.next().flatten().expect("pred actor");
             let pc = self.pred_ctr.next().flatten().expect("pred ctr");
-            preds.push(op_id(pa, pc));
+            preds.push(self.op_id(pa, pc));
         }
 
         let vm = self.value_meta.next().flatten();
@@ -480,7 +492,7 @@ impl<'a> ManifoldOps<'a> {
                 for inc in self.inc.iter_range(sub..sub + n_succ) {
                     let sa = self.succ_actor.next().flatten().expect("succ actor");
                     let sc = self.succ_ctr.next().flatten().expect("succ ctr");
-                    let succ = op_id(sa, sc);
+                    let succ = self.op_id(sa, sc);
                     if mask.covers(&succ) && !(is_counter && inc.is_some()) {
                         alive = false;
                     }
@@ -560,7 +572,7 @@ impl<'a> ManifoldOps<'a> {
                 let rest = n - off - 1;
                 self.id_actor.advance_by(rest);
                 self.id_ctr.advance_by(rest);
-                Some(op_id(a, c))
+                Some(self.op_id(a, c))
             }
             None => {
                 self.id_actor.advance_by(n);
@@ -595,7 +607,7 @@ impl<'a> ManifoldOps<'a> {
         let val_bytes = self.skip_value_meta(n);
         self.pos += n;
         CleanRun {
-            last_id: op_id(last_actor, last_ctr),
+            last_id: self.op_id(last_actor, last_ctr),
             val_bytes,
         }
     }

@@ -52,6 +52,22 @@ impl<H: HashRetention> ChangeGraph<H> {
         members
     }
 
+    /// `order` must list parents first.
+    pub(crate) fn members_in_order(&self, order: Vec<NodeIdx>) -> Members<'_, H> {
+        let mut nodes = order.clone();
+        nodes.sort();
+        let mut members = Members::new(self, nodes);
+        if order != members.nodes {
+            let mut places = vec![0; order.len()];
+            for (place, n) in order.iter().enumerate() {
+                places[members.index_of(*n).expect("a member")] = place as u32;
+            }
+            members.order = Some((order, places));
+        }
+        members.find_external();
+        members
+    }
+
     /// The changes under `clock` whose hashes a document needs in order to
     /// extend them, save them and export their fragments.
     pub(super) fn needed_nodes(&self, clock: &SeqClock) -> BTreeSet<NodeIdx> {

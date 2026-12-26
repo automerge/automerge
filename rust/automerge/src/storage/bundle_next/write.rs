@@ -8,12 +8,13 @@ use crate::op_set2::OpSet;
 use crate::signature::Signature;
 use crate::storage::signatures::encode_signature;
 use crate::storage::{ChunkType, Header};
-use crate::ChangeHash;
+use crate::{ActorId, ChangeHash};
 
 use super::changes::ChangeWriter;
 use super::ops::{ActorMap, UsedActors};
+use super::read::ChangeColumns;
 use super::walk::{write_ops, BundleOps};
-use super::{hint, wire};
+use super::{hint, wire, BundleNext, OpColumns, ParseError};
 
 pub(super) fn column(save: impl FnOnce(&mut Vec<u8>) -> std::ops::Range<usize>) -> Vec<u8> {
     let mut out = Vec::new();
@@ -67,6 +68,55 @@ fn parts_of_one<'a, 'g, H: HashRetention>(
     }
     let mut parts = parts_of_each(op_set, graph, &[members]);
     parts.pop().expect("one for each set")
+}
+
+/// `members` as a bundle, without writing it out. `hash` must give the hash of
+/// each of `named` and of what the members depend on.
+pub(crate) fn gather<H: HashRetention>(
+    op_set: &OpSet,
+    graph: &ChangeGraph<H>,
+    members: &Members<'_, H>,
+    named: &[(usize, NodeIdx)],
+    hash: &dyn Fn(NodeIdx) -> ChangeHash,
+) -> Result<BundleNext, ParseError> {
+    let parts = parts_of_one(op_set, graph, members);
+    let actor = |i: usize| op_set.actors[i].clone();
+    let actors: Vec<_> = parts.actors.table.iter().map(|i| actor(*i)).collect();
+    let changes = parts.changes.finish(&parts.actors);
+    let changes = wire::write_section(&wire::CHANGE_COLS, members.len(), &changes);
+    let ops = wire::write_section(&wire::OP_COLS, parts.rows, &parts.ops);
+    let external = members.external().iter();
+    let ids = external.clone().map(|n| graph.actor_seq(*n));
+    Ok(BundleNext {
+        checksum_valid: true,
+        named: named.iter().map(|(i, n)| (*i, hash(*n))).collect(),
+        changes: ChangeColumns::load(members.len(), &changes, actors.len())?,
+        ops: OpColumns::load(parts.rows, ops, actors.len())?,
+        actors,
+        deps: external.map(|n| hash(*n)).collect(),
+        dep_ids: ids.map(|(i, seq)| (actor(i), seq)).collect(),
+        signatures: None,
+    })
+}
+
+/// The ops of `members` as [`gather`] has them, but without hints, and the
+/// actors they refer to.
+pub(crate) fn gather_ops<H: HashRetention>(
+    op_set: &OpSet,
+    members: &Members<'_, H>,
+) -> Result<(Vec<ActorId>, OpColumns), ParseError> {
+    let mut actors = UsedActors::new(op_set.actors.len());
+    members.write_changes(&mut actors);
+    let mut bundle = [BundleOps::new(actors)];
+    write_ops(op_set, &[members], &mut bundle);
+    let [BundleOps { ops, actors, .. }] = bundle;
+    let actors = actors.number();
+    let rows = ops.rows;
+    let ops = ops.finish(&actors, std::iter::empty());
+    let ops = wire::write_section(&wire::OP_COLS, rows, &ops);
+    let ops = OpColumns::load(rows, ops, actors.table.len())?;
+    let actors = actors.table.iter().map(|i| op_set.actors[*i].clone());
+    Ok((actors.collect(), ops))
 }
 
 /// Each of `sets` as a bundle chunk. `hash` must give the hash of any of their

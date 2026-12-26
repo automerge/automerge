@@ -427,3 +427,124 @@ fn a_document_opened_unchecked_is_the_one_a_checked_load_gives() {
         assert_eq!(opened.get_changes(&[]).len(), doc.get_changes(&[]).len());
     }
 }
+
+/// Peers that edit a text, a list, a map and a counter at random and now
+/// and then merge, with the heads one of them had along the way.
+pub(crate) fn random_peers(seed: u64) -> (Vec<crate::AutoCommit>, Vec<Vec<crate::ChangeHash>>) {
+    use rand::prelude::*;
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
+    let config =
+        |n| crate::Config::default().author((n % 2 == 0).then(|| crate::Author::from(vec![n; 4])));
+    let mut base = crate::AutoCommit::from_config(config(0));
+    let text = base.put_object(ROOT, "text", ObjType::Text).unwrap();
+    let list = base.put_object(ROOT, "list", ObjType::List).unwrap();
+    base.put(ROOT, "count", crate::ScalarValue::counter(0))
+        .unwrap();
+    base.splice_text(&text, 0, 0, "some text").unwrap();
+    base.commit();
+    let mut peers: Vec<_> = (1..4)
+        .map(|n| {
+            let mut peer = crate::AutoCommit::from_config(config(n));
+            peer.merge(&mut base).unwrap();
+            peer
+        })
+        .collect();
+    let mut heads = vec![base.get_heads()];
+    for _ in 0..60 {
+        let i = rng.random_range(0..peers.len());
+        let peer = &mut peers[i];
+        for _ in 0..rng.random_range(1..4) {
+            let len = peer.length(&text);
+            let at = rng.random_range(0..=len);
+            match rng.random_range(0..8) {
+                0 | 1 => peer.splice_text(&text, at, 0, "abc").unwrap(),
+                2 => peer
+                    .splice_text(&text, at, (len - at).min(2) as isize, "")
+                    .unwrap(),
+                3 => peer.increment(ROOT, "count", 1).unwrap(),
+                4 => peer.put(ROOT, format!("k{}", at % 3), at as i64).unwrap(),
+                5 if at + 1 < len => {
+                    let mark = Mark::new("bold".into(), true, at, at + 1);
+                    peer.mark(&text, mark, ExpandMark::Both).unwrap()
+                }
+                6 if peer.length(&list) > 2 => peer.delete(&list, 1).unwrap(),
+                _ => {
+                    let at = at % (peer.length(&list) + 1);
+                    let map = peer.insert_object(&list, at, ObjType::Map).unwrap();
+                    peer.put(&map, "at", at as i64).unwrap();
+                }
+            }
+        }
+        peer.commit();
+        if i == 0 {
+            heads.push(peer.get_heads());
+        }
+        if rng.random_bool(0.3) {
+            let mut other = peers[rng.random_range(0..3)].clone();
+            peers[i].merge(&mut other).unwrap();
+        }
+    }
+    (peers, heads)
+}
+
+#[test]
+fn hints_count_the_ops_before_each_element_that_the_receiver_must_have() {
+    use crate::op_set2::types::KeyRef;
+    use crate::op_set2::OpSet;
+    let mut num_hints = 0;
+    for seed in 0..20 {
+        let (mut peers, heads) = random_peers(seed);
+        let doc = peers[0].document();
+        let graph = &doc.change_graph;
+        for (i, since) in heads.iter().enumerate() {
+            let Some(until) = heads.get(i + 1 + i % 4).filter(|until| *until != since) else {
+                continue;
+            };
+            let known = doc.fork_at(since).unwrap();
+            let all = doc.fork_at(until).unwrap();
+            let is_member = |hash: &crate::ChangeHash| !known.has_change(hash);
+            let hashes = all.get_changes(&[]);
+            let hashes = hashes.iter().map(Change::hash).filter(is_member);
+            let mut nodes: Vec<_> = hashes.map(|h| graph.node_for_hash(&h).unwrap()).collect();
+            nodes.sort();
+            let members = graph.members(nodes);
+            let hash = |n| graph.hash(n);
+            let bytes = super::encode_each(&doc.ops, graph, &[members], &hash, false);
+            let (_, Chunk::BundleNext(bundle)) = Chunk::parse(Input::new(&bytes[0])).unwrap()
+            else {
+                panic!("expected a bundle");
+            };
+
+            let rows: Vec<_> = all.ops.iter().map(|op| (op.obj, op.id)).collect();
+            let actors: Vec<_> = bundle
+                .actors()
+                .iter()
+                .map(|actor| all.ops.lookup_actor(actor).unwrap())
+                .collect();
+            let to_doc =
+                |id: crate::types::OpId| crate::types::OpId::new(id.counter(), actors[id.actor()]);
+            let is_new = |id| is_member(&all.change_graph.opid_to_hash(id).unwrap());
+            let table = crate::actor::ActorTable::from_actors(bundle.actors().to_vec());
+            let ops = OpSet::from_columns(bundle.ops.cols.clone(), table, doc.text_encoding());
+            for (op, hint) in ops
+                .iter()
+                .zip(bundle.ops.hints().chain(std::iter::repeat(None)))
+            {
+                let expected = match op.key {
+                    KeyRef::Seq(elem) if !elem.is_head() && !is_new(to_doc(elem.0)) => {
+                        let elem = to_doc(elem.0);
+                        let at = rows.iter().position(|(_, id)| *id == elem).unwrap();
+                        let obj = rows[at].0;
+                        let before = rows[..at].iter();
+                        let before = before.filter(|(o, id)| *o == obj && !is_new(*id)).count();
+                        num_hints += 1;
+                        Some(before as i64)
+                    }
+                    _ => None,
+                };
+                assert_eq!(hint, expected);
+            }
+        }
+    }
+    assert!(num_hints > 100);
+}

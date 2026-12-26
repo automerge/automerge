@@ -5,6 +5,8 @@ use crate::op_set2::change::manifold_ops::{ManifoldOpWriter, ManifoldOps};
 use crate::op_set2::op_set::manifold::{ApplyManifold, ManifoldResult};
 use crate::op_set2::op_set::ObjIndex;
 use crate::op_set2::types::{Action, KeyRef, ScalarValue};
+use crate::storage::columns::compression::Uncompressed;
+use crate::storage::RawColumns;
 use crate::types::{ElemId, ObjId, OpId, SmallHashMap};
 use crate::{AutomergeError, Change, ObjType};
 
@@ -312,6 +314,26 @@ pub(crate) struct PlacedBatch {
 }
 
 impl PlacedBatch {
+    /// Check `frag`, whose ops `raw` and `data` encode, against `ops`, whose
+    /// ops `clock_before` covers exactly. The encoded ops' actors are indexes
+    /// into `actors`, if given.
+    pub(crate) fn place(
+        frag: OpSet,
+        (raw, data): (&RawColumns<Uncompressed>, &[u8]),
+        actors: Option<&[usize]>,
+        ops: &OpSet,
+        clock_before: &Clock,
+        mask: Option<&Clock>,
+    ) -> Result<Self, AutomergeError> {
+        let mut src = ManifoldOps::new(raw, data, &frag)
+            .with_actors(actors)
+            .with_mask(mask);
+        let placed = ApplyManifold::new(ops, clock_before.clone(), mask)
+            .apply_ops(&mut src)
+            .map_err(AutomergeError::InvalidChange)?;
+        Ok(Self { frag, placed })
+    }
+
     fn commit(self, ops: &mut OpSet) {
         let Self {
             mut frag,
@@ -398,16 +420,8 @@ impl<'change> BatchApply<'change> {
             .filter(|_| self.ops.iter().any(|op| op.masked))
             .map(Mask::clock);
         let frag = OpSet::load_fragment(&raw, &data, ops, mask).map_err(unreadable)?;
-        let placed = {
-            let mut src = ManifoldOps::new(&raw, &data, &frag).with_mask(mask);
-            ApplyManifold::new(ops, clock_before.clone(), mask)
-                .apply_ops(&mut src)
-                .map_err(AutomergeError::InvalidChange)?
-        };
-        Ok(Some(ResolvedBatch::Merge(Box::new(PlacedBatch {
-            frag,
-            placed,
-        }))))
+        let placed = PlacedBatch::place(frag, (&raw, &data), None, ops, clock_before, mask)?;
+        Ok(Some(ResolvedBatch::Merge(Box::new(placed))))
     }
 
     fn import_ops(

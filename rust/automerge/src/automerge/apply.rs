@@ -7,12 +7,11 @@
 use crate::hash_retention::HashRetention;
 use std::collections::{HashMap, HashSet};
 
-use crate::clock::Clock;
-use crate::op_set2::change::batch::BatchApply;
+use crate::op_set2::change::batch::{BatchApply, ResolvedBatch};
 use crate::signature::error::AttestationError;
 use crate::staging::{ChangeBatch, StagedChanges};
 use crate::types::is_valid_timestamp;
-use crate::{ActorId, AutomergeError, Change, Fragment};
+use crate::{ActorId, Author, AutomergeError, Change, Fragment};
 
 use super::view::Mask;
 use super::{ActorMaintenance, AuthorRegistration, Automerge, History, HistoryUpdate};
@@ -61,8 +60,18 @@ impl<H: HashRetention> Automerge<H> {
                     unreachable!("apply_changes inputs exclude snapshots")
                 }
             });
-            self.apply_changes_with_grouping(changes, Grouping::Unclassified)
+            self.apply_only(changes)?;
+            self.apply_waiting_bundles();
+            Ok(())
         }
+    }
+
+    /// Leaves the staged bundles that this makes ready where they are.
+    pub(super) fn apply_only(
+        &mut self,
+        changes: impl IntoIterator<Item = Change>,
+    ) -> Result<(), AutomergeError> {
+        self.apply_changes_with_grouping(changes, Grouping::Unclassified)
     }
 
     /// Import ordered changes with grouping supplied by an internal producer.
@@ -96,6 +105,7 @@ impl<H: HashRetention> Automerge<H> {
 
         let mut actors_with_author: HashSet<ActorId> = self
             .staged
+            .loose_changes()
             .iter()
             .filter(|change| change.author().is_some())
             .map(|change| change.actor_id().clone())
@@ -157,7 +167,7 @@ impl<H: HashRetention> Automerge<H> {
 
         let arriving: HashSet<_> = changes
             .iter()
-            .chain(self.staged.iter())
+            .chain(self.staged.loose_changes())
             .map(Change::hash)
             .collect();
         let has_unknown_dep = changes
@@ -181,7 +191,7 @@ impl<H: HashRetention> Automerge<H> {
         let result = self.apply_prepared_changes(changes);
         match result {
             Ok(()) => staged.remove_completed(&attempted, &self.change_graph),
-            Err(_) => staged.discard(&attempted),
+            Err(_) => staged.discard_loose(&attempted),
         }
         self.staged = staged;
         self.update_kept_hashes();
@@ -213,60 +223,21 @@ impl<H: HashRetention> Automerge<H> {
     ) -> Result<(), AutomergeError> {
         self.check_actor_seqs(&changes)?;
         let mut batch = BatchApply::new(changes);
-        let new_actors: Vec<ActorId> = batch
-            .changes()
-            .iter()
-            .filter(|change| change.seq() == 1)
-            .map(|change| change.actor_id().clone())
-            .filter(|actor| self.ops.lookup_actor(actor).is_none())
-            .collect();
-
-        {
-            let changes: &[&Change] = batch.changes();
-            let firsts = changes.iter().filter(|change| change.seq() == 1);
-            ActorMaintenance::new(
-                &mut self.ops,
-                &mut self.change_graph,
-                &mut self.actor,
-                &mut self.authors,
-                &mut self.visibility,
-                &mut self.attestation,
-            )
-            .insert(firsts.map(|change| change.actor_id().clone()));
-            let pairs: Vec<_> = changes
-                .iter()
-                .filter(|change| change.seq() == 1)
-                .filter_map(|change| {
-                    let author = change.author()?.into_owned();
-                    let actor = self
-                        .ops
-                        .lookup_actor(change.actor_id())
-                        .expect("batch actor was inserted before author registration");
-                    Some((author, actor))
-                })
-                .collect();
-            AuthorRegistration::new(
-                &mut self.authors,
-                &mut self.visibility,
-                &self.change_graph,
-                &self.write_frontier,
-            )
-            .register(pairs);
-        }
+        let first_changes = batch.changes().iter().filter(|change| change.seq() == 1);
+        let new_actors = self.enter_actors(
+            first_changes
+                .map(|c| (c.actor_id().clone(), c.author().map(Author::into_owned)))
+                .collect(),
+        );
 
         self.assert_mask_derived();
         let mask0 = self.mask().cloned();
-        let clock_before = Clock::from_actor_fn(&self.ops.actors, |actor| {
-            self.change_graph.max_op_for_actor(actor) as u32
-        });
+        let clock_before = self.change_graph.current_clock();
 
         let batch_ops = match batch.resolve(&self.ops, &clock_before, mask0.as_ref()) {
             Ok(batch_ops) => batch_ops,
             Err(error) => {
-                for actor in &new_actors {
-                    let index = self.ops.lookup_actor(actor).expect("inserted above");
-                    self.remove_actor(index);
-                }
+                self.remove_actors(&new_actors);
                 return Err(error);
             }
         };
@@ -284,6 +255,60 @@ impl<H: HashRetention> Automerge<H> {
         .update(batch.changes());
         let resolved = matches!(history, HistoryUpdate::BoundaryResolved);
 
+        self.commit_batch(batch_ops, resolved);
+        Ok(())
+    }
+
+    /// Returns those that were not there yet.
+    pub(super) fn enter_actors(
+        &mut self,
+        actors: Vec<(ActorId, Option<Author<'static>>)>,
+    ) -> Vec<ActorId> {
+        let new_actors = actors
+            .iter()
+            .map(|(actor, _)| actor.clone())
+            .filter(|actor| self.ops.lookup_actor(actor).is_none())
+            .collect();
+
+        ActorMaintenance::new(
+            &mut self.ops,
+            &mut self.change_graph,
+            &mut self.actor,
+            &mut self.authors,
+            &mut self.visibility,
+            &mut self.attestation,
+        )
+        .insert(actors.iter().map(|(actor, _)| actor.clone()));
+        let pairs: Vec<_> = actors
+            .into_iter()
+            .filter_map(|(actor, author)| {
+                let actor = self
+                    .ops
+                    .lookup_actor(&actor)
+                    .expect("batch actor was inserted before author registration");
+                Some((author?, actor))
+            })
+            .collect();
+        AuthorRegistration::new(
+            &mut self.authors,
+            &mut self.visibility,
+            &self.change_graph,
+            &self.write_frontier,
+        )
+        .register(pairs);
+        new_actors
+    }
+
+    pub(super) fn remove_actors(&mut self, actors: &[ActorId]) {
+        for actor in actors {
+            let index = self.ops.lookup_actor(actor).expect("a known actor");
+            self.remove_actor(index);
+        }
+    }
+
+    /// Write the ops of changes just added to the graph, `resolved` being
+    /// whether one of them is a pending write-frontier boundary.
+    pub(super) fn commit_batch(&mut self, batch_ops: Option<ResolvedBatch>, resolved: bool) {
         let into_empty = self.ops.len() == 0;
         if let Some(batch_ops) = batch_ops {
             batch_ops.commit(&mut self.ops);
@@ -326,6 +351,5 @@ impl<H: HashRetention> Automerge<H> {
         #[cfg(feature = "slow_path_assertions")]
         self.ops
             .assert_counter_index_matches(self.mask().map(crate::automerge::view::Mask::clock));
-        Ok(())
     }
 }

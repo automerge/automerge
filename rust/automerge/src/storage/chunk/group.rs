@@ -257,7 +257,7 @@ impl<'a> ReadChunkGroup<'a> {
         }
     }
 
-    fn into_changes<H: HashRetention>(
+    pub(crate) fn into_changes<H: HashRetention>(
         self,
         text_encoding: TextEncoding,
         current: &ChangeGraph<H>,
@@ -275,6 +275,18 @@ impl<'a> ReadChunkGroup<'a> {
                 Some(bundle)
             }
             _ => None,
+        }
+    }
+
+    /// The bundle, if this is an unsigned type-5 one.
+    pub(crate) fn into_bundle(self) -> Result<Box<BundleNext>, Self> {
+        match *self.group.body {
+            ChunkBody::BundleNext(_) if self.group.signatures.is_none() => {}
+            _ => return Err(self),
+        }
+        match *self.group.body {
+            ChunkBody::BundleNext(bundle) => Ok(bundle),
+            _ => unreachable!("checked above"),
         }
     }
 
@@ -405,8 +417,17 @@ pub(crate) struct ChunkGroupReader<'a> {
 
 impl<'a> ChunkGroupReader<'a> {
     pub(crate) fn new(input: Input<'a>) -> Self {
+        Self::skipping(input, &|_| false)
+    }
+
+    /// Passes over unsigned type-5 bundles whose heads all satisfy `is_known`
+    /// without reading their columns.
+    pub(crate) fn skipping(input: Input<'a>, is_known: &'a dyn Fn(&ChangeHash) -> bool) -> Self {
         Self {
-            chunks: ChunkReader { remaining: input },
+            chunks: ChunkReader {
+                remaining: input,
+                is_known,
+            },
             state: ReaderState::Active(AssemblyState::Empty),
         }
     }
@@ -668,10 +689,28 @@ enum ChunkEvent<'a> {
 
 struct ChunkReader<'a> {
     remaining: Input<'a>,
+    is_known: &'a dyn Fn(&ChangeHash) -> bool,
 }
 
 impl<'a> ChunkReader<'a> {
+    fn skip_known(&mut self) {
+        while ChunkType::peek(self.remaining.unconsumed_bytes()) == Some(ChunkType::BundleNext) {
+            let Ok((data, header)) = Header::parse::<chunk::error::Header>(self.remaining) else {
+                return;
+            };
+            let parse::Split { first, remaining } = data.split(header.data_bytes().len());
+            let is_known = header.checksum_valid()
+                && BundleNext::peek_named(first.unconsumed_bytes())
+                    .is_some_and(|named| named.iter().all(self.is_known));
+            if !is_known {
+                return;
+            }
+            self.remaining = remaining.reset();
+        }
+    }
+
     fn next_event(&mut self) -> ChunkEvent<'a> {
+        self.skip_known();
         let start = self.remaining.reset();
 
         if start.is_empty() {
@@ -819,9 +858,7 @@ mod tests {
         let sigs = signature_bytes();
         let second = body_bytes();
         let stream = [first.as_slice(), sigs.as_slice(), second.as_slice()].concat();
-        let mut reader = ChunkReader {
-            remaining: Input::new(&stream),
-        };
+        let mut reader = ChunkGroupReader::new(Input::new(&stream)).chunks;
         let ChunkEvent::Body { start, .. } = reader.next_event() else {
             panic!("expected body")
         };
@@ -965,7 +1002,7 @@ mod tests {
         for mut bytes in [body_bytes(), signature_bytes()] {
             bytes[4] ^= 1; // Change only the checksum, not the payload.
             let start = Input::new(&bytes);
-            let mut reader = ChunkReader { remaining: start };
+            let mut reader = ChunkGroupReader::new(start).chunks;
             let error = match reader.next_event() {
                 ChunkEvent::BodyFailed(error) | ChunkEvent::MetadataFailed(error) => error,
                 _ => panic!("expected classified checksum failure"),

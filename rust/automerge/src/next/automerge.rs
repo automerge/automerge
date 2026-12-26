@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use super::transaction::{OwnedTransaction, Transaction};
 use super::{Automerge, ChangeId, ConsumeError, ViewPoint};
@@ -38,10 +38,18 @@ impl Automerge {
     /// Load saved changes or a saved document into this one, returning how
     /// many ops were added.
     ///
-    /// Into an empty document this is a [`load`](Self::load), so `data` must
-    /// then come from a source you trust.
+    /// `data` must come from a source you trust: changes saved by a `next`
+    /// document are not checked against their hashes.
+    ///
+    /// On an error, any chunks of `data` before the one that failed may have
+    /// been added.
     pub fn load_incremental(&mut self, data: &[u8]) -> Result<usize, AutomergeError> {
-        self.load_incremental_with(data, Self::load_with_options)
+        if self.is_empty() || self.attestation.is_attested() {
+            return self.load_incremental_with(data, Self::load_with_options);
+        }
+        let start = self.ops.len();
+        self.load_onto(data)?;
+        Ok(self.ops.len() - start)
     }
 
     /// Save the changes which are not in the history of `heads`, or nothing if
@@ -97,7 +105,10 @@ impl Automerge {
             .change_graph
             .calculate_clock(self.nodes_named(at.heads()));
         let mut fork = Self::new_with_encoding(self.text_encoding());
-        fork.apply_changes(self.changes_at(&self.change_graph.nodes_within(&clock)))?;
+        let nodes = self.change_graph.nodes_within(&clock);
+        if !fork.copy_changes(self, nodes.iter().copied().collect())? {
+            fork.apply_changes(self.changes_at(&nodes))?;
+        }
         fork.set_write_frontier(match at.write_frontier() {
             Some(write_frontier) => write_frontier.get_write_frontier().clone(),
             None => self.get_write_frontier(),
@@ -112,12 +123,19 @@ impl Automerge {
         if self.attestation.is_attested() {
             return self.merge_published(other);
         }
-        let changes = self.changes_to_merge(other)?;
-        self.apply_changes(changes)?;
+        let added = self.nodes_added(other);
+        if let Err(AutomergeError::DuplicateSeqNumber(seq, actor)) = &added {
+            self.staged.remove_actor_branch_from(actor, seq + 1);
+        }
+        let added = added?;
+        if !self.copy_changes(other, added.iter().copied().collect())? {
+            self.apply_changes(other.changes_at(&added))?;
+        }
+        self.apply_waiting_bundles();
         Ok(self.get_heads())
     }
 
-    fn changes_to_merge(&mut self, other: &mut Self) -> Result<Vec<Change>, AutomergeError> {
+    fn nodes_added(&mut self, other: &mut Self) -> Result<BTreeSet<NodeIdx>, AutomergeError> {
         let ours: Vec<_> = (0..other.ops.actors.len())
             .map(|actor| self.ops.lookup_actor(&other.ops.actors[actor]))
             .collect();
@@ -156,7 +174,7 @@ impl Automerge {
                 return Err(AutomergeError::DuplicateSeqNumber(seq, actor));
             }
         }
-        Ok(other.changes_at(&missing))
+        Ok(missing)
     }
 
     /// Patches which turn the document at `before` into the document at
@@ -365,14 +383,7 @@ impl Automerge {
         HashRetention::name(&self.change_graph, &self.ops.actors, node)
     }
 
-    pub(super) fn rebuild_hashes(&self, nodes: &BTreeSet<NodeIdx>) -> HashMap<NodeIdx, ChangeHash> {
-        ChangeCollector::for_nodes(&self.ops, &self.change_graph, nodes)
-            .into_iter()
-            .map(|(node, change)| (node, change.hash()))
-            .collect()
-    }
-
-    pub(super) fn changes_at(&self, nodes: &BTreeSet<NodeIdx>) -> Vec<Change> {
+    pub(crate) fn changes_at(&self, nodes: &BTreeSet<NodeIdx>) -> Vec<Change> {
         ChangeCollector::for_nodes(&self.ops, &self.change_graph, nodes)
             .into_iter()
             .map(|(_, change)| change)

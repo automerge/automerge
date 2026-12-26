@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::{Automerge, DocumentAuthor, LoadOptions, StringMigration};
 use crate::automerge::attestation::AttestationState;
 use crate::hash_retention::Retained;
-use crate::storage::load::{ChunkGroupReader, MarkOrderValidation};
+use crate::storage::load::ChunkGroupReader;
 use crate::storage::{parse, BundleNext, ChunkType};
 use crate::AutomergeError;
 
@@ -29,12 +29,7 @@ impl Automerge<Retained> {
         let Some(mut document) = bundle.open_unchecked(options.text_encoding)? else {
             return Ok(None);
         };
-        document.load_rest(
-            reader,
-            Vec::new(),
-            options.on_partial_load,
-            MarkOrderValidation::Validate,
-        )?;
+        document.load_following(reader, options.on_partial_load)?;
         // Finding a change by a hash that isn't kept rebuilds the history,
         // which costs more than the checked load.
         let mut boundaries = options.write_frontier.values().flatten();

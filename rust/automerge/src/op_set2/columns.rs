@@ -416,7 +416,7 @@ impl Columns {
         })
     }
 
-    fn remap_actors<F>(&mut self, f: &F)
+    pub(crate) fn remap_actors<F>(&mut self, f: &F)
     where
         F: Fn(ActorIdx) -> ActorIdx,
     {

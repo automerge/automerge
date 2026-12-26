@@ -30,7 +30,7 @@ mod fragment;
 use fragment::FragmentCache;
 pub(crate) use fragment::NodeFragment;
 mod members;
-pub(crate) use members::Members;
+pub(crate) use members::{is_rehashable, Members};
 
 /// The graph of changes
 ///
@@ -139,17 +139,95 @@ impl ChangeGraph<Full> {
     }
 }
 
-impl ChangeGraph<Retained> {
+impl<H: HashRetention> ChangeGraph<H> {
     pub(crate) fn lacks_needed_hashes(&self) -> bool {
-        self.needed_nodes(&self.current_seq_clock())
-            .iter()
-            .any(|n| self.hashes.get(*n).is_none())
+        !self.keeps_every_hash()
+            && self
+                .needed_nodes(&self.current_seq_clock())
+                .iter()
+                .any(|n| self.hashes.get(*n).is_none())
+    }
+
+    /// Add changes knowing only the `named` hashes, which must include those
+    /// of the changes no other depends on. Each change's `deps` are places in
+    /// `changes` before its own or, from the end of `changes` on, in
+    /// `external`. Each change must be its actor's next, `actors` having the
+    /// document's index of each of theirs.
+    pub(crate) fn add_unhashed(
+        &mut self,
+        changes: &[BuildChangeMetadata<'_>],
+        actors: &[usize],
+        external: &[NodeIdx],
+        named: &[(usize, ChangeHash)],
+        authors: &mut Authors,
+    ) {
+        let start = self.len();
+        for change in changes.iter().filter(|change| change.seq == 1) {
+            let author = decode_author_footer(&change.extra).map(Author::into_owned);
+            authors
+                .assign_identity(author, actors[change.actor])
+                .expect("initial change must match the actor's author association");
+        }
+        for change in changes {
+            let actor = actors[change.actor];
+            assert_eq!(self.seq_index[actor].len() as u64 + 1, change.seq);
+            self.seq_index.as_mut_slice()[actor].push(NodeIdx(self.parents_end.len() as u32));
+            for &dep in &change.deps {
+                let dep = dep as usize;
+                self.parents.push(match dep.checked_sub(changes.len()) {
+                    Some(dep) => external[dep],
+                    None => NodeIdx((start + dep) as u32),
+                });
+            }
+            self.parents_end.push(self.parents.len() as u32);
+            self.extra_bytes_raw.extend_from_slice(&change.extra);
+            self.max_op = self.max_op.max(change.max_op as u32);
+        }
+        self.actors
+            .extend(changes.iter().map(|c| ActorIdx::from(actors[c.actor])));
+        self.seq.extend(changes.iter().map(|c| c.seq as u32));
+        self.max_ops.extend(changes.iter().map(|c| c.max_op as u32));
+        self.num_ops
+            .extend(changes.iter().map(|c| c.num_ops() as u64));
+        self.timestamps.extend(changes.iter().map(|c| c.timestamp));
+        self.messages
+            .extend(changes.iter().map(|c| c.message.as_deref()));
+        self.extra_bytes_meta
+            .extend(changes.iter().map(|c| ValueMeta::from(&*c.extra)));
+
+        let mut unnamed_heads: BTreeSet<_> = (0..changes.len() as u64).collect();
+        for dep in changes.iter().flat_map(|c| &c.deps) {
+            unnamed_heads.remove(dep);
+        }
+        for parent in external {
+            if let Some(hash) = self.hashes.get(*parent) {
+                self.heads.remove(&hash);
+            }
+        }
+        for (place, hash) in named {
+            self.nodes_by_hash
+                .insert(*hash, NodeIdx((start + place) as u32));
+            if unnamed_heads.remove(&(*place as u64)) {
+                self.heads.insert(*hash);
+            }
+        }
+        assert!(unnamed_heads.is_empty(), "a head without its hash");
+        let named = named.iter();
+        self.hashes.extend(
+            changes.len(),
+            named
+                .map(|(place, hash)| (NodeIdx((start + place) as u32), *hash))
+                .collect(),
+        );
+        self.fill_caches(start);
     }
 
     pub(crate) fn has_unused_actor(&self) -> bool {
         self.seq_index.iter().any(|changes| changes.is_empty())
     }
+}
 
+impl ChangeGraph<Retained> {
     /// `hashes` must have the hash of every change, in order.
     pub(crate) fn into_full(self, hashes: Vec<ChangeHash>) -> ChangeGraph<Full> {
         assert_eq!(hashes.len(), self.len());
@@ -995,6 +1073,26 @@ impl<H: HashRetention> ChangeGraph<H> {
             .map_or(0, |hash| hash.fragment_level())
     }
 
+    /// Whether the change at `node` has the op ids, time, message and deps of
+    /// `change`, whose deps are places among `deps`.
+    pub(crate) fn is_like(
+        &self,
+        node: NodeIdx,
+        change: &BuildChangeMetadata<'_>,
+        deps: &[Option<NodeIdx>],
+    ) -> bool {
+        let i = node.0 as usize;
+        let mut parents: Vec<_> = self.parents(node).map(Some).collect();
+        let mut deps: Vec<_> = change.deps.iter().map(|dep| deps[*dep as usize]).collect();
+        parents.sort_unstable();
+        deps.sort_unstable();
+        u64::from(self.max_ops[i]) == change.max_op
+            && self.num_ops.get(i) == Some(change.num_ops() as u64)
+            && self.timestamps.get(i) == Some(change.timestamp)
+            && self.messages.get(i).flatten() == change.message.as_deref()
+            && parents == deps
+    }
+
     pub(crate) fn node_at(&self, actor: usize, seq: u64) -> Option<NodeIdx> {
         let index = usize::try_from(seq).ok()?.checked_sub(1)?;
         self.seq_index.get(actor)?.get(index).copied()
@@ -1078,6 +1176,33 @@ impl<H: HashRetention> ChangeGraph<H> {
             let covered = clock.get_for_actor(&actor).map_or(0, |seq| seq.get());
             nodes.split_at(covered as usize)
         })
+    }
+
+    /// The order [`StagedChanges`](crate::staging::StagedChanges) would ready
+    /// `nodes` in, had they been staged in this one with every outside dep applied.
+    pub(crate) fn in_ready_order(&self, nodes: Vec<NodeIdx>) -> Vec<NodeIdx> {
+        let mut places = SmallHashMap::default();
+        places.extend(nodes.iter().zip(0u32..).map(|(n, i)| (*n, i)));
+        let mut waiting = vec![0; nodes.len()];
+        let mut dependents = vec![Vec::new(); nodes.len()];
+        for (i, n) in nodes.iter().enumerate() {
+            for parent in self.parents(*n).filter_map(|p| places.get(&p)) {
+                waiting[i] += 1;
+                dependents[*parent as usize].push(i);
+            }
+        }
+        let mut ready: VecDeque<_> = (0..nodes.len()).filter(|i| waiting[*i] == 0).collect();
+        let mut ordered = Vec::with_capacity(nodes.len());
+        while let Some(i) = ready.pop_front() {
+            ordered.push(nodes[i]);
+            for &dependent in &dependents[i] {
+                waiting[dependent] -= 1;
+                if waiting[dependent] == 0 {
+                    ready.push_back(dependent);
+                }
+            }
+        }
+        ordered
     }
 
     pub(crate) fn outside_parents(&self, nodes: &BTreeSet<NodeIdx>) -> BTreeSet<NodeIdx> {
@@ -1266,7 +1391,7 @@ impl<H: HashRetention> ChangeGraph<H> {
         })
     }
 
-    fn parents(&self, node_idx: NodeIdx) -> impl ExactSizeIterator<Item = NodeIdx> + '_ {
+    pub(crate) fn parents(&self, node_idx: NodeIdx) -> impl ExactSizeIterator<Item = NodeIdx> + '_ {
         let i = node_idx.0 as usize;
         let start = i.checked_sub(1).map_or(0, |prev| self.parents_end[prev]);
         self.parents[start as usize..self.parents_end[i] as usize]
@@ -1489,15 +1614,16 @@ impl ChangeGraphCols {
 
     /// The graph of changes that make `num_ops` ops each, knowing only the
     /// `named` hashes, which must include those of the heads.
-    pub(crate) fn finalize_named(
+    pub(crate) fn finalize_named<H: HashRetention>(
         self,
         num_ops: hexane::Column<u64>,
         named: &[(usize, ChangeHash)],
         actor_table: &ActorTable,
         authors: &mut Authors,
-    ) -> Result<ChangeGraph<Retained>, LoadError> {
+    ) -> Result<ChangeGraph<H>, LoadError> {
         let named = named.iter().map(|(i, hash)| (NodeIdx(*i as u32), *hash));
-        let hashes = Retained::new(self.0.len(), named.collect());
+        let mut hashes = H::default();
+        hashes.extend(self.0.len(), named.collect());
         let mut graph = self.0.with_hashes(hashes);
         if num_ops
             .iter()

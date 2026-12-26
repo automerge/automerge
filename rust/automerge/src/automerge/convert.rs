@@ -72,7 +72,15 @@ impl Automerge<Retained> {
             .try_map(|id| Ok(hashes[self.node_of(id)?.0 as usize]));
         match write_frontier {
             Ok(write_frontier) => {
-                Ok(self.with_retention(|graph| graph.into_full(hashes), write_frontier))
+                let mut doc = self.with_retention(|graph| graph.into_full(hashes), write_frontier);
+                // bundles leave out hashes that this document has to keep
+                for bundle in doc.staged.take_bundles() {
+                    let changes = bundle.to_changes().unwrap_or_default();
+                    if let Err(error) = doc.apply_changes(changes) {
+                        tracing::warn!(err=?error, "dropped a bundle that waited");
+                    }
+                }
+                Ok(doc)
             }
             Err(error) => Err(ConsumeError::new(self, error)),
         }

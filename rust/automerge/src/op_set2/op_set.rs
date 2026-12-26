@@ -322,6 +322,10 @@ impl OpSet {
         self.cols.index.dirty = hexane::Column::fill(self.len(), false);
     }
 
+    pub(crate) fn mark_all_dirty(&mut self) {
+        self.cols.index.dirty = hexane::Column::fill(self.len(), true);
+    }
+
     /// Marks exactly the visible rows dirty: an incremental diff will start
     /// from an empty document.
     pub(crate) fn mark_all_visible_dirty(&mut self) {
@@ -1764,24 +1768,37 @@ impl OpSet {
         doc: &OpSet,
         mask: Option<&Clock>,
     ) -> Result<Self, ReadOpError> {
-        let mut op_set = Self::unindexed(raw, data, doc)?;
+        Self::unindexed(raw, data, doc)?.into_fragment(doc, mask)
+    }
+
+    /// `cols` must be in document order and use `doc`'s actor indexes. Ops
+    /// `mask` does not cover are indexed as hidden.
+    pub(crate) fn fragment_from_columns(
+        cols: Columns,
+        doc: &OpSet,
+        mask: Option<&Clock>,
+    ) -> Result<Self, ReadOpError> {
+        Self::from_columns(cols, doc.actors.clone(), doc.text_encoding).into_fragment(doc, mask)
+    }
+
+    fn into_fragment(mut self, doc: &OpSet, mask: Option<&Clock>) -> Result<Self, ReadOpError> {
         let indexes = match mask {
             // the columns can only be walked a run at a time when every op is visible
-            Some(_) => op_set.indexes_under(mask, |_| false).0,
+            Some(_) => self.indexes_under(mask, |_| false).0,
             None => {
-                let mut builder = op_set.index_builder();
+                let mut builder = self.index_builder();
                 // the batch updates elements it does not hold
                 builder.split_by_elem();
-                builder.process_op_set(&op_set, Some(&doc.obj_info))?;
+                builder.process_op_set(&self, Some(&doc.obj_info))?;
                 let indexes = builder.finish().0;
                 #[cfg(any(test, feature = "slow_path_assertions"))]
-                indexes.assert_same(&op_set.indexes_under(None, |_| false).0);
+                indexes.assert_same(&self.indexes_under(None, |_| false).0);
                 indexes
             }
         };
-        op_set.set_indexes(indexes);
-        op_set.cols.adopt_actor_map(doc.cols.actor_map());
-        Ok(op_set)
+        self.set_indexes(indexes);
+        self.cols.adopt_actor_map(doc.cols.actor_map());
+        Ok(self)
     }
 
     /// `raw` must use `doc`'s actor indexes.

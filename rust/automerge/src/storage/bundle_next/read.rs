@@ -1,9 +1,13 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 
 use crate::actor::ActorList;
 use crate::author::Authors;
 use crate::change_graph::{ChangeGraphCols, GraphColumns};
+use crate::clock::Clock;
+use crate::hash_retention::HashRetention;
+use crate::op_set2::change::batch::{PlacedBatch, ResolvedBatch};
 use crate::op_set2::change::{BuildChangeMetadata, ChangeCollector};
 use crate::op_set2::columns::Columns;
 use crate::op_set2::meta::ValueMeta;
@@ -12,8 +16,9 @@ use crate::op_set2::op_set::MappedColumn;
 use crate::op_set2::types::{Action, ActorIdx};
 use crate::op_set2::{OpSet, ScalarValue};
 use crate::storage::document::{assemble, ReconstructError};
+use crate::storage::RawColumn;
 use crate::types::OpId;
-use crate::{next, Author, Automerge, Change, ChangeHash, TextEncoding};
+use crate::{Author, Automerge, AutomergeError, Change, ChangeHash, TextEncoding};
 
 use super::rows::RowCheck;
 use super::wire::{self, put, saturating_usize, ChangeCol, OpCol, SectionColumns};
@@ -71,9 +76,13 @@ impl SectionColumns<ChangeCol> for ChangeColumns {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct OpColumns {
+pub(crate) struct OpColumns {
     pub(super) cols: Columns,
     preds: ExternalPreds,
+    /// The bytes the columns were read from, and where those of each of
+    /// [`wire::OP_COLS`] are.
+    wire: Vec<u8>,
+    ranges: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -157,7 +166,7 @@ impl ChangeColumns {
     }
 
     /// How many ops the members say they have.
-    fn num_ops(&self) -> u64 {
+    pub(super) fn num_ops(&self) -> u64 {
         self.num_ops.iter().runs().fold(0, |sum, run| {
             sum.saturating_add(run.value.saturating_mul(run.count as u64))
         })
@@ -190,6 +199,11 @@ impl ChangeColumns {
             }
         }
         Ok((num_external, is_head))
+    }
+
+    pub(super) fn ids(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let seqs = self.seq.iter().map(|seq| seq as u64);
+        self.actor.iter().map(usize::from).zip(seqs)
     }
 
     fn metadata(&self) -> Result<Vec<BuildChangeMetadata<'_>>, ParseError> {
@@ -314,9 +328,10 @@ fn read_max_op(max_op: i64) -> Result<u32, ParseError> {
 }
 
 impl OpColumns {
-    pub(super) fn load(rows: usize, wire: &[u8], num_actors: usize) -> Result<Self, ParseError> {
+    pub(super) fn load(rows: usize, wire: Vec<u8>, num_actors: usize) -> Result<Self, ParseError> {
         let mut ops = Self::default();
-        wire::load_section(&wire::OP_COLS, rows, wire, &mut ops)?;
+        ops.ranges = wire::load_section(&wire::OP_COLS, rows, &wire, &mut ops)?;
+        ops.wire = wire;
         let cols = &ops.cols;
         let preds = ops.preds.actor.iter().runs().map(|r| Some(r.value));
         check_actors(preds, num_actors)?;
@@ -344,7 +359,8 @@ fn check_actors(
     }
 }
 
-const OPS_MISMATCH: ParseError = ParseError::Invalid("the ops are not those of the members");
+pub(super) const OPS_MISMATCH: ParseError =
+    ParseError::Invalid("the ops are not those of the members");
 
 fn check_op_spans(metadata: &[BuildChangeMetadata<'_>]) -> Result<(), ParseError> {
     let mut spans: Vec<_> = metadata
@@ -362,9 +378,9 @@ fn check_op_spans(metadata: &[BuildChangeMetadata<'_>]) -> Result<(), ParseError
 }
 
 /// Every op has a row, but for deletes, which are at least a successor.
-fn check_op_count(changes: &ChangeColumns, ops: &OpSet) -> Result<(), ParseError> {
-    let (rows, claimed) = (ops.len() as u64, changes.num_ops());
-    match rows > claimed || claimed > rows.saturating_add(ops.succ_entries() as u64) {
+fn check_op_count(changes: &ChangeColumns, rows: usize, succ: usize) -> Result<(), ParseError> {
+    let (rows, claimed) = (rows as u64, changes.num_ops());
+    match rows > claimed || claimed > rows.saturating_add(succ as u64) {
         true => Err(OPS_MISMATCH),
         false => Ok(()),
     }
@@ -380,7 +396,7 @@ fn collect<'a>(
     mut check: impl FnMut(&Op<'a>) -> Result<(), ParseError>,
 ) -> Result<ChangeCollector<'a>, ParseError> {
     // before building rows, or members, that a few bytes may have claimed
-    check_op_count(changes, ops)?;
+    check_op_count(changes, ops.len(), ops.succ_entries())?;
     let metadata = changes.metadata()?;
     check_op_spans(&metadata)?;
     let mut collector = ChangeCollector::try_from_change_meta(metadata, &ops.actors)
@@ -422,6 +438,91 @@ impl BundleNext {
         Ok(changes)
     }
 
+    /// The members, in topological order, without checking that they have the
+    /// hashes the bundle names.
+    pub(crate) fn members(&self) -> Result<Vec<BuildChangeMetadata<'_>>, ParseError> {
+        let members = self.changes.metadata()?;
+        check_op_spans(&members)?;
+        Ok(members)
+    }
+
+    /// The ops, leaving the bundle without any until they are put back.
+    pub(crate) fn take_ops(&mut self) -> Result<OpColumns, ParseError> {
+        let ops = &self.ops.cols;
+        check_op_count(&self.changes, ops.id_actor.len(), ops.succ_actor.len())?;
+        Ok(std::mem::take(&mut self.ops))
+    }
+
+    pub(crate) fn put_ops(&mut self, ops: OpColumns) {
+        self.ops = ops;
+    }
+}
+
+impl OpColumns {
+    pub(super) fn hints(&self) -> impl Iterator<Item = Option<i64>> + '_ {
+        let at = wire::OP_COLS.iter().position(|c| c.name == OpCol::Hint);
+        let bytes = &self.wire[self.ranges[at.expect("a column of ops")].clone()];
+        hexane::DeltaDecoder::<Option<i64>>::new(bytes)
+    }
+
+    /// Whether all but the hints are the same.
+    pub(super) fn is_like(&self, other: &OpColumns) -> bool {
+        let mut ranges = wire::OP_COLS.iter().zip(&self.ranges).zip(&other.ranges);
+        ranges.all(|((col, ours), theirs)| {
+            col.name == OpCol::Hint || self.wire[ours.clone()] == other.wire[theirs.clone()]
+        })
+    }
+
+    pub(super) fn preds(&self) -> impl Iterator<Item = Result<Vec<OpId>, ParseError>> + '_ {
+        let mut ids = self.preds.actor.iter().zip(self.preds.ctr.iter());
+        self.preds.count.iter().map(move |count| {
+            let ids = ids.by_ref().take(count.value as usize);
+            ids.map(|(actor, ctr)| Ok(OpId::try_load(Some(actor), Some(ctr.into()))?))
+                .collect()
+        })
+    }
+
+    /// Check the ops against `doc`, whose ops `clock_before` covers exactly
+    /// and which knows the bundle's actors by the indexes in `actors`. `None`
+    /// if there are none.
+    pub(crate) fn place(
+        self,
+        actors: &[usize],
+        doc: &OpSet,
+        clock_before: &Clock,
+        mask: Option<&Clock>,
+    ) -> Result<Option<ResolvedBatch>, AutomergeError> {
+        let OpColumns {
+            mut cols,
+            wire,
+            ranges,
+            ..
+        } = self;
+        if cols.id_actor.len() == 0 {
+            return Ok(None);
+        }
+        let is_moved = actors.iter().enumerate().any(|(i, actor)| i != *actor);
+        if is_moved {
+            cols.remap_actors(&|actor| ActorIdx::from(actors[usize::from(actor)]));
+        }
+        let frag = OpSet::fragment_from_columns(cols, doc, mask)
+            .map_err(|_| AutomergeError::InvalidChange("an op holds an unreadable value"))?;
+        let columns = std::iter::zip(&wire::OP_COLS, ranges)
+            .map(|(col, range)| RawColumn::new(col.name.spec(), range))
+            .collect();
+        let placed = PlacedBatch::place(
+            frag,
+            (&columns, &wire),
+            is_moved.then_some(actors),
+            doc,
+            clock_before,
+            mask,
+        )?;
+        Ok(Some(ResolvedBatch::Merge(Box::new(placed))))
+    }
+}
+
+impl BundleNext {
     /// The document whose whole history this is, every hash the bundle names
     /// having been checked.
     ///
@@ -432,7 +533,7 @@ impl BundleNext {
         write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
     ) -> Result<Automerge, ReconstructError> {
         assert!(self.is_closed(), "not the whole of a history");
-        let OpColumns { cols, preds } = self.ops;
+        let OpColumns { cols, preds, .. } = self.ops;
         if !preds.ctr.is_empty() {
             return Err(ParseError::Invalid("a predecessor that is not a member").into());
         }
@@ -455,23 +556,23 @@ impl BundleNext {
     /// no member.
     ///
     /// Panics if the members depend on changes outside the bundle.
-    pub(crate) fn open_unchecked(
+    pub(crate) fn open_unchecked<H: HashRetention>(
         self,
         text_encoding: TextEncoding,
-    ) -> Result<Option<next::Automerge>, ReconstructError> {
+    ) -> Result<Option<crate::automerge::Automerge<H>>, ReconstructError> {
         assert!(self.is_closed(), "not the whole of a history");
-        let OpColumns { cols, preds } = self.ops;
+        let OpColumns { cols, preds, .. } = self.ops;
         if !preds.ctr.is_empty() {
             return Err(ParseError::Invalid("a predecessor that is not a member").into());
         }
         let actors = ActorList::from_stored(self.actors).into_table()?;
         let mut authors = Authors::new(&actors);
         let mut ops = OpSet::from_columns(cols, actors.clone(), text_encoding);
-        check_op_count(&self.changes, &ops)?;
+        check_op_count(&self.changes, ops.len(), ops.succ_entries())?;
         let num_ops = self.changes.num_ops.clone();
         let columns = self.changes.into_graph_columns()?;
         let graph = ChangeGraphCols::from_columns(columns, BTreeSet::new(), &actors)?
-            .finalize_named(num_ops, &self.named, &actors, &mut authors)?;
+            .finalize_named::<H>(num_ops, &self.named, &actors, &mut authors)?;
         if graph.lacks_needed_hashes() || graph.has_unused_actor() {
             return Ok(None);
         }
@@ -482,7 +583,7 @@ impl BundleNext {
         }
         ops.set_indexes(indexes);
         let write_frontier = HashMap::new();
-        let document = next::Automerge::from_parts(ops, graph, authors, write_frontier);
+        let document = crate::automerge::Automerge::from_parts(ops, graph, authors, write_frontier);
         Ok(Some(document))
     }
 }
@@ -497,9 +598,25 @@ fn check_hashes(
     }
 }
 
+#[cfg(test)]
+impl OpColumns {
+    pub(crate) fn shift_preds_for_test(&mut self) {
+        let at = |col| wire::OP_COLS.iter().position(|c| c.name == col).unwrap();
+        let mut columns: Vec<_> = self
+            .ranges
+            .iter()
+            .map(|r| self.wire[r.clone()].to_vec())
+            .collect();
+        let preds: hexane::DeltaColumn<i64> =
+            self.preds.ctr.iter().map(|c| i64::from(c) + 100).collect();
+        columns[at(OpCol::PredCtr)] = preds.save();
+        *self = Self::load(self.cols.id_actor.len(), columns.concat(), usize::MAX).unwrap();
+    }
+}
+
 /// `doc` saved and loaded again without checking its hashes.
 #[cfg(test)]
-pub(crate) fn reopen_unchecked(doc: &next::Automerge) -> next::Automerge {
+pub(crate) fn reopen_unchecked(doc: &crate::next::Automerge) -> crate::next::Automerge {
     use crate::storage::{parse::Input, Chunk};
     let bytes = doc.save();
     let (_, Chunk::BundleNext(mut bundle)) = Chunk::parse(Input::new(&bytes)).unwrap() else {

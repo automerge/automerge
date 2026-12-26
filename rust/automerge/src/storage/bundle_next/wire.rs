@@ -1,11 +1,13 @@
 use std::borrow::Cow;
 use std::io::Read;
+use std::ops::Range;
 
 use hexane::RunDecoder;
 
 use crate::op_set2::meta::ValueMeta;
 use crate::op_set2::types::ActorIdx;
 use crate::storage::change::DEFLATE_MIN_SIZE;
+use crate::storage::ColumnSpec;
 
 use super::ParseError;
 
@@ -119,6 +121,35 @@ pub(super) enum OpCol {
     MarkName,
 }
 
+impl OpCol {
+    /// How the manifold knows the column.
+    pub(super) fn spec(self) -> ColumnSpec {
+        use crate::op_set2::change::manifold_ops::specs::*;
+        match self {
+            Self::ObjActor => OBJ_ACTOR,
+            Self::ObjCtr => OBJ_CTR,
+            Self::KeyStr => KEY_STR,
+            Self::IdActor => ID_ACTOR,
+            Self::IdCtr => ID_CTR,
+            Self::Insert => INSERT,
+            Self::Action => ACTION,
+            Self::ValueMeta => VALUE_META,
+            Self::Value => VALUE,
+            Self::PredCount => PRED_COUNT,
+            Self::PredActor => PRED_ACTOR,
+            Self::PredCtr => PRED_CTR,
+            Self::KeyActor => KEY_ACTOR,
+            Self::KeyCtr => KEY_CTR,
+            Self::Hint => HINT,
+            Self::SuccCount => SUCC_COUNT,
+            Self::SuccActor => SUCC_ACTOR,
+            Self::SuccCtr => SUCC_CTR,
+            Self::Expand => EXPAND,
+            Self::MarkName => MARK_NAME,
+        }
+    }
+}
+
 #[rustfmt::skip]
 pub(super) const OP_COLS: [Col<OpCol>; 20] = [
     col(OpCol::ObjActor,  Kind::OptActor, Items::Rows,    Fill::Null),
@@ -216,13 +247,15 @@ pub(super) fn write_section<C>(layout: &[Col<C>], rows: usize, columns: &[Vec<u8
 }
 
 /// Loads each column of a section whose columns are exactly `wire` into
-/// `cols`, then the fill of each column left out.
+/// `cols`, then the fill of each column left out. Returns where in `wire` each
+/// is, with an empty range for those left out.
 pub(super) fn load_section<C: Copy>(
     layout: &[Col<C>],
     rows: usize,
     wire: &[u8],
     cols: &mut impl SectionColumns<C>,
-) -> Result<(), ParseError> {
+) -> Result<Vec<Range<usize>>, ParseError> {
+    let mut ranges = Vec::with_capacity(layout.len());
     let mut rest = wire;
     let mut last = None;
     for col in layout {
@@ -234,12 +267,15 @@ pub(super) fn load_section<C: Copy>(
             let fill =
                 fill_bytes(col, n).ok_or(ParseError::Invalid("a required column is missing"))?;
             cols.load(col.name, n, &fill)?;
+            ranges.push(wire.len()..wire.len());
             continue;
         }
         let len = cols.load(col.name, n, rest)?;
         let (bytes, tail) = rest.split_at(len);
         last = Some((col, n, bytes));
         rest = tail;
+        let end = wire.len() - rest.len();
+        ranges.push(end - len..end);
     }
     if !rest.is_empty() {
         return Err(ParseError::Invalid("bytes after the last column"));
@@ -249,7 +285,7 @@ pub(super) fn load_section<C: Copy>(
             "a trailing column holds only its fill value",
         ));
     }
-    Ok(())
+    Ok(ranges)
 }
 
 /// Writes a section's row count and columns, DEFLATE-compressed when that is

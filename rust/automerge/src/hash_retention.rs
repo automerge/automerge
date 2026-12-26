@@ -36,6 +36,12 @@ pub trait HashRetention:
     #[doc(hidden)]
     fn push(&mut self, hash: ChangeHash);
 
+    /// Add `len` changes, knowing only the `named` hashes, in order.
+    ///
+    /// Panics if that leaves out one that must be kept.
+    #[doc(hidden)]
+    fn extend(&mut self, len: usize, named: Vec<(NodeIdx, ChangeHash)>);
+
     /// Keep the hash of a change that was freed.
     #[doc(hidden)]
     fn restore(&mut self, node: NodeIdx, hash: ChangeHash);
@@ -102,6 +108,15 @@ impl HashRetention for Full {
 
     fn push(&mut self, hash: ChangeHash) {
         self.0.push(hash);
+    }
+
+    fn extend(&mut self, len: usize, named: Vec<(NodeIdx, ChangeHash)>) {
+        let end = self.0.len() + len;
+        for (node, hash) in named {
+            assert_eq!(node.0 as usize, self.0.len(), "a change without its hash");
+            self.0.push(hash);
+        }
+        assert_eq!(self.0.len(), end, "a change without its hash");
     }
 
     fn restore(&mut self, _node: NodeIdx, _hash: ChangeHash) {}
@@ -210,6 +225,12 @@ impl HashRetention for Retained {
     fn push(&mut self, hash: ChangeHash) {
         self.kept.insert(NodeIdx(self.len as u32), hash);
         self.len += 1;
+    }
+
+    fn extend(&mut self, len: usize, named: Vec<(NodeIdx, ChangeHash)>) {
+        self.len += len;
+        self.kept.extend(named);
+        self.freed.take();
     }
 
     fn restore(&mut self, node: NodeIdx, hash: ChangeHash) {

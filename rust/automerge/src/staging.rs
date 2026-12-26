@@ -7,11 +7,15 @@
 use crate::hash_retention::HashRetention;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
+use crate::storage::BundleNext;
 use crate::{change_graph::ChangeGraph, ActorId, AutomergeError, Change, ChangeHash, Fragment};
 
+mod bundles;
 mod group;
 
+use bundles::StagedBundles;
 pub(crate) use group::StagedGroup;
 
 #[derive(Debug, Clone)]
@@ -63,7 +67,7 @@ impl ChangeBatch {
 ///
 /// Owns each staged change once, with indexes for its hash and actor/sequence.
 /// Staging alone does not establish causal readiness or attestation requirements.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct StagedChanges {
     changes: Vec<Change>,
     /// Hash membership for staged changes.
@@ -71,6 +75,7 @@ pub(crate) struct StagedChanges {
     incoming_actor_seqs: HashSet<(ActorId, u64)>,
     /// Known grouping, without owning another copy of member contents.
     groups: Vec<StagedGroup>,
+    bundles: StagedBundles,
 }
 
 impl StagedChanges {
@@ -90,12 +95,7 @@ impl StagedChanges {
     }
 
     pub(crate) fn new() -> Self {
-        Self {
-            changes: Vec::new(),
-            hashes: HashSet::new(),
-            incoming_actor_seqs: HashSet::new(),
-            groups: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Borrow known grouping without exposing mutable staging state.
@@ -116,23 +116,65 @@ impl StagedChanges {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.changes.is_empty()
+        self.changes.is_empty() && self.bundles.is_empty()
     }
 
+    /// Those that are not in a staged bundle.
+    pub(crate) fn loose_changes(&self) -> &[Change] {
+        &self.changes
+    }
+
+    /// Rebuilds the changes in staged bundles, the first time.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Change> {
-        self.changes.iter()
+        self.changes.iter().chain(self.bundles.changes())
+    }
+
+    pub(crate) fn deps(&self) -> impl Iterator<Item = &ChangeHash> {
+        let deps = self.changes.iter().flat_map(Change::deps);
+        deps.chain(self.bundles.deps())
+    }
+
+    /// Hold `bundle` until the document has the change that `waits_for` names.
+    pub(crate) fn add_bundle(&mut self, bundle: Arc<BundleNext>, waits_for: (ActorId, u64)) {
+        self.bundles.add(bundle, waits_for);
+    }
+
+    /// The staged bundles whose wait is over, `seq_of` giving the last
+    /// sequence number the document has of an actor.
+    pub(crate) fn take_ready_bundles(
+        &mut self,
+        seq_of: impl Fn(&ActorId) -> u64,
+    ) -> Vec<Arc<BundleNext>> {
+        self.bundles.take_ready(seq_of)
+    }
+
+    pub(crate) fn take_bundles(&mut self) -> Vec<Arc<BundleNext>> {
+        std::mem::take(&mut self.bundles).into_bundles()
     }
 
     /// Remove staged changes at or after an incompatible actor sequence,
     /// together with changes which transitively depend on that branch.
     pub(crate) fn remove_actor_branch_from(&mut self, actor: &ActorId, seq: u64) {
-        let mut removed = self
-            .changes
-            .iter()
-            .filter(|change| change.actor_id() == actor && change.seq() >= seq)
-            .map(Change::hash)
-            .collect::<HashSet<_>>();
+        let on_branch = |c: &&Change| c.actor_id() == actor && c.seq() >= seq;
+        let on_branch = self.changes.iter().filter(on_branch);
+        let mut removed: HashSet<_> = on_branch.map(Change::hash).collect();
+        let mut cutoffs = vec![(actor.clone(), seq)];
+        loop {
+            self.add_loose_dependents(&mut removed);
+            let loose = self.changes.iter();
+            let loose = loose.filter(|change| removed.contains(&change.hash()));
+            cutoffs.extend(loose.map(|change| (change.actor_id().clone(), change.seq())));
+            self.discard_loose(&removed);
+            removed = self
+                .bundles
+                .remove_referring_to(std::mem::take(&mut cutoffs));
+            if removed.is_empty() {
+                return;
+            }
+        }
+    }
 
+    fn add_loose_dependents(&self, hashes: &mut HashSet<ChangeHash>) {
         let mut dependents: HashMap<ChangeHash, Vec<ChangeHash>> = HashMap::new();
         for change in &self.changes {
             for dep in change.deps() {
@@ -140,23 +182,24 @@ impl StagedChanges {
             }
         }
 
-        let mut to_remove = removed.iter().copied().collect::<VecDeque<_>>();
-        while let Some(hash) = to_remove.pop_front() {
-            if let Some(children) = dependents.remove(&hash) {
-                for child in children {
-                    if removed.insert(child) {
-                        to_remove.push_back(child);
-                    }
+        let mut queue = hashes.iter().copied().collect::<VecDeque<_>>();
+        while let Some(hash) = queue.pop_front() {
+            for child in dependents.remove(&hash).unwrap_or_default() {
+                if hashes.insert(child) {
+                    queue.push_back(child);
                 }
             }
         }
-
-        self.discard(&removed);
     }
 
     /// Remove changes that will never be applied, and every group they were
     /// members of. Their dependents stay, unready.
     pub(crate) fn discard(&mut self, removed: &HashSet<ChangeHash>) {
+        self.bundles.discard(removed);
+        self.discard_loose(removed);
+    }
+
+    pub(crate) fn discard_loose(&mut self, removed: &HashSet<ChangeHash>) {
         self.changes.retain(|change| {
             if removed.contains(&change.hash()) {
                 self.hashes.remove(&change.hash());
@@ -323,7 +366,7 @@ struct Preparation<'staged> {
 
 impl<'staged> Preparation<'staged> {
     fn new<H: HashRetention>(staged: &'staged StagedChanges, applied: &ChangeGraph<H>) -> Self {
-        let changes = staged.iter().collect::<Vec<_>>();
+        let changes = staged.changes.iter().collect::<Vec<_>>();
 
         let mut waiting = vec![0; changes.len()];
         let mut dependents: HashMap<ChangeHash, Vec<usize>> = HashMap::new();

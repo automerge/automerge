@@ -47,6 +47,7 @@ mod actor;
 mod apply;
 pub mod attestation;
 mod author;
+mod bundle_apply;
 mod convert;
 pub(crate) mod current_state;
 #[cfg(test)]
@@ -1014,33 +1015,38 @@ impl Automerge {
             return Err(crate::signature::error::AttestationError::ForkAtNotSupported.into());
         }
         let at = at.into();
-        let mut seen = HashSet::new();
-        let mut heads = at
-            .heads()
-            .iter()
-            .filter(|head| seen.insert(**head))
-            .copied()
-            .collect::<Vec<_>>();
-        let mut hashes = vec![];
-        while let Some(hash) = heads.pop() {
-            if !self.change_graph.has_change(&hash) {
-                return Err(AutomergeError::InvalidHash(hash));
-            }
-            for dep in self.change_graph.deps(&hash) {
-                if seen.insert(dep) {
-                    heads.push(dep);
-                }
-            }
-            hashes.push(hash);
-        }
+        let nodes = self.history_nodes(at.heads())?;
         let mut f = Self::new_with_encoding(self.text_encoding());
-        let changes = self.get_changes_by_hashes(hashes.into_iter().rev())?;
-        f.apply_changes(changes)?;
+        if !f.copy_changes(self, self.change_graph.in_ready_order(nodes.clone()))? {
+            let hashes = nodes.into_iter().map(|n| self.change_graph.hash(n));
+            f.apply_changes(self.get_changes_by_hashes(hashes)?)?;
+        }
         f.set_write_frontier(match at.write_frontier() {
             Some(write_frontier) => write_frontier.get_write_frontier().clone(),
             None => self.get_write_frontier(),
         });
         Ok(f)
+    }
+
+    /// Roughly parents first.
+    fn history_nodes(&self, heads: &[ChangeHash]) -> Result<Vec<NodeIdx>, AutomergeError> {
+        let graph = &self.change_graph;
+        let node = |hash: &ChangeHash| {
+            graph
+                .node_for_hash(hash)
+                .ok_or(AutomergeError::InvalidHash(*hash))
+        };
+        let mut seen = vec![false; graph.len()];
+        let mut is_new = |n: &NodeIdx| !std::mem::replace(&mut seen[n.0 as usize], true);
+        let mut stack: Vec<_> = heads.iter().map(node).collect::<Result<_, _>>()?;
+        stack.retain(&mut is_new);
+        let mut nodes = vec![];
+        while let Some(node) = stack.pop() {
+            stack.extend(graph.parents(node).filter(&mut is_new));
+            nodes.push(node);
+        }
+        nodes.reverse();
+        Ok(nodes)
     }
 }
 
@@ -1425,6 +1431,18 @@ impl<H: HashRetention> Automerge<H> {
         }
     }
 
+    /// Take the history of `loaded` into this empty document, which keeps its
+    /// author, actor and write-frontier.
+    pub(crate) fn fill_with(&mut self, mut loaded: Self) -> Result<(), AutomergeError> {
+        loaded.attestation = AttestationState::Unattested {
+            author: self.get_author().cloned(),
+        };
+        loaded.select_actor(self.actor_id().clone())?;
+        loaded.set_write_frontier(self.get_write_frontier());
+        *self = loaded;
+        Ok(())
+    }
+
     /// `load` is used if this document is empty.
     pub(crate) fn load_incremental_with(
         &mut self,
@@ -1445,24 +1463,19 @@ impl<H: HashRetention> Automerge<H> {
             return Ok(self.ops.len() - start);
         }
         if self.is_empty() {
-            let mut doc = load(
+            let doc = load(
                 data,
                 LoadOptions::new()
                     .text_encoding(self.text_encoding())
                     .on_partial_load(OnPartialLoad::Ignore)
                     .verification_mode(VerificationMode::Check),
             )?;
-            // Ensure that the author, actor, and write-frontier state are carried
-            // over for an empty document.
-            doc.attestation = AttestationState::Unattested {
-                author: self.get_author().cloned(),
-            };
-            doc.select_actor(self.actor_id().clone())?;
-            doc.set_write_frontier(self.get_write_frontier());
-            *self = doc;
+            self.fill_with(doc)?;
             return Ok(self.ops.len());
         }
-        let changes = match storage::load::ChunkGroupReader::new(storage::parse::Input::new(data))
+        let is_known = |hash: &ChangeHash| self.change_graph.has_change(hash);
+        let input = storage::parse::Input::new(data);
+        let changes = match storage::load::ChunkGroupReader::skipping(input, &is_known)
             .load_changes(
                 self.text_encoding(),
                 &self.change_graph,
@@ -1587,7 +1600,20 @@ impl Automerge {
             return self.merge_published(other);
         }
         // TODO: Make this fallible and figure out how to do this transactionally
-        let changes = self.get_changes_added(other);
+        let added = self.nodes_added(other);
+        if self.copy_changes(other, other.change_graph.in_ready_order(added.clone()))? {
+            return Ok(self.get_heads());
+        }
+        self.merge_changes(other, added)
+    }
+
+    fn merge_changes(
+        &mut self,
+        other: &Self,
+        added: Vec<NodeIdx>,
+    ) -> Result<Vec<ChangeHash>, AutomergeError> {
+        let hashes = added.into_iter().map(|n| other.change_graph.hash(n));
+        let changes = other.get_changes_by_hashes(hashes)?;
 
         let fragments = if changes.is_empty() {
             Vec::new()
@@ -2413,6 +2439,13 @@ impl<H: HashRetention> Automerge<H> {
         }
     }
 
+    pub(crate) fn rebuild_hashes(&self, nodes: &BTreeSet<NodeIdx>) -> HashMap<NodeIdx, ChangeHash> {
+        ChangeCollector::for_nodes(&self.ops, &self.change_graph, nodes)
+            .into_iter()
+            .map(|(node, change)| (node, change.hash()))
+            .collect()
+    }
+
     fn restore_every_hash(&mut self) {
         self.restore_hashes(self.change_graph.unhashed_nodes().collect());
         self.change_graph.restored_every_hash();
@@ -2431,7 +2464,7 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     fn nodes_named_by_queue(&self) -> BTreeSet<NodeIdx> {
-        let deps = self.staged.iter().flat_map(Change::deps);
+        let deps = self.staged.deps();
         deps.filter_map(|dep| self.change_graph.node_for_hash(dep))
             .collect()
     }
@@ -2509,24 +2542,28 @@ impl Automerge {
 
     /// Get changes in `other` that are not in `self`
     pub fn get_changes_added(&self, other: &Self) -> Vec<Change> {
-        // Depth-first traversal from the heads through the dependency graph,
-        // until we reach a change that is already present in other
-        let mut stack: Vec<_> = other.get_heads();
-        tracing::trace!(their_heads=?stack, "finding changes to merge");
-        let mut seen_hashes = HashSet::new();
-        let mut added_change_hashes = Vec::new();
-        while let Some(hash) = stack.pop() {
-            if !seen_hashes.contains(&hash) && !self.has_change(&hash) {
-                seen_hashes.insert(hash);
-                added_change_hashes.push(hash);
-                stack.extend(other.change_graph.deps(&hash));
+        let nodes = self.nodes_added(other).into_iter();
+        other
+            .get_changes_by_hashes(nodes.map(|n| other.change_graph.hash(n)))
+            .expect("changes of its own graph")
+    }
+
+    /// Roughly parents first.
+    fn nodes_added(&self, other: &Self) -> Vec<NodeIdx> {
+        let graph = &other.change_graph;
+        let mut stack: Vec<_> = graph.head_nodes().collect();
+        let mut seen = vec![false; graph.len()];
+        let mut added = Vec::new();
+        while let Some(node) = stack.pop() {
+            if !std::mem::replace(&mut seen[node.0 as usize], true)
+                && !self.has_change(&graph.hash(node))
+            {
+                added.push(node);
+                stack.extend(graph.parents(node));
             }
         }
-        // Return those changes in the reverse of the order in which the depth-first search
-        // found them. This is not necessarily a topological sort, but should usually be close.
-        added_change_hashes.reverse();
-
-        other.get_changes_by_hashes(added_change_hashes).unwrap()
+        added.reverse();
+        added
     }
 
     /// Get the hash of the change that contains the given `opid`.

@@ -129,6 +129,10 @@ impl<N: Ord + Hash + Clone> FrontierVisibility<N> {
     pub(super) fn is_pending(&self, name: &N) -> bool {
         self.pending.contains(name)
     }
+
+    pub(super) fn pending(&self) -> impl Iterator<Item = &N> {
+        self.pending.iter()
+    }
 }
 
 #[cfg(test)]
