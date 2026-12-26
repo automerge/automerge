@@ -1,25 +1,49 @@
 mod commit;
 mod inner;
-mod manual_transaction;
-mod owned_transaction;
+pub(crate) mod manual_transaction;
+pub(crate) mod owned_transaction;
 mod result;
 mod transactable;
 
 use crate::automerge::HistoryUpdate;
+use crate::hash_retention::{Full, HashRetention};
 
 pub use self::commit::CommitOptions;
 pub use self::transactable::{BlockOrText, Transactable};
 pub(crate) use inner::{TransactionArgs, TransactionInner};
-pub use manual_transaction::Transaction;
-pub use owned_transaction::OwnedTransaction;
 pub use result::Failure;
 pub use result::Success;
 
+/// A transaction on a document.
+/// Transactions group operations into a single change so that no other operations can happen
+/// in-between.
+///
+/// Created from [`Automerge::transaction()`](crate::Automerge::transaction).
+///
+/// ## Drop
+///
+/// This transaction should be manually committed or rolled back. If not done manually then it will
+/// be rolled back when it is dropped. This is to prevent the document being in an unsafe
+/// intermediate state.
+/// This is consistent with [`?`][std::ops::Try] error handling.
+pub type Transaction<'a> = manual_transaction::Transaction<'a, Full>;
+
+/// A transaction that **owns** the `Automerge` document.
+///
+/// Like [`Transaction`], this groups operations into a single change. The difference is
+/// ownership: `Transaction<'a>` borrows `&'a mut Automerge`, while `OwnedTransaction` consumes
+/// it, making the type `'static` and `Send`. This is useful when lifetimes cannot be tracked
+/// across an API boundary (e.g. FFI, async runtimes, or storing a transaction in a struct that
+/// must be `'static`).
+///
+/// Created via [`Automerge::into_transaction`](crate::Automerge::into_transaction).
+pub type OwnedTransaction = owned_transaction::OwnedTransaction<Full>;
+
 pub type Result<O, E> = std::result::Result<Success<O>, Failure<E>>;
 
-fn commit_transaction(
+fn commit_transaction<H: HashRetention>(
     tx: TransactionInner,
-    doc: &mut crate::Automerge,
+    doc: &mut crate::automerge::Automerge<H>,
     options: CommitOptions,
 ) -> Option<crate::ChangeHash> {
     let (hash, history) = match tx.commit(doc, options.message, options.time) {
@@ -32,8 +56,8 @@ fn commit_transaction(
     hash
 }
 
-fn get_scope<'a>(
-    doc: &'a crate::Automerge,
+fn get_scope<'a, H: HashRetention>(
+    doc: &'a crate::automerge::Automerge<H>,
     inner: Option<&'a TransactionInner>,
     at: Option<&crate::ViewPoint>,
 ) -> crate::automerge::view::ReadAt<'a> {

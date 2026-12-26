@@ -1,3 +1,4 @@
+use crate::hash_retention::HashRetention;
 use std::collections::HashMap;
 
 use crate::change_graph::ChangeGraph;
@@ -23,9 +24,9 @@ pub(super) fn column(save: impl FnOnce(&mut Vec<u8>) -> std::ops::Range<usize>) 
 ///
 /// Panics if `clock` covers no change, or covers a change but not its deps,
 /// or if a signature is for a change it does not cover.
-pub(crate) fn encode_history(
+pub(crate) fn encode_history<H: HashRetention>(
     op_set: &OpSet,
-    graph: &ChangeGraph,
+    graph: &ChangeGraph<H>,
     clock: &SeqClock,
     signatures: Vec<(ChangeHash, Signature)>,
     deflate: bool,

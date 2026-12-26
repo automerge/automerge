@@ -6,6 +6,7 @@
 
 use crate::author::Authors;
 use crate::change_graph::ChangeGraph;
+use crate::hash_retention::HashRetention;
 use crate::op_set2::OpSet;
 use crate::ActorId;
 
@@ -17,20 +18,20 @@ use super::Actor;
 ///
 /// Construct from fields belonging to the same document. The handle coordinates
 /// index shifts only. It does not register authors or advance published history.
-pub(super) struct ActorMaintenance<'a> {
+pub(super) struct ActorMaintenance<'a, H: HashRetention> {
     ops: &'a mut OpSet,
-    graph: &'a mut ChangeGraph,
+    graph: &'a mut ChangeGraph<H>,
     local_actor: &'a mut Actor,
     authors: &'a mut Authors,
     visibility: &'a mut FrontierVisibility,
     attestation: &'a mut AttestationState,
 }
 
-impl<'a> ActorMaintenance<'a> {
+impl<'a, H: HashRetention> ActorMaintenance<'a, H> {
     /// Borrow the matching actor-indexed fields of one document.
     pub(super) fn new(
         ops: &'a mut OpSet,
-        graph: &'a mut ChangeGraph,
+        graph: &'a mut ChangeGraph<H>,
         local_actor: &'a mut Actor,
         authors: &'a mut Authors,
         visibility: &'a mut FrontierVisibility,

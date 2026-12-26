@@ -1,3 +1,4 @@
+use crate::hash_retention::HashRetention;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fmt::Debug;
@@ -20,6 +21,7 @@ use crate::actor::{ActorRemoval, ActorShift, ActorTable, HasActorIndices};
 use crate::change_graph::ChangeGraph;
 use crate::clock::{Clock, SeqClock};
 use crate::cursor::{CursorPosition, MoveCursor, OpCursor};
+use crate::doc::{OwnedTransaction, Transaction};
 use crate::exid::ExId;
 use crate::hydrate;
 use crate::iter::{DiffIter, DocIter, Keys, ListRange, MapRange, Spans, Values};
@@ -30,10 +32,7 @@ use crate::storage::document::ReconstructError;
 use crate::storage::{
     self, bundle_next, change, load, parse, Bundle, CompressConfig, Document, VerificationMode,
 };
-use crate::transaction::{
-    self, CommitOptions, Failure, OwnedTransaction, Success, Transactable, Transaction,
-    TransactionArgs,
-};
+use crate::transaction::{self, CommitOptions, Failure, Success, Transactable, TransactionArgs};
 use crate::types::{ActorId, ChangeHash, ObjId, ObjMeta, OpId, SequenceType, TextEncoding, Value};
 use crate::write_frontier::WriteFrontier;
 use crate::{AutomergeError, Change, Cursor, Fragment, ObjType, Prop};
@@ -258,104 +257,13 @@ impl std::default::Default for LoadOptions {
     }
 }
 
-/// An automerge document which does not manage transactions for you.
-///
-/// ## Creating, loading, merging and forking documents
-///
-/// A new document can be created with [`Self::new()`], which will create a document with a random
-/// [`ActorId`]. Existing documents can be loaded with [`Self::load()`], or [`Self::load_with_options()`].
-///
-/// If you have two documents and you want to merge the changes from one into the other you can use
-/// [`Self::merge()`].
-///
-/// If you have a document you want to split into two concurrent threads of execution you can use
-/// [`Self::fork()`]. If you want to split a document from ealier in its history you can use
-/// [`Self::fork_at()`].
-///
-/// ## Reading values
-///
-/// [`Self`] implements [`ReadDoc`], which provides methods for reading values from the document.
-///
-/// ## Modifying a document (Transactions)
-///
-/// [`Automerge`] provides an interface for viewing and modifying automerge documents which does
-/// not manage transactions for you. To create changes you use either [`Automerge::transaction()`] or
-/// [`Automerge::transact()`] (or the `_with` variants).
-///
-/// ## Sync
-///
-/// Use [`Self::sync`] to acquire an implementation of [`crate::sync::SyncDoc`]
-///
-/// ## Authors and Actors
-///
-/// It's often useful to be able to know who made some change. For this purpose Automerge has the
-/// concept of an "author ID". An author ID is an opaque byte array which can be associated with a
-/// change. This author ID will become part of the document history so you can later examine the
-/// changes in a document and see which author made the change.
-///
-/// Author IDs are set on document construction. If you don't set an author then changes produced
-/// by the document will have no author ([`Change::author`] will return `None`).
-///
-/// ## Masking and Revealing Author Changes
-///
-/// Use [`Automerge::mask_author`] to restrict an author's contribution to
-/// the materialized view of a document. The supplied heads define that
-/// author's write-frontier: their changes within the causal history of
-/// those heads, including the heads themselves, remain eligible to
-/// contribute to the view. Their other changes are hidden.
-///
-/// If some of the write-frontier's heads have not yet been received, only
-/// the author's changes within the causal history of the known heads are
-/// eligible to contribute. As missing heads arrive, more changes may become
-/// eligible. If no heads are known, all of the author's changes are hidden.
-/// This can happen when the write-frontier is received separately from the
-/// changes it references.
-///
-/// Use [`Automerge::reveal_author`] to remove the author's write-frontier
-/// restriction. Their changes are then subject to the document's usual
-/// visibility rules.
-///
-/// Masking affects the materialized view, not the stored history:
-/// hidden changes remain in the change graph.
-///
-/// ### Example
-///
-/// ```rust
-/// # use automerge::{Author, Automerge, AutomergeError, ROOT, transaction::Transactable};
-/// let author = Author::from(vec![1,2,3]);
-/// let mut doc = Automerge::from_config(automerge::Config::default().author(Some(author.clone())));
-/// doc.transact(|tx| {
-///     tx.put(ROOT, "foo", "bar")?;
-///     Ok::<_, AutomergeError>(())
-/// }).unwrap();
-/// let change = doc.get_last_local_change().unwrap();
-/// assert_eq!(change.author().unwrap(), author);
-/// ```
-///
-/// ### Relationship to Actor IDs
-///
-/// Every automerge commit has an "actor ID", which represents a sequential execution. Actor IDs
-/// should be considered a low level implementation detail and as much as possible should be left
-/// to automerge to manage.
-///
-/// Prior to the introduction of author IDs, actor IDs were often used in applications to determine
-/// authorship. New code should migrate to using author IDs. If you do need to map from an actor ID
-/// to an author ID you can use [`Automerge::get_author_for_actor`].
-///
-/// ### Immutable instance author
-///
-/// The local author is fixed when the instance is created: by
-/// [`Config::author`] (unattested, any author or none),
-/// [`Config::attested`] (attested, validated Ed25519 author) or
-/// [`LoadOptions::author`]/[`LoadOptions::attested`]. There is no setter. To write under a different
-/// author create a new instance with [`Automerge::fork_with_author`], which in
-/// an attested document is only allowed once every local draft has been published.
+/// See [`crate::Automerge`].
 #[derive(Debug, Clone)]
-pub struct Automerge {
+pub struct Automerge<H: HashRetention = crate::hash_retention::Full> {
     /// Unapplied change contents held for possible application.
     pub(crate) staged: StagedChanges,
     /// Graph of changes
-    pub(crate) change_graph: ChangeGraph,
+    pub(crate) change_graph: ChangeGraph<H>,
     /// Whether the document is attested, and any attested state it retains.
     pub(crate) attestation: AttestationState,
     authors: Authors,
@@ -382,7 +290,7 @@ pub(crate) struct PreparedFork {
     actor: ActorId,
 }
 
-impl Automerge {
+impl<H: HashRetention> Automerge<H> {
     /// Create a new document with a random actor id.
     pub fn new() -> Self {
         Self::from_config(Config::default())
@@ -392,6 +300,7 @@ impl Automerge {
     ///
     /// Attested keys are prepared by [`Config::attested`]; consuming the
     /// configuration cannot fail or change its attestation intent.
+    #[inline(never)]
     pub fn from_config(config: Config) -> Self {
         let ops = OpSet::new(config.text_encoding);
         let change_graph = ChangeGraph::new(&ops.actors);
@@ -416,7 +325,9 @@ impl Automerge {
             actor: Actor::Unused(ActorId::random()),
         }
     }
+}
 
+impl Automerge {
     /// Return a copy of this document with its data anonymized using a fresh random seed.
     ///
     /// The result is a diagnostic transformation, not a mode conversion: it is
@@ -448,7 +359,9 @@ impl Automerge {
     pub fn anonymize_with_seed(&self, seed: [u8; 32]) -> Result<Self, crate::AnonymizeError> {
         crate::anonymize::anonymize_with_seed(self, seed)
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     /// Overwrite the keys of the root object with the values from `value`
     ///
     /// This is useful to initialize an empty document with a large initial
@@ -468,7 +381,7 @@ impl Automerge {
     // relationships between OpSet, ChangeGraph, and Authors.
     pub(crate) fn from_parts(
         ops: OpSet,
-        change_graph: ChangeGraph,
+        change_graph: ChangeGraph<H>,
         authors: Authors,
         write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
     ) -> Self {
@@ -528,7 +441,7 @@ impl Automerge {
         &self.ops.actors
     }
 
-    pub(crate) fn changes(&self) -> &ChangeGraph {
+    pub(crate) fn changes(&self) -> &ChangeGraph<H> {
         &self.change_graph
     }
 
@@ -793,6 +706,7 @@ impl Automerge {
         .remove(actor);
     }
 
+    #[inline(never)]
     pub(crate) fn assert_no_unused_actors(&self, panic: bool) {
         if self.ops.actors.len() != self.change_graph.actor_ids().count() {
             let unused = self.change_graph.unused_actors().collect::<Vec<_>>();
@@ -839,13 +753,13 @@ impl Automerge {
     }
 
     /// Start a transaction.
-    pub fn transaction(&mut self) -> Transaction<'_> {
+    pub fn transaction(&mut self) -> Transaction<'_, H> {
         let args = self.transaction_args(None);
         Transaction::new(self, args)
     }
 
     /// Start a transaction isolated at a given heads
-    pub fn transaction_at(&mut self, heads: &[ChangeHash]) -> Transaction<'_> {
+    pub fn transaction_at(&mut self, heads: &[ChangeHash]) -> Transaction<'_, H> {
         let args = self.transaction_args(Some(heads));
         Transaction::new(self, args)
     }
@@ -857,10 +771,11 @@ impl Automerge {
     /// transaction is committed or rolled back.
     ///
     /// `heads` isolates the transaction at those heads; `None` uses the current heads.
-    pub fn into_transaction(self, heads: Option<&[ChangeHash]>) -> OwnedTransaction {
+    pub fn into_transaction(self, heads: Option<&[ChangeHash]>) -> OwnedTransaction<H> {
         OwnedTransaction::new(self, heads)
     }
 
+    #[inline(never)]
     pub(crate) fn transaction_args(&mut self, heads: Option<&[ChangeHash]>) -> TransactionArgs {
         let actor_index;
         let seq;
@@ -928,7 +843,7 @@ impl Automerge {
     /// afterwards.
     pub fn transact<F, O, E>(&mut self, f: F) -> transaction::Result<O, E>
     where
-        F: FnOnce(&mut Transaction<'_>) -> Result<O, E>,
+        F: FnOnce(&mut Transaction<'_, H>) -> Result<O, E>,
     {
         self.transact_with_impl(None::<&dyn Fn(&O) -> CommitOptions>, f)
     }
@@ -936,7 +851,7 @@ impl Automerge {
     /// Like [`Self::transact()`] but with a function for generating the commit options.
     pub fn transact_with<F, O, E, C>(&mut self, c: C, f: F) -> transaction::Result<O, E>
     where
-        F: FnOnce(&mut Transaction<'_>) -> Result<O, E>,
+        F: FnOnce(&mut Transaction<'_, H>) -> Result<O, E>,
         C: FnOnce(&O) -> CommitOptions,
     {
         // FIXME
@@ -945,7 +860,7 @@ impl Automerge {
 
     fn transact_with_impl<F, O, E, C>(&mut self, c: Option<C>, f: F) -> transaction::Result<O, E>
     where
-        F: FnOnce(&mut Transaction<'_>) -> Result<O, E>,
+        F: FnOnce(&mut Transaction<'_, H>) -> Result<O, E>,
         C: FnOnce(&O) -> CommitOptions,
     {
         let mut tx = self.transaction();
@@ -1020,6 +935,7 @@ impl Automerge {
     /// # Errors
     /// Rejects unusable attested author keys, incompatible actor identities,
     /// or changing the attested author while local drafts remain unpublished.
+    #[inline(never)]
     pub fn fork_with_options(&self, options: ForkOptions) -> Result<Self, AutomergeError> {
         let prepared = self.prepare_fork(options, None)?;
         Ok(self.fork_prepared(prepared))
@@ -1216,7 +1132,9 @@ impl Automerge {
         }
         Ok(())
     }
+}
 
+impl Automerge {
     /// Load a document.
     pub fn load(data: &[u8]) -> Result<Self, AutomergeError> {
         Self::load_with_options(data, Default::default())
@@ -1470,7 +1388,9 @@ impl Automerge {
         }
         Ok(document)
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     /// Get a set of [`Patch`]es which materialize the current state of the document
     ///
     /// This is a convienence method for [`doc.diff(&[], current_heads)`][diff]
@@ -1481,7 +1401,9 @@ impl Automerge {
         self.log_current_state(ObjMeta::root(), &mut patches, true);
         patches.make_patches(self)
     }
+}
 
+impl Automerge {
     /// Load an incremental save of a document.
     ///
     /// Unlike [`Self::load()`] this imports changes into an existing document. It will work with
@@ -1544,7 +1466,9 @@ impl Automerge {
         let delta = self.ops.len() - start;
         Ok(delta)
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     pub(crate) fn log_current_state(
         &self,
         obj: ObjMeta,
@@ -1713,6 +1637,7 @@ impl Automerge {
     /// the live document. With [`SaveFormat::Document`] the actor table may
     /// include IDs used only by drafts; this is not a metadata-privacy boundary.
     /// See [`Self::save`].
+    #[inline(never)]
     pub fn save_with_options(&self, options: SaveOptions) -> Vec<u8> {
         self.assert_no_unused_actors(true);
         let bundled = options.format == SaveFormat::BundleNext;
@@ -1757,7 +1682,7 @@ impl Automerge {
         self.ops
             .validate_indexes(self.mask().map(crate::automerge::view::Mask::clock));
 
-        let mut replay = Automerge::new();
+        let mut replay = crate::Automerge::new();
         replay
             .apply_changes(self.get_changes(&[]))
             .expect("replaying the document's changes");
@@ -1779,7 +1704,9 @@ impl Automerge {
     pub fn save(&self) -> Vec<u8> {
         self.save_with_options(SaveOptions::default())
     }
+}
 
+impl Automerge {
     /// Save the document and attempt to load it before returning - slow!
     ///
     /// In an attested document this verifies the published projection with an
@@ -1808,7 +1735,9 @@ impl Automerge {
         }
         Ok(())
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     /// Save this document, but don't run it through `DEFLATE` afterwards
     pub fn save_nocompress(&self) -> Vec<u8> {
         self.save_with_options(SaveOptions {
@@ -2156,6 +2085,7 @@ impl Automerge {
     /// boundary; witnessing one updates the stored seq-mask, but never the
     /// visibility [`Mask`] — publishing that is the caller's single
     /// [`Automerge::republish_mask`] step after the op set is consistent.
+    #[inline(never)]
     pub(crate) fn update_history(&mut self, change: &Change) -> HistoryUpdate {
         let update = History::new(
             &mut self.change_graph,
@@ -2785,6 +2715,7 @@ impl Automerge {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn marks_for(
         &self,
         obj: &ExId,
@@ -2906,7 +2837,9 @@ impl Automerge {
         }
         MarkSet::default()
     }
+}
 
+impl Automerge {
     fn convert_scalar_strings_to_text(&mut self) -> Result<(), AutomergeError> {
         struct Conversion {
             obj_id: ExId,
@@ -2959,7 +2892,9 @@ impl Automerge {
 
         Ok(())
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     /// Whether the peer represented by `other` has all the changes we have
     pub fn has_our_changes(&self, other: &crate::sync::State) -> bool {
         other.shared_heads == self.get_heads()
@@ -3008,7 +2943,7 @@ impl Automerge {
     }
 }
 
-impl ReadDoc for Automerge {
+impl<H: HashRetention> ReadDoc for Automerge<H> {
     fn parents<O: AsRef<ExId>>(&self, obj: O) -> Result<Parents<'_>, AutomergeError> {
         self.parents_for(obj.as_ref(), self.read_current())
     }
@@ -3255,7 +3190,7 @@ impl ReadDoc for Automerge {
     }
 }
 
-impl Default for Automerge {
+impl<H: HashRetention> Default for Automerge<H> {
     fn default() -> Self {
         Self::new()
     }

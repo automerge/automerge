@@ -7,7 +7,7 @@ use crate::signature::{ed25519, signing_message};
 use crate::transaction::Transactable;
 use crate::{Author, AutomergeError, ChangeHash, ReadDoc, ROOT};
 
-use super::AutoCommit;
+use crate::AutoCommit;
 
 fn author(seed: u8) -> Author<'static> {
     Author::from(

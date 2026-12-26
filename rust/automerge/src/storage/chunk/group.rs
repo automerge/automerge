@@ -9,6 +9,7 @@
 //! An unclassified tail is reported separately from the preceding group.
 //! Yielding a group does not establish that no trailing signatures were lost.
 
+use crate::hash_retention::HashRetention;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 
@@ -124,10 +125,10 @@ impl ChunkGroup<'_> {
     ///
     /// Attached signatures are never silently discarded: a signed group is an
     /// error for unsigned loading.
-    fn into_changes(
+    fn into_changes<H: HashRetention>(
         self,
         text_encoding: TextEncoding,
-        current: &ChangeGraph,
+        current: &ChangeGraph<H>,
         mark_order: MarkOrderValidation,
     ) -> Result<Vec<Change>, LoadError> {
         if self.signatures.is_some() {
@@ -256,10 +257,10 @@ impl<'a> ReadChunkGroup<'a> {
         }
     }
 
-    fn into_changes(
+    fn into_changes<H: HashRetention>(
         self,
         text_encoding: TextEncoding,
-        current: &ChangeGraph,
+        current: &ChangeGraph<H>,
         mark_order: MarkOrderValidation,
     ) -> Result<Vec<Change>, LoadError> {
         self.group.into_changes(text_encoding, current, mark_order)
@@ -426,10 +427,10 @@ impl<'a> ChunkGroupReader<'a> {
     /// Groups with paired signatures fail with [`LoadError::SignedContent`]
     /// at their own start; they are never silently stripped.
     #[tracing::instrument(skip(self))]
-    pub(crate) fn load_changes(
+    pub(crate) fn load_changes<H: HashRetention>(
         self,
         text_encoding: TextEncoding,
-        current: &ChangeGraph,
+        current: &ChangeGraph<H>,
         mark_order: MarkOrderValidation,
     ) -> LoadedChanges<'a> {
         let mut changes = Vec::new();
@@ -893,7 +894,7 @@ mod tests {
         let mut reader = ChunkGroupReader::new(Input::new(&stream));
         assert!(matches!(reader.next(), Some(Ok(_))));
         let actors = crate::actor::ActorTable::new();
-        let graph = ChangeGraph::new(&actors);
+        let graph = <ChangeGraph>::new(&actors);
         let crate::storage::load::LoadedChanges::Complete(changes) = reader.load_changes(
             TextEncoding::platform_default(),
             &graph,

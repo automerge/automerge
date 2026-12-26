@@ -456,6 +456,7 @@ impl OpSet {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn splice<O: OpLike>(&mut self, pos: usize, ops: &[O]) -> usize {
         let added = self.cols.splice(pos, ops, self.text_encoding);
         self.splice_objects(ops);

@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use crate::author::Author;
 use crate::automerge::view::{ActorBoundClock, ClockRange, ReadAt};
-use crate::automerge::{HistoryUpdate, SaveOptions};
+use crate::automerge::{Automerge, HistoryUpdate, SaveOptions};
 use crate::cursor::{CursorPosition, MoveCursor};
 use crate::exid::ExId;
+use crate::hash_retention::{Full, HashRetention};
 use crate::iter::{DocIter, Keys, ListRange, MapRange, Span, Spans, Values};
 use crate::marks::UpdateSpansConfig;
 use crate::marks::{ExpandMark, Mark, MarkSet};
@@ -19,53 +20,14 @@ use crate::SignatureBatchOutcome;
 use crate::{hydrate, AnonymizeError, Bundle, Fragment, OnPartialLoad, TextEncoding};
 use crate::{sync, ObjType, Patch, ReadDoc, ScalarValue, ROOT};
 use crate::{
-    transaction::TransactionInner, ActorId, Automerge, AutomergeError, Change, ChangeHash, Cursor,
-    Prop, Value,
+    transaction::TransactionInner, ActorId, AutomergeError, Change, ChangeHash, Cursor, Prop, Value,
 };
 use crate::{LoadOptions, VerificationMode};
 
-/// An automerge document that automatically manages transactions.
-///
-/// ## Creating, loading, merging and forking documents
-///
-/// A new document can be created with [`Self::new()`], which will create a document with a random
-/// [`ActorId`]. Existing documents can be loaded with [`Self::load()`].
-///
-/// If you have two documents and you want to merge the changes from one into the other you can use
-/// [`Self::merge()`].
-///
-/// If you have a document you want to split into two concurrent threads of execution you can use
-/// [`Self::fork()`]. If you want to split a document from ealier in its history you can use
-/// [`Self::fork_at()`].
-///
-/// ## Reading values
-///
-/// [`Self`] implements [`ReadDoc`], which provides methods for reading values from the document.
-///
-/// ## Modifying a document
-///
-/// This type implements [`Transactable`] directly, so you can modify it using methods from [`Transactable`].
-///
-/// ## Synchronization
-///
-/// To synchronise call [`Self::sync()`], which checks eligibility before returning [`SyncDoc`] access
-///
-/// ## Patches, maintaining materialized views
-///
-/// [`AutoCommit`] allows you to generate [`Patch`]es representing changes to the current state of
-/// the document which you can use to maintain a materialized view of the current state. There are
-/// several ways to use this. See the documentation on [`Self::diff_incremental()`] for more details, but the key
-/// point to remember is that [`AutoCommit`] manages an internal "diff cursor" for you. This is a
-/// representation of the heads of the document last time you called [`Self::diff_incremental()`]
-/// but you can also manage it directly using [`Self::update_diff_cursor()`] and
-/// [`Self::reset_diff_cursor()`].
-///
-/// ## Authors and Actors
-///
-/// See the ["Authors and Actors"](`Automerge#authors-and-actors`) docs.
+/// See [`crate::AutoCommit`].
 #[derive(Debug, Clone, Default)]
-pub struct AutoCommit {
-    pub(crate) doc: Automerge,
+pub struct AutoCommit<H: HashRetention = Full> {
+    pub(crate) doc: Automerge<H>,
     transaction: Option<TransactionInner>,
     diff_cursor: ViewPoint,
     /// The visible clock at `diff_cursor`, and whether the document was
@@ -86,27 +48,27 @@ struct DiffMemo {
     patches: Vec<Patch>,
 }
 
-impl AutoCommit {
-    pub fn new() -> AutoCommit {
-        AutoCommit::default()
+impl<H: HashRetention> AutoCommit<H> {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn diff_opset(&self, other: &AutoCommit) -> Result<(), AutomergeError> {
+    pub fn diff_opset(&self, other: &Self) -> Result<(), AutomergeError> {
         self.doc.diff_opset(&other.doc)
     }
 
     /// Create a document from construction-time configuration.
-    pub fn from_config(config: crate::Config) -> AutoCommit {
+    pub fn from_config(config: crate::Config) -> Self {
         Self::from_document(Automerge::from_config(config))
     }
 
-    pub fn new_with_encoding(encoding: TextEncoding) -> AutoCommit {
+    pub fn new_with_encoding(encoding: TextEncoding) -> Self {
         Self::from_document(Automerge::new_with_encoding(encoding))
     }
 
     /// Wrap a fresh document with no transaction, patches or cursors.
-    fn from_document(doc: Automerge) -> AutoCommit {
-        AutoCommit {
+    fn from_document(doc: Automerge<H>) -> Self {
+        Self {
             doc,
             transaction: None,
             diff_cursor: ViewPoint::default(),
@@ -160,7 +122,9 @@ impl AutoCommit {
     pub fn has_unpublished_changes(&self) -> bool {
         self.doc.has_unpublished_changes()
     }
+}
 
+impl AutoCommit {
     /// Return a copy of this document with its data anonymized, committing
     /// pending edits first.
     ///
@@ -250,7 +214,9 @@ impl AutoCommit {
             isolation: None,
         })
     }
+}
 
+impl<H: HashRetention> AutoCommit<H> {
     /// Erases the diff cursor created by [`Self::update_diff_cursor()`].
     pub fn reset_diff_cursor(&mut self) {
         self.ensure_transaction_closed();
@@ -411,6 +377,7 @@ impl AutoCommit {
     /// historical diff from the empty document to the current view. Call
     /// [`Self::update_diff_cursor()`] to start tracking from an existing view
     /// without returning its patches.
+    #[inline(never)]
     pub fn diff_incremental(&mut self) -> Vec<Patch> {
         self.ensure_transaction_closed();
         let current = self.view_point();
@@ -473,7 +440,7 @@ impl AutoCommit {
         let pending_actor = self
             .transaction
             .as_ref()
-            .filter(|_| self.pending_ops() > 0)
+            .filter(|tx| tx.pending_ops() > 0)
             .map(|tx| &self.doc.ops.actors[tx.actor_index()]);
         let prepared = self.doc.prepare_fork(options, pending_actor)?;
         self.ensure_transaction_closed();
@@ -507,7 +474,7 @@ impl AutoCommit {
 
     /// Get the inner document.
     #[doc(hidden)]
-    pub fn document(&mut self) -> &Automerge {
+    pub fn document(&mut self) -> &Automerge<H> {
         self.ensure_transaction_closed();
         &self.doc
     }
@@ -630,6 +597,7 @@ impl AutoCommit {
         }
     }
 
+    #[inline(never)]
     fn commit_tx(
         &mut self,
         tx: TransactionInner,
@@ -648,7 +616,9 @@ impl AutoCommit {
         }
         hash
     }
+}
 
+impl AutoCommit {
     /// Load an incremental save of a document.
     ///
     /// Unlike [`Self::load()`] this imports changes into an existing document. It will work with both
@@ -660,7 +630,9 @@ impl AutoCommit {
         self.ensure_transaction_closed();
         self.doc.load_incremental(data)
     }
+}
 
+impl<H: HashRetention> AutoCommit<H> {
     /// Apply changes, encoded chunk groups, or already-decoded groups.
     /// See [`Automerge::apply_changes`] for accepted inputs and attestation rules.
     pub fn apply_changes<I>(&mut self, changes: I) -> Result<(), AutomergeError>
@@ -688,7 +660,7 @@ impl AutoCommit {
     /// See [`Automerge::merge`] for the attestation contract.
     /// A mode mismatch is rejected before either document's open transaction
     /// is closed, so pending edits on both sides are left as they were.
-    pub fn merge(&mut self, other: &mut AutoCommit) -> Result<Vec<ChangeHash>, AutomergeError> {
+    pub fn merge(&mut self, other: &mut Self) -> Result<Vec<ChangeHash>, AutomergeError> {
         self.doc.try_guard_mode(&other.doc)?;
         other.ensure_transaction_closed();
         self.ensure_transaction_closed();
@@ -713,7 +685,9 @@ impl AutoCommit {
         }
         bytes
     }
+}
 
+impl AutoCommit {
     /// Save the document and attempt to load it before returning - slow!
     ///
     /// See [`Automerge::save_and_verify`]: attested output is verified
@@ -723,7 +697,9 @@ impl AutoCommit {
         self.doc.verify_saved(&bytes)?;
         Ok(bytes)
     }
+}
 
+impl<H: HashRetention> AutoCommit<H> {
     /// EXPERIMENTAL: Write the set of changes in `hashes` to a "bundle".
     /// See [`Automerge::bundle`] for rejection in an attested document.
     ///
@@ -987,7 +963,9 @@ impl AutoCommit {
         }
         result
     }
+}
 
+impl AutoCommit {
     /// Acquire borrowed sync access, committing pending edits only after
     /// checking that this unattested document can use the protocol.
     ///
@@ -1003,7 +981,9 @@ impl AutoCommit {
         self.ensure_transaction_closed();
         Ok(SyncWrapper { inner: self })
     }
+}
 
+impl<H: HashRetention> AutoCommit<H> {
     /// Get the hash of the change that contains the given `opid`.
     ///
     /// Returns [`None`] if the `opid`:

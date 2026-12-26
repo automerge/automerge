@@ -1,6 +1,7 @@
 use crate::automerge::view::{ReadAt, VisibleClock};
 use crate::automerge::Automerge;
 use crate::exid::ExId;
+use crate::hash_retention::HashRetention;
 use crate::hydrate::Value;
 use crate::iter::SpanInternal;
 use crate::marks::{MarkAccumulator, MarkSet};
@@ -230,7 +231,8 @@ impl PatchAccumulator {
         std::mem::take(&mut self.path_map)
     }
 
-    pub(crate) fn make_patches(&mut self, doc: &Automerge) -> Vec<Patch> {
+    #[inline(never)]
+    pub(crate) fn make_patches<H: HashRetention>(&mut self, doc: &Automerge<H>) -> Vec<Patch> {
         let path_map = self.take_path_map();
         self.events.sort_by(|(a, _), (b, _)| a.cmp(b));
         let read = match self.view.as_ref() {
@@ -238,14 +240,15 @@ impl PatchAccumulator {
             None => doc.read_current(),
         };
         let mut expose = ExposeQueue(self.expose.iter().map(|id| doc.id_to_exid(*id)).collect());
-        let mut patch_builder = PatchBuilder::new(doc, path_map, read.clone(), doc.text_encoding());
+        let mut patch_builder =
+            PatchBuilder::new(doc.ops(), path_map, read.clone(), doc.text_encoding());
         for (obj, event) in self.events.iter() {
             let key = doc.id_to_exid(obj.0);
             expose.pump_queue(&key, &mut patch_builder, doc, &read);
             if expose.should_skip(&key) {
                 continue;
             }
-            patch_builder.log_event(doc, key, event);
+            patch_builder.log_event(key, event);
         }
         expose.flush_queue(&mut patch_builder, doc, &read);
         patch_builder.take_patches()
@@ -260,11 +263,11 @@ impl ExposeQueue {
         self.0.first() == Some(obj)
     }
 
-    fn pump_queue(
+    fn pump_queue<H: HashRetention>(
         &mut self,
         obj: &ExId,
         patch_builder: &mut PatchBuilder<'_>,
-        doc: &Automerge,
+        doc: &Automerge<H>,
         read: &ReadAt<'_>,
     ) {
         while let Some(exposed) = self.0.first() {
@@ -275,10 +278,10 @@ impl ExposeQueue {
         }
     }
 
-    fn flush_queue(
+    fn flush_queue<H: HashRetention>(
         &mut self,
         patch_builder: &mut PatchBuilder<'_>,
-        doc: &Automerge,
+        doc: &Automerge<H>,
         read: &ReadAt<'_>,
     ) {
         while let Some(exposed) = self.0.first() {
@@ -286,11 +289,12 @@ impl ExposeQueue {
         }
     }
 
-    fn flush_obj(
+    #[inline(never)]
+    fn flush_obj<H: HashRetention>(
         &mut self,
         exid: ExId,
         patch_builder: &mut PatchBuilder<'_>,
-        doc: &Automerge,
+        doc: &Automerge<H>,
         read: &ReadAt<'_>,
     ) -> Option<()> {
         let id = exid.to_internal_obj();

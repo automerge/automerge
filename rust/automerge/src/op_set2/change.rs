@@ -3,6 +3,7 @@ use super::op::{AsChangeOp, OpBuilder};
 use super::types::{Action, ActorIdx};
 use crate::actor::ActorTable;
 use crate::change_graph::ChangeGraph;
+use crate::hash_retention::HashRetention;
 use crate::storage::change::{ChangeOpsColumns as ChangeOpsColumns2, Verified};
 use crate::storage::{Change, ChunkType, Header};
 use crate::types::{ActorId, ChangeHash};
@@ -35,9 +36,9 @@ impl GetHash for Vec<crate::Change> {
     }
 }
 
-impl GetHash for ChangeGraph {
+impl<H: HashRetention> GetHash for ChangeGraph<H> {
     fn get_hash(&self, index: usize) -> Option<ChangeHash> {
-        self.index_to_hash(index).copied()
+        self.index_to_hash(index)
     }
 }
 

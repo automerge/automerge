@@ -4,6 +4,7 @@
 //! changes through [`History::update`]. The returned [`HistoryUpdate`] tells the
 //! caller whether it must publish a resolved write-frontier boundary.
 
+use crate::hash_retention::HashRetention;
 use std::collections::HashSet;
 
 use crate::actor::ActorTable;
@@ -20,8 +21,8 @@ use super::HistoryUpdate;
 /// The actor and dependencies must already be present. Visibility is inspected
 /// but not changed. Callers publish a resolved boundary once operations are in
 /// a consistent state.
-pub(super) struct History<'a> {
-    graph: &'a mut ChangeGraph,
+pub(super) struct History<'a, H: HashRetention> {
+    graph: &'a mut ChangeGraph<H>,
     heads: &'a mut HashSet<ChangeHash>,
     authors: &'a mut Authors,
     actors: &'a ActorTable,
@@ -29,10 +30,10 @@ pub(super) struct History<'a> {
     attestation: &'a mut AttestationState,
 }
 
-impl<'a> History<'a> {
+impl<'a, H: HashRetention> History<'a, H> {
     /// Borrow the matching history fields of one document.
     pub(super) fn new(
-        graph: &'a mut ChangeGraph,
+        graph: &'a mut ChangeGraph<H>,
         heads: &'a mut HashSet<ChangeHash>,
         authors: &'a mut Authors,
         actors: &'a ActorTable,

@@ -1,4 +1,5 @@
 use crate::automerge::view::ReadAt;
+use crate::hash_retention::HashRetention;
 use crate::op_set2::{Op, OpSet, OpType};
 use crate::types::{ObjId, ScalarValue};
 use crate::TextEncoding;
@@ -13,7 +14,7 @@ mod text;
 #[cfg(test)]
 mod tests;
 
-use crate::Automerge;
+use crate::automerge::Automerge;
 
 pub use list::{List, ListValue};
 pub use map::{Map, MapValue};
@@ -222,7 +223,7 @@ impl From<ScalarValue> for Value {
     }
 }
 
-impl Automerge {
+impl<H: HashRetention> Automerge<H> {
     pub(crate) fn hydrate_map(&self, obj: &ObjId, read: &ReadAt<'_>) -> Value {
         self.ops().hydrate_map(obj, read, self.text_encoding())
     }

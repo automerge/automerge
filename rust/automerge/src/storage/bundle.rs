@@ -1,4 +1,5 @@
 use crate::change_graph::ChangeGraph;
+use crate::hash_retention::HashRetention;
 use crate::op_set2::change::{ActorMapper, BuildChangeMetadata};
 use crate::op_set2::OpSet;
 use crate::storage::change::{Unverified, Verified};
@@ -37,9 +38,9 @@ pub struct Bundle {
 }
 
 impl Bundle {
-    pub(crate) fn for_hashes<I>(
+    pub(crate) fn for_hashes<H: HashRetention, I>(
         op_set: &OpSet,
-        change_graph: &ChangeGraph,
+        change_graph: &ChangeGraph<H>,
         hashes: I,
     ) -> Result<Bundle, AutomergeError>
     where

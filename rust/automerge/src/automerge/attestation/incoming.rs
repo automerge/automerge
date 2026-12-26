@@ -18,6 +18,7 @@
 //!    contents, then `PreparedAdmission::complete` merges proofs, publishes
 //!    history and removes completed or invalidated pending groups.
 
+use crate::hash_retention::HashRetention;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::admission::{select_fragments, PublishedHistory};
@@ -176,12 +177,12 @@ struct AdmissionPlan {
     remaining_candidate_indices: HashSet<usize>,
 }
 
-struct PublishedGraph<'a> {
-    graph: &'a ChangeGraph,
+struct PublishedGraph<'a, H: HashRetention> {
+    graph: &'a ChangeGraph<H>,
     attested: &'a super::AttestedState,
 }
 
-impl PublishedHistory for PublishedGraph<'_> {
+impl<H: HashRetention> PublishedHistory for PublishedGraph<'_, H> {
     fn contains(&self, hash: &ChangeHash) -> bool {
         self.graph
             .actor_seq_for_hash(hash)
@@ -190,14 +191,14 @@ impl PublishedHistory for PublishedGraph<'_> {
 }
 
 /// Attested view for incoming validation and causal planning.
-pub(super) struct Incoming<'a> {
-    pub(super) graph: &'a ChangeGraph,
+pub(super) struct Incoming<'a, H: HashRetention> {
+    pub(super) graph: &'a ChangeGraph<H>,
     pub(super) ops: &'a crate::op_set2::OpSet,
     pub(super) authors: &'a crate::author::Authors,
     pub(super) state: &'a super::AttestedState,
 }
 
-impl Incoming<'_> {
+impl<H: HashRetention> Incoming<'_, H> {
     fn has_actor_seq(&self, change: &Change) -> bool {
         self.ops
             .lookup_actor(change.actor_id())
@@ -207,6 +208,7 @@ impl Incoming<'_> {
     /// Plan without mutating pending history. Blocked groups remain pending;
     /// disproved old groups are traced and dropped on completion. Invalid new
     /// input or planning conflicts leave the document's pending owner unchanged.
+    #[inline(never)]
     pub(super) fn prepare(
         &self,
         groups: Vec<LoadedGroup>,
@@ -707,6 +709,7 @@ impl Incoming<'_> {
         })
     }
 
+    #[inline(never)]
     fn evaluate_single_group(
         &self,
         group: &PendingGroup,
@@ -1110,7 +1113,7 @@ impl PreparedAdmission {
             .collect()
     }
 
-    pub(super) fn complete(self, attested: &mut AttestedDocument<'_>) {
+    pub(super) fn complete<H: HashRetention>(self, attested: &mut AttestedDocument<'_, H>) {
         for index in self.plan.selected_verified_indices {
             let proof = &self.verified[index].proof;
             let newly_verified: Vec<_> = proof
@@ -1148,7 +1151,7 @@ impl PreparedAdmission {
     }
 
     /// Drop the groups this admission selected, applying none of them.
-    pub(super) fn discard_selected(self, attested: &mut AttestedDocument<'_>) {
+    pub(super) fn discard_selected<H: HashRetention>(self, attested: &mut AttestedDocument<'_, H>) {
         Self::keep_pending(
             self.candidates,
             &self.plan.remaining_candidate_indices,
@@ -1156,10 +1159,11 @@ impl PreparedAdmission {
         );
     }
 
-    fn keep_pending(
+    #[inline(never)]
+    fn keep_pending<H: HashRetention>(
         candidates: Vec<CandidateGroup>,
         remaining: &HashSet<usize>,
-        attested: &mut AttestedDocument<'_>,
+        attested: &mut AttestedDocument<'_, H>,
     ) {
         let incoming = Incoming {
             graph: attested.graph,

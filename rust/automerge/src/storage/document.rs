@@ -1,3 +1,4 @@
+use crate::hash_retention::HashRetention;
 use hexane::PackError;
 use std::collections::{BTreeSet, HashMap};
 use std::{borrow::Cow, ops::Range};
@@ -166,7 +167,7 @@ impl<'a> Document<'a> {
         })?;
 
         let change_metadata =
-            ChangeGraph::validate(change_bytes.len(), &changes).map_err(|error| {
+            <ChangeGraph>::validate(change_bytes.len(), &changes).map_err(|error| {
                 parse::ParseError::Error(ParseError::BadColumnLayout {
                     column_type: "changes",
                     error,
@@ -197,9 +198,9 @@ impl<'a> Document<'a> {
         &self.bytes[self.change_bytes.clone()]
     }
 
-    pub(crate) fn new(
+    pub(crate) fn new<H: HashRetention>(
         op_set: &OpSet,
-        change_graph: &ChangeGraph,
+        change_graph: &ChangeGraph<H>,
         compress: CompressConfig,
     ) -> Document<'static> {
         let (op_metadata, ops_out_b) = op_set.export();
@@ -221,9 +222,9 @@ impl<'a> Document<'a> {
     ///
     /// The clock must be dependency-closed and aligned with the current actor
     /// table. Visibility masks do not restrict the encoded historical operations.
-    pub(crate) fn at_clock(
+    pub(crate) fn at_clock<H: HashRetention>(
         op_set: &OpSet,
-        change_graph: &ChangeGraph,
+        change_graph: &ChangeGraph<H>,
         clock: &crate::clock::SeqClock,
         compress: CompressConfig,
     ) -> Document<'static> {

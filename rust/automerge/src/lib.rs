@@ -269,8 +269,10 @@ mod columnar;
 mod config;
 mod convert;
 mod cursor;
+pub mod doc;
 pub mod error;
 mod exid;
+mod hash_retention;
 pub mod hydrate;
 mod indexed_cache;
 pub mod iter;
@@ -300,10 +302,9 @@ pub use crate::automerge::attestation::{
     SignatureRejection, SigningRequest, SigningRequests,
 };
 pub use crate::automerge::{
-    attestation, Automerge, LoadOptions, OnPartialLoad, SaveFormat, SaveOptions, StringMigration,
+    attestation, LoadOptions, OnPartialLoad, SaveFormat, SaveOptions, StringMigration,
 };
 pub use author::Author;
-pub use autocommit::AutoCommit;
 pub use autoserde::AutoSerde;
 #[doc(hidden)]
 pub use change::ParsedChange;
@@ -332,6 +333,141 @@ pub use types::{ActorId, ChangeHash, ObjType, OpType, ParseChangeHashError, Prop
 pub use value::{ScalarValue, Value};
 pub use view_point::ViewPoint;
 pub use write_frontier::WriteFrontier;
+
+/// An automerge document which does not manage transactions for you.
+///
+/// ## Creating, loading, merging and forking documents
+///
+/// A new document can be created with [`Self::new()`], which will create a document with a random
+/// [`ActorId`]. Existing documents can be loaded with [`Self::load()`], or [`Self::load_with_options()`].
+///
+/// If you have two documents and you want to merge the changes from one into the other you can use
+/// [`Self::merge()`].
+///
+/// If you have a document you want to split into two concurrent threads of execution you can use
+/// [`Self::fork()`]. If you want to split a document from ealier in its history you can use
+/// [`Self::fork_at()`].
+///
+/// ## Reading values
+///
+/// [`Self`] implements [`ReadDoc`], which provides methods for reading values from the document.
+///
+/// ## Modifying a document (Transactions)
+///
+/// [`Automerge`] provides an interface for viewing and modifying automerge documents which does
+/// not manage transactions for you. To create changes you use either [`Automerge::transaction()`] or
+/// [`Automerge::transact()`] (or the `_with` variants).
+///
+/// ## Sync
+///
+/// Use [`Self::sync`] to acquire an implementation of [`crate::sync::SyncDoc`]
+///
+/// ## Authors and Actors
+///
+/// It's often useful to be able to know who made some change. For this purpose Automerge has the
+/// concept of an "author ID". An author ID is an opaque byte array which can be associated with a
+/// change. This author ID will become part of the document history so you can later examine the
+/// changes in a document and see which author made the change.
+///
+/// Author IDs are set on document construction. If you don't set an author then changes produced
+/// by the document will have no author ([`Change::author`] will return `None`).
+///
+/// ## Masking and Revealing Author Changes
+///
+/// Use [`Automerge::mask_author`] to restrict an author's contribution to
+/// the materialized view of a document. The supplied heads define that
+/// author's write-frontier: their changes within the causal history of
+/// those heads, including the heads themselves, remain eligible to
+/// contribute to the view. Their other changes are hidden.
+///
+/// If some of the write-frontier's heads have not yet been received, only
+/// the author's changes within the causal history of the known heads are
+/// eligible to contribute. As missing heads arrive, more changes may become
+/// eligible. If no heads are known, all of the author's changes are hidden.
+/// This can happen when the write-frontier is received separately from the
+/// changes it references.
+///
+/// Use [`Automerge::reveal_author`] to remove the author's write-frontier
+/// restriction. Their changes are then subject to the document's usual
+/// visibility rules.
+///
+/// Masking affects the materialized view, not the stored history:
+/// hidden changes remain in the change graph.
+///
+/// ### Example
+///
+/// ```rust
+/// # use automerge::{Author, Automerge, AutomergeError, ROOT, transaction::Transactable};
+/// let author = Author::from(vec![1,2,3]);
+/// let mut doc = Automerge::from_config(automerge::Config::default().author(Some(author.clone())));
+/// doc.transact(|tx| {
+///     tx.put(ROOT, "foo", "bar")?;
+///     Ok::<_, AutomergeError>(())
+/// }).unwrap();
+/// let change = doc.get_last_local_change().unwrap();
+/// assert_eq!(change.author().unwrap(), author);
+/// ```
+///
+/// ### Relationship to Actor IDs
+///
+/// Every automerge commit has an "actor ID", which represents a sequential execution. Actor IDs
+/// should be considered a low level implementation detail and as much as possible should be left
+/// to automerge to manage.
+///
+/// Prior to the introduction of author IDs, actor IDs were often used in applications to determine
+/// authorship. New code should migrate to using author IDs. If you do need to map from an actor ID
+/// to an author ID you can use [`Automerge::get_author_for_actor`].
+///
+/// ### Immutable instance author
+///
+/// The local author is fixed when the instance is created: by
+/// [`Config::author`] (unattested, any author or none),
+/// [`Config::attested`] (attested, validated Ed25519 author) or
+/// [`LoadOptions::author`]/[`LoadOptions::attested`]. There is no setter. To write under a different
+/// author create a new instance with [`Automerge::fork_with_author`], which in
+/// an attested document is only allowed once every local draft has been published.
+pub type Automerge = automerge::Automerge<hash_retention::Full>;
+
+/// An automerge document that automatically manages transactions.
+///
+/// ## Creating, loading, merging and forking documents
+///
+/// A new document can be created with [`Self::new()`], which will create a document with a random
+/// [`ActorId`]. Existing documents can be loaded with [`Self::load()`].
+///
+/// If you have two documents and you want to merge the changes from one into the other you can use
+/// [`Self::merge()`].
+///
+/// If you have a document you want to split into two concurrent threads of execution you can use
+/// [`Self::fork()`]. If you want to split a document from ealier in its history you can use
+/// [`Self::fork_at()`].
+///
+/// ## Reading values
+///
+/// [`Self`] implements [`ReadDoc`], which provides methods for reading values from the document.
+///
+/// ## Modifying a document
+///
+/// This type implements [`Transactable`](crate::transaction::Transactable) directly, so you can modify it using methods from [`Transactable`](crate::transaction::Transactable).
+///
+/// ## Synchronization
+///
+/// To synchronise call [`Self::sync()`], which checks eligibility before returning [`SyncDoc`](crate::sync::SyncDoc) access
+///
+/// ## Patches, maintaining materialized views
+///
+/// [`AutoCommit`] allows you to generate [`Patch`]es representing changes to the current state of
+/// the document which you can use to maintain a materialized view of the current state. There are
+/// several ways to use this. See the documentation on [`Self::diff_incremental()`] for more details, but the key
+/// point to remember is that [`AutoCommit`] manages an internal "diff cursor" for you. This is a
+/// representation of the heads of the document last time you called [`Self::diff_incremental()`]
+/// but you can also manage it directly using [`Self::update_diff_cursor()`] and
+/// [`Self::reset_diff_cursor()`].
+///
+/// ## Authors and Actors
+///
+/// See the ["Authors and Actors"](`Automerge#authors-and-actors`) docs.
+pub type AutoCommit = autocommit::AutoCommit<hash_retention::Full>;
 
 /// The object ID for the root map of a document
 pub const ROOT: ObjId = ObjId::Root;

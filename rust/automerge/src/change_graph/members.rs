@@ -7,6 +7,7 @@ use std::ops::Range;
 use rustc_hash::FxHashSet;
 
 use crate::clock::SeqClock;
+use crate::hash_retention::HashRetention;
 use crate::storage::bundle_next::{ChangeWriter, UsedActors};
 
 use super::{ChangeGraph, NodeIdx};
@@ -25,8 +26,8 @@ pub(crate) fn is_rehashable(num_changes: usize, num_ops: u64) -> bool {
 
 /// Changes and all they build on, in the order every peer holding them lists
 /// them.
-pub(crate) struct Members<'a> {
-    graph: &'a ChangeGraph,
+pub(crate) struct Members<'a, H: HashRetention> {
+    graph: &'a ChangeGraph<H>,
     /// Ascending.
     nodes: Vec<NodeIdx>,
     /// The members as they are listed and each of `nodes`' place there, unless
@@ -34,9 +35,9 @@ pub(crate) struct Members<'a> {
     order: Option<(Vec<NodeIdx>, Vec<u32>)>,
 }
 
-impl ChangeGraph {
+impl<H: HashRetention> ChangeGraph<H> {
     /// `nodes` must ascend and hold every dep of each of them.
-    pub(crate) fn members(&self, nodes: impl IntoIterator<Item = NodeIdx>) -> Members<'_> {
+    pub(crate) fn members(&self, nodes: impl IntoIterator<Item = NodeIdx>) -> Members<'_, H> {
         let nodes: Vec<_> = nodes.into_iter().collect();
         debug_assert!(nodes.is_sorted_by(|a, b| a < b));
         let mut members = Members {
@@ -56,7 +57,7 @@ impl ChangeGraph {
     }
 }
 
-impl<'a> Members<'a> {
+impl<'a, H: HashRetention> Members<'a, H> {
     /// Parents first; then a change's successor by its own actor when
     /// listing it freed one; otherwise the least ready `(actor, seq)`.
     /// Every peer must list them alike, so that equal histories encode to equal

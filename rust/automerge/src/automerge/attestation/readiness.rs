@@ -1,5 +1,6 @@
 //! Signature readiness tracking and outgoing fragment cover selection.
 
+use crate::hash_retention::HashRetention;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
@@ -25,9 +26,9 @@ pub(super) struct FragmentReadiness {
 
 impl FragmentReadiness {
     /// Register a newly applied hard head without scanning existing candidates.
-    pub(super) fn register(
+    pub(super) fn register<H: HashRetention>(
         &mut self,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         head: ChangeHash,
         mut has_signature: impl FnMut(&ChangeHash) -> bool,
     ) {
@@ -72,9 +73,9 @@ impl FragmentReadiness {
     /// been published (per `is_published`) counts as a replacement. Callers
     /// invoke this on every reclamation pass, so publication-only progress (no
     /// new evidence) still prunes.
-    pub(super) fn prune_covered(
+    pub(super) fn prune_covered<H: HashRetention>(
         &mut self,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         is_published: impl FnMut(&ChangeHash) -> bool,
     ) -> HashSet<ChangeHash> {
         let (selected, represented) =
@@ -134,13 +135,13 @@ impl FragmentReadiness {
 
 /// Select an independently proved outgoing cover (newest to oldest) without
 /// mutating structural fragment decomposition.
-pub(super) struct OutgoingSelection<'a> {
-    graph: &'a ChangeGraph,
+pub(super) struct OutgoingSelection<'a, H: HashRetention> {
+    graph: &'a ChangeGraph<H>,
     readiness: &'a FragmentReadiness,
 }
 
-impl<'a> OutgoingSelection<'a> {
-    pub(super) fn new(graph: &'a ChangeGraph, readiness: &'a FragmentReadiness) -> Self {
+impl<'a, H: HashRetention> OutgoingSelection<'a, H> {
+    pub(super) fn new(graph: &'a ChangeGraph<H>, readiness: &'a FragmentReadiness) -> Self {
         Self { graph, readiness }
     }
 

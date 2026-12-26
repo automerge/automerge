@@ -1,5 +1,6 @@
 //! Known history grouping retained independently of staged change contents.
 
+use crate::hash_retention::HashRetention;
 use std::collections::HashSet;
 
 use crate::{change_graph::ChangeGraph, ChangeHash, Fragment};
@@ -67,7 +68,7 @@ impl StagedGroup {
 
     /// Returns `true` if the [`StagedGroup::members`] are all in the given
     /// [`ChangeGraph`].
-    pub(super) fn is_fully_applied(&self, graph: &ChangeGraph) -> bool {
+    pub(super) fn is_fully_applied<H: HashRetention>(&self, graph: &ChangeGraph<H>) -> bool {
         self.members().iter().all(|hash| graph.has_change(hash))
     }
 }

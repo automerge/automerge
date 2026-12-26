@@ -1,5 +1,6 @@
 //! The [`FrontierVisibility`] that is derived from a [`WriteFrontier`].
 
+use crate::hash_retention::HashRetention;
 use std::collections::{HashMap, HashSet};
 
 use super::view::Mask;
@@ -31,9 +32,10 @@ impl FrontierVisibility {
     ///   sequence number, or `0` when the actor has no change at or before
     ///   any known head, i.e. it has no visible ops.
     /// - Actors of unmasked authors are unrestricted.
-    pub(super) fn new(
+    #[inline(never)]
+    pub(super) fn new<H: HashRetention>(
         policy: &WriteFrontier,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         authors: &Authors,
         actors: &ActorTable,
     ) -> FrontierVisibility {
@@ -78,10 +80,10 @@ impl FrontierVisibility {
     /// Derive using [`FrontierVisibility::new`] and replace both the mask and
     /// pending boundary hashes, even when the mask compares equal. The return
     /// value concerns only the mask, not pending-boundary bookkeeping.
-    pub(super) fn refresh(
+    pub(super) fn refresh<H: HashRetention>(
         &mut self,
         policy: &WriteFrontier,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         authors: &Authors,
         actors: &ActorTable,
     ) -> bool {

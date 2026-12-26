@@ -4,6 +4,7 @@
 //! applies causally ready history. Operation conversion and application are
 //! handled by [`BatchApply`].
 
+use crate::hash_retention::HashRetention;
 use std::collections::{HashMap, HashSet};
 
 use crate::clock::Clock;
@@ -29,7 +30,7 @@ enum Grouping {
     Known(Vec<Fragment>),
 }
 
-impl Automerge {
+impl<H: HashRetention> Automerge<H> {
     pub fn apply_changes_batch<I>(&mut self, changes: I) -> Result<(), AutomergeError>
     where
         I: IntoIterator,
@@ -79,6 +80,7 @@ impl Automerge {
         self.apply_changes_with_grouping(changes, Grouping::Known(fragments))
     }
 
+    #[inline(never)]
     fn apply_changes_with_grouping(
         &mut self,
         changes: impl IntoIterator<Item = Change>,
@@ -140,6 +142,7 @@ impl Automerge {
 
     /// A batch that fails is dropped, rather than kept to fail every later
     /// apply and be saved as an orphan.
+    #[inline(never)]
     fn apply_ready(&mut self) -> Result<(), AutomergeError> {
         let mut staged = std::mem::replace(&mut self.staged, StagedChanges::new());
         let prepared = staged.prepare(&self.change_graph);
@@ -172,6 +175,7 @@ impl Automerge {
 
     /// Apply causally ordered, validated changes to actors, authors, history,
     /// operations and visibility, or fail and leave them all as they were.
+    #[inline(never)]
     pub(super) fn apply_prepared_changes(
         &mut self,
         changes: Vec<&Change>,

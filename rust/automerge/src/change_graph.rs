@@ -1,3 +1,4 @@
+use crate::hash_retention::HashRetention;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -6,6 +7,7 @@ use std::ops::Add;
 use std::ops::RangeBounds;
 
 use crate::actor::{ActorIndexed, ActorRefs, ActorRemoval, ActorShift, ActorTable};
+use crate::hash_retention::Full;
 use crate::storage::BundleMetadata;
 use crate::{
     author::{Author, Authors},
@@ -33,8 +35,8 @@ mod members;
 /// Changes are nodes numbered in the order they were added, parents before children, and each of
 /// their properties is a column indexed by node.
 #[derive(Debug, Clone)]
-pub(crate) struct ChangeGraph {
-    hashes: Vec<ChangeHash>,
+pub(crate) struct ChangeGraph<H: HashRetention = crate::hash_retention::Full> {
+    hashes: H,
     /// Each change's actor, indexed by change.
     actors: ActorRefs<Vec<ActorIdx>>,
     /// Every change's parents, in node order.
@@ -91,7 +93,7 @@ fn copied(spare: &mut Vec<SeqClock>, clock: &SeqClock) -> SeqClock {
 }
 
 #[derive(Hash, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct NodeIdx(u32);
+pub(crate) struct NodeIdx(pub(crate) u32);
 
 impl Add<usize> for NodeIdx {
     type Output = Self;
@@ -123,12 +125,12 @@ impl FreshActor {
     }
 }
 
-impl ChangeGraph {
+impl<H: HashRetention> ChangeGraph<H> {
     /// An empty graph tracking the actors in `actors`.
     pub(crate) fn new(actors: &ActorTable) -> Self {
         Self {
             nodes_by_hash: SmallHashMap::default(),
-            hashes: Vec::new(),
+            hashes: H::default(),
             actors: ActorRefs::default(),
             max_ops: Vec::new(),
             max_op: 0,
@@ -255,8 +257,8 @@ impl ChangeGraph {
         self.nodes_by_hash.get(hash).map(|n| n.0 as usize)
     }
 
-    pub(crate) fn index_to_hash(&self, index: usize) -> Option<&ChangeHash> {
-        self.hashes.get(index)
+    pub(crate) fn index_to_hash(&self, index: usize) -> Option<ChangeHash> {
+        self.hashes.get(NodeIdx(index as u32))
     }
 
     pub(crate) fn max_op(&self) -> u64 {
@@ -401,14 +403,12 @@ impl ChangeGraph {
             }
         }
         nodes.sort_unstable();
-        nodes
-            .into_iter()
-            .map(|n| self.hashes[n.0 as usize])
-            .collect()
+        nodes.into_iter().map(|n| self.hash(n)).collect()
     }
 
     /// Reduce the latest included change per actor to causal heads, using the
     /// existing clock cache rather than walking every predecessor unconditionally.
+    #[inline(never)]
     pub(crate) fn heads_at_clock(&self, clock: &SeqClock) -> Vec<ChangeHash> {
         let candidates = self
             .seq_index
@@ -421,7 +421,7 @@ impl ChangeGraph {
             .collect();
         self.maximal_nodes(candidates)
             .into_iter()
-            .map(|n| self.hashes[n.0 as usize])
+            .map(|n| self.hash(n))
             .collect()
     }
 
@@ -451,7 +451,7 @@ impl ChangeGraph {
                 );
             }
         }
-        heads.sort_unstable_by_key(|n| self.hashes[n.0 as usize]);
+        heads.sort_unstable_by_key(|n| self.hash(*n));
         heads
     }
 
@@ -570,7 +570,7 @@ impl ChangeGraph {
             })
             .ok()?;
         let node_idx = actor_indices[index];
-        self.hashes.get(node_idx.0 as usize).cloned()
+        self.hashes.get(node_idx)
     }
 
     pub(crate) fn has_change(&self, hash: &ChangeHash) -> bool {
@@ -603,7 +603,7 @@ impl ChangeGraph {
 
             let deps = self
                 .parents(index)
-                .map(|p| self.hashes[p.0 as usize])
+                .map(|p| self.hash(p))
                 .collect::<Vec<_>>();
 
             let start_op = max_op - num_ops + 1;
@@ -643,7 +643,7 @@ impl ChangeGraph {
         Ok(self.get_build_metadata_for_indexes(indexes))
     }
 
-    pub(crate) fn iter(&self) -> ChangeIter<'_> {
+    pub(crate) fn iter(&self) -> ChangeIter<'_, H> {
         ChangeIter {
             index: 0,
             actors: self.actors.iter(),
@@ -659,6 +659,7 @@ impl ChangeGraph {
         }
     }
 
+    #[inline(never)]
     fn get_build_metadata_for_indexes<I>(&self, indexes: I) -> Vec<BuildChangeMetadata<'_>>
     where
         I: IntoIterator<Item = NodeIdx>,
@@ -715,21 +716,6 @@ impl ChangeGraph {
         change_indexes
     }
 
-    pub(crate) fn get_hashes(&self, have_deps: &[ChangeHash]) -> Cow<'_, [ChangeHash]> {
-        if have_deps.is_empty() {
-            Cow::Borrowed(&self.hashes)
-        } else {
-            let clock = self.seq_clock_for_heads(have_deps);
-            Cow::Owned(
-                self.get_build_indexes(clock)
-                    .into_iter()
-                    .filter_map(|node| self.hashes.get(node.0 as usize))
-                    .copied()
-                    .collect(),
-            )
-        }
-    }
-
     pub(crate) fn get_build_metadata_clock(
         &self,
         have_deps: &[ChangeHash],
@@ -747,51 +733,8 @@ impl ChangeGraph {
         self.seq_index
             .get(actor)
             .and_then(|v| v.get(seq as usize - 1))
-            .and_then(|i| self.hashes.get(i.0 as usize))
+            .and_then(|i| self.hashes.get(*i))
             .ok_or(AutomergeError::InvalidSeq(seq))
-            .copied()
-    }
-
-    /// Overwrite the stored extra bytes of the applied head `old` with those of
-    /// `forged`, which must differ only in its extra bytes (and therefore its
-    /// hash). With `rename` the recorded hash is updated to `forged.hash()`;
-    /// without it the snapshot keeps claiming `old` for a body that no longer
-    /// hashes to it. For forging snapshot fixtures that no honest encoder
-    /// produces. `old` must be a head so no dependency edge names it.
-    #[cfg(test)]
-    pub(crate) fn forge_head_extra_bytes_for_test(
-        &mut self,
-        old: &ChangeHash,
-        forged: &Change,
-        rename: bool,
-    ) {
-        let index = self.hash_to_index(old).expect("hash is applied");
-        assert!(self.heads.contains(old), "only heads can be forged");
-        let extra = forged.extra_bytes();
-        let new_hash = forged.hash();
-        let mut raw = Vec::with_capacity(self.extra_bytes_raw.len() + extra.len());
-        let mut meta = hexane::PrefixColumn::<ValueMeta>::new();
-        for i in 0..self.extra_bytes_meta.len() {
-            let current = self.extra_bytes_meta.get(i).unwrap();
-            let range = current.prefix() as usize..current.total() as usize;
-            let bytes: &[u8] = if i == index {
-                extra
-            } else {
-                &self.extra_bytes_raw[range]
-            };
-            meta.push(ValueMeta::from(bytes));
-            raw.extend_from_slice(bytes);
-        }
-        self.extra_bytes_meta = meta;
-        self.extra_bytes_raw = raw;
-        if !rename {
-            return;
-        }
-        self.hashes[index] = new_hash;
-        let node = self.nodes_by_hash.remove(old).unwrap();
-        self.nodes_by_hash.insert(new_hash, node);
-        self.heads.remove(old);
-        self.heads.insert(new_hash);
     }
 
     fn update_heads(&mut self, change: &Change) {
@@ -836,6 +779,7 @@ impl ChangeGraph {
 
     /// Independent proof obligations for any applied fragment, without exporting
     /// its descriptor or reconstructing its members.
+    #[inline(never)]
     pub(crate) fn fragment_requirements(
         &self,
         head: ChangeHash,
@@ -853,6 +797,7 @@ impl ChangeGraph {
     }
 
     /// Reconstruct a fixed historical descriptor, including superseded heads.
+    #[inline(never)]
     pub(crate) fn get_historical_fragment(&self, head: ChangeHash) -> Option<Fragment> {
         let n = self.nodes_by_hash.get(&head).copied()?;
         if head.fragment_level() == 0 {
@@ -877,20 +822,15 @@ impl ChangeGraph {
         }
     }
 
-    /// Borrow all applied change hashes in graph order.
-    pub(crate) fn applied_hashes(&self) -> &[ChangeHash] {
-        &self.hashes
-    }
-
     /// Return the topological node index for `hash`, if present.
     pub(crate) fn node_rank(&self, hash: &ChangeHash) -> Option<u32> {
         self.nodes_by_hash.get(hash).map(|node| node.0)
     }
 
     fn loose_commit(&self, n: NodeIdx) -> Option<Fragment> {
-        let head = self.hashes.get(n.0 as usize).copied()?;
+        let head = self.hashes.get(n)?;
         assert_eq!(head.fragment_level(), 0);
-        let boundary = self.parents(n).map(|p| self.hashes[p.0 as usize]).collect();
+        let boundary = self.parents(n).map(|p| self.hash(p)).collect();
         let members = vec![head];
         let checkpoints = vec![];
         let level = head.fragment_level();
@@ -924,8 +864,7 @@ impl ChangeGraph {
         node: NodeIdx,
         clock: &'a SeqClock,
     ) -> impl Iterator<Item = ChangeHash> + 'a {
-        self.bfs_until_clock([node], clock)
-            .map(|n| self.hashes[n.0 as usize])
+        self.bfs_until_clock([node], clock).map(|n| self.hash(n))
     }
 
     fn bfs_until_clock<'a, I>(
@@ -962,8 +901,12 @@ impl ChangeGraph {
         }
     }
 
+    pub(crate) fn hash(&self, node: NodeIdx) -> ChangeHash {
+        self.hashes.get(node).expect("the change's hash is kept")
+    }
+
     fn level(&self, node: NodeIdx) -> usize {
-        self.hashes[node.0 as usize].fragment_level()
+        self.hash(node).fragment_level()
     }
 
     /// The nearest strict ancestors of `head` at `level` or above, less those
@@ -1120,7 +1063,7 @@ impl ChangeGraph {
         let mut iter = self.nodes_by_hash.get(hash).map(|node| self.parents(*node));
         std::iter::from_fn(move || {
             let next = iter.as_mut()?.next()?;
-            self.hashes.get(next.0 as usize).copied()
+            self.hashes.get(next)
         })
     }
 
@@ -1130,10 +1073,6 @@ impl ChangeGraph {
         self.parents[start as usize..self.parents_end[i] as usize]
             .iter()
             .copied()
-    }
-
-    pub(crate) fn hash(&self, node: NodeIdx) -> ChangeHash {
-        self.hashes[node.0 as usize]
     }
 
     pub(crate) fn nodes_within(&self, clock: &SeqClock) -> BTreeSet<NodeIdx> {
@@ -1156,7 +1095,7 @@ impl ChangeGraph {
     fn heads_to_nodes<'a>(
         &self,
         heads: &'a [ChangeHash],
-    ) -> impl Iterator<Item = NodeIdx> + use<'a, '_> {
+    ) -> impl Iterator<Item = NodeIdx> + use<'a, '_, H> {
         heads
             .iter()
             .filter_map(|h| self.nodes_by_hash.get(h))
@@ -1188,6 +1127,7 @@ impl ChangeGraph {
         Some(*self.seq.get(idx.0 as usize)?)
     }
 
+    #[inline(never)]
     fn calculate_clock(&self, mut to_visit: BTreeSet<NodeIdx>) -> SeqClock {
         let mut clock = self.fragment_cache.empty_clock();
         // The cached clocks merged so far: they account for all of a covered
@@ -1219,8 +1159,7 @@ impl ChangeGraph {
     ) {
         let nodes = self.heads_to_nodes(heads);
         self.traverse_ancestors(nodes.collect(), |idx| {
-            let hash = &self.hashes[idx.0 as usize];
-            changes.remove(hash);
+            changes.remove(&self.hash(idx));
             true
         });
     }
@@ -1238,6 +1177,69 @@ impl ChangeGraph {
                 to_visit.extend(self.parents(idx));
             }
         }
+    }
+}
+
+impl ChangeGraph<Full> {
+    pub(crate) fn get_hashes(&self, have_deps: &[ChangeHash]) -> Cow<'_, [ChangeHash]> {
+        if have_deps.is_empty() {
+            Cow::Borrowed(&self.hashes.0)
+        } else {
+            let clock = self.seq_clock_for_heads(have_deps);
+            Cow::Owned(
+                self.get_build_indexes(clock)
+                    .into_iter()
+                    .map(|node| self.hash(node))
+                    .collect(),
+            )
+        }
+    }
+
+    /// Borrow all applied change hashes in graph order.
+    pub(crate) fn applied_hashes(&self) -> &[ChangeHash] {
+        &self.hashes.0
+    }
+
+    /// Overwrite the stored extra bytes of the applied head `old` with those of
+    /// `forged`, which must differ only in its extra bytes (and therefore its
+    /// hash). With `rename` the recorded hash is updated to `forged.hash()`;
+    /// without it the snapshot keeps claiming `old` for a body that no longer
+    /// hashes to it. For forging snapshot fixtures that no honest encoder
+    /// produces. `old` must be a head so no dependency edge names it.
+    #[cfg(test)]
+    pub(crate) fn forge_head_extra_bytes_for_test(
+        &mut self,
+        old: &ChangeHash,
+        forged: &Change,
+        rename: bool,
+    ) {
+        let index = self.hash_to_index(old).expect("hash is applied");
+        assert!(self.heads.contains(old), "only heads can be forged");
+        let extra = forged.extra_bytes();
+        let new_hash = forged.hash();
+        let mut raw = Vec::with_capacity(self.extra_bytes_raw.len() + extra.len());
+        let mut meta = hexane::PrefixColumn::<ValueMeta>::new();
+        for i in 0..self.extra_bytes_meta.len() {
+            let current = self.extra_bytes_meta.get(i).unwrap();
+            let range = current.prefix() as usize..current.total() as usize;
+            let bytes: &[u8] = if i == index {
+                extra
+            } else {
+                &self.extra_bytes_raw[range]
+            };
+            meta.push(ValueMeta::from(bytes));
+            raw.extend_from_slice(bytes);
+        }
+        self.extra_bytes_meta = meta;
+        self.extra_bytes_raw = raw;
+        if !rename {
+            return;
+        }
+        self.hashes.0[index] = new_hash;
+        let node = self.nodes_by_hash.remove(old).unwrap();
+        self.nodes_by_hash.insert(new_hash, node);
+        self.heads.remove(old);
+        self.heads.insert(new_hash);
     }
 }
 
@@ -1291,7 +1293,7 @@ impl ChangeGraphCols {
 
         let nodes = (0..).map(NodeIdx);
         graph.nodes_by_hash = changes.hashes.iter().copied().zip(nodes).collect();
-        graph.hashes = changes.hashes;
+        graph.hashes = Full(changes.hashes);
         graph.fill_caches(0);
 
         Ok(graph)
@@ -1415,7 +1417,7 @@ impl ChangeGraphCols {
 
         // blank - to be filled out later
         let clock_cache = SmallHashMap::default();
-        let hashes = vec![];
+        let hashes = Full::default();
         let nodes_by_hash = SmallHashMap::default();
         let fragment_cache = FragmentCache::new(actor_table);
 
@@ -2581,7 +2583,7 @@ mod tests {
     }
 }
 
-pub(crate) struct ChangeIter<'a> {
+pub(crate) struct ChangeIter<'a, H: HashRetention = Full> {
     index: usize,
     actors: std::slice::Iter<'a, ActorIdx>,
     seq: std::slice::Iter<'a, u32>,
@@ -2590,10 +2592,10 @@ pub(crate) struct ChangeIter<'a> {
     timestamps: hexane::DeltaIter<'a, i64>,
     messages: hexane::Iter<'a, Option<String>>,
     extra_bytes_meta: hexane::prefix::PrefixIter<'a, ValueMeta>,
-    graph: &'a ChangeGraph,
+    graph: &'a ChangeGraph<H>,
 }
 
-impl<'a> Iterator for ChangeIter<'a> {
+impl<'a, H: HashRetention> Iterator for ChangeIter<'a, H> {
     type Item = BuildChangeMetadata<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {

@@ -6,6 +6,7 @@
 
 use crate::author::Authors;
 use crate::change_graph::ChangeGraph;
+use crate::hash_retention::HashRetention;
 use crate::write_frontier::WriteFrontier;
 use crate::Author;
 
@@ -18,19 +19,19 @@ use super::visibility::FrontierVisibility;
 /// Such an actor has no changes at any boundary, so a masked author's new
 /// actor is bounded at `0`, and no visibility re-derivation, operation-index
 /// rebuild or patch emission is needed.
-pub(super) struct AuthorRegistration<'a> {
+pub(super) struct AuthorRegistration<'a, H: HashRetention> {
     authors: &'a mut Authors,
     visibility: &'a mut FrontierVisibility,
-    graph: &'a ChangeGraph,
+    graph: &'a ChangeGraph<H>,
     policy: &'a WriteFrontier,
 }
 
-impl<'a> AuthorRegistration<'a> {
+impl<'a, H: HashRetention> AuthorRegistration<'a, H> {
     /// Borrow the matching registration fields of one document.
     pub(super) fn new(
         authors: &'a mut Authors,
         visibility: &'a mut FrontierVisibility,
-        graph: &'a ChangeGraph,
+        graph: &'a ChangeGraph<H>,
         policy: &'a WriteFrontier,
     ) -> Self {
         Self {

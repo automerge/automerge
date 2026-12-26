@@ -1,39 +1,32 @@
 use crate::automerge::view;
 use crate::automerge::Automerge;
 use crate::exid::ExId;
+use crate::hash_retention::{Full, HashRetention};
 use crate::ChangeHash;
 
 use super::{CommitOptions, TransactionInner};
 
-/// A transaction that **owns** the `Automerge` document.
-///
-/// Like [`super::Transaction`], this groups operations into a single change. The difference is
-/// ownership: `Transaction<'a>` borrows `&'a mut Automerge`, while `OwnedTransaction` consumes
-/// it, making the type `'static` and `Send`. This is useful when lifetimes cannot be tracked
-/// across an API boundary (e.g. FFI, async runtimes, or storing a transaction in a struct that
-/// must be `'static`).
-///
-/// Created via [`Automerge::into_transaction`](crate::Automerge::into_transaction).
+/// See [`crate::transaction::OwnedTransaction`].
 #[derive(Debug)]
-pub struct OwnedTransaction {
+pub struct OwnedTransaction<H: HashRetention> {
     // This is always `Some` — it's `Option` only because the shared `impl_transactable_for_tx!`
     // macro (also used by `Transaction<'a>`, which needs `Option` for its `Drop` impl) accesses
     // `self.inner` directly and expects it to be an Option<TransactionInner>
     inner: Option<TransactionInner>,
-    doc: Automerge,
+    doc: Automerge<H>,
 }
 
 // Compile-time assertion that OwnedTransaction is Send.
 const _: () = {
     fn _assert_send<T: Send>() {}
     fn _assert_owned_tx() {
-        _assert_send::<OwnedTransaction>()
+        _assert_send::<OwnedTransaction<Full>>()
     }
 };
 
-impl OwnedTransaction {
+impl<H: HashRetention> OwnedTransaction<H> {
     /// Create a new transaction, consuming the document.
-    pub(crate) fn new(mut doc: Automerge, heads: Option<&[ChangeHash]>) -> Self {
+    pub(crate) fn new(mut doc: Automerge<H>, heads: Option<&[ChangeHash]>) -> Self {
         let args = doc.transaction_args(heads);
         Self {
             inner: Some(TransactionInner::new(args)),
@@ -57,28 +50,28 @@ impl OwnedTransaction {
     }
 
     /// Commit the transaction, returning the document and commit hash.
-    pub fn commit(mut self) -> (Automerge, Option<ChangeHash>) {
+    pub fn commit(mut self) -> (Automerge<H>, Option<ChangeHash>) {
         let tx = self.inner.take().unwrap();
         let hash = super::commit_transaction(tx, &mut self.doc, CommitOptions::default());
         (self.doc, hash)
     }
 
     /// Commit with options.
-    pub fn commit_with(mut self, options: CommitOptions) -> (Automerge, Option<ChangeHash>) {
+    pub fn commit_with(mut self, options: CommitOptions) -> (Automerge<H>, Option<ChangeHash>) {
         let tx = self.inner.take().unwrap();
         let hash = super::commit_transaction(tx, &mut self.doc, options);
         (self.doc, hash)
     }
 
     /// Rollback the transaction, returning the document and number of cancelled ops.
-    pub fn rollback(mut self) -> (Automerge, usize) {
+    pub fn rollback(mut self) -> (Automerge<H>, usize) {
         let cancelled = self.inner.take().unwrap().rollback(&mut self.doc);
         (self.doc, cancelled)
     }
 
     fn do_tx<F, O>(&mut self, f: F) -> O
     where
-        F: FnOnce(&mut TransactionInner, &mut Automerge) -> O,
+        F: FnOnce(&mut TransactionInner, &mut Automerge<H>) -> O,
     {
         let tx = self.inner.as_mut().unwrap();
         f(tx, &mut self.doc)
@@ -89,8 +82,8 @@ impl OwnedTransaction {
     }
 }
 
-super::impl_read_doc_for_tx!(OwnedTransaction);
-super::impl_transactable_for_tx!(OwnedTransaction);
+super::impl_read_doc_for_tx!(OwnedTransaction<Full>);
+super::impl_transactable_for_tx!(OwnedTransaction<Full>);
 
 #[cfg(test)]
 mod tests {

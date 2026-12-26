@@ -4,6 +4,7 @@
 //! borrows ready contents in dependency order. After application succeeds, use
 //! [`StagedChanges::remove_completed`] to remove the completed entries.
 
+use crate::hash_retention::HashRetention;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
@@ -81,7 +82,10 @@ impl StagedChanges {
     ///
     /// Leaves staging unchanged, including the prepared changes. An empty result
     /// is valid. The result borrows staged contents, not the applied graph.
-    pub(crate) fn prepare(&self, applied: &ChangeGraph) -> PreparedChanges<'_> {
+    pub(crate) fn prepare<H: HashRetention>(
+        &self,
+        applied: &ChangeGraph<H>,
+    ) -> PreparedChanges<'_> {
         Preparation::new(self, applied).run()
     }
 
@@ -182,11 +186,11 @@ impl StagedChanges {
     /// malformed, disagrees with another descriptor for its head, or names a
     /// member unavailable in the document, staging, and batch. Missing external
     /// dependencies are permitted and leave the affected contents causally blocked.
-    pub(crate) fn extend_with_fragments(
+    pub(crate) fn extend_with_fragments<H: HashRetention>(
         &mut self,
         batch: ChangeBatch,
         fragments: impl IntoIterator<Item = Fragment>,
-        applied: &ChangeGraph,
+        applied: &ChangeGraph<H>,
     ) {
         let incoming_groups = fragments
             .into_iter()
@@ -257,10 +261,10 @@ impl StagedChanges {
     ///
     /// Partly applied groups keep their full descriptors. Group retirement uses
     /// the graph, not absence from staging, and also runs when `completed` is empty.
-    pub(crate) fn remove_completed(
+    pub(crate) fn remove_completed<H: HashRetention>(
         &mut self,
         completed: &HashSet<ChangeHash>,
-        applied: &ChangeGraph,
+        applied: &ChangeGraph<H>,
     ) {
         let is_completed = |change: &Change| completed.contains(&change.hash());
         if self.changes.iter().all(is_completed) {
@@ -318,7 +322,7 @@ struct Preparation<'staged> {
 }
 
 impl<'staged> Preparation<'staged> {
-    fn new(staged: &'staged StagedChanges, applied: &ChangeGraph) -> Self {
+    fn new<H: HashRetention>(staged: &'staged StagedChanges, applied: &ChangeGraph<H>) -> Self {
         let changes = staged.iter().collect::<Vec<_>>();
 
         let mut waiting = vec![0; changes.len()];

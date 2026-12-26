@@ -1,3 +1,4 @@
+use crate::hash_retention::HashRetention;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -831,18 +832,19 @@ impl<'a> ChangeCollector<'a> {
         Self::try_from_change_meta(changes, actors).unwrap()
     }
 
-    pub(crate) fn exclude_hashes(
+    pub(crate) fn exclude_hashes<H: HashRetention>(
         op_set: &'a OpSet,
-        change_graph: &'a ChangeGraph,
+        change_graph: &'a ChangeGraph<H>,
         have_deps: &[ChangeHash],
     ) -> Vec<Change> {
         let changes = change_graph.get_build_metadata_clock(have_deps);
         Self::from_build_meta(op_set, change_graph, changes)
     }
 
-    pub(crate) fn exclude_hashes_meta(
+    #[inline(never)]
+    pub(crate) fn exclude_hashes_meta<H: HashRetention>(
         op_set: &'a OpSet,
-        change_graph: &'a ChangeGraph,
+        change_graph: &'a ChangeGraph<H>,
         authors: &'a Authors,
         have_deps: &[ChangeHash],
     ) -> Vec<ChangeMetadata<'a>> {
@@ -860,17 +862,18 @@ impl<'a> ChangeCollector<'a> {
                 deps: c
                     .deps
                     .iter()
-                    .filter_map(|n| change_graph.index_to_hash(*n as usize).cloned())
+                    .filter_map(|n| change_graph.index_to_hash(*n as usize))
                     .collect(),
-                hash: change_graph.index_to_hash(c.builder).cloned().unwrap(),
+                hash: change_graph.index_to_hash(c.builder).unwrap(),
                 extra: c.extra,
             })
             .collect()
     }
 
-    pub(crate) fn meta_for_hashes<I>(
+    #[inline(never)]
+    pub(crate) fn meta_for_hashes<H: HashRetention, I>(
         op_set: &'a OpSet,
-        change_graph: &'a ChangeGraph,
+        change_graph: &'a ChangeGraph<H>,
         authors: &'a Authors,
         hashes: I,
     ) -> Result<Vec<ChangeMetadata<'a>>, AutomergeError>
@@ -891,17 +894,17 @@ impl<'a> ChangeCollector<'a> {
                 deps: c
                     .deps
                     .iter()
-                    .filter_map(|n| change_graph.index_to_hash(*n as usize).cloned())
+                    .filter_map(|n| change_graph.index_to_hash(*n as usize))
                     .collect(),
-                hash: change_graph.index_to_hash(c.builder).cloned().unwrap(),
+                hash: change_graph.index_to_hash(c.builder).unwrap(),
                 extra: c.extra,
             })
             .collect())
     }
 
-    pub(crate) fn for_hashes<I>(
+    pub(crate) fn for_hashes<H: HashRetention, I>(
         op_set: &'a OpSet,
-        change_graph: &'a ChangeGraph,
+        change_graph: &'a ChangeGraph<H>,
         hashes: I,
     ) -> Result<Vec<Change>, AutomergeError>
     where
@@ -911,9 +914,10 @@ impl<'a> ChangeCollector<'a> {
         Ok(Self::from_build_meta(op_set, change_graph, changes))
     }
 
-    fn from_build_meta(
+    #[inline(never)]
+    fn from_build_meta<H: HashRetention>(
         op_set: &'a OpSet,
-        change_graph: &'a ChangeGraph,
+        change_graph: &'a ChangeGraph<H>,
         changes: Vec<BuildChangeMetadata<'a>>,
     ) -> Vec<Change> {
         let r1 = Self::from_build_meta_inner(op_set, change_graph, changes);
@@ -939,9 +943,9 @@ impl<'a> ChangeCollector<'a> {
         r1
     }
 
-    fn from_build_meta_inner(
+    fn from_build_meta_inner<H: HashRetention>(
         op_set: &'a OpSet,
-        change_graph: &'a ChangeGraph,
+        change_graph: &'a ChangeGraph<H>,
         changes: Vec<BuildChangeMetadata<'a>>,
     ) -> Vec<Change> {
         let min = changes
@@ -1074,7 +1078,10 @@ impl<'a> ChangeCollector<'a> {
         }
     }
 
-    pub(crate) fn finish(mut self, graph: &ChangeGraph) -> Result<Vec<Change>, Error> {
+    pub(crate) fn finish<H: HashRetention>(
+        mut self,
+        graph: &ChangeGraph<H>,
+    ) -> Result<Vec<Change>, Error> {
         self.flush_deletes();
         self.take_error()?;
 

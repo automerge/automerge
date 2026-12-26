@@ -260,7 +260,7 @@ mod tests {
 
     fn load_stream(bytes: &[u8]) -> LoadedChanges<'_> {
         let actors = ActorTable::new();
-        let current = ChangeGraph::new(&actors);
+        let current = <ChangeGraph>::new(&actors);
         ChunkGroupReader::new(Input::new(bytes)).load_changes(
             TextEncoding::platform_default(),
             &current,

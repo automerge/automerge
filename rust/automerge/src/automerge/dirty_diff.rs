@@ -1,3 +1,4 @@
+use crate::hash_retention::HashRetention;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
 
@@ -16,7 +17,7 @@ struct DirtyObject {
     range: Range<usize>,
 }
 
-impl Automerge {
+impl<H: HashRetention> Automerge<H> {
     /// Patches from `before` to the current state. `before` must be the view
     /// the op set's dirty bits were last cleared at.
     pub(crate) fn dirty_diff_patches(&self, before: &ActorBoundClock) -> Vec<Patch> {

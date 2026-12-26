@@ -18,9 +18,11 @@
 //! complete canonical groups (owned changes plus attached proofs) of the
 //! published cover, each independently verifiable.
 
+use crate::hash_retention::HashRetention;
 use std::collections::HashSet;
 
 use crate::admission::{select_fragments, PublishedHistory};
+use crate::automerge::Automerge;
 use crate::change_graph::ChangeGraph;
 use crate::signature::error::{AttestationError, ProofError};
 use crate::signature::{FragmentRequirements, Signature, SignatureStore};
@@ -28,7 +30,6 @@ use crate::storage::document::ReconstructError;
 use crate::storage::load::{LoadedGroup, LoadedGroupBody};
 use crate::storage::signatures::HashEntries;
 use crate::storage::Document;
-use crate::Automerge;
 use crate::{Author, AutomergeError, Change, ChangeHash, Fragment, VerificationMode};
 
 use super::{has_signature, AttestedState};
@@ -68,7 +69,10 @@ impl PublishedHistory for PublishedSet<'_> {
 /// Canonical candidates (historical hard fragments and loose commits) whose
 /// members all lie in `published`, ordered by descending node rank of the
 /// head (most recently applied head first; size plays no part).
-fn published_candidates(graph: &ChangeGraph, published: &HashSet<ChangeHash>) -> Vec<Fragment> {
+fn published_candidates<H: HashRetention>(
+    graph: &ChangeGraph<H>,
+    published: &HashSet<ChangeHash>,
+) -> Vec<Fragment> {
     let mut heads: Vec<ChangeHash> = published.iter().copied().collect();
     heads.sort_unstable_by_key(|head| std::cmp::Reverse(graph.node_rank(head).unwrap()));
     heads
@@ -84,8 +88,9 @@ fn published_candidates(graph: &ChangeGraph, published: &HashSet<ChangeHash>) ->
 /// # Panics
 /// Published history must retain a complete proved cover. An internal violation
 /// is rejected in every build rather than emitting unverifiable bytes.
-pub(super) fn published_cover(
-    graph: &ChangeGraph,
+#[inline(never)]
+pub(super) fn published_cover<H: HashRetention>(
+    graph: &ChangeGraph<H>,
     authors: &crate::author::Authors,
     attested: &AttestedState,
 ) -> Vec<Fragment> {

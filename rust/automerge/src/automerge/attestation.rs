@@ -74,6 +74,7 @@
 //! - [`Automerge::anonymize`] of an attested document is a new unattested
 //!   diagnostic copy without proofs or drafts.
 
+use crate::hash_retention::HashRetention;
 use std::collections::HashSet;
 use std::ops::RangeBounds;
 
@@ -141,9 +142,9 @@ impl PublishedClock {
         self.clock.remove_actor(actor);
     }
 
-    pub(super) fn include_hashes(
+    pub(super) fn include_hashes<H: HashRetention>(
         &mut self,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         hashes: impl IntoIterator<Item = ChangeHash>,
     ) {
         let mut next = self.clock.clone();
@@ -322,9 +323,9 @@ impl AttestationState {
         }
     }
 
-    pub(super) fn change_added(
+    pub(super) fn change_added<H: HashRetention>(
         &mut self,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         authors: &Authors,
         hash: &ChangeHash,
     ) {
@@ -341,9 +342,9 @@ impl AttestationState {
         }
     }
 
-    pub(super) fn fragments<R: RangeBounds<usize>>(
+    pub(super) fn fragments<H: HashRetention, R: RangeBounds<usize>>(
         &self,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         authors: &Authors,
         levels: R,
     ) -> Vec<Fragment> {
@@ -358,9 +359,9 @@ impl AttestationState {
         }
     }
 
-    pub(super) fn fragments_since<R: RangeBounds<usize>>(
+    pub(super) fn fragments_since<H: HashRetention, R: RangeBounds<usize>>(
         &self,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         authors: &Authors,
         heads: &[ChangeHash],
         levels: R,
@@ -384,9 +385,9 @@ impl AttestationState {
         }
     }
 
-    pub(super) fn get_fragment(
+    pub(super) fn get_fragment<H: HashRetention>(
         &self,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         authors: &Authors,
         head: ChangeHash,
     ) -> Option<Fragment> {
@@ -440,9 +441,9 @@ impl AttestedState {
 
     /// Encode the trailing signature chunk for `fragment`, or return `None` to
     /// withhold the fragment if it is non-canonical or lacks a required signature.
-    pub(super) fn fragment_proof(
+    pub(super) fn fragment_proof<H: HashRetention>(
         &self,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         authors: &Authors,
         fragment: &Fragment,
     ) -> Option<SignaturesChunk<'static>> {
@@ -475,7 +476,8 @@ impl AttestedState {
     /// blocked on an unpublished boundary) never retires anything. The published
     /// cover is recomputed on every call, so publication-only progress reclaims
     /// without new evidence.
-    pub(super) fn reclaim_covered(&mut self, graph: &ChangeGraph) {
+    #[inline(never)]
+    pub(super) fn reclaim_covered<H: HashRetention>(&mut self, graph: &ChangeGraph<H>) {
         let published = &self.published;
         let represented = self.fragment_readiness.prune_covered(graph, |hash| {
             graph
@@ -511,7 +513,7 @@ impl AttestedState {
 
     /// Remove local drafts that are now published, whether by local
     /// completion or by incoming admission.
-    pub(super) fn remove_published_drafts(&mut self, graph: &ChangeGraph) {
+    pub(super) fn remove_published_drafts<H: HashRetention>(&mut self, graph: &ChangeGraph<H>) {
         let published = &self.published;
         self.local_drafts.remove(|hash| {
             graph
@@ -521,8 +523,8 @@ impl AttestedState {
     }
 }
 
-pub(super) fn signature_for<'a>(
-    graph: &ChangeGraph,
+pub(super) fn signature_for<'a, H: HashRetention>(
+    graph: &ChangeGraph<H>,
     authors: &Authors,
     signatures: &'a SignatureStore,
     hash: &ChangeHash,
@@ -534,8 +536,8 @@ pub(super) fn signature_for<'a>(
         .find_map(|(signed_author, signature)| (*signed_author == author).then_some(signature))
 }
 
-pub(super) fn has_signature(
-    graph: &ChangeGraph,
+pub(super) fn has_signature<H: HashRetention>(
+    graph: &ChangeGraph<H>,
     authors: &Authors,
     signatures: &SignatureStore,
     hash: &ChangeHash,
@@ -550,14 +552,15 @@ pub(super) fn has_signature(
 /// public surface is [`Automerge::insert_signatures`],
 /// [`Automerge::signing_requests`] and [`Automerge::has_unpublished_changes`].
 #[derive(Debug)]
-pub(crate) struct AttestedDocument<'a> {
-    graph: &'a ChangeGraph,
+pub(crate) struct AttestedDocument<'a, H: HashRetention> {
+    graph: &'a ChangeGraph<H>,
     ops: &'a OpSet,
     authors: &'a Authors,
     state: &'a mut AttestedState,
 }
 
-impl<'a> AttestedDocument<'a> {
+impl<'a, H: HashRetention> AttestedDocument<'a, H> {
+    #[inline(never)]
     fn admit_with_pending(
         &self,
         groups: Vec<crate::LoadedGroup>,
@@ -641,13 +644,13 @@ impl<'a> AttestedDocument<'a> {
     }
 }
 
-impl PublishedHistory for AttestedDocument<'_> {
+impl<H: HashRetention> PublishedHistory for AttestedDocument<'_, H> {
     fn contains(&self, hash: &ChangeHash) -> bool {
         self.is_published(hash)
     }
 }
 
-impl Automerge {
+impl<H: HashRetention> Automerge<H> {
     /// Validate proof-bearing input before applying any newly selected contents.
     pub(crate) fn admit_loaded_groups(
         &mut self,
@@ -666,6 +669,7 @@ impl Automerge {
         self.admit_attested_groups(Vec::new())
     }
 
+    #[inline(never)]
     fn admit_attested_groups(
         &mut self,
         groups: Vec<crate::LoadedGroup>,
@@ -750,7 +754,7 @@ impl Automerge {
     }
 }
 
-impl AttestedDocument<'_> {
+impl<H: HashRetention> AttestedDocument<'_, H> {
     /// Verify `signature` under the change's historical author and retain it.
     ///
     /// Pure receipt: no publication, retirement or reclamation happens here.
@@ -814,7 +818,7 @@ impl AttestedDocument<'_> {
     }
 }
 
-impl Automerge {
+impl<H: HashRetention> Automerge<H> {
     /// Return owned messages for every unsigned local draft.
     ///
     /// Discovery does not wait for dependencies to publish and does not consume
@@ -839,7 +843,7 @@ impl Automerge {
     /// evaluating it on an unattested document.
     pub(crate) fn with_attestation<T: Default>(
         &mut self,
-        operation: impl FnOnce(AttestedDocument<'_>) -> T,
+        operation: impl FnOnce(AttestedDocument<'_, H>) -> T,
     ) -> T {
         self.try_with_attestation(operation).unwrap_or_default()
     }
@@ -847,7 +851,7 @@ impl Automerge {
     /// Run an operation with established attested access.
     pub(crate) fn try_with_attestation<T>(
         &mut self,
-        operation: impl FnOnce(AttestedDocument<'_>) -> T,
+        operation: impl FnOnce(AttestedDocument<'_, H>) -> T,
     ) -> Result<T, error::NotAttested> {
         self.try_attested().map(operation)
     }
@@ -858,7 +862,7 @@ impl Automerge {
     ///
     /// Fails if the document is not attested. An attested state's verifier was
     /// prepared when its configuration was constructed.
-    pub(crate) fn try_attested(&mut self) -> Result<AttestedDocument<'_>, error::NotAttested> {
+    pub(crate) fn try_attested(&mut self) -> Result<AttestedDocument<'_, H>, error::NotAttested> {
         let state = self.attestation.attested_mut()?;
         Ok(AttestedDocument {
             graph: &self.change_graph,
@@ -915,13 +919,14 @@ pub mod error {
 #[allow(deprecated)]
 mod tests;
 
-impl Automerge {
+impl<H: HashRetention> Automerge<H> {
     /// Complete published canonical groups with their own proofs, newest first.
     ///
     /// Returns an empty list for unattested documents. Members already known to
     /// a receiver are included: groups are never truncated. Groups whose
     /// history is entirely within the causal past of `known_heads` are
     /// omitted; a group with any member outside that past is emitted whole.
+    #[inline(never)]
     pub(crate) fn published_groups(&self, known_heads: &[ChangeHash]) -> Vec<PublishedGroup> {
         let AttestationState::Attested(attested) = &self.attestation else {
             return Vec::new();
@@ -1007,6 +1012,7 @@ impl Automerge {
     }
 
     /// A signature for each frontier of a published cover.
+    #[inline(never)]
     fn published_proof(&self, attested: &AttestedState) -> Vec<(ChangeHash, Signature)> {
         persistence::published_cover(&self.change_graph, &self.authors, attested)
             .iter()
@@ -1034,6 +1040,7 @@ impl Automerge {
 
     /// Expand snapshot groups in a signed delivery into verified canonical
     /// groups, leaving change groups untouched. Bare snapshots are rejected.
+    #[inline(never)]
     pub(crate) fn expand_signed_snapshots(
         &self,
         groups: Vec<LoadedGroup>,
@@ -1053,7 +1060,7 @@ impl Automerge {
                     let Some(signatures) = &group.signatures else {
                         return Err(AttestationError::UnauthenticatedChanges.into());
                     };
-                    let mut history = Automerge::new_with_encoding(self.text_encoding());
+                    let mut history: Automerge = Automerge::new_with_encoding(self.text_encoding());
                     history.apply_changes(changes)?;
                     expanded.extend(persistence::verify_snapshot(&history, signatures)?.groups);
                 }

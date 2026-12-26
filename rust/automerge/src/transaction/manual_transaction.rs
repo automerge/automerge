@@ -1,32 +1,22 @@
 use crate::automerge::view;
 use crate::exid::ExId;
+use crate::hash_retention::{Full, HashRetention};
 use crate::ChangeHash;
 use crate::{automerge::Automerge, AutomergeError};
 
 use super::{CommitOptions, TransactionArgs, TransactionInner};
 
-/// A transaction on a document.
-/// Transactions group operations into a single change so that no other operations can happen
-/// in-between.
-///
-/// Created from [`Automerge::transaction()`].
-///
-/// ## Drop
-///
-/// This transaction should be manually committed or rolled back. If not done manually then it will
-/// be rolled back when it is dropped. This is to prevent the document being in an unsafe
-/// intermediate state.
-/// This is consistent with [`?`][std::ops::Try] error handling.
+/// See [`crate::transaction::Transaction`].
 #[derive(Debug)]
-pub struct Transaction<'a> {
+pub struct Transaction<'a, H: HashRetention> {
     // this is an option so that we can take it during commit and rollback to prevent it being
     // rolled back during drop.
     inner: Option<TransactionInner>,
-    doc: &'a mut Automerge,
+    doc: &'a mut Automerge<H>,
 }
 
-impl<'a> Transaction<'a> {
-    pub(crate) fn new(doc: &'a mut Automerge, args: TransactionArgs) -> Self {
+impl<'a, H: HashRetention> Transaction<'a, H> {
+    pub(crate) fn new(doc: &'a mut Automerge<H>, args: TransactionArgs) -> Self {
         Self {
             inner: Some(TransactionInner::new(args)),
             doc,
@@ -44,9 +34,9 @@ impl<'a> Transaction<'a> {
     }
 }
 
-impl<'a> Transaction<'a> {
+impl<'a, H: HashRetention> Transaction<'a, H> {
     pub(crate) fn empty(
-        doc: &'a mut Automerge,
+        doc: &'a mut Automerge<H>,
         args: TransactionArgs,
         opts: CommitOptions,
     ) -> ChangeHash {
@@ -58,7 +48,7 @@ impl<'a> Transaction<'a> {
     }
 }
 
-impl Transaction<'_> {
+impl<H: HashRetention> Transaction<'_, H> {
     /// Get the heads of the document before this transaction was started.
     pub fn get_heads(&self) -> Vec<ChangeHash> {
         self.doc.get_heads()
@@ -100,7 +90,7 @@ impl Transaction<'_> {
 
     fn do_tx<F, O>(&mut self, f: F) -> O
     where
-        F: FnOnce(&mut TransactionInner, &mut Automerge) -> O,
+        F: FnOnce(&mut TransactionInner, &mut Automerge<H>) -> O,
     {
         let tx = self.inner.as_mut().unwrap();
         f(tx, self.doc)
@@ -118,10 +108,10 @@ impl Transaction<'_> {
     }
 }
 
-super::impl_read_doc_for_tx!(Transaction<'_>);
-super::impl_transactable_for_tx!(Transaction<'_>);
+super::impl_read_doc_for_tx!(Transaction<'_, Full>);
+super::impl_transactable_for_tx!(Transaction<'_, Full>);
 
-impl Drop for Transaction<'_> {
+impl<H: HashRetention> Drop for Transaction<'_, H> {
     /// If a transaction is not commited or rolled back manually then it can leave the document in
     /// an intermediate state.
     /// This defaults to rolling back the transaction to be compatible with [`?`][std::ops::Try]
