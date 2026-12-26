@@ -16,6 +16,8 @@ mod write;
 
 pub(crate) use changes::ChangeWriter;
 pub(crate) use ops::UsedActors;
+#[cfg(test)]
+pub(crate) use read::reopen_unchecked;
 pub(crate) use write::encode_history;
 
 const HASH: usize = 32;

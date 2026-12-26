@@ -13,7 +13,7 @@ use crate::op_set2::op_set::MarkOrderValidator;
 use crate::op_set2::{OpSet, ReadOpError};
 use crate::storage::columns::compression::Uncompressed;
 use crate::storage::ColumnSpec;
-use crate::{ActorId, Author, Automerge, Change, ChangeHash, TextEncoding};
+use crate::{ActorId, Author, Automerge, AutomergeError, Change, ChangeHash, TextEncoding};
 
 mod compression;
 #[cfg(test)]
@@ -492,6 +492,8 @@ pub(crate) enum ReconstructError {
     InvalidDep(u32),
     #[error("author provided for change with non-initial sequence number: {0}")]
     AuthorOnNonInitialSeq(u64, ActorId),
+    #[error("change {0} of actor {1} is out of sequence")]
+    InvalidSeq(u64, ActorId),
     #[error(transparent)]
     AuthorConflict(#[from] crate::author::AuthorConflict),
     #[error("invalid mark operation order: {error_message}")]
@@ -510,6 +512,19 @@ pub(crate) enum ReconstructError {
     Bundle(#[from] super::bundle_next::ParseError),
 }
 
+impl From<ReconstructError> for AutomergeError {
+    fn from(error: ReconstructError) -> Self {
+        match error {
+            // the same violation gives the same error when a change is applied
+            ReconstructError::AuthorOnNonInitialSeq(seq, actor) => {
+                Self::AuthorOnNonInitialSeq(seq, actor)
+            }
+            ReconstructError::Bundle(e) => LoadError::InvalidBundleChange(Box::new(e)).into(),
+            e => LoadError::InflateDocument(Box::new(e)).into(),
+        }
+    }
+}
+
 pub(crate) struct MismatchedHeads {
     num_changes: usize,
     expected_heads: BTreeSet<ChangeHash>,
@@ -526,4 +541,4 @@ impl std::fmt::Debug for MismatchedHeads {
     }
 }
 
-use super::load::VerificationMode;
+use super::load::{Error as LoadError, VerificationMode};

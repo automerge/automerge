@@ -1,3 +1,4 @@
+use super::reopen_unchecked;
 use crate::marks::{ExpandMark, Mark};
 use crate::storage::load::Error as LoadError;
 use crate::storage::parse::Input;
@@ -412,4 +413,17 @@ fn bundles_from_a_document_without_every_hash_load() {
     assert!(receiver.get_heads().is_empty());
     receiver.apply_changes(rest).unwrap();
     assert_same(&receiver, &doc);
+}
+
+#[test]
+fn a_document_opened_unchecked_is_the_one_a_checked_load_gives() {
+    let whole = include_bytes!("../../../tests/fixtures/bundle_next_whole.automerge");
+    for doc in [Automerge::load(whole).unwrap(), busy_doc()] {
+        let opened = reopen_unchecked(&doc.clone().into_next().unwrap());
+        assert_eq!(opened.save(), save(&doc));
+        let opened = opened.into_audit().unwrap();
+        assert_same(&opened, &doc);
+        assert_eq!(opened.save(), Automerge::load(&save(&doc)).unwrap().save());
+        assert_eq!(opened.get_changes(&[]).len(), doc.get_changes(&[]).len());
+    }
 }

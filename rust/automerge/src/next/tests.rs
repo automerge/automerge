@@ -5,8 +5,8 @@ use crate::marks::{ExpandMark, Mark};
 use crate::transaction::CommitOptions;
 use crate::types::small_fragments::SmallFragments;
 use crate::{
-    ActorId, AutomergeError, Change, ChangeHash, Config, ObjId, ObjType, Patch, SaveFormat,
-    SaveOptions, Value, ROOT,
+    ActorId, Author, AutomergeError, Change, ChangeHash, Config, LoadOptions, ObjId, ObjType,
+    OnPartialLoad, Patch, SaveFormat, SaveOptions, Value, ROOT,
 };
 
 mod cluster;
@@ -309,4 +309,48 @@ fn a_pending_boundary_resolves_when_its_change_arrives() {
     masked.merge(&mut source).unwrap();
     let (value, _) = masked.get(ROOT, "n").unwrap().unwrap();
     assert_eq!(value.as_i64(), Some(29));
+}
+
+/// Past the size below which every load is checked.
+#[test]
+fn a_trusted_load_takes_the_same_options_and_data_as_a_checked_one() {
+    let author = |n: u8| Author::from(vec![n; 4]);
+    let config = Config::default().author(Some(author(1)));
+    let mut doc = AutoCommit::from_config(config);
+    let ids = commit(&mut doc, 600);
+    let mut bytes = doc.save();
+    commit(&mut doc, 3);
+    bytes.extend(doc.save_incremental());
+
+    // a head's hash is kept, the other's is not
+    for at in [400, 599] {
+        let hash = doc.change_id_to_hash(&ids[at]).unwrap();
+        let options = || {
+            LoadOptions::default()
+                .author(author(2))
+                .write_frontier([(author(1), vec![hash])].into())
+        };
+        let mut trusted = AutoCommit::load_with_options(&bytes, options()).unwrap();
+        let checked = crate::AutoCommit::load_with_options(&bytes, options()).unwrap();
+        assert_eq!(trusted.get_author(), Some(&author(2)));
+        assert_eq!(trusted.get_head_hashes(), doc.get_head_hashes());
+        let visible = crate::ReadDoc::get(&checked, ROOT, "n")
+            .unwrap()
+            .map(|(n, _)| n);
+        assert_eq!(visible, Some((at as i64).into()));
+        assert_eq!(trusted.get(ROOT, "n").unwrap().map(|(n, _)| n), visible);
+        let mut checked = checked.into_next().unwrap();
+        assert_eq!(trusted.save(), checked.save());
+    }
+
+    let unknown = [(author(1), vec![ChangeHash([7; 32])])].into();
+    let options = LoadOptions::default().write_frontier(unknown);
+    assert!(matches!(
+        Automerge::load_with_options(&bytes, options),
+        Err(AutomergeError::InvalidHash(_))
+    ));
+    bytes.push(0);
+    assert!(Automerge::load(&bytes).is_err());
+    let ignoring = LoadOptions::default().on_partial_load(OnPartialLoad::Ignore);
+    assert!(Automerge::load_with_options(&bytes, ignoring).is_ok());
 }

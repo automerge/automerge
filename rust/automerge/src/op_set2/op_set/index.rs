@@ -147,6 +147,12 @@ impl ObjIndex {
         }
     }
 
+    /// Whether every object is newer than the one it is in.
+    pub(crate) fn is_acyclic(&self) -> bool {
+        let mut objects = self.0.iter();
+        objects.all(|(id, info)| info.parent.0.counter() < id.counter())
+    }
+
     pub(crate) fn insert(&mut self, id: OpId, obj_info: ObjInfo) {
         self.0.insert(id, obj_info);
     }

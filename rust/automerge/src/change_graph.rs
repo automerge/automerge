@@ -1,3 +1,4 @@
+use crate::change::decode_author_footer;
 use crate::hash_retention::HashRetention;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -11,7 +12,6 @@ use crate::hash_retention::{Full, Retained};
 use crate::storage::BundleMetadata;
 use crate::{
     author::{Author, Authors},
-    change::decode_author_footer,
     clock::{Clock, SeqClock},
     error::AutomergeError,
     op_set2::{
@@ -138,6 +138,16 @@ impl ChangeGraph<Full> {
 }
 
 impl ChangeGraph<Retained> {
+    pub(crate) fn lacks_needed_hashes(&self) -> bool {
+        self.needed_nodes(&self.current_seq_clock())
+            .iter()
+            .any(|n| self.hashes.get(*n).is_none())
+    }
+
+    pub(crate) fn has_unused_actor(&self) -> bool {
+        self.seq_index.iter().any(|changes| changes.is_empty())
+    }
+
     /// `hashes` must have the hash of every change, in order.
     pub(crate) fn into_full(self, hashes: Vec<ChangeHash>) -> ChangeGraph<Full> {
         assert_eq!(hashes.len(), self.len());
@@ -1437,6 +1447,70 @@ impl ChangeGraphCols {
         graph.nodes_by_hash = changes.hashes.iter().copied().zip(nodes).collect();
         graph.hashes = Full(changes.hashes);
         graph.fill_caches(0);
+
+        Ok(graph)
+    }
+
+    /// The graph of changes that make `num_ops` ops each, knowing only the
+    /// `named` hashes, which must include those of the heads.
+    pub(crate) fn finalize_named(
+        self,
+        num_ops: hexane::Column<u64>,
+        named: &[(usize, ChangeHash)],
+        actor_table: &ActorTable,
+        authors: &mut Authors,
+    ) -> Result<ChangeGraph<Retained>, LoadError> {
+        let named = named.iter().map(|(i, hash)| (NodeIdx(*i as u32), *hash));
+        let hashes = Retained::new(self.0.len(), named.collect());
+        let mut graph = self.0.with_hashes(hashes);
+        if num_ops
+            .iter()
+            .zip(&graph.max_ops)
+            .any(|(n, m)| n > (*m).into())
+        {
+            return Err(LoadError::InvalidMaxOp);
+        }
+        graph.num_ops = num_ops;
+
+        let mut is_head = vec![true; graph.len()];
+        for parent in &graph.parents {
+            is_head[parent.0 as usize] = false;
+        }
+        let heads = graph.node_ids().filter(|n| is_head[n.0 as usize]);
+        graph.heads = heads.map(|n| graph.hash(n)).collect();
+
+        let mut next_seq = vec![1; actor_table.len()];
+        let mut extra = &graph.extra_bytes_raw[..];
+        for ((actor, seq), meta) in graph
+            .actors
+            .iter()
+            .zip(&graph.seq)
+            .zip(graph.extra_bytes_meta.iter())
+        {
+            let actor = usize::from(*actor);
+            let (own, rest) = extra.split_at(meta.value.length());
+            extra = rest;
+            if *seq != next_seq[actor] {
+                return Err(LoadError::InvalidSeq(
+                    (*seq).into(),
+                    actor_table[actor].clone(),
+                ));
+            }
+            next_seq[actor] += 1;
+            match decode_author_footer(own) {
+                Some(_) if *seq != 1 => {
+                    let actor = actor_table[actor].clone();
+                    return Err(LoadError::AuthorOnNonInitialSeq((*seq).into(), actor));
+                }
+                Some(author) => authors.assign_author(author.into_owned(), actor)?,
+                None if *seq == 1 => authors.assign_identity(None, actor)?,
+                None => {}
+            }
+        }
+
+        graph.fill_caches(0);
+        // `lacks_needed_hashes` finds these too
+        graph.missing_hashes.clear();
 
         Ok(graph)
     }

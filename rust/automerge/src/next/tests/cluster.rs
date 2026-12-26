@@ -252,6 +252,17 @@ fn cluster<D: Side>() -> Vec<D> {
     docs
 }
 
+/// `doc` saved, and loaded without checking its hashes.
+fn reload_unchecked(doc: &mut AutoCommit) -> AutoCommit {
+    let actor = doc.get_actor().clone();
+    let loaded = crate::storage::bundle_next::reopen_unchecked(doc.document());
+    loaded.clone().into_audit().unwrap().validate_document();
+    #[allow(deprecated)]
+    let mut loaded = AutoCommit::from_document(loaded).with_actor(actor).unwrap();
+    loaded.update_diff_cursor();
+    loaded
+}
+
 fn check(root: &mut crate::AutoCommit, next: &mut AutoCommit, at: &str) {
     let ids = |doc: &crate::Automerge| -> HashMap<(ActorId, u64), ChangeHash> {
         let changes = doc.get_changes(&[]);
@@ -343,6 +354,9 @@ fn run(seed: u64, steps: usize) {
         assert_eq!(root[i].patches(), next[i].patches(), "{at}: patches");
         past.push(heads);
         most_freed = most_freed.max(freed(&mut next[i]));
+        if step % 40 == 39 {
+            next[i] = reload_unchecked(&mut next[i]);
+        }
         if step % 100 == 99 {
             check(&mut root[i], &mut next[i], &at);
         }

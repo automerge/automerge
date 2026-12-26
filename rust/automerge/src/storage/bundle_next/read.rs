@@ -1,7 +1,8 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::actor::ActorList;
+use crate::author::Authors;
 use crate::change_graph::{ChangeGraphCols, GraphColumns};
 use crate::op_set2::change::{BuildChangeMetadata, ChangeCollector};
 use crate::op_set2::columns::Columns;
@@ -12,7 +13,7 @@ use crate::op_set2::types::{Action, ActorIdx};
 use crate::op_set2::{OpSet, ScalarValue};
 use crate::storage::document::{assemble, ReconstructError};
 use crate::types::OpId;
-use crate::{Author, Automerge, Change, ChangeHash, TextEncoding};
+use crate::{next, Author, Automerge, Change, ChangeHash, TextEncoding};
 
 use super::rows::RowCheck;
 use super::wire::{self, put, saturating_usize, ChangeCol, OpCol, SectionColumns};
@@ -206,14 +207,8 @@ impl ChangeColumns {
             .zip(self.dep_count.iter())
             .zip(self.extra_meta.iter());
         for (((((((actor, seq), max_op), num_ops), timestamp), message), dep_count), meta) in rows {
-            let seq = u64::try_from(seq)
-                .ok()
-                .filter(|s| *s > 0 && *s <= u32::MAX.into())
-                .ok_or(ParseError::Invalid("bad sequence number"))?;
-            let max_op = u64::try_from(max_op)
-                .ok()
-                .filter(|m| *m < u32::MAX.into())
-                .ok_or(ParseError::Invalid("bad max op"))?;
+            let seq = u64::from(read_seq(seq)?);
+            let max_op = u64::from(read_max_op(max_op)?);
             let start_op = (max_op + 1)
                 .checked_sub(num_ops)
                 .filter(|s| *s > 0)
@@ -285,20 +280,37 @@ impl ChangeColumns {
         Ok(())
     }
 
-    /// Only for columns that have given [`Self::metadata`].
-    fn into_graph_columns(self) -> GraphColumns {
-        GraphColumns {
+    fn into_graph_columns(self) -> Result<GraphColumns, ParseError> {
+        Ok(GraphColumns {
             actors: self.actor.iter().collect(),
-            seq: self.seq.iter().map(|s| s as u32).collect(),
-            max_ops: self.max_op.iter().map(|m| m as u32).collect(),
+            seq: self.seq.iter().map(read_seq).collect::<Result<_, _>>()?,
+            max_ops: self
+                .max_op
+                .iter()
+                .map(read_max_op)
+                .collect::<Result<_, _>>()?,
             deps_count: self.dep_count.iter().map(|c| c.value).collect(),
             deps: self.deps.iter().map(|d| d as u32).collect(),
             timestamps: self.timestamp,
             messages: self.message,
             extra_meta: self.extra_meta,
             extra: self.extra,
-        }
+        })
     }
+}
+
+fn read_seq(seq: i64) -> Result<u32, ParseError> {
+    u32::try_from(seq)
+        .ok()
+        .filter(|seq| *seq > 0)
+        .ok_or(ParseError::Invalid("bad sequence number"))
+}
+
+fn read_max_op(max_op: i64) -> Result<u32, ParseError> {
+    u32::try_from(max_op)
+        .ok()
+        .filter(|max_op| *max_op < u32::MAX)
+        .ok_or(ParseError::Invalid("bad max op"))
 }
 
 impl OpColumns {
@@ -349,6 +361,15 @@ fn check_op_spans(metadata: &[BuildChangeMetadata<'_>]) -> Result<(), ParseError
     }
 }
 
+/// Every op has a row, but for deletes, which are at least a successor.
+fn check_op_count(changes: &ChangeColumns, ops: &OpSet) -> Result<(), ParseError> {
+    let (rows, claimed) = (ops.len() as u64, changes.num_ops());
+    match rows > claimed || claimed > rows.saturating_add(ops.succ_entries() as u64) {
+        true => Err(OPS_MISMATCH),
+        false => Ok(()),
+    }
+}
+
 /// The members of `changes` with their ops, the rows of `ops`, each passed to
 /// `check` first. If `hashing`, only the hashes are kept.
 fn collect<'a>(
@@ -359,10 +380,7 @@ fn collect<'a>(
     mut check: impl FnMut(&Op<'a>) -> Result<(), ParseError>,
 ) -> Result<ChangeCollector<'a>, ParseError> {
     // before building rows, or members, that a few bytes may have claimed
-    let (rows, claimed) = (ops.len() as u64, changes.num_ops());
-    if rows > claimed || claimed > rows.saturating_add(ops.succ_entries() as u64) {
-        return Err(OPS_MISMATCH);
-    }
+    check_op_count(changes, ops)?;
     let metadata = changes.metadata()?;
     check_op_spans(&metadata)?;
     let mut collector = ChangeCollector::try_from_change_meta(metadata, &ops.actors)
@@ -426,9 +444,46 @@ impl BundleNext {
         self.changes.check_actor_chains(ops.actors.len())?;
         let changes = collector.collect_hashes()?;
         check_hashes(&self.named, |i| changes.hashes[i])?;
-        let columns = self.changes.into_graph_columns();
+        let columns = self.changes.into_graph_columns()?;
         let graph = ChangeGraphCols::from_columns(columns, changes.heads.clone(), &ops.actors)?;
         assemble(ops, graph, changes, write_frontier)
+    }
+
+    /// The document [`Self::reconstruct`] gives, but without checking that
+    /// the hashes are those of the changes. `None` if the bundle leaves out a
+    /// hash the document needs, as small ones do, or lists an actor that has
+    /// no member.
+    ///
+    /// Panics if the members depend on changes outside the bundle.
+    pub(crate) fn open_unchecked(
+        self,
+        text_encoding: TextEncoding,
+    ) -> Result<Option<next::Automerge>, ReconstructError> {
+        assert!(self.is_closed(), "not the whole of a history");
+        let OpColumns { cols, preds } = self.ops;
+        if !preds.ctr.is_empty() {
+            return Err(ParseError::Invalid("a predecessor that is not a member").into());
+        }
+        let actors = ActorList::from_stored(self.actors).into_table()?;
+        let mut authors = Authors::new(&actors);
+        let mut ops = OpSet::from_columns(cols, actors.clone(), text_encoding);
+        check_op_count(&self.changes, &ops)?;
+        let num_ops = self.changes.num_ops.clone();
+        let columns = self.changes.into_graph_columns()?;
+        let graph = ChangeGraphCols::from_columns(columns, BTreeSet::new(), &actors)?
+            .finalize_named(num_ops, &self.named, &actors, &mut authors)?;
+        if graph.lacks_needed_hashes() || graph.has_unused_actor() {
+            return Ok(None);
+        }
+
+        let indexes = ops.build_indexes()?;
+        if !indexes.obj_info.is_acyclic() {
+            return Err(ParseError::Invalid("an object inside itself").into());
+        }
+        ops.set_indexes(indexes);
+        let write_frontier = HashMap::new();
+        let document = next::Automerge::from_parts(ops, graph, authors, write_frontier);
+        Ok(Some(document))
     }
 }
 
@@ -440,6 +495,23 @@ fn check_hashes(
         true => Ok(()),
         false => Err(ParseError::Invalid("a named hash is not its member's")),
     }
+}
+
+/// `doc` saved and loaded again without checking its hashes.
+#[cfg(test)]
+pub(crate) fn reopen_unchecked(doc: &next::Automerge) -> next::Automerge {
+    use crate::storage::{parse::Input, Chunk};
+    let bytes = doc.save();
+    let (_, Chunk::BundleNext(mut bundle)) = Chunk::parse(Input::new(&bytes)).unwrap() else {
+        panic!("expected a bundle");
+    };
+    let graph = &doc.change_graph;
+    let members = graph.members(graph.nodes_within(&graph.current_seq_clock()));
+    // a small document's save would leave some out
+    let named = members.named(false).into_iter();
+    bundle.named = named.map(|(i, n)| (i, graph.hash(n))).collect();
+    let opened = bundle.open_unchecked(doc.text_encoding()).unwrap();
+    opened.expect("every needed hash is named")
 }
 
 #[cfg(test)]

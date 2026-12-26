@@ -8,26 +8,38 @@ use crate::hash_retention::HashRetention;
 use crate::op_set2::change::ChangeCollector;
 use crate::signature::error::AttestationError;
 use crate::types::ObjMeta;
+#[cfg(doc)]
+use crate::SaveFormat;
 use crate::{AutomergeError, Change, ChangeHash, ChangeMetadata, LoadOptions, Patch};
 
 impl Automerge {
     /// Load a document.
+    ///
+    /// A whole history saved as [`SaveFormat::BundleNext`], which is what
+    /// [`save`](Self::save) writes, loads much faster than any other data,
+    /// but is not checked against its change hashes. Load it only from a
+    /// source you trust: a forged one can make documents that hold the same
+    /// changes differ. [`crate::Automerge::load`] checks everything.
     pub fn load(data: &[u8]) -> Result<Self, AutomergeError> {
         Self::load_with_options(data, LoadOptions::default())
     }
 
-    /// Load a document, with options.
+    /// Load a document, with options. [`load`](Self::load) says which data
+    /// must come from a source you trust.
     ///
     /// # Errors
     ///
     /// Besides a failed load, if the write-frontier in `options` names a
     /// change the document does not have.
     pub fn load_with_options(data: &[u8], options: LoadOptions) -> Result<Self, AutomergeError> {
-        Ok(crate::Automerge::load_with_options(data, options)?.into_next()?)
+        Self::load_trusted(data, options)
     }
 
     /// Load saved changes or a saved document into this one, returning how
     /// many ops were added.
+    ///
+    /// Into an empty document this is a [`load`](Self::load), so `data` must
+    /// then come from a source you trust.
     pub fn load_incremental(&mut self, data: &[u8]) -> Result<usize, AutomergeError> {
         self.load_incremental_with(data, Self::load_with_options)
     }

@@ -160,6 +160,14 @@ pub(crate) enum ChunkType {
     BundleNext,
 }
 
+impl ChunkType {
+    /// The type of the chunk `data` starts with, if it is long enough to say.
+    pub(crate) fn peek(data: &[u8]) -> Option<Self> {
+        let at = MAGIC_BYTES.len() + 4;
+        Self::try_from(*data.get(at)?).ok()
+    }
+}
+
 impl TryFrom<u8> for ChunkType {
     type Error = u8;
 

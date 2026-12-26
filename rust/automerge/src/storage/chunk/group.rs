@@ -266,6 +266,18 @@ impl<'a> ReadChunkGroup<'a> {
         self.group.into_changes(text_encoding, current, mark_order)
     }
 
+    /// `None` unless this is an unsigned bundle that depends on nothing else.
+    pub(crate) fn into_whole_history(self) -> Option<Box<BundleNext>> {
+        match *self.group.body {
+            ChunkBody::BundleNext(bundle)
+                if bundle.is_closed() && self.group.signatures.is_none() =>
+            {
+                Some(bundle)
+            }
+            _ => None,
+        }
+    }
+
     fn into_loaded_group(self) -> Result<LoadedGroup, LoadError> {
         let ChunkGroup { body, signatures } = *self.group;
         let signatures: Option<HashEntries> = signatures.map(SignaturesChunk::into_entries);

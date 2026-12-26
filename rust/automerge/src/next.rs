@@ -13,6 +13,8 @@
 //!   work for every change, but may have to rebuild hashes, which can take as
 //!   long as loading the document.
 //! - [`Automerge::save`] writes the type-5 bundle format.
+//! - [`Automerge::load`] loads that format quickly by trusting it, so it must
+//!   come from a source you trust.
 //!
 //! Convert between the two with [`crate::Automerge::into_next`] and
 //! [`Automerge::into_audit`]. This module may change without warning.

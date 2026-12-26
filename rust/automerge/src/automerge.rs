@@ -55,6 +55,7 @@ mod dirty_diff;
 #[cfg(test)]
 mod dirty_diff_tests;
 mod history;
+mod trusted_load;
 pub(crate) mod view;
 mod visibility;
 
@@ -1278,27 +1279,21 @@ impl Automerge {
 
         // Snapshot reconstruction consumes the write frontier. For other
         // bodies, apply it after loading the changes below.
-        let initial = first_group.initialize_with::<Automerge, AutomergeError>(|snapshot| {
-            match snapshot.reconstruct(
-                options.verification_mode,
-                options.text_encoding,
-                write_frontier.take().unwrap_or_default(),
-            ) {
+        let on_partial_load = options.on_partial_load;
+        let initial =
+            first_group.initialize_with::<Automerge, AutomergeError>(|snapshot| match snapshot
+                .reconstruct(
+                    options.verification_mode,
+                    options.text_encoding,
+                    write_frontier.take().unwrap_or_default(),
+                ) {
                 Ok(doc) => Ok(doc),
                 Err(ReconstructError::InvalidMarkOrderDoc {
                     doc,
                     error_message: _,
                 }) if mark_order.allows_invalid() => Ok(*doc),
-                // Same policy violation, same error as the apply path.
-                Err(ReconstructError::AuthorOnNonInitialSeq(seq, actor)) => {
-                    Err(AutomergeError::AuthorOnNonInitialSeq(seq, actor))
-                }
-                Err(ReconstructError::Bundle(e)) => {
-                    Err(load::Error::InvalidBundleChange(Box::new(e)).into())
-                }
-                Err(e) => Err(load::Error::InflateDocument(Box::new(e)).into()),
-            }
-        })?;
+                Err(e) => Err(e.into()),
+            })?;
         let (mut document, pending_changes, from_snapshot) = match initial {
             load::InitialLoad::Snapshot(document) => (document, Vec::new(), true),
             load::InitialLoad::Changes(changes) => (
@@ -1307,30 +1302,12 @@ impl Automerge {
                 false,
             ),
         };
-        tracing::trace!("loading remaining chunk groups");
-        match reader.load_changes(options.text_encoding, &document.change_graph, mark_order) {
-            load::LoadedChanges::Complete(c) => {
-                document.apply_changes(pending_changes.into_iter().chain(c))?;
-                // Only allow missing deps if the first group contained a document
-                // See https://github.com/automerge/automerge/pull/599#issuecomment-1549667472
-                if !document.staged.is_empty()
-                    && !from_snapshot
-                    && options.on_partial_load == OnPartialLoad::Error
-                {
-                    return Err(AutomergeError::MissingDeps);
-                }
-            }
-            // Signed content anywhere in an unattested load is a mismatch,
-            // not a damaged tail: never recover the unattested prefix around it.
-            load::LoadedChanges::Partial {
-                error: error @ load::Error::SignedContent,
-                ..
-            } => return Err(error.into()),
-            load::LoadedChanges::Partial { error, .. } => {
-                if options.on_partial_load == OnPartialLoad::Error {
-                    return Err(error.into());
-                }
-            }
+        // Only allow missing deps if the first group contained a document
+        // See https://github.com/automerge/automerge/pull/599#issuecomment-1549667472
+        let may_lack_deps = from_snapshot || on_partial_load != OnPartialLoad::Error;
+        document.load_rest(reader, pending_changes, on_partial_load, mark_order)?;
+        if !document.staged.is_empty() && !may_lack_deps {
+            return Err(AutomergeError::MissingDeps);
         }
         Ok(document)
     }
@@ -1424,6 +1401,30 @@ impl Automerge {
 }
 
 impl<H: HashRetention> Automerge<H> {
+    /// Apply `pending`, then the changes in the rest of a load's input.
+    fn load_rest(
+        &mut self,
+        reader: load::ChunkGroupReader<'_>,
+        pending: Vec<Change>,
+        on_partial_load: OnPartialLoad,
+        mark_order: load::MarkOrderValidation,
+    ) -> Result<(), AutomergeError> {
+        tracing::trace!("loading remaining chunk groups");
+        match reader.load_changes(self.text_encoding(), &self.change_graph, mark_order) {
+            load::LoadedChanges::Complete(c) => self.apply_changes(pending.into_iter().chain(c)),
+            // Signed content anywhere in an unattested load is a mismatch,
+            // not a damaged tail: never recover the unattested prefix around it.
+            load::LoadedChanges::Partial {
+                error: error @ load::Error::SignedContent,
+                ..
+            } => Err(error.into()),
+            load::LoadedChanges::Partial { error, .. } => match on_partial_load {
+                OnPartialLoad::Error => Err(error.into()),
+                OnPartialLoad::Ignore => Ok(()),
+            },
+        }
+    }
+
     /// `load` is used if this document is empty.
     pub(crate) fn load_incremental_with(
         &mut self,
