@@ -705,6 +705,8 @@ fn fragments_since_excludes_ready_but_unpublished_fragments_until_dependency_pub
     let a = doc.commit().unwrap();
     doc.put(ROOT, "b", 2_i64).unwrap();
     let b = doc.commit().unwrap();
+    // as a fragment head, `b`'s signature alone would also prove `a`
+    assert_ne!(b.0[0], 0, "`b` must be a loose commit");
 
     let before = doc.published_heads();
     assert!(before.is_empty());

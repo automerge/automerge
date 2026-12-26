@@ -6208,6 +6208,8 @@ proptest! {
             }),
         ],
     ) {
+        // An edit can turn an emoji's bytes into a run of 800 million values.
+        prop_assume!(Column::<Option<String>>::load(&bytes).map_or(true, |c| c.len() < 1_000));
         string_decoder_agrees_with_load::<String>(
             &bytes,
             |b| crate::decoder::<String>(b).map(|s| Some(s.to_string())).collect(),

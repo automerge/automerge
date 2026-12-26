@@ -751,3 +751,67 @@ fn a_partial_load_withholds_bare_content_preceding_a_truncated_prefix() {
 
     assert!(recovered.get_heads().is_empty());
 }
+
+#[test]
+#[ignore = "bug: to be fixed in a future PR"]
+fn queued_groups_with_rival_changes_do_not_block_what_they_wait_for() {
+    let (k1, k2) = (key(1), key(2));
+    let signed = |key, change: &Change| {
+        let hash = change.hash();
+        attach_signatures(change.raw_bytes(), [(hash, sig(key, hash))])
+    };
+    let mut source = Automerge::from_config(crate::Config::default().author(Some(author(&k1))))
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let first = append_at_level(&mut source, None, "a", 1, 0);
+    let version = |value| {
+        let config = crate::Config::default().author(Some(author(&k2)));
+        let mut doc = Automerge::from_config(config)
+            .with_actor(ActorId::from([2]))
+            .unwrap();
+        doc.merge(&mut source.clone()).unwrap();
+        let hash = append_at_level(&mut doc, Some(&[first]), "b", value, 0);
+        doc.get_change_by_hash(&hash).unwrap()
+    };
+    let rivals = [version(1), version(2)];
+    let first = source.get_change_by_hash(&first).unwrap();
+
+    let mut receiver = new_receiver();
+    for change in &rivals {
+        assert_eq!(receiver.load_incremental(&signed(&k2, change)).unwrap(), 0);
+    }
+    assert_eq!(receiver.load_incremental(&signed(&k1, &first)).unwrap(), 1);
+}
+
+#[test]
+#[ignore = "bug: to be fixed in a future PR"]
+fn a_queued_group_that_cannot_apply_does_not_block_what_it_waits_for() {
+    let k1 = key(1);
+    let signed = |change: &Change| {
+        let hash = change.hash();
+        attach_signatures(change.raw_bytes(), [(hash, sig(&k1, hash))])
+    };
+    let mut source = Automerge::from_config(crate::Config::default().author(Some(author(&k1))))
+        .with_actor(ActorId::from([1]))
+        .unwrap();
+    let first = append_at_level(&mut source, None, "a", 1, 0);
+    let second = append_at_level(&mut source, None, "b", 2, 0);
+    let mut unknown_actor = ExpandedChange::from(&source.get_change_by_hash(&second).unwrap());
+    unknown_actor.hash = None;
+    unknown_actor.operations[0].pred =
+        vec![crate::legacy::OpId::new(1, &ActorId::from([9]))].into();
+    let invalid = (0..10_000)
+        .map(|time| {
+            Change::from(ExpandedChange {
+                time,
+                ..unknown_actor.clone()
+            })
+        })
+        .find(|change| change.hash().fragment_level() == 0)
+        .unwrap();
+    let first = source.get_change_by_hash(&first).unwrap();
+
+    let mut receiver = new_receiver();
+    assert_eq!(receiver.load_incremental(&signed(&invalid)).unwrap(), 0);
+    assert_eq!(receiver.load_incremental(&signed(&first)).unwrap(), 1);
+}

@@ -66,4 +66,12 @@ describe("anonymize", () => {
     const reloaded = Automerge.load(Automerge.save(anonymized))
     assert.deepStrictEqual(reloaded, anonymized)
   })
+
+  // Known bug, to be fixed in a later PR: it throws "must pass a bool to
+  // enableFreeze".
+  it.skip("anonymizes a loaded document", () => {
+    const bytes = Automerge.save(Automerge.from<any>({ a: 1 }))
+    const doc = Automerge.anonymize(Automerge.load<any>(bytes))
+    assert.strictEqual(Object.keys(doc).length, 1)
+  })
 })

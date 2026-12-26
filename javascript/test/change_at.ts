@@ -198,4 +198,18 @@ describe("Automerge", () => {
       )
     })
   })
+
+  // Known bug, to be fixed in a later PR: the document is left isolated at the
+  // old heads.
+  it.skip("leaves the document at its heads if the callback throws", () => {
+    const start = Automerge.from<any>({ a: 1 })
+    const doc = Automerge.change(start, d => (d.b = 2))
+    const heads = Automerge.getHeads(doc)
+    assert.throws(() =>
+      Automerge.changeAt(doc, Automerge.getHeads(start), () => {
+        throw new Error("no")
+      }),
+    )
+    assert.deepStrictEqual(Automerge.getHeads(doc), heads)
+  })
 })

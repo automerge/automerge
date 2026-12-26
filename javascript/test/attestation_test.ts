@@ -788,19 +788,29 @@ describe("fragment signing API", () => {
 
     it("withholds ready-but-unpublished fragments from getFragmentMetadataSince", async () => {
       const alice = await makeSigner()
-      let doc = Automerge.init<CounterDoc>({
-        author: alice.author,
-        attested: true,
-        actor: "01",
-      })
-      doc = Automerge.change(doc, { time: 1 }, d => {
-        d.counter = 1
-      })
-      const [a] = Automerge.getHeads(doc)
-      doc = Automerge.change(doc, { time: 2 }, d => {
-        d.counter = 2
-      })
-      const [b] = Automerge.getHeads(doc)
+      // `b` must be a loose commit: as a fragment head, its signature alone
+      // would prove the fragment holding `a` and publish both.
+      let doc: Automerge.Doc<CounterDoc>
+      let a: string
+      let b: string
+      for (let time = 2; ; time++) {
+        doc = Automerge.init<CounterDoc>({
+          author: alice.author,
+          attested: true,
+          actor: "01",
+        })
+        doc = Automerge.change(doc, { time: 1 }, d => {
+          d.counter = 1
+        })
+        ;[a] = Automerge.getHeads(doc)
+        doc = Automerge.change(doc, { time }, d => {
+          d.counter = 2
+        })
+        ;[b] = Automerge.getHeads(doc)
+        if (!b.startsWith("00")) {
+          break
+        }
+      }
 
       const requests = Automerge.signingRequests(doc)
       const reqA = requests.find(r => r.hash === a)!
