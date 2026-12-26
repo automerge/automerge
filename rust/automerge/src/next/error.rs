@@ -30,6 +30,11 @@ impl<D: std::fmt::Debug> ConsumeError<D> {
     pub fn into_document(self) -> D {
         *self.document
     }
+
+    /// [`Self::into_document`] and [`Self::error`].
+    pub fn into_parts(self) -> (D, AutomergeError) {
+        (*self.document, *self.error)
+    }
 }
 
 impl<D: std::fmt::Debug> From<ConsumeError<D>> for AutomergeError {

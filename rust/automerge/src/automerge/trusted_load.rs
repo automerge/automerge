@@ -19,7 +19,10 @@ impl Automerge<Retained> {
         }
     }
 
-    fn load_unchecked(data: &[u8], options: &LoadOptions) -> Result<Option<Self>, AutomergeError> {
+    pub(super) fn load_unchecked(
+        data: &[u8],
+        options: &LoadOptions,
+    ) -> Result<Option<Self>, AutomergeError> {
         if !options.allow_trust() {
             return Ok(None);
         }

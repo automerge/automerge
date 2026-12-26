@@ -57,6 +57,7 @@ import type {
   DecodedChange,
   DiffOptions,
   Heads,
+  ChangeId,
   ViewPoint,
   WriteFrontier,
   MaterializeValue,
@@ -279,6 +280,28 @@ export type InitOptions<T> = {
    * @deprecated Migrate legacy scalar strings explicitly in application code.
    */
   convertImmutableStringsToText?: boolean
+  /**
+   * Whether the document keeps the hash of every change and names its history
+   * by them. Defaults to `true`, or for {@link clone} to the mode of the
+   * original.
+   *
+   * With `false`:
+   *
+   * - The document loads faster and takes less memory.
+   * - Heads are change ids of the form `"seq@actor"`, and heads the document
+   *   does not have are an error.
+   * - Not everything loaded is checked against its hashes, so data must come
+   *   from a source you trust.
+   * - {@link save} writes a newer format, which this version and later can
+   *   load.
+   * - The sync functions and {@link saveBundle} throw.
+   *
+   * {@link clone} cannot change the mode of a document that masks an author
+   * from a change it does not have, and throws.
+   *
+   * @experimental
+   */
+  auditMode?: boolean
 }
 
 /**
@@ -381,6 +404,7 @@ export function init<T>(_opts?: ActorId | InitOptions<T>): Doc<T> {
   // The author is fixed at construction in both modes.
   const handle = ApiHandler.create({
     actor,
+    auditMode: opts.auditMode,
     attested: opts.attested,
     author: opts.author,
   })
@@ -475,6 +499,9 @@ export function clone<T>(
       "Attestation is fixed when a document is created and inherited by clones",
     )
   }
+  if (opts.auditMode !== undefined && typeof opts.auditMode !== "boolean") {
+    throw new RangeError("auditMode option must be a boolean")
+  }
   // A clone inherits the author unless one is requested. A new author goes
   // through the guarded full fork: in an attested document a different author is
   // permitted only when no local change is unpublished, and a signed
@@ -495,6 +522,14 @@ export function clone<T>(
     }
   } else {
     handle = state.handle.fork(opts.actor, at)
+  }
+  if (opts.auditMode !== undefined) {
+    try {
+      handle.enableAuditMode(opts.auditMode)
+    } catch (e) {
+      handle.free()
+      throw e
+    }
   }
   handle.updateDiffCursor()
 
@@ -950,6 +985,7 @@ export function load<T>(
     unchecked,
     allowMissingDeps,
     convertImmutableStringsToText,
+    auditMode: opts.auditMode,
     attested: opts.attested,
     author: opts.author,
   })
@@ -1717,7 +1753,8 @@ export function getMissingDeps<T>(doc: Doc<T>, heads: Heads): Heads {
 }
 
 /**
- * Get the hashes of the heads of this document
+ * Get the hashes of the heads of this document, or their change ids if it is
+ * not in audit mode (see {@link InitOptions.auditMode})
  */
 export function getHeads<T>(doc: Doc<T>): Heads {
   const state = _state(doc)
@@ -1891,13 +1928,17 @@ export function saveSince(doc: Doc<unknown>, heads: Heads): Uint8Array {
  * Returns true if the document has all of the given heads somewhere in its history
  */
 export function hasHeads(doc: Doc<unknown>, heads: Heads): boolean {
-  const state = _state(doc)
-  for (const hash of heads) {
-    if (!state.handle.getChangeByHash(hash)) {
-      return false
-    }
-  }
-  return true
+  return _state(doc).handle.hasHeads(heads)
+}
+
+/**
+ * Whether the document keeps the hash of every change and names its history by
+ * them. See {@link InitOptions.auditMode}.
+ *
+ * @experimental
+ */
+export function isAuditMode(doc: Doc<unknown>): boolean {
+  return _state(doc).handle.isAuditMode()
 }
 
 export type {
@@ -1914,6 +1955,7 @@ export type {
   DecodedChange,
   DecodedSyncMessage,
   Heads,
+  ChangeId,
   ViewPoint,
   WriteFrontier,
   MaterializeValue,
@@ -1943,8 +1985,9 @@ function registerDatatypes(handle: Automerge) {
 }
 
 /**
- * Get the hashes of every change in `doc`, in a topological order: each
- * change comes after all of its dependencies.
+ * Get the hashes of every change in `doc`, or their change ids if it is not in
+ * audit mode, in a topological order: each change comes after all of its
+ * dependencies.
  *
  * @hidden
  */
@@ -1954,7 +1997,8 @@ export function topoHistoryTraversal(doc: Doc<unknown>): string[] {
 }
 
 /**
- * Decode a change hash into the details of this change
+ * Decode a change hash into the details of this change. If `doc` is not in
+ * audit mode this can be a change id.
  *
  * This should be considered a semi-stable API. We try not to change the
  * encoding in backwards incompatible ways but we won't bump a major version if
@@ -2664,7 +2708,7 @@ export function getFragmentsSince(
  *
  * This mirrors Subduction's `addCommits` shape: each input carries the commit
  * head, its parents, and the encoded change bytes. The encoded bytes are
- * authoritative and are checked against the supplied metadata.
+ * authoritative and, in audit mode, are checked against the supplied metadata.
  *
  * @experimental
  * @hidden

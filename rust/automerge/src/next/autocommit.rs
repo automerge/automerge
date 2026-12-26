@@ -120,6 +120,13 @@ impl AutoCommit {
         self.doc.get_change_meta_by_id(id)
     }
 
+    /// See [`Automerge::get_changes_added`].
+    pub fn get_changes_added(&mut self, other: &mut Self) -> Result<Vec<Change>, AutomergeError> {
+        self.ensure_transaction_closed();
+        other.ensure_transaction_closed();
+        self.doc.get_changes_added(&mut other.doc)
+    }
+
     /// See [`Automerge::get_change_by_id`].
     pub fn get_change_by_id(&mut self, id: &ChangeId) -> Option<Change> {
         self.ensure_transaction_closed();

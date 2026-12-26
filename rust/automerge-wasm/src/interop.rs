@@ -1,3 +1,4 @@
+use crate::doc::View;
 use crate::error::InsertObject;
 use crate::export_cache::CachedObject;
 use crate::value::Datatype;
@@ -6,7 +7,6 @@ use am::sync::{ChunkList, MessageFlags, MessageVersion};
 use automerge as am;
 use automerge::iter::{Span, Spans};
 use automerge::marks::{MarkSet, UpdateSpansConfig};
-use automerge::ReadDoc;
 use automerge::ROOT;
 use automerge::{Change, ChangeHash, ObjType, Prop};
 use itertools::Itertools;
@@ -996,93 +996,6 @@ pub(crate) fn import_obj(
     }
 }
 
-pub(crate) fn get_heads(heads: JsValue) -> Result<Option<Vec<ChangeHash>>, error::BadChangeHashes> {
-    if heads.is_undefined() || heads.is_null() {
-        return Ok(None);
-    }
-    let Ok(heads) = heads.dyn_into::<js_sys::Array>() else {
-        return Err(error::BadChangeHashes::NotArray);
-    };
-    heads
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            ChangeHash::try_from(JS(v)).map_err(|e| error::BadChangeHashes::BadElem(i, e))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
-}
-
-/// Decode a JS view point.
-///
-/// Accepts `undefined` or `null` (no view point), a `Heads` array (a view
-/// point that follows the document's write-frontier), or an object
-/// `{ heads: Heads, writeFrontier?: Record<Author, Heads> }`. When
-/// `writeFrontier` is present it is the view point's write-frontier,
-/// otherwise the view point follows the document.
-pub(crate) fn get_view_point(value: JsValue) -> Result<Option<am::ViewPoint>, error::BadViewPoint> {
-    if value.is_undefined() || value.is_null() {
-        return Ok(None);
-    }
-    if value.is_array() {
-        let heads = get_heads(value)?.unwrap_or_default();
-        return Ok(Some(am::ViewPoint::from(heads)));
-    }
-    let Some(obj) = value.dyn_ref::<Object>() else {
-        return Err(error::BadViewPoint::NotHeadsOrObject);
-    };
-    let heads = js_get(obj, "heads")?.0;
-    let heads = get_heads(heads)?.ok_or(error::BadViewPoint::MissingHeads)?;
-    let mut view_point = am::ViewPoint::from(heads);
-    let frontier = js_get(obj, "writeFrontier")?.0;
-    if !frontier.is_undefined() && !frontier.is_null() {
-        view_point = view_point.with_write_frontier(get_write_frontier(frontier)?);
-    }
-    Ok(Some(view_point))
-}
-
-/// Decode a `Record<Author, Heads>` into a [`am::WriteFrontier`].
-pub(crate) fn get_write_frontier(
-    value: JsValue,
-) -> Result<am::WriteFrontier, error::BadWriteFrontier> {
-    let Some(obj) = value.dyn_ref::<Object>() else {
-        return Err(error::BadWriteFrontier::NotObject);
-    };
-    let mut frontier = am::WriteFrontier::new();
-    for key in Object::keys(obj).iter() {
-        let author = key
-            .as_string()
-            .ok_or(error::BadWriteFrontier::KeyNotString)?;
-        let heads = js_get(obj, key)?.0;
-        let heads = get_heads(heads)
-            .map_err(|e| error::BadWriteFrontier::BadHeads(author.clone(), e))?
-            .ok_or_else(|| error::BadWriteFrontier::MissingHeads(author.clone()))?;
-        let author = am::Author::try_from(author.clone())
-            .map_err(|e| error::BadWriteFrontier::BadAuthor(author, e))?;
-        frontier.mask_author(author, heads);
-    }
-    Ok(frontier)
-}
-
-/// Encode a [`am::ViewPoint`] as `{ heads, writeFrontier? }`.
-pub(crate) fn export_view_point(view_point: &am::ViewPoint) -> Result<JsValue, error::Export> {
-    let result = Object::new();
-    js_set(&result, "heads", AR::from(view_point.heads()))?;
-    if let Some(frontier) = view_point.write_frontier() {
-        js_set(&result, "writeFrontier", export_write_frontier(frontier)?)?;
-    }
-    Ok(result.into())
-}
-
-/// Encode a [`am::WriteFrontier`] as `Record<Author, Heads>`.
-pub(crate) fn export_write_frontier(frontier: &am::WriteFrontier) -> Result<Object, error::Export> {
-    let result = Object::new();
-    for (author, heads) in frontier.get_write_frontier() {
-        js_set(&result, author.to_string(), AR::from(heads.as_slice()))?;
-    }
-    Ok(result)
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct ExternalTypeConstructor {
     construct: Function,
@@ -1598,7 +1511,7 @@ impl Automerge {
     pub(crate) fn import_at(
         &self,
         id: JsValue,
-        at: Option<&am::ViewPoint>,
+        at: Option<&View>,
     ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
         if let Some(s) = id.as_string() {
             self.import_str(&s, at)
@@ -1616,7 +1529,7 @@ impl Automerge {
     pub(crate) fn import_or_root(
         &self,
         id: JsValue,
-        at: Option<&am::ViewPoint>,
+        at: Option<&View>,
     ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
         match (self.import_at(id, at), at) {
             (Ok(obj), _) => Ok(obj),
@@ -1628,7 +1541,7 @@ impl Automerge {
     fn import_str(
         &self,
         s: &str,
-        at: Option<&am::ViewPoint>,
+        at: Option<&View>,
     ) -> Result<(ObjId, am::ObjType), error::ImportObj> {
         // valid formats are
         // 123@aabbcc
@@ -1652,12 +1565,9 @@ impl Automerge {
         mut obj: ObjId,
         mut obj_type: am::ObjType,
         components: I,
-        at: Option<&am::ViewPoint>,
+        at: Option<&View>,
     ) -> Result<(ObjId, am::ObjType), error::ImportPath> {
-        let get = |obj: &ObjId, prop: am::Prop| match at {
-            Some(at) => self.doc.get_at(obj, prop, at),
-            None => self.doc.get(obj, prop),
-        };
+        let get = |obj: &ObjId, prop: am::Prop| self.doc.get(obj, prop, at);
         for (i, prop) in components.enumerate() {
             if prop.is_empty() {
                 break;
@@ -2120,6 +2030,8 @@ pub(crate) mod error {
         NotArray,
         #[error("could not decode hash {0}: {1}")]
         BadElem(usize, BadChangeHash),
+        #[error("change id {0} was not a string of the form \"seq@actor\"")]
+        NotChangeId(usize),
     }
 
     impl From<BadChangeHashes> for JsValue {

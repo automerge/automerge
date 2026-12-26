@@ -135,6 +135,17 @@ impl Automerge {
         Ok(self.get_heads())
     }
 
+    /// Get changes in `other` that are not in `self`, as
+    /// [`crate::Automerge::apply_changes`] takes them.
+    ///
+    /// # Errors
+    ///
+    /// If an actor made different changes in the two documents.
+    pub fn get_changes_added(&mut self, other: &mut Self) -> Result<Vec<Change>, AutomergeError> {
+        let added = self.nodes_added(other)?;
+        Ok(other.changes_at(&added))
+    }
+
     fn nodes_added(&mut self, other: &mut Self) -> Result<BTreeSet<NodeIdx>, AutomergeError> {
         let ours: Vec<_> = (0..other.ops.actors.len())
             .map(|actor| self.ops.lookup_actor(&other.ops.actors[actor]))
@@ -170,7 +181,6 @@ impl Automerge {
             if other.change_graph.hash(theirs) != self.change_graph.hash(ours) {
                 let (actor, seq) = self.change_graph.actor_seq(ours);
                 let actor = self.ops.actors[actor].clone();
-                self.staged.remove_actor_branch_from(&actor, seq + 1);
                 return Err(AutomergeError::DuplicateSeqNumber(seq, actor));
             }
         }

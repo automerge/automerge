@@ -341,6 +341,115 @@ fn an_attested_document_keeps_every_hash() {
 }
 
 #[test]
+fn fragments_apply_in_any_order_or_not_at_all() {
+    let _small = SmallFragments::new(3);
+    let mut next = doc(0);
+    commit(&mut next, LONG);
+    let mut fragments = next.fragments(..);
+    let damaged = fragments[0].bytes[1..].to_vec();
+    for reversed in [false, true] {
+        let bytes = || fragments.iter().map(|f| &f.bytes);
+        let mut some = doc(1);
+        commit(&mut some, 1);
+        for mut peer in [doc(2), some] {
+            let (us, before) = (peer.get_actor().clone(), peer.get_heads());
+            let last_damaged = bytes().map(|b| &b[..]).skip(1).chain([&damaged[..]]);
+            assert!(peer.apply_fragments(last_damaged).is_err());
+            assert_eq!(peer.get_heads(), before);
+            peer.apply_fragments(bytes()).unwrap();
+            assert_eq!(*peer.get_actor(), us);
+            assert_eq!(peer.get_heads().len(), before.len() + 1);
+            assert!(peer.has_change_id(&next.get_heads()[0]));
+            peer.into_audit().unwrap();
+        }
+
+        let parsed = fragments.iter().map(|f| f.parse().unwrap());
+        let mut audit = crate::AutoCommit::new();
+        audit.apply_changes(parsed).unwrap();
+        assert_eq!(audit.get_heads(), next.get_head_hashes());
+        if !reversed {
+            fragments.reverse();
+        }
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn reading_fragments_leaves_an_open_transaction_alone() {
+    let _small = SmallFragments::new(3);
+    let mut next = doc(5);
+    let list = next.put_object(ROOT, "list", ObjType::List).unwrap();
+    commit(&mut next, LONG);
+    let head = next.get_head_hashes()[0];
+    let read = |doc: &AutoCommit| {
+        let heads: Vec<_> = doc.fragments_meta(..).iter().map(|f| f.head).collect();
+        let one = (doc.get_fragment(head), doc.get_fragment_meta(head));
+        (doc.fragments(..), doc.get_fragments(&heads), one)
+    };
+    let before = read(&next);
+    // One actor sorts before the other's, the other after.
+    for n in [1, 9] {
+        let mut next = next.clone();
+        next.set_actor(actor(n)).unwrap();
+        next.put(ROOT, "n", "other").unwrap();
+        next.insert(&list, 0, 1).unwrap();
+        next.delete(ROOT, "list").unwrap();
+        assert_eq!(read(&next), before);
+        assert_eq!(next.pending_ops(), 3);
+        next.commit().unwrap();
+        next.into_audit().unwrap();
+    }
+}
+
+#[test]
+fn a_fragment_with_wrong_metadata_does_not_parse() {
+    let _small = SmallFragments::new(3);
+    let mut next = doc(0);
+    commit(&mut next, LONG);
+    let fragments = next.fragments(1..);
+    let good = &fragments[1];
+    good.parse().unwrap();
+    let mut reordered = good.clone();
+    reordered.meta.members.reverse();
+    reordered.parse().unwrap();
+    let break_with = |f: &dyn Fn(&mut super::FragmentMeta)| {
+        let mut bad = good.clone();
+        f(&mut bad.meta);
+        assert!(bad.parse().is_err(), "{:?}", bad.meta);
+    };
+    break_with(&|meta| meta.level += 1);
+    break_with(&|meta| meta.head = ChangeHash([7; 32]));
+    break_with(&|meta| meta.boundary.clear());
+    break_with(&|meta| drop(meta.members.pop()));
+    break_with(&|meta| meta.members.push(unknown_id()));
+}
+
+#[test]
+fn changes_added_are_those_of_the_other_document() {
+    let _small = SmallFragments::new(3);
+    let mut base = doc(0);
+    commit(&mut base, 50);
+    let mut ours = base.fork();
+    commit(&mut ours, 20);
+    let mut theirs = base.fork();
+    let ids = commit(&mut theirs, 30);
+    let added = ours.get_changes_added(&mut theirs).unwrap();
+    let id = |c: &Change| ChangeId::from_doc_seq(c.seq(), c.actor_id().clone(), 0);
+    assert_eq!(added.iter().map(id).collect::<Vec<_>>(), ids);
+    assert_eq!(theirs.get_changes_added(&mut base).unwrap(), []);
+
+    commit(&mut base, 1);
+    let mut again = doc(0);
+    again.put(ROOT, "other", 1).unwrap();
+    commit(&mut again, 60);
+    let error = again.get_changes_added(&mut base).unwrap_err();
+    assert!(
+        matches!(error, AutomergeError::DuplicateSeqNumber(..)),
+        "{error}"
+    );
+}
+
+#[test]
 fn only_listed_fragments_are_found_by_head() {
     let _small = SmallFragments::new(3);
     let mut other = doc(1);
@@ -382,34 +491,6 @@ fn sign(doc: &mut AutoCommit, key: &ed25519_dalek::SigningKey, except: &[ChangeH
         });
     let signed: Vec<_> = signed.collect();
     doc.insert_signatures(signed);
-}
-
-#[test]
-#[allow(deprecated)]
-fn reading_fragments_leaves_an_open_transaction_alone() {
-    let _small = SmallFragments::new(3);
-    let mut next = doc(5);
-    let list = next.put_object(ROOT, "list", ObjType::List).unwrap();
-    commit(&mut next, LONG);
-    let head = next.get_head_hashes()[0];
-    let read = |doc: &AutoCommit| {
-        let heads: Vec<_> = doc.fragments_meta(..).iter().map(|f| f.head).collect();
-        let one = (doc.get_fragment(head), doc.get_fragment_meta(head));
-        (doc.fragments(..), doc.get_fragments(&heads), one)
-    };
-    let before = read(&next);
-    // One actor sorts before the other's, the other after.
-    for n in [1, 9] {
-        let mut next = next.clone();
-        next.set_actor(actor(n)).unwrap();
-        next.put(ROOT, "n", "other").unwrap();
-        next.insert(&list, 0, 1).unwrap();
-        next.delete(ROOT, "list").unwrap();
-        assert_eq!(read(&next), before);
-        assert_eq!(next.pending_ops(), 3);
-        next.commit().unwrap();
-        next.into_audit().unwrap();
-    }
 }
 
 #[test]

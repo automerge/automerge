@@ -3121,6 +3121,53 @@ impl Fragment {
         &self,
         bytes: &[u8],
     ) -> Result<crate::LoadedGroup, InvalidFragmentBytes> {
+        let read = FragmentBytes::read(bytes)?;
+        self.check(&read)?;
+        Ok(read.into())
+    }
+
+    pub(crate) fn check(&self, read: &FragmentBytes) -> Result<(), InvalidFragmentBytes> {
+        let expected_level = self.head.fragment_level();
+        if expected_level != self.level {
+            return Err(InvalidFragmentBytes::LevelMismatch {
+                expected: expected_level,
+                actual: self.level,
+            });
+        }
+        if !self.members.contains(&self.head) {
+            return Err(InvalidFragmentBytes::HeadMissing(self.head));
+        }
+        let actual_members: Vec<_> = read.changes.iter().map(Change::hash).collect();
+        if !same_unique_hashes(&actual_members, &self.members) {
+            return Err(InvalidFragmentBytes::MembersMismatch);
+        }
+        // A loose change names its literal parents. A hard fragment's maximal
+        // boundary may omit encoded dependencies that another boundary change
+        // dominates, and a legacy first-hit descriptor names all of them, so
+        // only require consistency with the encoded dependencies.
+        let boundary: HashSet<_> = self.boundary.iter().copied().collect();
+        let external: HashSet<_> = read.deps.iter().copied().collect();
+        if external.len() != read.deps.len()
+            || boundary.len() != self.boundary.len()
+            || !boundary.is_subset(&external)
+            || boundary.is_empty() != external.is_empty()
+            || (self.level == 0 && boundary != external)
+        {
+            return Err(InvalidFragmentBytes::BoundaryMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// What the bytes of one fragment hold.
+pub(crate) struct FragmentBytes {
+    pub(crate) changes: Vec<Change>,
+    deps: Vec<ChangeHash>,
+    signatures: Option<crate::storage::signatures::HashEntries>,
+}
+
+impl FragmentBytes {
+    pub(crate) fn read(bytes: &[u8]) -> Result<Self, InvalidFragmentBytes> {
         use crate::storage::load::{
             ChunkBody, ChunkGroupReader, Error as LoadError, SingleGroupError,
         };
@@ -3134,7 +3181,7 @@ impl Fragment {
         })?;
         let signatures = group.signatures.map(SignaturesChunk::into_entries);
 
-        let (changes, actual_deps) = match *group.body {
+        let (changes, deps) = match *group.body {
             ChunkBody::Change(change) | ChunkBody::CompressedChange(change) => {
                 let deps = change.deps().to_vec();
                 (vec![change], deps)
@@ -3154,39 +3201,20 @@ impl Fragment {
             }
             ChunkBody::Document(_) => return Err(InvalidFragmentBytes::WrongChunkType),
         };
-
-        let expected_level = self.head.fragment_level();
-        if expected_level != self.level {
-            return Err(InvalidFragmentBytes::LevelMismatch {
-                expected: expected_level,
-                actual: self.level,
-            });
-        }
-        if !self.members.contains(&self.head) {
-            return Err(InvalidFragmentBytes::HeadMissing(self.head));
-        }
-        let actual_members: Vec<_> = changes.iter().map(Change::hash).collect();
-        if !same_unique_hashes(&actual_members, &self.members) {
-            return Err(InvalidFragmentBytes::MembersMismatch);
-        }
-        // A loose change names its literal parents. A hard fragment's maximal
-        // boundary may omit encoded dependencies that another boundary change
-        // dominates, and a legacy first-hit descriptor names all of them, so
-        // only require consistency with the encoded dependencies.
-        let boundary: HashSet<_> = self.boundary.iter().copied().collect();
-        let external: HashSet<_> = actual_deps.iter().copied().collect();
-        if external.len() != actual_deps.len()
-            || boundary.len() != self.boundary.len()
-            || !boundary.is_subset(&external)
-            || boundary.is_empty() != external.is_empty()
-            || (self.level == 0 && boundary != external)
-        {
-            return Err(InvalidFragmentBytes::BoundaryMismatch);
-        }
-        Ok(crate::LoadedGroup {
-            body: crate::storage::load::LoadedGroupBody::Changes(changes),
+        Ok(Self {
+            changes,
+            deps,
             signatures,
         })
+    }
+}
+
+impl From<FragmentBytes> for crate::LoadedGroup {
+    fn from(read: FragmentBytes) -> Self {
+        Self {
+            body: crate::storage::load::LoadedGroupBody::Changes(read.changes),
+            signatures: read.signatures,
+        }
     }
 }
 

@@ -18,8 +18,10 @@ export type FragmentLevelRange = number | { start?: number; end?: number } | nul
 export type Prop = string | number;
 /** The hex-encoded hash of a change, which identifies the change. */
 export type Hash = string;
-/** A set of change hashes identifying a point in a document's history: the state containing those changes and all of their dependencies. */
-export type Heads = Hash[];
+/** `"seq@actor"`: the `seq`th change by an actor. This names a change in a document outside audit mode. */
+export type ChangeId = string;
+/** A set of change hashes, or of change ids outside audit mode, identifying a point in a document's history: the state containing those changes and all of their dependencies. */
+export type Heads = (Hash | ChangeId)[];
 /**
  * Per-author bounds on what a document shows: for each author, only that
  * author's changes up to and including the given heads are visible, and their
@@ -166,6 +168,9 @@ export type ChangeMetadata = {
  * hash (0 for a loose change). `boundary` lists the ancestors where the
  * fragment stops, `checkpoints` the members of a non-zero level below the
  * fragment's level, and `members` every change it contains.
+ *
+ * Only `members` are named by change id if it comes from a document outside
+ * audit mode.
  */
 export type FragmentMeta = {
   head: Hash;
@@ -495,6 +500,10 @@ export type LoadOptions = {
   attested?: boolean;
   // The fixed local author of the loaded document.
   author?: Author;
+  // Whether the document keeps every change hash and names its history by
+  // them. Defaults to `true`. If `false`, `data` must come from a trusted
+  // source: its hashes are not all checked.
+  auditMode?: boolean;
 };
 
 /** Options for a diff. Set `recursive` to `false` to leave out changes to child objects. It defaults to `true`. */
@@ -508,6 +517,9 @@ export type InitOptions = {
   attested?: boolean;
   // The fixed local author of the new document.
   author?: Author;
+  // Whether the document keeps every change hash and names its history by
+  // them. Defaults to `true`.
+  auditMode?: boolean;
 };
 
 export function create(options?: InitOptions): Automerge;

@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::ops::RangeBounds;
 
 use super::{AutoCommit, Automerge, ChangeId};
-use crate::change_graph::{NodeFragment, NodeIdx};
+use crate::change_graph::{FragmentBytes, NodeFragment, NodeIdx};
 use crate::storage::bundle_next;
-use crate::{AutomergeError, ChangeHash};
+use crate::{AutomergeError, Change, ChangeHash, InvalidFragmentBytes, LoadedGroup};
 
 /// EXPERIMENTAL: a part of a document's history, named by the hash of its
 /// last change.
@@ -30,6 +30,35 @@ pub struct FragmentMeta {
 pub struct Fragment {
     pub meta: FragmentMeta,
     pub bytes: Vec<u8>,
+}
+
+impl Fragment {
+    /// EXPERIMENTAL: The fragment's changes, in the form
+    /// [`crate::Automerge::apply_changes`] takes.
+    ///
+    /// # Errors
+    ///
+    /// If `bytes` cannot be read or do not hold what `meta` says.
+    pub fn parse(&self) -> Result<LoadedGroup, InvalidFragmentBytes> {
+        let read = FragmentBytes::read(&self.bytes)?;
+        let id = |c: &Change| ChangeId::from_doc_seq(c.seq(), c.actor_id().clone(), 0);
+        let mut members: Vec<_> = read.changes.iter().map(id).collect();
+        members.sort_unstable();
+        let mut named = self.meta.members.clone();
+        named.sort_unstable();
+        if members != named {
+            return Err(InvalidFragmentBytes::MembersMismatch);
+        }
+        crate::Fragment {
+            head: self.meta.head,
+            level: self.meta.level,
+            boundary: self.meta.boundary.clone(),
+            checkpoints: self.meta.checkpoints.clone(),
+            members: read.changes.iter().map(Change::hash).collect(),
+        }
+        .check(&read)?;
+        Ok(read.into())
+    }
 }
 
 impl Automerge {
@@ -85,6 +114,26 @@ impl Automerge {
     /// [`Self::get_fragment`] without its bytes.
     pub fn get_fragment_meta(&self, head: ChangeHash) -> Option<FragmentMeta> {
         self.fragment_metas(&self.fragments_at(&[head])).pop()
+    }
+
+    /// EXPERIMENTAL: Add the changes in the `bytes` of fragments from another
+    /// document, in any order. Changes whose dependencies have not come wait
+    /// for them. Adds none of them if any cannot be read.
+    ///
+    /// Unless this document is attested, the bytes must come from a source
+    /// you trust, as for [`Self::load_incremental`].
+    pub fn apply_fragments<B: AsRef<[u8]>>(
+        &mut self,
+        bytes: impl IntoIterator<Item = B>,
+    ) -> Result<(), AutomergeError> {
+        let mut data = Vec::new();
+        for bytes in bytes {
+            data.extend_from_slice(bytes.as_ref());
+        }
+        if self.attestation.is_attested() {
+            return self.load_incremental(&data).map(drop);
+        }
+        self.add_all_or_nothing(&data)
     }
 
     fn fragments_at(&self, heads: &[ChangeHash]) -> Vec<NodeFragment> {
@@ -253,5 +302,14 @@ impl AutoCommit {
     /// See [`Automerge::get_fragment_meta`]. Pending edits are left out.
     pub fn get_fragment_meta(&self, head: ChangeHash) -> Option<FragmentMeta> {
         self.doc.get_fragment_meta(head)
+    }
+
+    /// See [`Automerge::apply_fragments`].
+    pub fn apply_fragments<B: AsRef<[u8]>>(
+        &mut self,
+        bytes: impl IntoIterator<Item = B>,
+    ) -> Result<(), AutomergeError> {
+        self.ensure_transaction_closed();
+        self.doc.apply_fragments(bytes)
     }
 }

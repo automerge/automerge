@@ -70,6 +70,9 @@ export type ChangeAtResult<T> = {
 export type ChangeFn<T> = (doc: T) => void;
 
 // @public
+export type ChangeId = string;
+
+// @public
 export type ChangeMetadata = {
     actor: ActorId;
     author: Author | null;
@@ -336,7 +339,7 @@ export function hasOurChanges<T>(doc: Doc<T>, remoteState: SyncState): boolean;
 export function hasUnpublishedChanges<T>(doc: Doc<T>): boolean;
 
 // @public
-export type Heads = Hash[];
+export type Heads = (Hash | ChangeId)[];
 
 // @public
 export class ImmutableString {
@@ -373,6 +376,7 @@ export type InitOptions<T> = {
     unchecked?: boolean;
     allowMissingChanges?: boolean;
     convertImmutableStringsToText?: boolean;
+    auditMode?: boolean;
 };
 
 // @public
@@ -406,6 +410,9 @@ export class Int {
     constructor(value: number);
     value: number;
 }
+
+// @public
+export function isAuditMode(doc: Doc<unknown>): boolean;
 
 // @public
 export function isAuthorMasked<T>(doc: Doc<T>, author: string): boolean;
@@ -574,6 +581,7 @@ declare namespace next {
         isAutomerge,
         saveSince,
         hasHeads,
+        isAuditMode,
         topoHistoryTraversal,
         inspectChange,
         stats,
@@ -683,6 +691,7 @@ declare namespace next {
         DecodedChange,
         DecodedSyncMessage,
         Heads,
+        ChangeId,
         ViewPoint,
         WriteFrontier,
         MaterializeValue,

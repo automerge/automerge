@@ -14,7 +14,7 @@ use crate::storage::bundle_next::{self, OpColumns};
 use crate::storage::load::{ChunkGroupReader, Error as LoadError, MarkOrderValidation};
 use crate::storage::{parse, BundleNext};
 use crate::types::{is_valid_timestamp, OpId};
-use crate::{ActorId, Author, AutomergeError, Change, ChangeHash, OnPartialLoad};
+use crate::{ActorId, Author, AutomergeError, Change, ChangeHash, LoadOptions, OnPartialLoad};
 
 enum Arrival {
     Changes(Vec<Change>),
@@ -71,6 +71,23 @@ impl Automerge<Retained> {
         match (result, on_partial_load) {
             (Err(AutomergeError::Load(_)), OnPartialLoad::Ignore) => Ok(()),
             (result, _) => result,
+        }
+    }
+
+    pub(crate) fn add_all_or_nothing(&mut self, data: &[u8]) -> Result<(), AutomergeError> {
+        if self.is_empty() {
+            let options = LoadOptions::new()
+                .text_encoding(self.text_encoding())
+                .on_partial_load(OnPartialLoad::Error);
+            if let Some(loaded) = Self::load_unchecked(data, &options)? {
+                return self.fill_with(loaded);
+            }
+        }
+        let is_known = |hash: &ChangeHash| self.change_graph.has_change(hash);
+        let reader = ChunkGroupReader::skipping(parse::Input::new(data), &is_known);
+        match self.read_groups(reader) {
+            (_, Some(error)) => Err(error.into()),
+            (arrivals, None) => self.apply_all_or_nothing(arrivals),
         }
     }
 
@@ -816,6 +833,8 @@ mod tests {
         let is_expected = matches!(error, AutomergeError::DuplicateSeqNumber(..));
         assert!(is_expected, "{error}");
         assert_eq!(doc.save(), before);
+        assert!(doc.apply_fragments(&saves).is_err());
+        assert_eq!(doc.save(), before);
         doc.load_incremental(&saves[0]).unwrap();
         assert_eq!(doc.get_heads().len(), 2);
     }
@@ -904,7 +923,7 @@ mod tests {
             let start = doc.fork_at(&ids[0][..]).unwrap();
             let first = start.save_after(&[]).unwrap();
             for with_start in [true, false] {
-                let mut into = [start.clone(), start.clone()];
+                let mut into = [start.clone(), start.clone(), Automerge::new()];
                 if !with_start {
                     parts.push(first.clone());
                     into[0] = Automerge::new();
@@ -915,6 +934,8 @@ mod tests {
                     into[0].load_incremental(part).unwrap();
                 }
                 into[1].load_incremental(&parts.concat()).unwrap();
+                into[2].load_incremental(&first).unwrap();
+                into[2].apply_fragments(&parts).unwrap();
                 for mut into in into {
                     assert!(into.staged.is_empty());
                     let mut heads = [into.get_heads(), doc.get_heads()];
@@ -927,6 +948,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_failed_delivery_is_undone() {
+        let (mut peers, heads) = crate::storage::bundle_next::tests::random_peers(1);
+        let audited = peers[0].document().clone();
+        let start = audited.fork_at(&heads[2]).unwrap();
+        let mut parts = Vec::new();
+        for i in 3..heads.len() {
+            let since: Vec<_> = heads[i - 1]
+                .iter()
+                .map(|h| audited.id_of(h).unwrap())
+                .collect();
+            let until = audited.fork_at(&heads[i]).unwrap().into_next().unwrap();
+            parts.push(until.save_after(&since).unwrap());
+        }
+        let mut into = start.into_next().unwrap();
+        // it waits, and is still there afterwards
+        into.load_incremental(&parts[4]).unwrap();
+        let before = [into.save(), document_save(&into)];
+        let broken = parts[1].len() - 1;
+        parts[1][broken] ^= 1;
+        into.apply_fragments(&parts[..2]).unwrap_err();
+        assert_eq!([into.save(), document_save(&into)], before);
+        let actor = into.get_actor().clone();
+        parts[1][broken] ^= 1;
+        into.apply_fragments(&parts).unwrap();
+        assert!(into.staged.is_empty());
+        assert_eq!(into.get_actor(), &actor);
     }
 
     /// A document of 200 changes to each of `keys` in turn, and those as saves.
@@ -955,11 +1005,16 @@ mod tests {
         doc.put(ROOT, "last", 1).unwrap();
         doc.commit();
         let last = doc.get_changes(&known).unwrap();
-        let mut into = AutoCommit::new();
-        into.apply_changes(last).unwrap();
-        into.load_incremental(&history).unwrap();
-        assert!(into.doc.staged.is_empty());
-        assert_eq!(into.get_heads(), doc.get_heads());
+        for deliver in [
+            |doc: &mut AutoCommit, bytes: &[u8]| doc.load_incremental(bytes).map(drop),
+            |doc: &mut AutoCommit, bytes: &[u8]| doc.apply_fragments([bytes]),
+        ] {
+            let mut into = AutoCommit::new();
+            into.apply_changes(last.clone()).unwrap();
+            deliver(&mut into, &history).unwrap();
+            assert!(into.doc.staged.is_empty());
+            assert_eq!(into.get_heads(), doc.get_heads());
+        }
     }
 
     #[test]
@@ -979,6 +1034,50 @@ mod tests {
         let patches = twin.diff_incremental();
         assert_eq!(patches.len(), 1);
         assert_eq!(base.diff_incremental(), patches);
+    }
+
+    #[test]
+    fn a_bundle_that_waited_and_does_not_fit_fails_the_delivery_whole() {
+        let (_, needed) = chain(1, &["a"]);
+        let (ours, _) = chain(2, &["b"]);
+        #[allow(deprecated)]
+        let mut other = AutoCommit::new()
+            .with_actor(crate::ActorId::from([2]))
+            .unwrap();
+        other.load_incremental(&needed[0]).unwrap();
+        let from = other.get_heads();
+        for n in 0..200 {
+            other.put(ROOT, "d", n).unwrap();
+            other.commit();
+        }
+        let late = other.save_after(&from).unwrap();
+
+        let mut into = ours;
+        into.load_incremental(&late).unwrap();
+        let before = into.get_heads();
+        let mut by_change = into.clone();
+        into.apply_fragments(&needed).unwrap_err();
+        assert_eq!(into.get_heads(), before);
+        into.apply_fragments(&needed).unwrap();
+        assert_eq!(into.get_heads().len(), 2);
+
+        let changes = bundle(&needed[0]).to_changes().unwrap();
+        by_change.apply_changes(changes).unwrap();
+        assert_eq!(by_change.get_heads(), into.get_heads());
+    }
+
+    #[test]
+    fn a_failed_delivery_keeps_the_changes_that_waited_and_did_not_fail() {
+        let (mut doc, parts) = chain(1, &["a", "b", "c"]);
+        let (mut into, _) = chain(2, &["d"]);
+        let (_, conflicting) = chain(2, &["e"]);
+        into.load_incremental(&parts[0]).unwrap();
+        let waiting = bundle(&parts[2]).to_changes().unwrap();
+        into.apply_changes(waiting).unwrap();
+        into.apply_fragments([&parts[1], &conflicting[0]])
+            .unwrap_err();
+        into.apply_fragments([&parts[1]]).unwrap();
+        assert!(into.get_heads().contains(&doc.get_heads()[0]));
     }
 
     #[test]

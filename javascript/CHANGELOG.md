@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.7.0
+
+Changes since 3.6.0.
+
+### Added
+
+* Experimental `auditMode` option of `init`, `from`, `load` and `clone`, and
+  `isAuditMode`. It defaults to `true`, which is how documents have always
+  worked. With `false` a document does not keep every change's hash, so it
+  loads faster and takes less memory. Its heads are change ids
+  (`"seq@actor"`), `save` writes a format earlier releases cannot read, data
+  it loads must come from a trusted source, and the sync functions and
+  `saveBundle` throw. `clone` converts between the modes.
+
 ## 3.6.0
 
 Changes since 3.5.0.
