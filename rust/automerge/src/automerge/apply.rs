@@ -91,6 +91,9 @@ impl<H: HashRetention> Automerge<H> {
         self.attestation
             .when_attested(|| Err(AttestationError::UnauthenticatedChanges))?;
 
+        let changes: Vec<Change> = changes.into_iter().collect();
+        self.restore_hashes_named_by(&changes);
+
         let mut actors_with_author: HashSet<ActorId> = self
             .staged
             .iter()
@@ -140,6 +143,33 @@ impl<H: HashRetention> Automerge<H> {
         self.apply_ready()
     }
 
+    /// Rebuild the freed hashes that `changes` may refer to: those of their
+    /// deps, and of changes with the same actor and sequence number.
+    fn restore_hashes_named_by(&mut self, changes: &[Change]) {
+        if self.change_graph.keeps_every_hash() {
+            return;
+        }
+        let same_seq = changes.iter().filter_map(|change| {
+            let actor = self.ops.lookup_actor(change.actor_id())?;
+            self.change_graph.node_at(actor, change.seq())
+        });
+        self.restore_hashes(same_seq.collect());
+
+        let arriving: HashSet<_> = changes
+            .iter()
+            .chain(self.staged.iter())
+            .map(Change::hash)
+            .collect();
+        let has_unknown_dep = changes
+            .iter()
+            .filter(|change| !self.change_graph.has_change(&change.hash()))
+            .flat_map(Change::deps)
+            .any(|dep| !self.change_graph.has_change(dep) && !arriving.contains(dep));
+        if has_unknown_dep {
+            self.restore_every_hash();
+        }
+    }
+
     /// A batch that fails is dropped, rather than kept to fail every later
     /// apply and be saved as an orphan.
     #[inline(never)]
@@ -154,6 +184,7 @@ impl<H: HashRetention> Automerge<H> {
             Err(_) => staged.discard(&attempted),
         }
         self.staged = staged;
+        self.update_kept_hashes();
         result
     }
 
@@ -245,7 +276,6 @@ impl<H: HashRetention> Automerge<H> {
         // the op set is consistent again.
         let history = History::new(
             &mut self.change_graph,
-            &mut self.deps,
             &mut self.authors,
             &self.ops.actors,
             &self.visibility,

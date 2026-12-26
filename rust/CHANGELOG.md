@@ -9,6 +9,11 @@
   its published history and the signatures for it.
 * `load` and `load_incremental` accept type-5 bundles. Earlier releases cannot
   read them.
+* EXPERIMENTAL: `next::Automerge` and `next::AutoCommit`, documents that name
+  changes by `ChangeId` (an actor and a sequence number) and free the hashes
+  they no longer need, so they load faster and take less memory. They return an
+  error for a change they do not have, where the root types ignore it.
+  `into_next` and `into_audit` convert between them and the root types.
 
 ### Changed
 

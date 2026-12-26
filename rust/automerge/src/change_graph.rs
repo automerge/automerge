@@ -7,7 +7,7 @@ use std::ops::Add;
 use std::ops::RangeBounds;
 
 use crate::actor::{ActorIndexed, ActorRefs, ActorRemoval, ActorShift, ActorTable};
-use crate::hash_retention::Full;
+use crate::hash_retention::{Full, Retained};
 use crate::storage::BundleMetadata;
 use crate::{
     author::{Author, Authors},
@@ -36,7 +36,7 @@ mod members;
 /// their properties is a column indexed by node.
 #[derive(Debug, Clone)]
 pub(crate) struct ChangeGraph<H: HashRetention = crate::hash_retention::Full> {
-    hashes: H,
+    pub(crate) hashes: H,
     /// Each change's actor, indexed by change.
     actors: ActorRefs<Vec<ActorIdx>>,
     /// Every change's parents, in node order.
@@ -61,6 +61,8 @@ pub(crate) struct ChangeGraph<H: HashRetention = crate::hash_retention::Full> {
     /// Each actor's changes, in `seq` order.
     seq_index: ActorIndexed<Vec<NodeIdx>>,
     fragment_cache: FragmentCache,
+    /// Changes a new fragment needs the hashes of, freed before it formed.
+    missing_hashes: Vec<NodeIdx>,
 }
 
 pub(crate) struct ChangeGraphCols(ChangeGraph);
@@ -125,7 +127,52 @@ impl FreshActor {
     }
 }
 
+impl ChangeGraph<Full> {
+    pub(crate) fn into_retained(self, also_keep: BTreeSet<NodeIdx>) -> ChangeGraph<Retained> {
+        let mut needed = self.needed_nodes(&self.current_seq_clock());
+        needed.extend(also_keep);
+        let kept = needed.into_iter().map(|n| (n, self.hash(n))).collect();
+        let hashes = Retained::new(self.len(), kept);
+        self.with_hashes(hashes)
+    }
+}
+
+impl ChangeGraph<Retained> {
+    /// `hashes` must have the hash of every change, in order.
+    pub(crate) fn into_full(self, hashes: Vec<ChangeHash>) -> ChangeGraph<Full> {
+        assert_eq!(hashes.len(), self.len());
+        self.with_hashes(Full(hashes))
+    }
+}
+
 impl<H: HashRetention> ChangeGraph<H> {
+    fn with_hashes<H2: HashRetention>(self, hashes: H2) -> ChangeGraph<H2> {
+        let nodes_by_hash = self
+            .node_ids()
+            .filter_map(|n| Some((hashes.get(n)?, n)))
+            .collect();
+        ChangeGraph {
+            hashes,
+            nodes_by_hash,
+            actors: self.actors,
+            parents: self.parents,
+            parents_end: self.parents_end,
+            seq: self.seq,
+            max_ops: self.max_ops,
+            max_op: self.max_op,
+            num_ops: self.num_ops,
+            timestamps: self.timestamps,
+            messages: self.messages,
+            extra_bytes_meta: self.extra_bytes_meta,
+            extra_bytes_raw: self.extra_bytes_raw,
+            heads: self.heads,
+            clock_cache: self.clock_cache,
+            seq_index: self.seq_index,
+            fragment_cache: self.fragment_cache,
+            missing_hashes: self.missing_hashes,
+        }
+    }
+
     /// An empty graph tracking the actors in `actors`.
     pub(crate) fn new(actors: &ActorTable) -> Self {
         Self {
@@ -146,6 +193,7 @@ impl<H: HashRetention> ChangeGraph<H> {
             clock_cache: SmallHashMap::default(),
             seq_index: ActorIndexed::new(actors),
             fragment_cache: FragmentCache::new(actors),
+            missing_hashes: Vec::new(),
         }
     }
 
@@ -171,35 +219,28 @@ impl<H: HashRetention> ChangeGraph<H> {
         self.heads.iter().cloned()
     }
 
-    /// Whether `heads` is exactly the set of current heads (order and
-    /// duplicates ignored).
-    pub(crate) fn heads_are_current(&self, heads: &[ChangeHash]) -> bool {
-        // duplicates can only shrink the set, so fewer entries than heads
-        // can never match
-        if heads.len() < self.heads.len() {
-            return false;
-        }
-        heads.iter().copied().collect::<BTreeSet<_>>() == self.heads
+    /// A document loaded without verifying its heads may name ones it does not
+    /// have; they are left out.
+    pub(crate) fn head_nodes(&self) -> impl Iterator<Item = NodeIdx> + '_ {
+        self.heads
+            .iter()
+            .filter_map(|h| self.nodes_by_hash.get(h).copied())
+    }
+
+    pub(crate) fn node_for_hash(&self, hash: &ChangeHash) -> Option<NodeIdx> {
+        self.nodes_by_hash.get(hash).copied()
+    }
+
+    /// The nodes of the `names` this graph has.
+    pub(crate) fn nodes_named(&self, names: &[H::Name], actors: &ActorTable) -> BTreeSet<NodeIdx> {
+        names
+            .iter()
+            .filter_map(|name| H::find(self, actors, name))
+            .collect()
     }
 
     pub(crate) fn head_indexes(&self) -> impl Iterator<Item = u64> + '_ {
-        self.heads
-            .iter()
-            .map(|h| self.nodes_by_hash.get(h).unwrap().0 as u64)
-    }
-
-    /// The subset of `heads` not yet witnessed by this graph.
-    pub(crate) fn missing_hashes<'a, 'b>(
-        &'a self,
-        heads: &'b [ChangeHash],
-    ) -> impl Iterator<Item = ChangeHash> + 'a
-    where
-        'b: 'a,
-    {
-        heads
-            .iter()
-            .filter(|h| !self.nodes_by_hash.contains_key(h))
-            .copied()
+        self.heads.iter().map(|h| self.nodes_by_hash[h].0 as u64)
     }
 
     /// Get the maximum operation of the `actor` and `seq` number.
@@ -660,7 +701,10 @@ impl<H: HashRetention> ChangeGraph<H> {
     }
 
     #[inline(never)]
-    fn get_build_metadata_for_indexes<I>(&self, indexes: I) -> Vec<BuildChangeMetadata<'_>>
+    pub(crate) fn get_build_metadata_for_indexes<I>(
+        &self,
+        indexes: I,
+    ) -> Vec<BuildChangeMetadata<'_>>
     where
         I: IntoIterator<Item = NodeIdx>,
     {
@@ -905,8 +949,118 @@ impl<H: HashRetention> ChangeGraph<H> {
         self.hashes.get(node).expect("the change's hash is kept")
     }
 
+    /// A freed hash is always at level 0.
     fn level(&self, node: NodeIdx) -> usize {
-        self.hash(node).fragment_level()
+        self.hashes
+            .get(node)
+            .map_or(0, |hash| hash.fragment_level())
+    }
+
+    pub(crate) fn node_at(&self, actor: usize, seq: u64) -> Option<NodeIdx> {
+        let index = usize::try_from(seq).ok()?.checked_sub(1)?;
+        self.seq_index.get(actor)?.get(index).copied()
+    }
+
+    pub(crate) fn actor_seq(&self, node: NodeIdx) -> (usize, u64) {
+        let i = node.0 as usize;
+        (self.actors[i].into(), self.seq[i].into())
+    }
+
+    /// `nodes`, and the ancestors whose freed hashes theirs depend on.
+    pub(crate) fn with_unhashed_ancestors(
+        &self,
+        nodes: impl IntoIterator<Item = NodeIdx>,
+    ) -> BTreeSet<NodeIdx> {
+        let mut found: BTreeSet<_> = nodes.into_iter().collect();
+        let mut pending: Vec<_> = found.iter().copied().collect();
+        while let Some(node) = pending.pop() {
+            for parent in self.parents(node) {
+                if self.hashes.get(parent).is_none() && found.insert(parent) {
+                    pending.push(parent);
+                }
+            }
+        }
+        found
+    }
+
+    pub(crate) fn take_missing_hashes(&mut self) -> Vec<NodeIdx> {
+        std::mem::take(&mut self.missing_hashes)
+    }
+
+    pub(crate) fn restore_hash(&mut self, node: NodeIdx, hash: ChangeHash) {
+        self.hashes.restore(node, hash);
+        self.nodes_by_hash.insert(hash, node);
+    }
+
+    pub(crate) fn restored_every_hash(&mut self) {
+        self.hashes.restored_all();
+    }
+
+    pub(crate) fn keeps_every_hash(&self) -> bool {
+        self.nodes_by_hash.len() == self.len()
+    }
+
+    pub(crate) fn unhashed_nodes(&self) -> impl Iterator<Item = NodeIdx> + '_ {
+        self.node_ids().filter(|n| self.hashes.get(*n).is_none())
+    }
+
+    pub(crate) fn is_sweep_due(&self) -> bool {
+        self.hashes.sweep_due()
+    }
+
+    pub(crate) fn free_hashes(&mut self, also_keep: BTreeSet<NodeIdx>) {
+        let mut needed = self.needed_nodes(&self.current_seq_clock());
+        needed.extend(also_keep);
+        for hash in self.hashes.sweep(&needed) {
+            self.nodes_by_hash.remove(&hash);
+        }
+        self.nodes_by_hash.shrink_to_fit();
+    }
+
+    pub(crate) fn nodes_outside(&self, clock: &SeqClock) -> BTreeSet<NodeIdx> {
+        self.nodes_by_actor(clock)
+            .flat_map(|(_, outside)| outside)
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn nodes_within(&self, clock: &SeqClock) -> BTreeSet<NodeIdx> {
+        self.nodes_by_actor(clock)
+            .flat_map(|(within, _)| within)
+            .copied()
+            .collect()
+    }
+
+    fn nodes_by_actor<'a>(
+        &'a self,
+        clock: &'a SeqClock,
+    ) -> impl Iterator<Item = (&'a [NodeIdx], &'a [NodeIdx])> {
+        self.seq_index.iter().enumerate().map(|(actor, nodes)| {
+            let covered = clock.get_for_actor(&actor).map_or(0, |seq| seq.get());
+            nodes.split_at(covered as usize)
+        })
+    }
+
+    pub(crate) fn outside_parents(&self, nodes: &BTreeSet<NodeIdx>) -> BTreeSet<NodeIdx> {
+        nodes
+            .iter()
+            .flat_map(|n| self.parents(*n))
+            .filter(|p| !nodes.contains(p))
+            .collect()
+    }
+
+    /// The clock with the first `seq(actor)` changes of each actor.
+    pub(crate) fn seq_clock_from_fn(&self, seq: impl Fn(usize) -> u64) -> SeqClock {
+        let mut clock = self.fragment_cache.empty_clock();
+        for actor in 0..self.seq_index.len() {
+            let seq = seq(actor).min(self.seq_for_actor(actor));
+            clock.include(actor, (seq > 0).then_some(seq as u32));
+        }
+        clock
+    }
+
+    pub(crate) fn current_seq_clock(&self) -> SeqClock {
+        self.calculate_clock(self.head_nodes().collect())
     }
 
     /// The nearest strict ancestors of `head` at `level` or above, less those
@@ -955,6 +1109,12 @@ impl<H: HashRetention> ChangeGraph<H> {
         let candidate = self.fragment_cache.candidate(self, head, level);
         let actor = self.actors[head.0 as usize].into();
         self.fragment_cache.install(actor, candidate);
+        if self.keeps_every_hash() {
+            return;
+        }
+        let needed = self.fragment_cache.pinned_nodes(self, |n| n == head);
+        self.missing_hashes
+            .extend(needed.iter().filter(|n| self.hashes.get(**n).is_none()));
     }
 
     /// Panics unless each change is its actor's next and comes after its deps.
@@ -1075,23 +1235,6 @@ impl<H: HashRetention> ChangeGraph<H> {
             .copied()
     }
 
-    pub(crate) fn nodes_within(&self, clock: &SeqClock) -> BTreeSet<NodeIdx> {
-        self.nodes_by_actor(clock)
-            .flat_map(|(within, _)| within)
-            .copied()
-            .collect()
-    }
-
-    fn nodes_by_actor<'a>(
-        &'a self,
-        clock: &'a SeqClock,
-    ) -> impl Iterator<Item = (&'a [NodeIdx], &'a [NodeIdx])> {
-        self.seq_index.iter().enumerate().map(|(actor, nodes)| {
-            let covered = clock.get_for_actor(&actor).map_or(0, |seq| seq.get());
-            nodes.split_at(covered as usize)
-        })
-    }
-
     fn heads_to_nodes<'a>(
         &self,
         heads: &'a [ChangeHash],
@@ -1102,9 +1245,8 @@ impl<H: HashRetention> ChangeGraph<H> {
             .copied()
     }
 
-    pub(crate) fn clock_at(&self, heads: &[ChangeHash]) -> Clock {
-        let nodes = self.heads_to_nodes(heads);
-        self.clock_from_seq_clock(&self.calculate_clock(nodes.collect()))
+    pub(crate) fn clock_at_nodes(&self, nodes: BTreeSet<NodeIdx>) -> Clock {
+        self.clock_from_seq_clock(&self.calculate_clock(nodes))
     }
 
     pub(crate) fn seq_clock_for_heads(&self, heads: &[ChangeHash]) -> SeqClock {
@@ -1128,7 +1270,7 @@ impl<H: HashRetention> ChangeGraph<H> {
     }
 
     #[inline(never)]
-    fn calculate_clock(&self, mut to_visit: BTreeSet<NodeIdx>) -> SeqClock {
+    pub(crate) fn calculate_clock(&self, mut to_visit: BTreeSet<NodeIdx>) -> SeqClock {
         let mut clock = self.fragment_cache.empty_clock();
         // The cached clocks merged so far: they account for all of a covered
         // change's ancestors, not only for the change.
@@ -1436,6 +1578,7 @@ impl ChangeGraphCols {
             extra_bytes_raw: extra,
             heads,
             nodes_by_hash,
+            missing_hashes: Vec::new(),
             clock_cache,
             seq_index,
             fragment_cache,

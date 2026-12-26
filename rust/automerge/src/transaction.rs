@@ -39,13 +39,13 @@ pub type Transaction<'a> = manual_transaction::Transaction<'a, Full>;
 /// Created via [`Automerge::into_transaction`](crate::Automerge::into_transaction).
 pub type OwnedTransaction = owned_transaction::OwnedTransaction<Full>;
 
-pub type Result<O, E> = std::result::Result<Success<O>, Failure<E>>;
+pub type Result<O, E, N = crate::ChangeHash> = std::result::Result<Success<O, N>, Failure<E>>;
 
 fn commit_transaction<H: HashRetention>(
     tx: TransactionInner,
     doc: &mut crate::automerge::Automerge<H>,
     options: CommitOptions,
-) -> Option<crate::ChangeHash> {
+) -> Option<H::Name> {
     let (hash, history) = match tx.commit(doc, options.message, options.time) {
         Some((hash, history)) => (Some(hash), history),
         None => (None, HistoryUpdate::Unchanged),
@@ -53,13 +53,13 @@ fn commit_transaction<H: HashRetention>(
     if let HistoryUpdate::BoundaryResolved = history {
         doc.republish_mask(|_| {});
     }
-    hash
+    hash.map(|hash| doc.name_of(&hash))
 }
 
 fn get_scope<'a, H: HashRetention>(
     doc: &'a crate::automerge::Automerge<H>,
     inner: Option<&'a TransactionInner>,
-    at: Option<&crate::ViewPoint>,
+    at: Option<&crate::view_point::ViewPoint<H::Name>>,
 ) -> crate::automerge::view::ReadAt<'a> {
     use std::borrow::Cow;
 

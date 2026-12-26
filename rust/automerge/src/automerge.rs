@@ -9,7 +9,7 @@ use itertools::Itertools;
 
 use crate::author::{Author, Authors};
 use crate::config::{Config, DocumentAuthor, ForkOptions};
-pub(crate) use crate::op_set2::change::ChangeCollector;
+pub(crate) use crate::op_set2::change::{BuildChangeMetadata, ChangeCollector};
 pub(crate) use crate::op_set2::types::ScalarValue;
 pub(crate) use crate::op_set2::{
     ChangeMetadata, KeyRef, OpQuery, OpQueryTerm, OpSet, OpType, Parents,
@@ -18,7 +18,7 @@ pub(crate) use crate::read::ReadDoc;
 use crate::view_point::ViewPoint;
 
 use crate::actor::{ActorRemoval, ActorShift, ActorTable, HasActorIndices};
-use crate::change_graph::ChangeGraph;
+use crate::change_graph::{ChangeGraph, NodeIdx};
 use crate::clock::{Clock, SeqClock};
 use crate::cursor::{CursorPosition, MoveCursor, OpCursor};
 use crate::doc::{OwnedTransaction, Transaction};
@@ -47,6 +47,7 @@ mod actor;
 mod apply;
 pub mod attestation;
 mod author;
+mod convert;
 pub(crate) mod current_state;
 #[cfg(test)]
 mod diff_paths_tests;
@@ -266,18 +267,16 @@ pub struct Automerge<H: HashRetention = crate::hash_retention::Full> {
     pub(crate) change_graph: ChangeGraph<H>,
     /// Whether the document is attested, and any attested state it retains.
     pub(crate) attestation: AttestationState,
-    authors: Authors,
+    pub(crate) authors: Authors,
     /// Authors whose changes are hidden past a heads boundary.
     ///
     /// The visibility based on these policies is derived in one place as
     /// [`Automerge::visibility`].
-    write_frontier: WriteFrontier,
+    write_frontier: WriteFrontier<H::Name>,
     /// Visibility derived from the write-frontier, the change graph, and the
     /// author set. Written only by [`Automerge::republish_mask`], registration,
     /// and actor column shifts.
-    visibility: visibility::FrontierVisibility,
-    /// Current dependencies of this document (heads hashes).
-    deps: HashSet<ChangeHash>,
+    visibility: visibility::FrontierVisibility<H::Name>,
     /// The set of operations that form this document.
     pub(crate) ops: OpSet,
     /// The current actor.
@@ -321,7 +320,6 @@ impl<H: HashRetention> Automerge<H> {
             write_frontier,
             visibility,
             ops,
-            deps: Default::default(),
             actor: Actor::Unused(ActorId::random()),
         }
     }
@@ -383,9 +381,8 @@ impl<H: HashRetention> Automerge<H> {
         ops: OpSet,
         change_graph: ChangeGraph<H>,
         authors: Authors,
-        write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
+        write_frontier: HashMap<Author<'static>, Vec<H::Name>>,
     ) -> Self {
-        let deps = change_graph.heads().collect();
         let write_frontier = WriteFrontier::from(write_frontier);
         let visibility = visibility::FrontierVisibility::new(
             &write_frontier,
@@ -401,7 +398,6 @@ impl<H: HashRetention> Automerge<H> {
             write_frontier,
             visibility,
             ops,
-            deps,
             actor: Actor::Unused(ActorId::random()),
         };
         doc.remove_unused_actors(false);
@@ -528,7 +524,7 @@ impl<H: HashRetention> Automerge<H> {
     /// Set the write-frontier for this document.
     pub fn with_write_frontier(
         mut self,
-        write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
+        write_frontier: HashMap<Author<'static>, Vec<H::Name>>,
     ) -> Self {
         self.set_write_frontier(write_frontier);
         self
@@ -539,10 +535,7 @@ impl<H: HashRetention> Automerge<H> {
     ///
     /// This clears all previous write-frontier state and publishes the resulting
     /// visibility exactly once, even when `write_frontier` is empty.
-    pub fn set_write_frontier(
-        &mut self,
-        write_frontier: HashMap<Author<'static>, Vec<ChangeHash>>,
-    ) {
+    pub fn set_write_frontier(&mut self, write_frontier: HashMap<Author<'static>, Vec<H::Name>>) {
         self.republish_mask(|policy| *policy = WriteFrontier::from(write_frontier))
     }
 
@@ -562,7 +555,7 @@ impl<H: HashRetention> Automerge<H> {
     /// Changes beyond a masked author's write-frontier — including this
     /// document's own author — are still recorded and synced but hidden.
     /// Positions in sequence operations refer to the visible document.
-    pub fn mask_author(&mut self, author: Author<'static>, from: &[ChangeHash]) {
+    pub fn mask_author(&mut self, author: Author<'static>, from: &[H::Name]) {
         self.republish_mask(|policy| policy.mask_author(author, from.to_vec()))
     }
 
@@ -580,7 +573,7 @@ impl<H: HashRetention> Automerge<H> {
     /// This is the only path that changes visibility in a way that affects
     /// existing ops. The other writers of `visibility`, actor registration and
     /// actor column shifts, only touch actors that have no ops yet.
-    pub(crate) fn republish_mask(&mut self, update: impl FnOnce(&mut WriteFrontier)) {
+    pub(crate) fn republish_mask(&mut self, update: impl FnOnce(&mut WriteFrontier<H::Name>)) {
         update(&mut self.write_frontier);
         let before = self.mask().cloned();
         let changed = self.visibility.refresh(
@@ -604,12 +597,12 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     /// Return the write-frontier, per [`Author`].
-    pub fn get_write_frontier(&self) -> HashMap<Author<'static>, Vec<ChangeHash>> {
+    pub fn get_write_frontier(&self) -> HashMap<Author<'static>, Vec<H::Name>> {
         self.write_frontier.get_write_frontier().clone()
     }
 
-    /// Return the current [`WriteFrontier`] policy.
-    pub fn write_frontier(&self) -> WriteFrontier {
+    /// Return the current [`WriteFrontier`](crate::WriteFrontier) policy.
+    pub fn write_frontier(&self) -> WriteFrontier<H::Name> {
         self.write_frontier.clone()
     }
 
@@ -757,9 +750,11 @@ impl<H: HashRetention> Automerge<H> {
         let args = self.transaction_args(None);
         Transaction::new(self, args)
     }
+}
 
+impl Automerge {
     /// Start a transaction isolated at a given heads
-    pub fn transaction_at(&mut self, heads: &[ChangeHash]) -> Transaction<'_, H> {
+    pub fn transaction_at(&mut self, heads: &[ChangeHash]) -> transaction::Transaction<'_> {
         let args = self.transaction_args(Some(heads));
         Transaction::new(self, args)
     }
@@ -771,12 +766,14 @@ impl<H: HashRetention> Automerge<H> {
     /// transaction is committed or rolled back.
     ///
     /// `heads` isolates the transaction at those heads; `None` uses the current heads.
-    pub fn into_transaction(self, heads: Option<&[ChangeHash]>) -> OwnedTransaction<H> {
+    pub fn into_transaction(self, heads: Option<&[ChangeHash]>) -> transaction::OwnedTransaction {
         OwnedTransaction::new(self, heads)
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     #[inline(never)]
-    pub(crate) fn transaction_args(&mut self, heads: Option<&[ChangeHash]>) -> TransactionArgs {
+    pub(crate) fn transaction_args(&mut self, heads: Option<&[H::Name]>) -> TransactionArgs {
         let actor_index;
         let seq;
         // The heads already cover the actor's previous change: isolation only
@@ -785,7 +782,8 @@ impl<H: HashRetention> Automerge<H> {
         let scope;
         match heads {
             Some(heads) => {
-                deps = heads.to_vec();
+                self.restore_hashes(self.nodes_named(heads));
+                deps = H::dep_hashes(&self.change_graph, &self.ops.actors, heads);
                 let isolation = self.isolate_actor(heads);
                 actor_index = isolation.actor_index;
                 seq = isolation.seq;
@@ -794,7 +792,7 @@ impl<H: HashRetention> Automerge<H> {
             None => {
                 actor_index = self.get_or_create_actor_index();
                 seq = self.change_graph.seq_for_actor(actor_index) + 1;
-                deps = self.get_heads();
+                deps = self.head_hashes();
                 scope = None;
             }
         }
@@ -841,7 +839,7 @@ impl<H: HashRetention> Automerge<H> {
 
     /// Run a transaction on this document in a closure, automatically handling commit or rollback
     /// afterwards.
-    pub fn transact<F, O, E>(&mut self, f: F) -> transaction::Result<O, E>
+    pub fn transact<F, O, E>(&mut self, f: F) -> transaction::Result<O, E, H::Name>
     where
         F: FnOnce(&mut Transaction<'_, H>) -> Result<O, E>,
     {
@@ -849,7 +847,7 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     /// Like [`Self::transact()`] but with a function for generating the commit options.
-    pub fn transact_with<F, O, E, C>(&mut self, c: C, f: F) -> transaction::Result<O, E>
+    pub fn transact_with<F, O, E, C>(&mut self, c: C, f: F) -> transaction::Result<O, E, H::Name>
     where
         F: FnOnce(&mut Transaction<'_, H>) -> Result<O, E>,
         C: FnOnce(&O) -> CommitOptions,
@@ -858,7 +856,11 @@ impl<H: HashRetention> Automerge<H> {
         self.transact_with_impl(Some(c), f)
     }
 
-    fn transact_with_impl<F, O, E, C>(&mut self, c: Option<C>, f: F) -> transaction::Result<O, E>
+    fn transact_with_impl<F, O, E, C>(
+        &mut self,
+        c: Option<C>,
+        f: F,
+    ) -> transaction::Result<O, E, H::Name>
     where
         F: FnOnce(&mut Transaction<'_, H>) -> Result<O, E>,
         C: FnOnce(&O) -> CommitOptions,
@@ -886,9 +888,10 @@ impl<H: HashRetention> Automerge<H> {
     ///
     /// The main reason to do this is if you want to create a "merge commit", which is a change
     /// that has all the current heads of the document as dependencies.
-    pub fn empty_commit(&mut self, opts: CommitOptions) -> ChangeHash {
+    pub fn empty_commit(&mut self, opts: CommitOptions) -> H::Name {
         let args = self.transaction_args(None);
-        Transaction::empty(self, args, opts)
+        let hash = Transaction::empty(self, args, opts);
+        self.name_of(&hash)
     }
 
     /// Fork this document at the current point for use by a different actor.
@@ -993,7 +996,9 @@ impl<H: HashRetention> Automerge<H> {
         };
         fork
     }
+}
 
+impl Automerge {
     /// Fork this document at the view point `at`, such as the given heads
     ///
     /// This will create a new actor ID for the forked document.
@@ -1036,7 +1041,9 @@ impl<H: HashRetention> Automerge<H> {
         });
         Ok(f)
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     pub(crate) fn get_changes_by_hashes<I>(&self, hashes: I) -> Result<Vec<Change>, AutomergeError>
     where
         I: IntoIterator<Item = ChangeHash>,
@@ -1412,13 +1419,24 @@ impl Automerge {
     /// The return value is the number of ops which were applied, this is not useful and will
     /// change in future.
     pub fn load_incremental(&mut self, data: &[u8]) -> Result<usize, AutomergeError> {
+        self.load_incremental_with(data, Self::load_with_options)
+    }
+}
+
+impl<H: HashRetention> Automerge<H> {
+    /// `load` is used if this document is empty.
+    pub(crate) fn load_incremental_with(
+        &mut self,
+        data: &[u8],
+        load: impl FnOnce(&[u8], LoadOptions) -> Result<Self, AutomergeError>,
+    ) -> Result<usize, AutomergeError> {
         if self.attestation.is_attested() {
             let groups =
                 match storage::load::ChunkGroupReader::new(storage::parse::Input::new(data))
                     .load_groups()
                 {
-                    load::LoadedGroups::Complete(groups) => groups,
-                    load::LoadedGroups::Partial { error, .. } => return Err(error.into()),
+                    storage::load::LoadedGroups::Complete(groups) => groups,
+                    storage::load::LoadedGroups::Partial { error, .. } => return Err(error.into()),
                 };
             let groups = self.expand_signed_snapshots(groups)?;
             let start = self.ops.len();
@@ -1426,7 +1444,7 @@ impl Automerge {
             return Ok(self.ops.len() - start);
         }
         if self.is_empty() {
-            let mut doc = Self::load_with_options(
+            let mut doc = load(
                 data,
                 LoadOptions::new()
                     .text_encoding(self.text_encoding())
@@ -1447,16 +1465,16 @@ impl Automerge {
             .load_changes(
                 self.text_encoding(),
                 &self.change_graph,
-                load::MarkOrderValidation::Validate,
+                storage::load::MarkOrderValidation::Validate,
             ) {
-            load::LoadedChanges::Complete(c) => c,
+            storage::load::LoadedChanges::Complete(c) => c,
             // Signed content is a deliberate rejection, not a damaged tail to
             // recover from: nothing in the delivery is applied.
-            load::LoadedChanges::Partial {
-                error: error @ load::Error::SignedContent,
+            storage::load::LoadedChanges::Partial {
+                error: error @ storage::load::Error::SignedContent,
                 ..
             } => return Err(error.into()),
-            load::LoadedChanges::Partial { error, loaded, .. } => {
+            storage::load::LoadedChanges::Partial { error, loaded, .. } => {
                 tracing::warn!(successful_chunks=loaded.len(), err=?error, "partial load");
                 loaded
             }
@@ -1529,7 +1547,9 @@ impl<H: HashRetention> Automerge<H> {
     {
         self.apply_changes_batch(changes)
     }
+}
 
+impl Automerge {
     /// Takes all the changes in `other` which are not in `self` and applies them
     ///
     /// Unattested documents merge all applied history as before. When both
@@ -1563,12 +1583,7 @@ impl<H: HashRetention> Automerge<H> {
     pub fn merge(&mut self, other: &mut Self) -> Result<Vec<ChangeHash>, AutomergeError> {
         self.try_guard_mode(other)?;
         if self.attestation.is_attested() {
-            let mut groups = other.published_groups(&self.published_heads());
-            // Oldest first so admission resolves causal context in one pass.
-            groups.reverse();
-            let groups = groups.into_iter().map(crate::LoadedGroup::from).collect();
-            self.admit_loaded_groups(groups)?;
-            return Ok(self.get_heads());
+            return self.merge_published(other);
         }
         // TODO: Make this fallible and figure out how to do this transactionally
         let changes = self.get_changes_added(other);
@@ -1590,7 +1605,9 @@ impl<H: HashRetention> Automerge<H> {
         self.apply_changes_with_fragments(changes, fragments)?;
         Ok(self.get_heads())
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     /// Reject a merge between documents that disagree on attestation.
     ///
     /// Shared with [`crate::AutoCommit`], which must decide before closing
@@ -1602,6 +1619,17 @@ impl<H: HashRetention> Automerge<H> {
         Ok(())
     }
 
+    pub(crate) fn merge_published(&mut self, other: &Self) -> Result<Vec<H::Name>, AutomergeError> {
+        let mut groups = other.published_groups(&self.published_heads());
+        // Oldest first so admission resolves causal context in one pass.
+        groups.reverse();
+        let groups = groups.into_iter().map(crate::LoadedGroup::from).collect();
+        self.admit_loaded_groups(groups)?;
+        Ok(self.get_heads())
+    }
+}
+
+impl Automerge {
     /// EXPERIMENTAL: Write the set of changes in `hashes` to a "bundle"
     ///
     /// A "bundle" is a compact representation of a set of changes which uses
@@ -1629,7 +1657,9 @@ impl<H: HashRetention> Automerge<H> {
             .when_attested(|| Err(crate::signature::error::AttestationError::BundleNotSupported))?;
         Bundle::for_hashes(&self.ops, &self.change_graph, hashes)
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     /// Save the entirety of this document in a compact form.
     ///
     /// In an attested document only *published* history is saved, with the
@@ -1652,7 +1682,7 @@ impl<H: HashRetention> Automerge<H> {
             bundle_next::encode_history(
                 &self.ops,
                 &self.change_graph,
-                &self.change_graph.seq_clock_for_heads(&self.get_heads()),
+                &self.change_graph.current_seq_clock(),
                 Vec::new(),
                 options.deflate,
             )
@@ -1673,6 +1703,26 @@ impl<H: HashRetention> Automerge<H> {
         self.ops.debug_cmp(&other.ops);
     }
 
+    /// Save the entirety of this document in a compact form.
+    ///
+    /// Unattested documents produce a plain snapshot. Attested documents
+    /// produce a snapshot of the published projection plus one trailing
+    /// signatures chunk carrying the complete proof of a published cover
+    /// (an empty signatures chunk for an empty document). Unpublished drafts
+    /// and pending groups are not saved and remain in the live document; use
+    /// [`Self::has_unpublished_changes`] before shutdown. Neither attestation
+    /// itself nor the published clock is serialized: load with
+    /// [`LoadOptions::attested`] and a local author, and the loader re-derives
+    /// publication from the proof. Unattested loaders reject signed bytes.
+    pub fn save(&self) -> Vec<u8> {
+        self.save_with_options(SaveOptions {
+            format: H::SAVE_FORMAT,
+            ..Default::default()
+        })
+    }
+}
+
+impl Automerge {
     /// Panics if the op columns are out of order, an index is stale, or
     /// replaying the document's changes into a new document gives other
     /// heads or ops.
@@ -1690,23 +1740,6 @@ impl<H: HashRetention> Automerge<H> {
         self.ops.debug_cmp(&replay.ops);
     }
 
-    /// Save the entirety of this document in a compact form.
-    ///
-    /// Unattested documents produce a plain snapshot. Attested documents
-    /// produce a snapshot of the published projection plus one trailing
-    /// signatures chunk carrying the complete proof of a published cover
-    /// (an empty signatures chunk for an empty document). Unpublished drafts
-    /// and pending groups are not saved and remain in the live document; use
-    /// [`Self::has_unpublished_changes`] before shutdown. Neither attestation
-    /// itself nor the published clock is serialized: load with
-    /// [`LoadOptions::attested`] and a local author, and the loader re-derives
-    /// publication from the proof. Unattested loaders reject signed bytes.
-    pub fn save(&self) -> Vec<u8> {
-        self.save_with_options(SaveOptions::default())
-    }
-}
-
-impl Automerge {
     /// Save the document and attempt to load it before returning - slow!
     ///
     /// In an attested document this verifies the published projection with an
@@ -1742,10 +1775,13 @@ impl<H: HashRetention> Automerge<H> {
     pub fn save_nocompress(&self) -> Vec<u8> {
         self.save_with_options(SaveOptions {
             deflate: false,
+            format: H::SAVE_FORMAT,
             ..Default::default()
         })
     }
+}
 
+impl Automerge {
     /// Save the changes since the given heads
     ///
     /// The output of this will not be a compressed document format, but a series of individual
@@ -1773,8 +1809,10 @@ impl<H: HashRetention> Automerge<H> {
         }
         bytes
     }
+}
 
-    fn encode_published_groups(
+impl<H: HashRetention> Automerge<H> {
+    pub(crate) fn encode_published_groups(
         &self,
         groups: Vec<attestation::persistence::PublishedGroup>,
     ) -> Vec<u8> {
@@ -1816,7 +1854,9 @@ impl<H: HashRetention> Automerge<H> {
 
         Ok(())
     }
+}
 
+impl Automerge {
     /// Get the last change this actor made to the document.
     pub fn get_last_local_change(&self) -> Option<Change> {
         let actor = self.get_actor_index()?;
@@ -1824,8 +1864,14 @@ impl<H: HashRetention> Automerge<H> {
         let hash = self.change_graph.get_hash_for_actor_seq(actor, seq).ok()?;
         self.get_change_by_hash(&hash)
     }
+}
 
-    pub(crate) fn clock_range(&self, before: &ViewPoint, after: &ViewPoint) -> ClockRange<'_> {
+impl<H: HashRetention> Automerge<H> {
+    pub(crate) fn clock_range(
+        &self,
+        before: &ViewPoint<H::Name>,
+        after: &ViewPoint<H::Name>,
+    ) -> ClockRange<'_> {
         ClockRange::between(self.visible_at(before), self.read_at(Some(after)))
     }
 
@@ -1841,16 +1887,16 @@ impl<H: HashRetention> Automerge<H> {
         patches.make_patches(self)
     }
 
-    pub(crate) fn causal_clock(&self, heads: &[ChangeHash]) -> Clock {
-        self.change_graph.clock_at(heads)
+    pub(crate) fn causal_clock(&self, heads: &[H::Name]) -> Clock {
+        self.change_graph.clock_at_nodes(self.nodes_named(heads))
     }
 
     /// The clock a read at `heads` observes: causal(heads) ∩ mask.
     ///
     /// The mask is always the document's *currently derived* one. Use
-    /// [`Automerge::visible_at`] when a [`ViewPoint`] may have its own
+    /// [`Automerge::visible_at`] when a [`ViewPoint`](crate::ViewPoint) may have its own
     /// write-frontier.
-    pub(crate) fn visible(&self, heads: &[ChangeHash]) -> VisibleClock {
+    pub(crate) fn visible(&self, heads: &[H::Name]) -> VisibleClock {
         VisibleClock::new(self.causal_clock(heads), self.mask())
     }
 
@@ -1864,11 +1910,11 @@ impl<H: HashRetention> Automerge<H> {
     /// describes is stable across later write-frontier changes.
     ///
     /// See [`Automerge::resolve_mask`] for the resolution and its cost.
-    pub(crate) fn visible_at(&self, at: &ViewPoint) -> VisibleClock {
+    pub(crate) fn visible_at(&self, at: &ViewPoint<H::Name>) -> VisibleClock {
         match self.resolve_mask(at) {
             ResolvedMask::Document => self.visible(at.heads()),
             ResolvedMask::Derived(mask) => {
-                VisibleClock::new(self.change_graph.clock_at(at.heads()), mask.as_ref())
+                VisibleClock::new(self.causal_clock(at.heads()), mask.as_ref())
             }
         }
     }
@@ -1877,10 +1923,10 @@ impl<H: HashRetention> Automerge<H> {
     ///
     /// The result will be a [`ResolvedMask::Document`] in the following cases:
     ///
-    ///   1. The [`ViewPoint`] does not specify a [`WriteFrontier`],
-    ///   2. The [`ViewPoint`] and document's [`WriteFrontier`] are equal
+    ///   1. The [`ViewPoint`](crate::ViewPoint) does not specify a [`WriteFrontier`](crate::WriteFrontier),
+    ///   2. The [`ViewPoint`](crate::ViewPoint) and document's [`WriteFrontier`](crate::WriteFrontier) are equal
     ///      (`O(authors × heads)` comparison) or,
-    ///   3. The newly derived [`Mask`] from the [`ViewPoint`] is equal to the
+    ///   3. The newly derived [`Mask`] from the [`ViewPoint`](crate::ViewPoint) is equal to the
     ///      document's mask.
     ///
     /// Otherwise, the newly derived [`Mask`] is returned under the
@@ -1889,7 +1935,7 @@ impl<H: HashRetention> Automerge<H> {
     /// Note that the derived [`Mask`] could hide no [`Author`]s, which would
     /// also be equivalent to the document not having a mask. While the results
     /// will be the same, the computation will not use the fast path indexes.
-    fn resolve_mask(&self, at: &ViewPoint) -> ResolvedMask {
+    fn resolve_mask(&self, at: &ViewPoint<H::Name>) -> ResolvedMask {
         match at.write_frontier() {
             None => ResolvedMask::Document,
             Some(frontier) if self.write_frontier == *frontier => ResolvedMask::Document,
@@ -1935,30 +1981,32 @@ impl<H: HashRetention> Automerge<H> {
     pub(crate) fn reads_dirty_bits(
         &self,
         cleared: &ActorBoundClock,
-        before: &ViewPoint,
-        after: &ViewPoint,
+        before: &ViewPoint<H::Name>,
+        after: &ViewPoint<H::Name>,
     ) -> bool {
         self.read_at(Some(after)).snapshot().is_none()
             && matches!(self.resolve_mask(before), ResolvedMask::Document)
             && self.visible(before.heads()) == cleared.for_actors(self.actors()).0
     }
 
-    /// Return a [`ReadAt`] that depends on the provided [`ViewPoint`].
+    /// Return a [`ReadAt`] that depends on the provided [`ViewPoint`](crate::ViewPoint).
     ///
     /// If `at` is `None` or is at the current set of heads, then a current
     /// read ([`ReadAt::current`]) is returned, carrying the active mask.
     ///
     /// Otherwise, a historical snapshot ([`ReadAt::at`]) is taken at the
     /// provided view point.
-    pub(crate) fn read_at(&self, at: Option<&ViewPoint>) -> ReadAt<'_> {
+    pub(crate) fn read_at(&self, at: Option<&ViewPoint<H::Name>>) -> ReadAt<'_> {
         match at {
             Some(view) => match self.resolve_mask(view) {
-                ResolvedMask::Document if self.change_graph.heads_are_current(view.heads()) => {
+                ResolvedMask::Document
+                    if H::are_heads(&self.change_graph, &self.ops.actors, view.heads()) =>
+                {
                     self.read_current()
                 }
                 ResolvedMask::Document => ReadAt::at(Cow::Owned(self.visible(view.heads()))),
                 ResolvedMask::Derived(mask) => ReadAt::at(Cow::Owned(VisibleClock::new(
-                    self.change_graph.clock_at(view.heads()),
+                    self.causal_clock(view.heads()),
                     mask.as_ref(),
                 ))),
             },
@@ -2041,11 +2089,11 @@ impl<H: HashRetention> Automerge<H> {
     /// For an unmasked actor, adjusts the returned clock to make its new
     /// operations visible within the transaction. For a masked actor, leaves
     /// the clock unchanged so its operations remain hidden.
-    pub(crate) fn isolate_actor(&mut self, heads: &[ChangeHash]) -> Isolation {
+    pub(crate) fn isolate_actor(&mut self, heads: &[H::Name]) -> Isolation {
         // This may widen the actor table, so it must always happen before
         // computing the `seq_clock` below.
         let base_index = self.get_or_create_actor_index();
-        let seq_clock = self.change_graph.seq_clock_for_heads(heads);
+        let seq_clock = self.change_graph.calculate_clock(self.nodes_named(heads));
 
         let (actor_index, mut clock) = match self.choose_isolation_actor(base_index, &seq_clock) {
             // The actor is already in the actor table, so actor indices are
@@ -2089,7 +2137,6 @@ impl<H: HashRetention> Automerge<H> {
     pub(crate) fn update_history(&mut self, change: &Change) -> HistoryUpdate {
         let update = History::new(
             &mut self.change_graph,
-            &mut self.deps,
             &mut self.authors,
             &self.ops.actors,
             &self.visibility,
@@ -2130,7 +2177,7 @@ impl<H: HashRetention> Automerge<H> {
             Ok((ExId::Root, ObjType::Map))
         } else {
             let obj_type = self
-                .object_type(&obj)
+                .object_type_for(&obj)
                 .map_err(|_| AutomergeError::InvalidObjId(s.to_owned()))?;
             Ok((obj, obj_type))
         }
@@ -2209,7 +2256,9 @@ impl<H: HashRetention> Automerge<H> {
                 }
         */
     }
+}
 
+impl Automerge {
     /// Create patches representing the change in the current state of the document between the
     /// `before` and `after` view points.  If the arguments are reverse it will observe the same
     /// changes in the opposite order.
@@ -2226,9 +2275,9 @@ impl<H: HashRetention> Automerge<H> {
     /// # Arguments
     ///
     /// * `obj` - The object to start the diff at.
-    /// * `before` - a [`ViewPoint`] (e.g. from [`Self::view_point()`]) at the
+    /// * `before` - a [`ViewPoint`](crate::ViewPoint) (e.g. from [`Self::view_point()`]) at the
     ///   beginning point in the documents history
-    /// * `after` - a [`ViewPoint`] at the ending point in the documents history.
+    /// * `after` - a [`ViewPoint`](crate::ViewPoint) at the ending point in the documents history.
     /// * `recursive` - if false, do not also diff child objects
     ///
     /// Note: `before` and `after` do not have to be chronological.
@@ -2332,15 +2381,70 @@ impl<H: HashRetention> Automerge<H> {
             })
             .collect()
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     /// Get the heads of this document.
-    pub fn get_heads(&self) -> Vec<ChangeHash> {
-        let mut deps: Vec<_> = self.deps.iter().copied().collect();
-        deps.sort_unstable();
-        deps
+    pub fn get_heads(&self) -> Vec<H::Name> {
+        H::head_names(&self.change_graph, &self.ops.actors)
     }
 
-    /// The [`ViewPoint`] of the current state of this document.
+    /// What the next save would cover.
+    pub(crate) fn saved_heads(&self) -> Vec<H::Name> {
+        self.published_heads()
+            .iter()
+            .map(|hash| self.name_of(hash))
+            .collect()
+    }
+
+    pub(crate) fn head_hashes(&self) -> Vec<ChangeHash> {
+        self.change_graph.heads().collect()
+    }
+
+    pub(crate) fn restore_hashes(&mut self, mut nodes: BTreeSet<NodeIdx>) {
+        nodes.retain(|n| self.change_graph.index_to_hash(n.0 as usize).is_none());
+        if nodes.is_empty() {
+            return;
+        }
+        for (node, change) in ChangeCollector::for_nodes(&self.ops, &self.change_graph, &nodes) {
+            self.change_graph.restore_hash(node, change.hash());
+        }
+    }
+
+    fn restore_every_hash(&mut self) {
+        self.restore_hashes(self.change_graph.unhashed_nodes().collect());
+        self.change_graph.restored_every_hash();
+    }
+
+    /// Settle which hashes are kept, once the ops of the changes just added
+    /// are in the op set.
+    pub(crate) fn update_kept_hashes(&mut self) {
+        let missing = self.change_graph.take_missing_hashes();
+        self.restore_hashes(missing.into_iter().collect());
+        // Proofs name changes by hash, so an attested document keeps them all.
+        if self.change_graph.is_sweep_due() && !self.attestation.is_attested() {
+            let queued = self.nodes_named_by_queue();
+            self.change_graph.free_hashes(queued);
+        }
+    }
+
+    fn nodes_named_by_queue(&self) -> BTreeSet<NodeIdx> {
+        let deps = self.staged.iter().flat_map(Change::deps);
+        deps.filter_map(|dep| self.change_graph.node_for_hash(dep))
+            .collect()
+    }
+
+    pub(crate) fn nodes_named(&self, names: &[H::Name]) -> BTreeSet<NodeIdx> {
+        self.change_graph.nodes_named(names, &self.ops.actors)
+    }
+
+    /// Panics if it is an id, and the document does not have the change or
+    /// freed its hash.
+    pub(crate) fn name_of(&self, hash: &ChangeHash) -> H::Name {
+        H::name_of_hash(&self.change_graph, &self.ops.actors, hash)
+    }
+
+    /// The [`ViewPoint`](crate::ViewPoint) of the current state of this document.
     ///
     /// The view point describes the document's current heads and
     /// write-frontier.
@@ -2348,26 +2452,28 @@ impl<H: HashRetention> Automerge<H> {
     /// This provides a way to snapshot the document before later changes. That
     /// is, if the document undergoes further changes, the previous state could
     /// be read again by using the view point.
-    pub fn view_point(&self) -> ViewPoint {
+    pub fn view_point(&self) -> ViewPoint<H::Name> {
         ViewPoint::new(self.get_heads()).with_write_frontier(self.write_frontier())
     }
 
-    /// The construction of a [`ViewPoint`] via [`ViewPoint::new`] and
-    /// `ViewPoint::from(heads)` will result in a [`ViewPoint`] that does not
+    /// The construction of a [`ViewPoint`](crate::ViewPoint) via [`ViewPoint::new`](crate::ViewPoint::new) and
+    /// `ViewPoint::from(heads)` will result in a [`ViewPoint`](crate::ViewPoint) that does not
     /// set a write-frontier, and follows the current write-frontier of the
     /// document, at any point in time.
     ///
-    /// This method takes a [`ViewPoint`] and sets the write-frontier of the
+    /// This method takes a [`ViewPoint`](crate::ViewPoint) and sets the write-frontier of the
     /// current document, effectively pinning the write-frontier to this point
     /// in time.
     ///
-    /// If the [`ViewPoint`] already has a write-frontier, then [`ViewPoint`] is
+    /// If the [`ViewPoint`](crate::ViewPoint) already has a write-frontier, then [`ViewPoint`](crate::ViewPoint) is
     /// returned unchanged.
-    pub fn view_at(&self, at: impl Into<ViewPoint>) -> ViewPoint {
+    pub fn view_at(&self, at: impl Into<ViewPoint<H::Name>>) -> ViewPoint<H::Name> {
         let at = at.into();
         at.or_write_frontier(|| self.write_frontier())
     }
+}
 
+impl Automerge {
     /// Get every applied change that is not a transitive dependency of
     /// `have_deps`.
     ///
@@ -2382,18 +2488,21 @@ impl<H: HashRetention> Automerge<H> {
     }
 
     pub fn get_changes_meta(&self, have_deps: &[ChangeHash]) -> Vec<ChangeMetadata<'_>> {
-        ChangeCollector::exclude_hashes_meta(
-            &self.ops,
-            &self.change_graph,
-            &self.authors,
-            have_deps,
-        )
+        let changes = self.change_graph.get_build_metadata_clock(have_deps);
+        self.describe_changes(changes)
     }
 
     pub fn get_change_meta_by_hash(&self, hash: &ChangeHash) -> Option<ChangeMetadata<'_>> {
-        ChangeCollector::meta_for_hashes(&self.ops, &self.change_graph, &self.authors, [*hash])
-            .ok()?
-            .pop()
+        let change = self.change_graph.get_build_metadata([*hash]).ok()?;
+        self.describe_changes(change).pop()
+    }
+
+    fn describe_changes<'a>(
+        &'a self,
+        changes: Vec<BuildChangeMetadata<'a>>,
+    ) -> Vec<ChangeMetadata<'a>> {
+        let hash = |node| self.change_graph.hash(node);
+        ChangeCollector::describe(&self.ops, &self.authors, changes, &hash)
     }
 
     /// Get changes in `other` that are not in `self`
@@ -2432,7 +2541,9 @@ impl<H: HashRetention> Automerge<H> {
             }
         }
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     fn calculate_marks(&self, obj: &ExId, read: ReadAt<'_>) -> Result<Vec<Mark>, AutomergeError> {
         let obj = self.exid_to_obj(obj.as_ref())?;
 
@@ -2492,14 +2603,18 @@ impl<H: HashRetention> Automerge<H> {
         }
         acc.into_iter_no_unmark().collect()
     }
+}
 
-    /// Materialise the whole document at the given [`ViewPoint`], or the
+impl Automerge {
+    /// Materialise the whole document at the given [`ViewPoint`](crate::ViewPoint), or the
     /// current state when `at` is `None`.
     pub fn hydrate(&self, at: Option<ViewPoint>) -> hydrate::Value {
         let read = self.read_at(at.as_ref());
         self.hydrate_map(&ObjId::root(), &read)
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     /// Test oracle: the current view materialised through the filtered
     /// (non-indexed) path. Never use for production reads.
     ///
@@ -2535,6 +2650,29 @@ impl<H: HashRetention> Automerge<H> {
         let obj = self.exid_to_obj(obj)?;
         // FIXME - now that we have blocks a correct text_rep is relevent
         Ok(self.ops.parents(obj.id, read))
+    }
+
+    pub(crate) fn current_stats(&self) -> crate::read::Stats {
+        let num_changes = self.change_graph.len() as u64;
+        let num_ops = self.ops.len() as u64;
+        let num_actors = self.ops.actors.len() as u64;
+        let cargo_package_name = env!("CARGO_PKG_NAME");
+        let cargo_package_version = env!("CARGO_PKG_VERSION");
+        let rustc_version = env!("CARGO_PKG_RUST_VERSION");
+        crate::read::Stats {
+            num_changes,
+            num_ops,
+            num_actors,
+            cargo_package_name,
+            cargo_package_version,
+            rustc_version,
+        }
+    }
+
+    pub(crate) fn object_type_for(&self, obj: &ExId) -> Result<ObjType, AutomergeError> {
+        let opid = self.exid_to_opid(obj)?;
+        let typ = self.ops.object_type(&ObjId(opid));
+        typ.ok_or_else(|| AutomergeError::InvalidObjId(obj.to_string()))
     }
 
     pub(crate) fn keys_for(&self, obj: &ExId, read: ReadAt<'_>) -> Keys<'_> {
@@ -2892,16 +3030,23 @@ impl Automerge {
 
         Ok(())
     }
-}
 
-impl<H: HashRetention> Automerge<H> {
     /// Whether the peer represented by `other` has all the changes we have
     pub fn has_our_changes(&self, other: &crate::sync::State) -> bool {
         other.shared_heads == self.get_heads()
     }
+}
 
+impl<H: HashRetention> Automerge<H> {
     pub(crate) fn has_change(&self, head: &ChangeHash) -> bool {
         self.change_graph.has_change(head)
+    }
+
+    pub(crate) fn queued_hashes(&self) -> impl Iterator<Item = ChangeHash> + '_ {
+        self.staged
+            .iter()
+            .chain(self.attestation.queued_changes())
+            .map(Change::hash)
     }
 
     /// The first hash on each path back from `start` which is neither applied nor queued,
@@ -2943,7 +3088,7 @@ impl<H: HashRetention> Automerge<H> {
     }
 }
 
-impl<H: HashRetention> ReadDoc for Automerge<H> {
+impl ReadDoc for Automerge {
     fn parents<O: AsRef<ExId>>(&self, obj: O) -> Result<Parents<'_>, AutomergeError> {
         self.parents_for(obj.as_ref(), self.read_current())
     }
@@ -3147,19 +3292,11 @@ impl<H: HashRetention> ReadDoc for Automerge<H> {
     }
 
     fn object_type<O: AsRef<ExId>>(&self, obj: O) -> Result<ObjType, AutomergeError> {
-        let obj = obj.as_ref();
-        let opid = self.exid_to_opid(obj)?;
-        let typ = self.ops.object_type(&ObjId(opid));
-        typ.ok_or_else(|| AutomergeError::InvalidObjId(obj.to_string()))
+        self.object_type_for(obj.as_ref())
     }
 
     fn get_missing_deps(&self, heads: &[ChangeHash]) -> Vec<ChangeHash> {
-        let queued = self
-            .staged
-            .iter()
-            .chain(self.attestation.queued_changes())
-            .map(|change| change.hash());
-        self.missing_deps_from(queued.chain(heads.iter().copied()))
+        self.missing_deps_from(self.queued_hashes().chain(heads.iter().copied()))
     }
 
     fn get_change_by_hash(&self, hash: &ChangeHash) -> Option<Change> {
@@ -3169,20 +3306,7 @@ impl<H: HashRetention> ReadDoc for Automerge<H> {
     }
 
     fn stats(&self) -> crate::read::Stats {
-        let num_changes = self.change_graph.len() as u64;
-        let num_ops = self.ops.len() as u64;
-        let num_actors = self.ops.actors.len() as u64;
-        let cargo_package_name = env!("CARGO_PKG_NAME");
-        let cargo_package_version = env!("CARGO_PKG_VERSION");
-        let rustc_version = env!("CARGO_PKG_RUST_VERSION");
-        crate::read::Stats {
-            num_changes,
-            num_ops,
-            num_actors,
-            cargo_package_name,
-            cargo_package_version,
-            rustc_version,
-        }
+        self.current_stats()
     }
 
     fn text_encoding(&self) -> TextEncoding {
@@ -3247,7 +3371,7 @@ pub(crate) struct Isolation {
     clock: VisibleClock,
 }
 
-/// The mask a [`ViewPoint`] reads under, as resolved by
+/// The mask a [`ViewPoint`](crate::ViewPoint) reads under, as resolved by
 /// [`Automerge::resolve_mask`].
 ///
 /// [`ResolvedMask::Document`] is the assertion that reading `at` is

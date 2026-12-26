@@ -85,7 +85,6 @@ fn graft_applied_change(receiver: &mut Automerge, source: &Automerge, hash: &Cha
     receiver.put_actor(change.actor_id().clone());
     let _ = crate::automerge::history::History::new(
         &mut receiver.change_graph,
-        &mut receiver.deps,
         &mut receiver.authors,
         &receiver.ops.actors,
         &receiver.visibility,

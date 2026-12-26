@@ -1,7 +1,7 @@
 //! Parts of the graph, as a type-5 bundle lists them.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::ops::Range;
 
 use rustc_hash::FxHashSet;
@@ -9,6 +9,7 @@ use rustc_hash::FxHashSet;
 use crate::clock::SeqClock;
 use crate::hash_retention::HashRetention;
 use crate::storage::bundle_next::{ChangeWriter, UsedActors};
+use crate::ChangeHash;
 
 use super::{ChangeGraph, NodeIdx};
 
@@ -47,6 +48,34 @@ impl<H: HashRetention> ChangeGraph<H> {
         };
         members.order = members.sort();
         members
+    }
+
+    /// The changes under `clock` whose hashes a document needs in order to
+    /// extend them, save them and export their fragments.
+    pub(super) fn needed_nodes(&self, clock: &SeqClock) -> BTreeSet<NodeIdx> {
+        let leveled: BTreeSet<NodeIdx> = self
+            .fragment_cache
+            .leveled()
+            .flat_map(|(_, nodes)| nodes.iter().copied())
+            .filter(|n| self.is_covered(*n, clock))
+            .collect();
+        let in_fragments = self.calculate_clock(leveled.clone());
+        let mut needed = leveled;
+        for (actor, nodes) in self.seq_index.iter().enumerate() {
+            let covered =
+                |clock: &SeqClock| clock.get_for_actor(&actor).map_or(0, |seq| seq.get()) as usize;
+            let nodes = &nodes[..covered(clock)];
+            needed.extend(nodes.last());
+            for n in nodes.get(covered(&in_fragments)..).unwrap_or_default() {
+                needed.insert(*n);
+                needed.extend(self.parents(*n));
+            }
+        }
+        needed.extend(
+            self.fragment_cache
+                .pinned_nodes(self, |head| self.is_covered(head, clock)),
+        );
+        needed
     }
 
     pub(crate) fn is_covered(&self, n: NodeIdx, clock: &SeqClock) -> bool {
@@ -275,6 +304,13 @@ impl<'a, H: HashRetention> Members<'a, H> {
                 needed[i] = true;
             }
         }
+        #[cfg(feature = "slow_path_assertions")]
+        {
+            let clock = graph.calculate_clock(self.nodes.iter().copied().collect());
+            let found = std::iter::zip(&self.nodes, &needed);
+            let found: BTreeSet<_> = found.filter(|(_, is)| **is).map(|(n, _)| *n).collect();
+            assert_eq!(found, graph.needed_nodes(&clock));
+        }
         needed
     }
 
@@ -321,4 +357,16 @@ fn node_ranges(nodes: &[NodeIdx]) -> Vec<Range<usize>> {
         }
     }
     ranges
+}
+
+impl<H: HashRetention> ChangeGraph<H> {
+    /// Panics if the hash was freed and is not in `rebuilt`.
+    pub(crate) fn hash_or(
+        &self,
+        node: NodeIdx,
+        rebuilt: &HashMap<NodeIdx, ChangeHash>,
+    ) -> ChangeHash {
+        let kept = self.hashes.get(node);
+        kept.unwrap_or_else(|| rebuilt[&node])
+    }
 }

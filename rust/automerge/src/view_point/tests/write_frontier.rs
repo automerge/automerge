@@ -1,7 +1,7 @@
 use crate::WriteFrontier;
 
-use super::super::ViewPoint;
 use super::{frontier, hash};
+use crate::ViewPoint;
 
 #[test]
 fn from_heads_follows_the_document() {

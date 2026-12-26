@@ -55,12 +55,10 @@ pub(crate) fn encode_history<H: HashRetention>(
         .map(|(i, n)| (i, graph.hash(n)))
         .collect();
     if !signatures.is_empty() {
-        let hashes = members.order().iter().map(|n| graph.hash(*n));
-        named.extend(
-            hashes
-                .enumerate()
-                .filter(|(_, h)| signatures.contains_key(h)),
-        );
+        for (i, n) in members.order().iter().enumerate() {
+            let kept = graph.index_to_hash(n.0 as usize);
+            named.extend(kept.filter(|h| signatures.contains_key(h)).map(|h| (i, h)));
+        }
     }
     named.sort_unstable_by_key(|(i, h)| (!signatures.contains_key(h), *i));
     named.dedup();

@@ -7,7 +7,7 @@ use crate::{
     automerge::view::ReadAt,
     iter::{SpanInternal, SpansInternal},
     transaction::TransactionInner,
-    ObjId as ExId, ReadDoc, TextEncoding,
+    ObjId as ExId, TextEncoding,
 };
 mod myers;
 mod replace;
@@ -469,7 +469,9 @@ fn update_block<H: HashRetention>(
     index: usize,
     new_block: &crate::hydrate::Map,
 ) -> Result<(), crate::error::AutomergeError> {
-    let Some((crate::Value::Object(crate::ObjType::Map), block_id)) = doc.get(obj, index)? else {
+    let Some((crate::Value::Object(crate::ObjType::Map), block_id)) =
+        doc.get_for(obj, index.into(), doc.read_current())?
+    else {
         return Err(crate::error::AutomergeError::InvalidIndex(index));
     };
 

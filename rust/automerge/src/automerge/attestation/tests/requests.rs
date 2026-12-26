@@ -37,7 +37,6 @@ fn inject_applied_change(doc: &mut Automerge, change: &Change, actor: ActorId) {
     doc.put_actor(actor);
     let _ = crate::automerge::history::History::new(
         &mut doc.change_graph,
-        &mut doc.deps,
         &mut doc.authors,
         &doc.ops.actors,
         &doc.visibility,

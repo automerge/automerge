@@ -968,7 +968,7 @@ impl<H: HashRetention> Automerge<H> {
     /// groups). In an unattested document this returns [`Self::get_heads`].
     pub fn published_heads(&self) -> Vec<ChangeHash> {
         let AttestationState::Attested(attested) = &self.attestation else {
-            return self.get_heads();
+            return self.head_hashes();
         };
         self.change_graph.heads_at_clock(&attested.published.clock)
     }

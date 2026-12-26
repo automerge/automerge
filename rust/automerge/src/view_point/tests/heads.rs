@@ -1,5 +1,5 @@
-use super::super::ViewPoint;
 use super::hash;
+use crate::ViewPoint;
 
 #[test]
 fn heads_are_sorted() {

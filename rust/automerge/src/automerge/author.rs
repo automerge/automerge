@@ -21,18 +21,18 @@ use super::visibility::FrontierVisibility;
 /// rebuild or patch emission is needed.
 pub(super) struct AuthorRegistration<'a, H: HashRetention> {
     authors: &'a mut Authors,
-    visibility: &'a mut FrontierVisibility,
+    visibility: &'a mut FrontierVisibility<H::Name>,
     graph: &'a ChangeGraph<H>,
-    policy: &'a WriteFrontier,
+    policy: &'a WriteFrontier<H::Name>,
 }
 
 impl<'a, H: HashRetention> AuthorRegistration<'a, H> {
     /// Borrow the matching registration fields of one document.
     pub(super) fn new(
         authors: &'a mut Authors,
-        visibility: &'a mut FrontierVisibility,
+        visibility: &'a mut FrontierVisibility<H::Name>,
         graph: &'a ChangeGraph<H>,
-        policy: &'a WriteFrontier,
+        policy: &'a WriteFrontier<H::Name>,
     ) -> Self {
         Self {
             authors,

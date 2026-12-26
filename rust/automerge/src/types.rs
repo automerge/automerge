@@ -710,6 +710,12 @@ impl ChangeHash {
     }
 
     pub(crate) fn fragment_level(&self) -> usize {
+        #[cfg(test)]
+        if let Some(bits) = small_fragments::bits_per_level() {
+            let zeros = self.0.iter().take_while(|b| **b == 0).count();
+            let partial = self.0.get(zeros).map_or(0, |b| b.leading_zeros());
+            return (zeros * 8 + partial as usize) / bits;
+        }
         self.0.iter().take_while(|&&b| b == 0).count()
     }
 }
@@ -780,6 +786,36 @@ impl From<Prop> for wasm_bindgen::JsValue {
         match prop {
             Prop::Map(key) => key.into(),
             Prop::Seq(index) => (index as f64).into(),
+        }
+    }
+}
+
+/// Lets a test have deep fragment hierarchies without a long history.
+#[cfg(test)]
+pub(crate) mod small_fragments {
+    use std::cell::Cell;
+
+    thread_local!(static BITS: Cell<Option<usize>> = const { Cell::new(None) });
+
+    pub(super) fn bits_per_level() -> Option<usize> {
+        BITS.get()
+    }
+
+    /// Until dropped, hashes on this thread gain a level for every `bits`
+    /// leading zero bits, rather than for every byte.
+    #[must_use]
+    pub(crate) struct SmallFragments(());
+
+    impl SmallFragments {
+        pub(crate) fn new(bits: usize) -> Self {
+            BITS.set(Some(bits));
+            Self(())
+        }
+    }
+
+    impl Drop for SmallFragments {
+        fn drop(&mut self) {
+            BITS.set(None);
         }
     }
 }

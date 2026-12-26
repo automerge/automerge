@@ -2,11 +2,11 @@ use crate::ChangeHash;
 
 /// The result of a successful, and committed, transaction.
 #[derive(Debug)]
-pub struct Success<O> {
+pub struct Success<O, N = ChangeHash> {
     /// The result of the transaction.
     pub result: O,
-    /// The hash of the change, will be `None` if the transaction did not create any operations
-    pub hash: Option<ChangeHash>,
+    /// What names the change; `None` if the transaction made no operations.
+    pub hash: Option<N>,
 }
 
 /// The result of a failed, and rolled back, transaction.

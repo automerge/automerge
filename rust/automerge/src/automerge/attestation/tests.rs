@@ -420,7 +420,6 @@ fn signing_requests_omit_an_injected_non_local_change_with_the_local_author() {
     doc.put_actor(ActorId::from([9]));
     let _ = crate::automerge::history::History::new(
         &mut doc.change_graph,
-        &mut doc.deps,
         &mut doc.authors,
         &doc.ops.actors,
         &doc.visibility,
@@ -464,7 +463,6 @@ fn a_local_commit_depending_on_injected_history_is_requested_but_never_publishes
     doc.put_actor(ActorId::from([9]));
     let _ = crate::automerge::history::History::new(
         &mut doc.change_graph,
-        &mut doc.deps,
         &mut doc.authors,
         &doc.ops.actors,
         &doc.visibility,

@@ -1059,7 +1059,7 @@ mod tests {
 
     fn assert_builders_match(doc: &Automerge) {
         let bytes = doc.save();
-        let reloaded = Automerge::load(&bytes).unwrap();
+        let reloaded = crate::Automerge::load(&bytes).unwrap();
         let op_set = reloaded.ops();
 
         let mut by_ops = op_set.index_builder();
@@ -1169,7 +1169,7 @@ mod tests {
              7f0000017f0100017f007f0174000101017e04007e00060200",
         )
         .unwrap();
-        let doc = Automerge::load(&bytes).unwrap();
+        let doc = crate::Automerge::load(&bytes).unwrap();
         let (_, text) = doc.get(ROOT, "t").unwrap().unwrap();
         assert_eq!(doc.length(&text), 1);
         assert_builders_match(&doc);

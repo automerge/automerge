@@ -11,8 +11,8 @@ use super::{CommitOptions, TransactionArgs, TransactionInner};
 pub struct Transaction<'a, H: HashRetention> {
     // this is an option so that we can take it during commit and rollback to prevent it being
     // rolled back during drop.
-    inner: Option<TransactionInner>,
-    doc: &'a mut Automerge<H>,
+    pub(crate) inner: Option<TransactionInner>,
+    pub(crate) doc: &'a mut Automerge<H>,
 }
 
 impl<'a, H: HashRetention> Transaction<'a, H> {
@@ -22,7 +22,9 @@ impl<'a, H: HashRetention> Transaction<'a, H> {
             doc,
         }
     }
+}
 
+impl Transaction<'_, Full> {
     /// Get the hash of the change that contains the given opid.
     ///
     /// Returns none if the opid:
@@ -50,13 +52,13 @@ impl<'a, H: HashRetention> Transaction<'a, H> {
 
 impl<H: HashRetention> Transaction<'_, H> {
     /// Get the heads of the document before this transaction was started.
-    pub fn get_heads(&self) -> Vec<ChangeHash> {
+    pub fn get_heads(&self) -> Vec<H::Name> {
         self.doc.get_heads()
     }
 
     /// Commit the operations performed in this transaction, returning the hashes corresponding to
     /// the new heads.
-    pub fn commit(mut self) -> Option<ChangeHash> {
+    pub fn commit(mut self) -> Option<H::Name> {
         let tx = self.inner.take().unwrap();
         super::commit_transaction(tx, self.doc, CommitOptions::default())
     }
@@ -77,7 +79,7 @@ impl<H: HashRetention> Transaction<'_, H> {
     /// i64;
     /// tx.commit_with(CommitOptions::default().with_message("Create todos list").with_time(now));
     /// ```
-    pub fn commit_with(mut self, options: CommitOptions) -> Option<ChangeHash> {
+    pub fn commit_with(mut self, options: CommitOptions) -> Option<H::Name> {
         let tx = self.inner.take().unwrap();
         super::commit_transaction(tx, self.doc, options)
     }
@@ -88,7 +90,7 @@ impl<H: HashRetention> Transaction<'_, H> {
         self.inner.take().unwrap().rollback(self.doc)
     }
 
-    fn do_tx<F, O>(&mut self, f: F) -> O
+    pub(crate) fn do_tx<F, O>(&mut self, f: F) -> O
     where
         F: FnOnce(&mut TransactionInner, &mut Automerge<H>) -> O,
     {
@@ -96,7 +98,10 @@ impl<H: HashRetention> Transaction<'_, H> {
         f(tx, self.doc)
     }
 
-    fn get_scope(&self, at: Option<&crate::ViewPoint>) -> view::ReadAt<'_> {
+    pub(crate) fn get_scope(
+        &self,
+        at: Option<&crate::view_point::ViewPoint<H::Name>>,
+    ) -> view::ReadAt<'_> {
         super::get_scope(self.doc, self.inner.as_ref(), at)
     }
 

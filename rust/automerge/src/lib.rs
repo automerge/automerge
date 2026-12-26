@@ -264,6 +264,7 @@ mod automerge;
 mod autoserde;
 mod change;
 mod change_graph;
+mod change_id;
 mod clock;
 mod columnar;
 mod config;
@@ -280,6 +281,7 @@ pub use iter::Span;
 #[doc(hidden)]
 pub mod legacy;
 pub mod marks;
+pub mod next;
 pub mod op_set2;
 pub mod patches;
 mod read;
@@ -311,6 +313,7 @@ pub use change::ParsedChange;
 pub use change::{Change, LoadError as LoadChangeError};
 #[doc(hidden)]
 pub use change_graph::{Fragment, InvalidFragmentBytes};
+use change_id::ChangeId;
 pub use config::{Config, ForkOptions};
 pub use cursor::{Cursor, CursorPosition, MoveCursor, OpCursor};
 pub use error::InvalidActorId;
@@ -331,8 +334,6 @@ pub use text_value::ConcreteTextValue;
 pub use transaction::BlockOrText;
 pub use types::{ActorId, ChangeHash, ObjType, OpType, ParseChangeHashError, Prop, TextEncoding};
 pub use value::{ScalarValue, Value};
-pub use view_point::ViewPoint;
-pub use write_frontier::WriteFrontier;
 
 /// An automerge document which does not manage transactions for you.
 ///
@@ -468,6 +469,49 @@ pub type Automerge = automerge::Automerge<hash_retention::Full>;
 ///
 /// See the ["Authors and Actors"](`Automerge#authors-and-actors`) docs.
 pub type AutoCommit = autocommit::AutoCommit<hash_retention::Full>;
+
+/// A position from which a document is read.
+///
+/// A [`ViewPoint`] can be used as a snapshot of a document to perform
+/// historical reads or see the difference between two snapshots.
+///
+/// # Heads
+///
+/// The heads of a [`ViewPoint`] are a set of `ChangeHash` values that are
+/// unique and sorted.
+///
+/// They allow read operations to scope the change graph to causally dependent
+/// changes of the provided `ChangeHash` values.
+///
+/// The [`Default`] view point has no heads, i.e. it is the empty document.
+///
+/// # Write-frontier
+///
+/// A [`ViewPoint`], by default, will follow any document's [`WriteFrontier`].
+///
+/// A [`ViewPoint`] can have a write-frontier through a few ways:
+///   1. By using [`ViewPoint::with_write_frontier`],
+///   2. By getting a [`ViewPoint`] from [`Automerge::view_point`], which
+///      returns the view point with the document's current write-frontier, and
+///   3. By supplying a view point to [`Automerge::view_at`], which will modify
+///      the view point if it is defaulting to follow the document's
+///      write-frontier.
+///
+/// [`Automerge::view_point`]: crate::Automerge::view_point
+/// [`Automerge::view_at`]: crate::Automerge::view_at
+pub type ViewPoint = view_point::ViewPoint<ChangeHash>;
+
+/// A record of write-frontiers for a set of [`Author`]s.
+///
+/// A frontier is a set of heads, i.e. [`Vec<ChangeHash>`], ensured to be sorted
+/// and unique. A write-frontier is then an inclusive bound at which the
+/// Automerge document will materialize for the given author. Any changes after
+/// this frontier will be considered invisible.
+///
+/// Each author is uniquely masked, and the heads are the inclusive bounds at
+/// which the Automerge document will materialize for this author. Any changes
+/// after these changes will be considered invisible.
+pub type WriteFrontier = write_frontier::WriteFrontier<ChangeHash>;
 
 /// The object ID for the root map of a document
 pub const ROOT: ObjId = ObjId::Root;

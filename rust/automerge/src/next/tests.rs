@@ -1,0 +1,312 @@
+use std::collections::{BTreeSet, HashMap};
+
+use super::{transaction::Transactable as _, AutoCommit, Automerge, ChangeId, ReadDoc as _};
+use crate::marks::{ExpandMark, Mark};
+use crate::transaction::CommitOptions;
+use crate::types::small_fragments::SmallFragments;
+use crate::{
+    ActorId, AutomergeError, Change, ChangeHash, Config, ObjId, ObjType, Patch, SaveFormat,
+    SaveOptions, Value, ROOT,
+};
+
+mod cluster;
+
+fn actor(n: usize) -> ActorId {
+    ActorId::from(vec![n as u8 + 1; 4])
+}
+
+fn untimed() -> CommitOptions {
+    CommitOptions::default().with_time(0)
+}
+
+#[allow(deprecated)]
+fn doc(n: usize) -> AutoCommit {
+    AutoCommit::new().with_actor(actor(n)).unwrap()
+}
+
+const LONG: usize = 200;
+
+/// `n` more changes, returning the id of each.
+fn commit(doc: &mut AutoCommit, n: usize) -> Vec<ChangeId> {
+    let commit = |_| {
+        let n = doc.document().change_graph.len();
+        doc.put(ROOT, "n", n as i64).unwrap();
+        doc.commit_with(untimed()).unwrap()
+    };
+    (0..n).map(commit).collect()
+}
+
+fn freed(doc: &mut AutoCommit) -> usize {
+    doc.document().change_graph.unhashed_nodes().count()
+}
+
+fn unknown_id() -> ChangeId {
+    ChangeId::from_parts(actor(100), 7.try_into().unwrap())
+}
+
+macro_rules! assert_invalid_id {
+    ($($call:expr),* $(,)?) => {
+        $(assert!(
+            matches!($call, Err(AutomergeError::InvalidChangeId(id)) if id == unknown_id()),
+            stringify!($call)
+        );)*
+    };
+}
+
+#[test]
+fn a_change_the_document_lacks_is_an_error() {
+    let mut doc = doc(0);
+    let known = commit(&mut doc, 3);
+    let at = [known[1].clone(), unknown_id()];
+
+    assert_invalid_id!(
+        doc.keys_at(ROOT, &at).map(|_| ()),
+        doc.values_at(ROOT, &at).map(|_| ()),
+        doc.iter_at(ROOT, Some((&at).into())).map(|_| ()),
+        doc.map_range_at(ROOT, .., &at).map(|_| ()),
+        doc.list_range_at(ROOT, .., &at).map(|_| ()),
+        doc.length_at(ROOT, &at),
+        doc.get_at(ROOT, "n", &at).map(|_| ()),
+        doc.get_all_at(ROOT, "n", &at).map(|_| ()),
+        doc.parents_at(ROOT, &at).map(|_| ()),
+        doc.hydrate(ROOT, Some((&at).into())),
+        doc.get_missing_deps(&at),
+        doc.get_changes(&at),
+        doc.save_after(&at),
+        doc.fork_at(&at).map(|_| ()),
+        doc.isolate(&at),
+        doc.diff(&at, &known),
+        doc.diff(&known, &at),
+        doc.diff_obj(&ROOT, &at, &known, true),
+        doc.change_ids_to_hashes(&at),
+        doc.doc.transaction_at(&at).map(|_| ()),
+    );
+    assert!(!doc.has_change_id(&unknown_id()));
+    assert_eq!(doc.get_change_by_id(&unknown_id()), None);
+    assert_eq!(doc.change_id_to_hash(&unknown_id()), None);
+    assert_eq!(doc.hash_to_change_id(&ChangeHash([7; 32])), None);
+    assert_eq!(doc.get_heads(), known[2..]);
+}
+
+#[test]
+fn a_failed_owned_transaction_returns_the_document() {
+    let mut doc = doc(0);
+    commit(&mut doc, 3);
+    let heads = doc.get_heads();
+    let error = doc.doc.into_transaction(Some(&[unknown_id()])).unwrap_err();
+    assert!(matches!(error.error(), AutomergeError::InvalidChangeId(_)));
+    assert_eq!(error.into_document().get_heads(), heads);
+}
+
+#[test]
+fn history_is_still_readable_once_its_hashes_are_freed() {
+    let _small = SmallFragments::new(3);
+    let mut next = doc(0);
+    let ids = commit(&mut next, LONG);
+    assert!(freed(&mut next) > LONG / 2);
+
+    let audit = next.clone().into_audit().unwrap();
+    let changes = audit.doc.get_changes(&[]);
+    let metas = audit.doc.get_changes_meta(&[]);
+    assert_eq!(next.get_changes_meta(&[]).unwrap(), metas);
+    for (i, (id, change)) in ids.iter().zip(&changes).enumerate() {
+        let (value, _) = next.get_at(ROOT, "n", [id.clone()]).unwrap().unwrap();
+        assert_eq!(value.as_i64(), Some(i as i64));
+        assert_eq!(next.get_change_by_id(id).as_ref(), Some(change));
+        assert_eq!(next.change_id_to_hash(id), Some(change.hash()));
+        assert_eq!(next.get_change_meta_by_id(id).as_ref(), Some(&metas[i]));
+        assert_eq!(next.hash_to_change_id(&change.hash()).as_ref(), Some(id));
+        assert_eq!(
+            next.get_change_by_hash(&change.hash()).as_ref(),
+            Some(change)
+        );
+    }
+    let hashes: Vec<_> = changes.iter().map(Change::hash).collect();
+    assert_eq!(next.change_ids_to_hashes(&ids).unwrap(), hashes);
+    assert_eq!(next.hashes_to_change_ids(&hashes).unwrap(), ids);
+    assert_eq!(next.get_changes(&ids[49..50]).unwrap(), changes[50..]);
+    assert_eq!(next.get_last_local_change().as_ref(), changes.last());
+}
+
+#[test]
+fn hashes_freed_after_one_was_looked_up_are_found() {
+    let _small = SmallFragments::new(3);
+    let mut next = doc(0);
+    for _ in 0..3 {
+        commit(&mut next, LONG);
+        assert_eq!(next.hash_to_change_id(&ChangeHash([7; 32])), None);
+        let ids = next.get_changes_meta(&[]).unwrap();
+        let ids: Vec<_> = ids.iter().map(|c| (c.hash, c.seq)).collect();
+        for (hash, seq) in ids {
+            assert_eq!(next.hash_to_change_id(&hash).map(|id| id.seq()), Some(seq));
+        }
+    }
+}
+
+#[test]
+fn converting_keeps_the_cursors_isolation_and_write_frontier() {
+    let _small = SmallFragments::new(3);
+    let author = crate::Author::from(vec![9; 4]);
+    let mut next = doc(0);
+    let ids = commit(&mut next, LONG);
+    next.save();
+    next.update_diff_cursor();
+    commit(&mut next, 3);
+    next.mask_author(author.clone(), &ids[40..41]);
+    next.isolate(&ids[20..21]).unwrap();
+
+    let mut audit = next.clone().into_audit().unwrap();
+    assert!(audit.doc.change_graph.keeps_every_hash());
+    let isolated = audit.get_heads();
+    assert_eq!(isolated, next.change_ids_to_hashes(&ids[20..21]).unwrap());
+
+    let mut again = audit.clone().into_next().unwrap();
+    assert!(freed(&mut again) > LONG / 2);
+    assert_eq!(again.get_heads(), ids[20..21]);
+    assert_eq!(again.diff_cursor(), next.diff_cursor());
+    assert_eq!(
+        again.doc.get_write_frontier()[&author],
+        ids[40..41].to_vec()
+    );
+    let patches = next.diff_incremental();
+    assert_eq!(audit.diff_incremental(), patches);
+    assert_eq!(again.diff_incremental(), patches);
+    let saved = next.save_incremental();
+    assert_eq!(audit.save_incremental(), saved);
+    assert_eq!(again.save_incremental(), saved);
+}
+
+#[test]
+fn converting_with_a_boundary_the_document_lacks_returns_the_document() {
+    let author = crate::Author::from(vec![9; 4]);
+    let mut next = doc(0);
+    commit(&mut next, 3);
+    let mut audit = next.clone().into_audit().unwrap();
+
+    audit.mask_author(author.clone(), &[ChangeHash([7; 32])]);
+    let error = audit.clone().into_next().unwrap_err();
+    assert!(matches!(error.error(), AutomergeError::InvalidHash(_)));
+    let mut returned = error.into_document();
+    assert_eq!(returned.get_heads(), audit.get_heads());
+    assert!(returned.is_author_masked(&author));
+
+    next.mask_author(author, &[unknown_id()]);
+    let error = next.clone().into_audit().unwrap_err();
+    assert!(matches!(error.error(), AutomergeError::InvalidChangeId(_)));
+    assert_eq!(error.into_document().get_heads(), next.get_heads());
+}
+
+#[test]
+fn merging_two_histories_of_one_actor_is_an_error() {
+    let _small = SmallFragments::new(3);
+    let mut base = doc(0);
+    commit(&mut base, LONG);
+    for (ours, theirs) in [(1, 1), (1, 60), (60, 1), (60, 60)] {
+        let mut a = base.clone();
+        let mut b = base.clone();
+        a.put(ROOT, "from", "a").unwrap();
+        a.commit_with(untimed());
+        commit(&mut a, ours);
+        b.put(ROOT, "from", "b").unwrap();
+        b.commit_with(untimed());
+        commit(&mut b, theirs);
+        // Something for `a` to fetch whose history includes `b`'s change.
+        b.set_actor_for_test(actor(1));
+        commit(&mut b, 1);
+        let heads = a.get_heads();
+        let error = a.merge(&mut b).unwrap_err();
+        assert!(
+            matches!(&error, AutomergeError::DuplicateSeqNumber(_, id) if *id == actor(0)),
+            "{ours} {theirs}: {error:?}"
+        );
+        assert_eq!(a.get_heads(), heads);
+    }
+}
+
+/// `b` stopped at the change both made, so none of its other changes names it.
+#[test]
+fn merging_a_shorter_history_of_one_actor_is_an_error() {
+    let _small = SmallFragments::new(3);
+    let mut a = doc(0);
+    commit(&mut a, LONG);
+    let mut b = a.clone();
+    for (doc, from) in [(&mut a, "a"), (&mut b, "b")] {
+        doc.put(ROOT, "from", from).unwrap();
+        doc.commit_with(untimed());
+    }
+    commit(&mut a, 60);
+    let error = a.merge(&mut b).unwrap_err();
+    assert!(matches!(error, AutomergeError::DuplicateSeqNumber(201, _)));
+}
+
+#[test]
+fn a_dep_that_never_comes_rebuilds_the_hashes_once() {
+    let _small = SmallFragments::new(3);
+    let mut a = doc(0);
+    commit(&mut a, LONG);
+    let mut b = a.fork().with_actor_for_test(actor(1));
+    let ids = commit(&mut b, 6);
+    let changes: Vec<_> = ids
+        .iter()
+        .map(|id| b.get_change_by_id(id).unwrap())
+        .collect();
+    assert!(freed(&mut a) > 0);
+    for change in changes[1..].iter().rev() {
+        a.apply_changes([change.clone()]).unwrap();
+        assert_eq!(freed(&mut a), 0);
+    }
+    a.apply_changes([changes[0].clone()]).unwrap();
+    assert_eq!(a.get_heads(), b.get_heads());
+    commit(&mut a, 20);
+    assert!(freed(&mut a) > 0);
+
+    // one it has already needs no lookup of its deps
+    let old = b.get_changes(&[]).unwrap().remove(50);
+    let before = freed(&mut a);
+    a.apply_changes([old]).unwrap();
+    assert!(freed(&mut a) + 1 >= before);
+}
+
+impl AutoCommit {
+    fn with_actor_for_test(mut self, actor: ActorId) -> Self {
+        self.set_actor_for_test(actor);
+        self
+    }
+
+    #[allow(deprecated)]
+    fn set_actor_for_test(&mut self, actor: ActorId) {
+        self.set_actor(actor).unwrap();
+    }
+}
+
+#[test]
+fn an_attested_document_keeps_every_hash() {
+    let _small = SmallFragments::new(3);
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let author = crate::Author::from(key.verifying_key().to_bytes().to_vec());
+    let mut next = AutoCommit::from_config(Config::default().attested(author).unwrap());
+    commit(&mut next, LONG);
+    assert_eq!(freed(&mut next), 0);
+    let audit = next.clone().into_audit().unwrap();
+    assert_eq!(freed(&mut audit.into_next().unwrap()), 0);
+}
+
+#[test]
+fn an_empty_document_saves_and_loads() {
+    let saved = AutoCommit::new().save();
+    assert!(Automerge::load(&saved).unwrap().is_empty());
+}
+
+#[test]
+fn a_pending_boundary_resolves_when_its_change_arrives() {
+    let _small = SmallFragments::new(3);
+    let author = crate::Author::from(vec![9; 4]);
+    let mut source = AutoCommit::from_config(Config::default().author(Some(author.clone())));
+    let ids = commit(&mut source, 60);
+
+    let mut masked = AutoCommit::new();
+    masked.mask_author(author, &ids[29..30]);
+    masked.merge(&mut source).unwrap();
+    let (value, _) = masked.get(ROOT, "n").unwrap().unwrap();
+    assert_eq!(value.as_i64(), Some(29));
+}

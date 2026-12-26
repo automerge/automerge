@@ -23,7 +23,7 @@ pub(super) struct ActorMaintenance<'a, H: HashRetention> {
     graph: &'a mut ChangeGraph<H>,
     local_actor: &'a mut Actor,
     authors: &'a mut Authors,
-    visibility: &'a mut FrontierVisibility,
+    visibility: &'a mut FrontierVisibility<H::Name>,
     attestation: &'a mut AttestationState,
 }
 
@@ -34,7 +34,7 @@ impl<'a, H: HashRetention> ActorMaintenance<'a, H> {
         graph: &'a mut ChangeGraph<H>,
         local_actor: &'a mut Actor,
         authors: &'a mut Authors,
-        visibility: &'a mut FrontierVisibility,
+        visibility: &'a mut FrontierVisibility<H::Name>,
         attestation: &'a mut AttestationState,
     ) -> Self {
         Self {

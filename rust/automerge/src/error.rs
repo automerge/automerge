@@ -47,6 +47,8 @@ pub enum AutomergeError {
     InvalidActorId(String),
     #[error("invalid actor index `{0}`")]
     InvalidActorIndex(usize),
+    #[error("the document does not have change {0}")]
+    InvalidChangeId(crate::change_id::ChangeId),
     #[error(transparent)]
     InvalidChangeHashBytes(#[from] InvalidChangeHashSlice),
     #[error("invalid UTF-8 character at {0}")]

@@ -2,6 +2,7 @@
 
 use crate::hash_retention::HashRetention;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 use super::view::Mask;
 use crate::actor::{ActorRemoval, ActorShift, ActorTable};
@@ -14,14 +15,14 @@ use crate::ChangeHash;
 
 /// The visibility derived from a write-frontier policy.
 #[derive(Clone, Debug)]
-pub(super) struct FrontierVisibility {
+pub(super) struct FrontierVisibility<N = ChangeHash> {
     /// When `mask` is `None`, this implies that there is no write-frontier.
     pub(super) mask: Option<Mask>,
-    /// Boundary hashes referenced by the policy and absent from the graph.
-    pub(super) pending: HashSet<ChangeHash>,
+    /// Boundaries referenced by the policy and absent from the graph.
+    pub(super) pending: HashSet<N>,
 }
 
-impl FrontierVisibility {
+impl<N: Ord + Hash + Clone> FrontierVisibility<N> {
     /// Derive the visibility for `policy` over the document's graph and
     /// authors. For each author and heads pair in the policy:
     ///
@@ -33,14 +34,14 @@ impl FrontierVisibility {
     ///   any known head, i.e. it has no visible ops.
     /// - Actors of unmasked authors are unrestricted.
     #[inline(never)]
-    pub(super) fn new<H: HashRetention>(
-        policy: &WriteFrontier,
+    pub(super) fn new<H: HashRetention<Name = N>>(
+        policy: &WriteFrontier<N>,
         graph: &ChangeGraph<H>,
         authors: &Authors,
         actors: &ActorTable,
-    ) -> FrontierVisibility {
+    ) -> Self {
         if policy.is_empty() {
-            return FrontierVisibility {
+            return Self {
                 mask: None,
                 pending: HashSet::new(),
             };
@@ -50,13 +51,17 @@ impl FrontierVisibility {
         // Authors are commonly bounded at the same heads ("revoke these
         // authors as of now"), and the clock at a set of heads is a graph
         // traversal, so compute each distinct set once.
-        let mut clocks: HashMap<&[ChangeHash], SeqClock> = HashMap::new();
+        let mut clocks: HashMap<&[N], SeqClock> = HashMap::new();
         for (author, heads) in policy.get_write_frontier() {
-            pending.extend(graph.missing_hashes(heads));
-            // Unknown heads are ignored by the graph's clock traversal.
+            pending.extend(
+                heads
+                    .iter()
+                    .filter(|head| H::find(graph, actors, head).is_none())
+                    .cloned(),
+            );
             let clock = clocks
                 .entry(heads.as_slice())
-                .or_insert_with(|| graph.seq_clock_for_heads(heads));
+                .or_insert_with(|| graph.calculate_clock(graph.nodes_named(heads, actors)));
             for actor in authors.get_actors_for_author(author) {
                 bounds[actor] = match clock.get_for_actor(&actor) {
                     // A seq the graph handed out always names a change, so
@@ -69,7 +74,7 @@ impl FrontierVisibility {
             }
         }
         let mask = Mask::new(Clock::from_actor_fn(actors, |actor| bounds[actor]));
-        FrontierVisibility {
+        Self {
             mask: Some(mask),
             pending,
         }
@@ -80,14 +85,14 @@ impl FrontierVisibility {
     /// Derive using [`FrontierVisibility::new`] and replace both the mask and
     /// pending boundary hashes, even when the mask compares equal. The return
     /// value concerns only the mask, not pending-boundary bookkeeping.
-    pub(super) fn refresh<H: HashRetention>(
+    pub(super) fn refresh<H: HashRetention<Name = N>>(
         &mut self,
-        policy: &WriteFrontier,
+        policy: &WriteFrontier<N>,
         graph: &ChangeGraph<H>,
         authors: &Authors,
         actors: &ActorTable,
     ) -> bool {
-        let new = FrontierVisibility::new(policy, graph, authors, actors);
+        let new = Self::new(policy, graph, authors, actors);
         let changed = self.mask() != new.mask();
         *self = new;
         changed
@@ -121,8 +126,8 @@ impl FrontierVisibility {
         }
     }
 
-    pub(super) fn is_pending(&self, hash: &ChangeHash) -> bool {
-        self.pending.contains(hash)
+    pub(super) fn is_pending(&self, name: &N) -> bool {
+        self.pending.contains(name)
     }
 }
 

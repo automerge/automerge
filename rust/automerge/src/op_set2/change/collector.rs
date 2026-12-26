@@ -1,7 +1,7 @@
 use crate::hash_retention::HashRetention;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::num::NonZero;
@@ -14,7 +14,7 @@ use super::{ActorMapper, ChangeOpsColumns};
 
 use crate::actor::ActorTable;
 use crate::author::Authors;
-use crate::change_graph::{ChangeGraph, ChangeGraphCols};
+use crate::change_graph::{ChangeGraph, ChangeGraphCols, NodeIdx};
 use crate::error::AutomergeError;
 use crate::op_set2::change::{write_change_ops, GetHash};
 use crate::op_set2::op_set::MarkOrderValidator;
@@ -842,13 +842,12 @@ impl<'a> ChangeCollector<'a> {
     }
 
     #[inline(never)]
-    pub(crate) fn exclude_hashes_meta<H: HashRetention>(
+    pub(crate) fn describe(
         op_set: &'a OpSet,
-        change_graph: &'a ChangeGraph<H>,
         authors: &'a Authors,
-        have_deps: &[ChangeHash],
+        changes: Vec<BuildChangeMetadata<'a>>,
+        hash: &dyn Fn(NodeIdx) -> ChangeHash,
     ) -> Vec<ChangeMetadata<'a>> {
-        let changes = change_graph.get_build_metadata_clock(have_deps);
         changes
             .into_iter()
             .map(|c| ChangeMetadata {
@@ -859,47 +858,11 @@ impl<'a> ChangeCollector<'a> {
                 max_op: c.max_op,
                 timestamp: c.timestamp,
                 message: c.message,
-                deps: c
-                    .deps
-                    .iter()
-                    .filter_map(|n| change_graph.index_to_hash(*n as usize))
-                    .collect(),
-                hash: change_graph.index_to_hash(c.builder).unwrap(),
+                deps: c.deps.iter().map(|n| hash(NodeIdx(*n as u32))).collect(),
+                hash: hash(NodeIdx(c.builder as u32)),
                 extra: c.extra,
             })
             .collect()
-    }
-
-    #[inline(never)]
-    pub(crate) fn meta_for_hashes<H: HashRetention, I>(
-        op_set: &'a OpSet,
-        change_graph: &'a ChangeGraph<H>,
-        authors: &'a Authors,
-        hashes: I,
-    ) -> Result<Vec<ChangeMetadata<'a>>, AutomergeError>
-    where
-        I: IntoIterator<Item = ChangeHash>,
-    {
-        let changes = change_graph.get_build_metadata(hashes)?;
-        Ok(changes
-            .into_iter()
-            .map(|c| ChangeMetadata {
-                actor: Cow::Borrowed(&op_set.actors[c.actor]),
-                author: authors.get_author_for_actor(c.actor),
-                seq: c.seq,
-                start_op: c.start_op,
-                max_op: c.max_op,
-                timestamp: c.timestamp,
-                message: c.message,
-                deps: c
-                    .deps
-                    .iter()
-                    .filter_map(|n| change_graph.index_to_hash(*n as usize))
-                    .collect(),
-                hash: change_graph.index_to_hash(c.builder).unwrap(),
-                extra: c.extra,
-            })
-            .collect())
     }
 
     pub(crate) fn for_hashes<H: HashRetention, I>(
@@ -912,6 +875,23 @@ impl<'a> ChangeCollector<'a> {
     {
         let changes = change_graph.get_build_metadata(hashes)?;
         Ok(Self::from_build_meta(op_set, change_graph, changes))
+    }
+
+    pub(crate) fn for_nodes<H: HashRetention>(
+        op_set: &'a OpSet,
+        change_graph: &'a ChangeGraph<H>,
+        nodes: &BTreeSet<NodeIdx>,
+    ) -> Vec<(NodeIdx, Change)> {
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        let all = change_graph.with_unhashed_ancestors(nodes.iter().copied());
+        let metadata = change_graph.get_build_metadata_for_indexes(all.iter().copied());
+        let changes = Self::from_build_meta_inner(op_set, change_graph, metadata);
+        all.into_iter()
+            .zip(changes)
+            .filter(|(node, _)| nodes.contains(node))
+            .collect()
     }
 
     #[inline(never)]
@@ -1086,6 +1066,10 @@ impl<'a> ChangeCollector<'a> {
         self.take_error()?;
 
         let mut changes = Vec::with_capacity(self.changes.len());
+        let mut hashes = GraphHashes {
+            graph,
+            freed: HashMap::new(),
+        };
 
         for change in self.changes.into_iter() {
             let actor = change.actor;
@@ -1094,9 +1078,15 @@ impl<'a> ChangeCollector<'a> {
                 return Err(Error::MissingActor);
             }
 
-            let change = self.builders[change.builder].finish(&change, graph, &mut self.mapper)?;
+            let node = graph.node_at(actor, change.seq);
+            let change =
+                self.builders[change.builder].finish(&change, &hashes, &mut self.mapper)?;
+            let change = Change::new(change);
 
-            changes.push(Change::new(change))
+            if let Some(node) = node.filter(|n| graph.index_to_hash(n.0 as usize).is_none()) {
+                hashes.freed.insert(node.0 as usize, change.hash());
+            }
+            changes.push(change)
         }
 
         Ok(changes)
@@ -1143,6 +1133,19 @@ impl<'a> ChangeCollector<'a> {
         self.advance(true);
         self.take_error()?;
         Ok(self.hashing.expect("the changes were hashed").collected)
+    }
+}
+
+struct GraphHashes<'a, H: HashRetention> {
+    graph: &'a ChangeGraph<H>,
+    freed: HashMap<usize, ChangeHash>,
+}
+
+impl<H: HashRetention> GetHash for GraphHashes<'_, H> {
+    fn get_hash(&self, index: usize) -> Option<ChangeHash> {
+        self.graph
+            .index_to_hash(index)
+            .or_else(|| self.freed.get(&index).copied())
     }
 }
 

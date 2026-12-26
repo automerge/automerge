@@ -12,8 +12,8 @@ pub struct OwnedTransaction<H: HashRetention> {
     // This is always `Some` — it's `Option` only because the shared `impl_transactable_for_tx!`
     // macro (also used by `Transaction<'a>`, which needs `Option` for its `Drop` impl) accesses
     // `self.inner` directly and expects it to be an Option<TransactionInner>
-    inner: Option<TransactionInner>,
-    doc: Automerge<H>,
+    pub(crate) inner: Option<TransactionInner>,
+    pub(crate) doc: Automerge<H>,
 }
 
 // Compile-time assertion that OwnedTransaction is Send.
@@ -24,16 +24,7 @@ const _: () = {
     }
 };
 
-impl<H: HashRetention> OwnedTransaction<H> {
-    /// Create a new transaction, consuming the document.
-    pub(crate) fn new(mut doc: Automerge<H>, heads: Option<&[ChangeHash]>) -> Self {
-        let args = doc.transaction_args(heads);
-        Self {
-            inner: Some(TransactionInner::new(args)),
-            doc,
-        }
-    }
-
+impl OwnedTransaction<Full> {
     /// Get the hash of the change that contains the given opid.
     ///
     /// Returns none if the opid:
@@ -43,21 +34,32 @@ impl<H: HashRetention> OwnedTransaction<H> {
     pub fn hash_for_opid(&self, opid: &ExId) -> Option<ChangeHash> {
         self.doc.hash_for_opid(opid)
     }
+}
+
+impl<H: HashRetention> OwnedTransaction<H> {
+    /// Create a new transaction, consuming the document.
+    pub(crate) fn new(mut doc: Automerge<H>, heads: Option<&[H::Name]>) -> Self {
+        let args = doc.transaction_args(heads);
+        Self {
+            inner: Some(TransactionInner::new(args)),
+            doc,
+        }
+    }
 
     /// Get the heads of the document before this transaction was started.
-    pub fn get_heads(&self) -> Vec<ChangeHash> {
+    pub fn get_heads(&self) -> Vec<H::Name> {
         self.doc.get_heads()
     }
 
     /// Commit the transaction, returning the document and commit hash.
-    pub fn commit(mut self) -> (Automerge<H>, Option<ChangeHash>) {
+    pub fn commit(mut self) -> (Automerge<H>, Option<H::Name>) {
         let tx = self.inner.take().unwrap();
         let hash = super::commit_transaction(tx, &mut self.doc, CommitOptions::default());
         (self.doc, hash)
     }
 
     /// Commit with options.
-    pub fn commit_with(mut self, options: CommitOptions) -> (Automerge<H>, Option<ChangeHash>) {
+    pub fn commit_with(mut self, options: CommitOptions) -> (Automerge<H>, Option<H::Name>) {
         let tx = self.inner.take().unwrap();
         let hash = super::commit_transaction(tx, &mut self.doc, options);
         (self.doc, hash)
@@ -69,7 +71,7 @@ impl<H: HashRetention> OwnedTransaction<H> {
         (self.doc, cancelled)
     }
 
-    fn do_tx<F, O>(&mut self, f: F) -> O
+    pub(crate) fn do_tx<F, O>(&mut self, f: F) -> O
     where
         F: FnOnce(&mut TransactionInner, &mut Automerge<H>) -> O,
     {
@@ -77,7 +79,10 @@ impl<H: HashRetention> OwnedTransaction<H> {
         f(tx, &mut self.doc)
     }
 
-    fn get_scope(&self, at: Option<&crate::ViewPoint>) -> view::ReadAt<'_> {
+    pub(crate) fn get_scope(
+        &self,
+        at: Option<&crate::view_point::ViewPoint<H::Name>>,
+    ) -> view::ReadAt<'_> {
         super::get_scope(&self.doc, self.inner.as_ref(), at)
     }
 }

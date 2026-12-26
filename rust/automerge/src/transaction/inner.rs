@@ -19,7 +19,7 @@ use crate::op_set2::{Op, OpSet, SuccInsert, TxOp};
 use crate::types::{
     ElemId, ObjMeta, OpId, ScalarValue, SequenceType, TextEncoding, HEAD, MAX_TIMESTAMP,
 };
-use crate::{hydrate, AutomergeError, ObjType, OpType, ReadDoc};
+use crate::{hydrate, AutomergeError, ObjType, OpType};
 use crate::{Change, ChangeHash, Prop};
 
 #[derive(Debug, Clone)]
@@ -192,6 +192,7 @@ impl TransactionInner {
         // write-frontier boundary; the caller publishes the resolved visibility.
         let history = doc.update_history(&change);
         doc.remove_unused_actors(true);
+        doc.update_kept_hashes();
         (hash, history)
     }
 
@@ -1029,7 +1030,7 @@ impl TransactionInner {
         new_value: &crate::hydrate::List,
     ) -> Result<(), AutomergeError> {
         let old_items = doc
-            .list_range(list, ..)
+            .list_range_for(list, .., doc.read_current())
             .map(|item| Some((item.value.to_value(), item.id())))
             .collect::<Vec<_>>()
             .into_iter()
