@@ -101,6 +101,36 @@ describe("Automerge", () => {
         assert.deepEqual(Automerge.toJS(doc), { x: 1, y: 2 })
       })
 
+      for (const outcome of ["throws", "makes no edits"]) {
+        it(`leaves the next change intact when changeAt ${outcome}`, () => {
+          const { doc, first, heads } = puts()
+          if (outcome === "throws") {
+            assert.throws(() => {
+              Automerge.changeAt(doc, first, d => {
+                d.x = 42
+                throw new Error("cancel")
+              })
+            }, /cancel/)
+          } else {
+            Automerge.changeAt(doc, first, () => undefined)
+          }
+
+          assert.deepStrictEqual(Automerge.getHeads(doc), heads)
+          const patches: Automerge.Patch[] = []
+          const next = Automerge.change(
+            doc,
+            { patchCallback: p => patches.push(...p) },
+            d => {
+              d.z = d.y
+            },
+          )
+          assert.deepStrictEqual(Automerge.toJS(next), { x: 1, y: 2, z: 2 })
+          assert.deepStrictEqual(patches, [
+            { action: "put", path: ["z"], value: 2 },
+          ])
+        })
+      }
+
       // The cached patches come from isolating at the scope and integrating
       // again, so they need not be minimal; but they take the given document
       // to the new one.
