@@ -140,4 +140,31 @@ describe("conflicts", () => {
       [`11@${Automerge.getActorId(doc3)}`]: { name: "Attila" },
     })
   })
+
+  it("should edit the right list item after incrementing a conflicted counter", () => {
+    const base = Automerge.from<{ list: any[] }>(
+      { list: ["a", "b", "c", "d"] },
+      { actor: "01" },
+    )
+    const set = (actor: string, value: any) =>
+      Automerge.change(Automerge.clone(base, { actor }), d => {
+        d.list[0] = value
+      })
+
+    // The increment removes "x", which sits between the two counters
+    let doc = set("02", new Automerge.Counter(0))
+    doc = Automerge.merge(doc, set("03", "x"))
+    doc = Automerge.merge(doc, set("04", new Automerge.Counter(0)))
+    doc = Automerge.change(doc, d => {
+      d.list[0].increment(1)
+    })
+    doc = Automerge.change(doc, d => {
+      Automerge.deleteAt(d.list, 2)
+    })
+
+    for (const d of [doc, Automerge.load<typeof doc>(Automerge.save(doc))]) {
+      assert.equal(d.list[0].value, 1)
+      assert.deepStrictEqual(d.list.slice(1), ["b", "d"])
+    }
+  })
 })
