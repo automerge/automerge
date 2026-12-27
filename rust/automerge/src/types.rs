@@ -14,11 +14,49 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Display;
 use std::str::FromStr;
-use tinyvec::{ArrayVec, TinyVec};
+use std::sync::Arc;
 
 use rustc_hash::FxBuildHasher;
 pub(crate) type SmallHasher = FxBuildHasher;
 pub(crate) type SmallHashMap<A, B> = HashMap<A, B, SmallHasher>;
+
+/// The largest magnitude a change's timestamp can have: any two differ by less
+/// than 2^63, which is what the delta encoded columns that hold them allow.
+pub(crate) const MAX_TIMESTAMP: i64 = (1 << 62) - 1;
+
+/// A change's timestamp as a column value: loading a column of them fails on
+/// one beyond [`MAX_TIMESTAMP`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Timestamp(pub(crate) i64);
+
+impl Timestamp {
+    pub(crate) fn checked(time: i64) -> Result<Self, AutomergeError> {
+        if (-MAX_TIMESTAMP..=MAX_TIMESTAMP).contains(&time) {
+            Ok(Timestamp(time))
+        } else {
+            Err(AutomergeError::InvalidTimestamp(time))
+        }
+    }
+}
+
+impl hexane::DeltaValue for Timestamp {
+    const NULLABLE: bool = false;
+    type Inner = i64;
+    const MIN_I64: i64 = -MAX_TIMESTAMP;
+    const MAX_I64: i64 = MAX_TIMESTAMP;
+
+    fn to_i64(self) -> Option<i64> {
+        Some(self.0)
+    }
+
+    fn from_i64(v: i64) -> Self {
+        Timestamp(v)
+    }
+
+    fn null_value() -> Self {
+        panic!("a timestamp is never null")
+    }
+}
 
 // thanks to https://qrng.anu.edu.au/ for some random bytes
 pub(crate) const CONCURRENCY_MAGIC_BYTES: [u8; 4] = [0x13, 0xb2, 0x23, 0x09];
@@ -33,17 +71,16 @@ pub(crate) const ROOT: OpId = OpId(0, 0);
 const ROOT_STR: &str = "_root";
 const HEAD_STR: &str = "_head";
 
-/// An actor id is a sequence of bytes. By default we use a uuid which can be nicely stack
-/// allocated.
+/// An actor id is a sequence of bytes — by default a 16-byte uuid, though
+/// callers may use their own identifier of any length.
 ///
-/// In the event that users want to use their own type of identifier that is longer than a uuid
-/// then they will likely end up pushing it onto the heap which is still fine.
+/// Cloning an `ActorId` is cheap: the bytes are reference counted.
 ///
 // Note that change encoding relies on the Ord implementation for the ActorId being implemented in
 // terms of the lexicographic ordering of the underlying bytes. Be aware of this if you are
 // changing the ActorId implementation in ways which might affect the Ord implementation
 #[derive(Eq, PartialEq, Hash, Clone, PartialOrd, Ord)]
-pub struct ActorId(TinyVec<[u8; 16]>);
+pub struct ActorId(Arc<[u8]>);
 
 impl fmt::Debug for ActorId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,7 +94,7 @@ impl Distribution<ActorId> for StandardUniform {
     fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> ActorId {
         let mut bytes = [0u8; 16];
         rng.fill(&mut bytes);
-        ActorId(TinyVec::from(bytes))
+        ActorId(Arc::from(&bytes[..]))
     }
 }
 
@@ -65,7 +102,7 @@ impl ActorId {
     pub fn random() -> ActorId {
         let mut buf = [0u8; 16];
         getrandom::fill(&mut buf).expect("random number generator failed");
-        ActorId(TinyVec::from(buf))
+        ActorId(Arc::from(&buf[..]))
     }
 
     pub fn to_bytes(&self) -> &[u8] {
@@ -81,8 +118,8 @@ impl ActorId {
         let mut bytes = Vec::with_capacity(self.0.len() + 4 + 16);
         bytes.extend(&CONCURRENCY_MAGIC_BYTES);
         leb128::write::unsigned(&mut bytes, level as u64).unwrap();
-        bytes.extend(&self.0);
-        ActorId(TinyVec::from(bytes.as_slice()))
+        bytes.extend(self.0.iter());
+        ActorId(Arc::from(bytes))
     }
 }
 
@@ -114,7 +151,7 @@ impl AsRef<[u8]> for ActorId {
 
 impl From<&[u8]> for ActorId {
     fn from(b: &[u8]) -> Self {
-        ActorId(TinyVec::from(b))
+        ActorId(Arc::from(b))
     }
 }
 
@@ -126,12 +163,7 @@ impl From<&Vec<u8>> for ActorId {
 
 impl From<Vec<u8>> for ActorId {
     fn from(b: Vec<u8>) -> Self {
-        let inner = if let Ok(arr) = ArrayVec::try_from(b.as_slice()) {
-            TinyVec::Inline(arr)
-        } else {
-            TinyVec::Heap(b)
-        };
-        ActorId(inner)
+        ActorId(Arc::from(b))
     }
 }
 
@@ -143,12 +175,7 @@ impl<const N: usize> From<[u8; N]> for ActorId {
 
 impl<const N: usize> From<&[u8; N]> for ActorId {
     fn from(slice: &[u8; N]) -> Self {
-        let inner = if let Ok(arr) = ArrayVec::try_from(slice.as_slice()) {
-            TinyVec::Inline(arr)
-        } else {
-            TinyVec::Heap(slice.to_vec())
-        };
-        ActorId(inner)
+        ActorId(Arc::from(&slice[..]))
     }
 }
 
@@ -496,12 +523,6 @@ impl OpId {
     pub(crate) fn minus(&self, n: usize) -> OpId {
         OpId(self.0 - n as u32, self.1)
     }
-
-    #[inline]
-    #[expect(dead_code)]
-    pub(crate) fn next(&self) -> OpId {
-        OpId(self.0 + 1, self.1)
-    }
 }
 
 impl AsRef<OpId> for OpId {
@@ -576,14 +597,6 @@ impl ObjId {
             None
         } else {
             Some(self.0.counter())
-        }
-    }
-
-    pub(crate) fn icounter(&self) -> Option<i64> {
-        if self.is_root() {
-            None
-        } else {
-            Some(self.0.icounter())
         }
     }
 
@@ -693,7 +706,8 @@ pub(crate) const HASH_SIZE: usize = 32; // 256 bits = 32 bytes
 pub struct ChangeHash(pub [u8; HASH_SIZE]);
 
 impl ChangeHash {
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    /// The raw 32 bytes; the inverse of `TryFrom<&[u8]>`.
+    pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
@@ -701,8 +715,19 @@ impl ChangeHash {
         [self.0[0], self.0[1], self.0[2], self.0[3]]
     }
 
-    pub(crate) fn fragment_level(&self) -> usize {
-        self.0.iter().take_while(|&&b| b == 0).count()
+    /// The fragment level this hash sorts into: its count of leading
+    /// zero bytes (zero nibbles with the `small_fragments` feature).
+    pub fn fragment_level(&self) -> usize {
+        if cfg!(feature = "small_fragments") {
+            let zero_bits = self
+                .0
+                .iter()
+                .position(|b| *b != 0)
+                .map_or(256, |i| i * 8 + self.0[i].leading_zeros() as usize);
+            zero_bits / 4
+        } else {
+            self.0.iter().take_while(|&&b| b == 0).count()
+        }
     }
 }
 

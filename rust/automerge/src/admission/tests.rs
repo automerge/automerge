@@ -3,8 +3,8 @@ use std::collections::HashSet;
 
 use proptest::prelude::*;
 
-use super::{select_fragments, PublishedHistory};
-use crate::{ChangeHash, Fragment};
+use super::{select_fragments, HashFragment, PublishedHistory};
+use crate::ChangeHash;
 
 #[derive(Default)]
 struct SetHistory {
@@ -32,8 +32,8 @@ fn hash(id: u8) -> ChangeHash {
     ChangeHash([id; 32])
 }
 
-fn frag(head: u8, members: &[u8], boundary: &[u8]) -> Fragment {
-    Fragment {
+fn frag(head: u8, members: &[u8], boundary: &[u8]) -> HashFragment {
+    HashFragment {
         head: hash(head),
         level: usize::from(members.len() > 1),
         boundary: boundary.iter().copied().map(hash).collect(),
@@ -44,7 +44,7 @@ fn frag(head: u8, members: &[u8], boundary: &[u8]) -> Fragment {
 
 /// Independent brute-force subset oracle: find the largest subset of candidate
 /// indices whose boundaries are all satisfied by `published` or subset members.
-fn oracle_selected_indices(published: &SetHistory, fragments: &[Fragment]) -> Vec<usize> {
+fn oracle_selected_indices(published: &SetHistory, fragments: &[HashFragment]) -> Vec<usize> {
     assert!(fragments.len() <= 12);
     let mut best_mask = 0usize;
     let mut best_count = 0usize;
@@ -136,7 +136,7 @@ proptest! {
         ),
     ) {
         let published = SetHistory::new(published_ids.into_iter().map(hash));
-        let fragments: Vec<Fragment> = specs
+        let fragments: Vec<HashFragment> = specs
             .into_iter()
             .map(|(head, mut members, boundary)| {
                 if !members.contains(&head) {

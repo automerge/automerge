@@ -1,94 +1,79 @@
 //! The [`FrontierVisibility`] that is derived from a [`WriteFrontier`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::view::Mask;
 use crate::actor::{ActorRemoval, ActorShift, ActorTable};
 use crate::author::Authors;
-use crate::change_graph::{ChangeGraph, FreshActor};
-use crate::clock::{Clock, SeqClock};
+use crate::change_graph::{ChangeGraph, NodeIdx};
+use crate::clock::Clock;
+use crate::hash_retention::HashRetention;
 use crate::types::OpId;
-use crate::write_frontier::WriteFrontier;
-use crate::ChangeHash;
+use crate::write_frontier::{FrontierHead, WriteFrontier};
 
 /// The visibility derived from a write-frontier policy.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct FrontierVisibility {
-    /// When `mask` is `None`, this implies that there is no write-frontier.
+    /// `None` when the write-frontier restricts no actor.
     pub(super) mask: Option<Mask>,
-    /// Boundary hashes referenced by the policy and absent from the graph.
-    pub(super) pending: HashSet<ChangeHash>,
+    /// Boundaries named by the policy that the graph does not hold yet.
+    pub(super) pending: Vec<FrontierHead>,
 }
 
 impl FrontierVisibility {
-    /// Derive the visibility for `policy` over the document's graph and
-    /// authors. For each author and heads pair in the policy:
-    ///
-    /// - Derive a clock from the known heads. Missing heads are added to
-    ///   [`FrontierVisibility::pending`]; learning them can expand the clock,
-    ///   but cannot invalidate the history included by a known head.
-    /// - The bound is the max op of the actor's change at the known boundary
-    ///   sequence number, or `0` when the actor has no change at or before
-    ///   any known head, i.e. it has no visible ops.
-    /// - Actors of unmasked authors are unrestricted.
-    pub(super) fn new(
+    /// Bounds each masked author's actors at their max op in the history of
+    /// the boundaries `graph` holds; the boundaries it does not hold are pending.
+    pub(super) fn new<H: HashRetention>(
         policy: &WriteFrontier,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         authors: &Authors,
         actors: &ActorTable,
     ) -> FrontierVisibility {
-        if policy.is_empty() {
-            return FrontierVisibility {
-                mask: None,
-                pending: HashSet::new(),
-            };
-        }
-        let mut pending = HashSet::new();
-        let mut bounds = vec![u32::MAX; actors.len()];
-        // Authors are commonly bounded at the same heads ("revoke these
-        // authors as of now"), and the clock at a set of heads is a graph
-        // traversal, so compute each distinct set once.
-        let mut clocks: HashMap<&[ChangeHash], SeqClock> = HashMap::new();
-        for (author, heads) in policy.get_write_frontier() {
-            pending.extend(graph.missing_hashes(heads));
-            // Unknown heads are ignored by the graph's clock traversal.
-            let clock = clocks
-                .entry(heads.as_slice())
-                .or_insert_with(|| graph.seq_clock_for_heads(heads));
-            for actor in authors.get_actors_for_author(author) {
-                bounds[actor] = match clock.get_for_actor(&actor) {
-                    // A seq the graph handed out always names a change, so
-                    // the translation cannot miss; 0 is unreachable here
-                    // but hides rather than reveals.
-                    Some(seq) => graph.max_op_for_seq(actor, seq).unwrap_or(0),
-                    // No change at or before a known head: nothing visible.
-                    None => 0,
-                };
-            }
-        }
-        let mask = Mask::new(Clock::from_actor_fn(actors, |actor| bounds[actor]));
-        FrontierVisibility {
-            mask: Some(mask),
-            pending,
-        }
+        Self::resolving(policy, graph, authors, actors, |_, _| true)
     }
 
-    /// Refresh derived visibility and report whether the mask changed.
-    ///
-    /// Derive using [`FrontierVisibility::new`] and replace both the mask and
-    /// pending boundary hashes, even when the mask compares equal. The return
-    /// value concerns only the mask, not pending-boundary bookkeeping.
-    pub(super) fn refresh(
-        &mut self,
+    /// As [`Self::new`], counting a boundary the graph holds as pending unless
+    /// `resolved` accepts it.
+    pub(super) fn resolving<H: HashRetention>(
         policy: &WriteFrontier,
-        graph: &ChangeGraph,
+        graph: &ChangeGraph<H>,
         authors: &Authors,
         actors: &ActorTable,
-    ) -> bool {
-        let new = FrontierVisibility::new(policy, graph, authors, actors);
-        let changed = self.mask() != new.mask();
-        *self = new;
-        changed
+        resolved: impl Fn(&FrontierHead, NodeIdx) -> bool,
+    ) -> FrontierVisibility {
+        if policy.is_empty() {
+            return FrontierVisibility::default();
+        }
+        let mut pending = Vec::new();
+        let mut bounds = vec![u32::MAX; actors.len()];
+        // authors are commonly bounded at the same heads, and each clock is a
+        // graph traversal
+        let mut clocks: HashMap<Vec<NodeIdx>, Clock> = HashMap::new();
+        for (author, heads) in policy.iter() {
+            let mut nodes = Vec::with_capacity(heads.len());
+            for boundary in heads {
+                match node_for_head(boundary, graph, actors)
+                    .filter(|node| resolved(boundary, *node))
+                {
+                    Some(node) => nodes.push(node),
+                    None => pending.push(boundary.clone()),
+                }
+            }
+            nodes.sort_unstable();
+            nodes.dedup();
+            let clock = clocks
+                .entry(nodes)
+                .or_insert_with_key(|nodes| graph.clock_for_nodes(nodes.clone()));
+            for actor in authors.get_actors_for_author(author) {
+                bounds[actor] = clock.max_op(actor);
+            }
+        }
+        // a policy whose authors have no actors yet restricts nothing
+        let mask = bounds
+            .iter()
+            .any(|b| *b != u32::MAX)
+            .then(|| Mask::new(Clock::from_actor_fn(actors, |actor| bounds[actor])));
+        FrontierVisibility { mask, pending }
     }
 
     pub(super) fn mask(&self) -> Option<&Mask> {
@@ -97,6 +82,18 @@ impl FrontierVisibility {
 
     pub(super) fn hides(&self, id: &OpId) -> bool {
         self.mask.as_ref().is_some_and(|m| m.hides(id))
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Enter a masked author's actor that has no changes: [`Self::new`] would
+    /// bound it at `0`, and nothing else in the derivation depends on it.
+    pub(super) fn bound_fresh_masked_actor(&mut self, actor: usize, actors: &ActorTable) {
+        self.mask
+            .get_or_insert_with(|| Mask::new(Clock::from_actor_fn(actors, |_| u32::MAX)))
+            .hide_actor(actor);
     }
 
     pub(super) fn insert_actor(&mut self, shift: &ActorShift) {
@@ -110,17 +107,16 @@ impl FrontierVisibility {
             mask.remove_actor(removal);
         }
     }
+}
 
-    /// If there is a [`Mask`], then mutate it with
-    /// [`Mask::set_fresh_bound_masked`].
-    pub(super) fn bound_masked_actor(&mut self, actor: &FreshActor) {
-        if let Some(mask) = self.mask.as_mut() {
-            mask.set_fresh_bound_masked(actor);
-        }
-    }
-
-    pub(super) fn is_pending(&self, hash: &ChangeHash) -> bool {
-        self.pending.contains(hash)
+fn node_for_head<H: HashRetention>(
+    boundary: &FrontierHead,
+    graph: &ChangeGraph<H>,
+    actors: &ActorTable,
+) -> Option<NodeIdx> {
+    match boundary {
+        FrontierHead::Id(id) => graph.node_for_change_id(id, actors),
+        FrontierHead::Hash(hash) => graph.node_by_hash(hash),
     }
 }
 
@@ -135,11 +131,23 @@ mod tests {
     use super::FrontierVisibility;
     use crate::automerge::view::Mask;
     use crate::clock::Clock;
-    use crate::transaction::Transactable;
-    use crate::write_frontier::WriteFrontier;
-    use crate::{Author, AutoCommit, ChangeHash, ROOT};
+    use crate::next::transaction::Transactable;
+    use crate::next::AuditedAutoCommit as AutoCommit;
+    use crate::write_frontier::{FrontierHead, WriteFrontier};
+    use crate::{Author, ChangeHash, ROOT};
     use proptest::prelude::*;
     use std::collections::{HashMap, HashSet};
+
+    fn pending_hashes(derived: &FrontierVisibility) -> HashSet<ChangeHash> {
+        derived
+            .pending
+            .iter()
+            .map(|b| match b {
+                FrontierHead::Hash(h) => *h,
+                FrontierHead::Id(_) => panic!("only hash boundaries in these policies"),
+            })
+            .collect()
+    }
 
     /// The [`Author`] for author number `n` (a one-byte identity).
     fn author(n: usize) -> Author<'static> {
@@ -161,7 +169,7 @@ mod tests {
 
     /// Commit `counts[a]` single-op changes for each author `a`, in order.
     fn build(counts: &[usize]) -> Built {
-        let mut doc = AutoCommit::new();
+        let mut doc = crate::next::AutoCommit::new().enable_audit_mode().unwrap();
         let mut commits = Vec::new();
         let mut value = 0i64;
         for (a, &n) in counts.iter().enumerate() {
@@ -170,7 +178,8 @@ mod tests {
                 value += 1;
                 doc.put(ROOT, "k", value).unwrap();
                 doc.commit();
-                let hash = doc.get_heads()[0];
+                let head = doc.get_heads()[0].clone();
+                let hash = doc.document().get_hash(&head).unwrap();
                 let max_op = doc.document().change_graph.max_op() as u32;
                 commits.push((a, hash, max_op));
             }
@@ -191,14 +200,14 @@ mod tests {
             actors[0]
         }
 
-        /// Run [`derive`] over the real graph with the given policy.
+        /// Run [`FrontierVisibility::new`] over the real graph with the given policy.
         fn frontier_visibility(&mut self, policy: &WriteFrontier) -> FrontierVisibility {
             let doc = self.doc.document();
-            FrontierVisibility::new(policy, &doc.change_graph, &doc.authors, doc.actors())
+            FrontierVisibility::new(policy, &doc.change_graph, &doc.authors, &doc.ops.actors)
         }
 
         fn num_actors(&mut self) -> usize {
-            self.doc.document().actors().len()
+            self.doc.document().ops.actors.len()
         }
     }
 
@@ -244,7 +253,7 @@ mod tests {
                 expected.into_iter().map(Some)
             )))
         );
-        assert_eq!(derived.pending, HashSet::from([unknown]));
+        assert_eq!(pending_hashes(&derived), HashSet::from([unknown]));
     }
 
     /// Partially known heads reveal only the author's known boundary history.
@@ -262,7 +271,7 @@ mod tests {
                 expected.into_iter().map(Some)
             )))
         );
-        assert_eq!(derived.pending, HashSet::from([unknown]));
+        assert_eq!(pending_hashes(&derived), HashSet::from([unknown]));
     }
 
     /// No write-frontier means no mask and nothing pending.
@@ -292,74 +301,103 @@ mod tests {
         assert!(derived.pending.is_empty());
     }
 
-    /// Registering a masked author's fresh actor leaves the mask equal to a
-    /// full derivation.
+    /// Panics unless `doc`'s mask, kept up by registration, equals a full
+    /// derivation from its policy.
+    fn assert_mask_is_derived(doc: &crate::AutoCommit) -> Option<Mask> {
+        let doc = &doc.0.doc;
+        let derived = FrontierVisibility::new(
+            &doc.write_frontier,
+            &doc.change_graph,
+            &doc.authors,
+            &doc.ops.actors,
+        );
+        assert_eq!(doc.mask(), derived.mask());
+        assert_eq!(doc.visibility.pending, derived.pending);
+        derived.mask
+    }
+
+    /// One commit by author 0, then a commit by a fresh actor of the masked
+    /// author 5; `also_mask_0` decides whether a mask exists beforehand.
+    fn commit_as_masked_author(also_mask_0: bool) -> crate::AutoCommit {
+        use crate::transaction::Transactable;
+        let mut doc = crate::AutoCommit::new()
+            .fork_with_author(Some(author(0)))
+            .unwrap();
+        doc.put(ROOT, "k", 1).unwrap();
+        doc.commit();
+        let heads = doc.get_heads();
+        if also_mask_0 {
+            doc.mask_author(author(0), &heads);
+        }
+        doc.mask_author(author(5), &heads);
+        assert_eq!(doc.0.doc.mask().is_some(), also_mask_0);
+
+        let mut doc = doc.fork_with_author(Some(author(5))).unwrap();
+        doc.put(ROOT, "k", 2).unwrap();
+        doc.commit();
+        doc
+    }
+
     #[test]
     fn registering_a_masked_authors_fresh_actor_matches_a_full_derivation() {
-        let mut built = build(&[3, 1]);
-        let (_, c2, _) = built.commits[1];
-        built.doc.mask_author(author(0), &[c2]);
-        built.doc.mask_author(author(5), &[c2]);
-
-        built.doc = built.doc.fork_with_author(Some(author(5))).unwrap();
-        built.doc.put(ROOT, "k", 99).unwrap();
-        built.doc.commit();
-
-        let doc = built.doc.document();
-        let derived = FrontierVisibility::new(
-            &doc.write_frontier,
-            &doc.change_graph,
-            &doc.authors,
-            doc.actors(),
-        );
-        assert_eq!(doc.mask(), derived.mask());
+        use crate::ReadDoc;
+        for also_mask_0 in [true, false] {
+            let doc = commit_as_masked_author(also_mask_0);
+            assert!(assert_mask_is_derived(&doc).is_some());
+            let (value, _) = doc.get(ROOT, "k").unwrap().unwrap();
+            assert_eq!(value.as_i64(), Some(1), "the masked write must be hidden");
+        }
     }
 
-    /// Registering actors in bulk leaves the mask equal to a full derivation.
+    /// Author 1 is masked, author 2 is not; `also_mask_0` decides whether a
+    /// mask exists before the apply.
     #[test]
     fn bulk_registration_matches_a_full_derivation() {
-        let mut built = build(&[2]);
-        let (_, c1, _) = built.commits[0];
-        built.doc.mask_author(author(1), &[c1]);
+        use crate::transaction::Transactable;
+        for also_mask_0 in [true, false] {
+            let mut doc = crate::AutoCommit::new()
+                .fork_with_author(Some(author(0)))
+                .unwrap();
+            doc.put(ROOT, "k", 0).unwrap();
+            doc.commit();
+            let heads = doc.get_heads();
+            if also_mask_0 {
+                doc.mask_author(author(0), &heads);
+            }
+            doc.mask_author(author(1), &heads);
 
-        // Author 1 is masked, author 2 is not.
-        let mut remote = built.doc.fork();
-        for a in [1usize, 2] {
-            remote = remote.fork_with_author(Some(author(a))).unwrap();
-            remote.put(ROOT, "k", a as i64).unwrap();
-            remote.commit();
+            let mut remote = doc.fork();
+            for a in [1usize, 2] {
+                remote = remote.fork_with_author(Some(author(a))).unwrap();
+                remote.put(ROOT, "k", a as i64).unwrap();
+                remote.commit();
+            }
+            doc.apply_changes(remote.get_changes(&heads)).unwrap();
+            assert!(assert_mask_is_derived(&doc).is_some());
         }
-        let heads = built.doc.get_heads();
-        let changes: Vec<_> = remote.get_changes(&heads);
-        built.doc.apply_changes(changes).unwrap();
-
-        let doc = built.doc.document();
-        let derived = FrontierVisibility::new(
-            &doc.write_frontier,
-            &doc.change_graph,
-            &doc.authors,
-            doc.actors(),
-        );
-        assert_eq!(doc.mask(), derived.mask());
     }
 
-    /// Registration does not clear a pending boundary.
     #[test]
     fn registering_an_actor_preserves_pending() {
-        let mut built = build(&[2]);
+        use crate::transaction::Transactable;
         let unknown = unknown_hash(0xEE);
-        built.doc.mask_author(author(0), &[unknown]);
-        built.doc.mask_author(author(5), &[unknown]);
-        assert!(built.doc.document().visibility.is_pending(&unknown));
+        let mut doc = crate::AutoCommit::new()
+            .fork_with_author(Some(author(0)))
+            .unwrap();
+        doc.put(ROOT, "k", 1).unwrap();
+        doc.commit();
+        doc.mask_author(author(0), &[unknown]);
+        doc.mask_author(author(5), &[unknown]);
+        assert!(doc.0.doc.visibility.has_pending());
 
-        built.doc = built.doc.fork_with_author(Some(author(5))).unwrap();
-        built.doc.put(ROOT, "k", 1).unwrap();
-        built.doc.commit();
-
+        let mut doc = doc.fork_with_author(Some(author(5))).unwrap();
+        doc.put(ROOT, "k", 2).unwrap();
+        doc.commit();
         assert!(
-            built.doc.document().visibility.is_pending(&unknown),
+            doc.0.doc.visibility.has_pending(),
             "registration dropped a pending boundary"
         );
+        assert_mask_is_derived(&doc);
     }
 
     /// One boundary head in a generated policy: either a known commit
@@ -446,8 +484,8 @@ mod tests {
                 for (a, bound) in expected_bounds {
                     expected[built.actor_of(a)] = bound;
                 }
-                prop_assert_eq!(derived.mask, Some(Mask::new(Clock::from_counters(expected.into_iter().map(Some)))));
-                prop_assert_eq!(derived.pending, expected_pending);
+                prop_assert_eq!(derived.mask.clone(), Some(Mask::new(Clock::from_counters(expected.into_iter().map(Some)))));
+                prop_assert_eq!(pending_hashes(&derived), expected_pending);
             }
         }
     }

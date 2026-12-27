@@ -23,10 +23,15 @@ struct Pattern {
     write: fn(&mut Transaction<'_>, Range<u64>),
 }
 
-const PATTERNS: [Pattern; 4] = [
+const PATTERNS: [Pattern; 5] = [
     Pattern {
         name: "repeated_increment",
         build: repeated_increment_doc,
+        write: write_increments,
+    },
+    Pattern {
+        name: "conflicted_increment",
+        build: conflicted_increment_doc,
         write: write_increments,
     },
     Pattern {
@@ -183,12 +188,28 @@ fn apply_changes((mut receiver, changes): (Automerge, Vec<Change>)) -> Automerge
 /// A counter on `ROOT` incremented `n` times across the author blocks. The
 /// counter itself is the local user's own change so that it is never hidden.
 fn repeated_increment_doc(n: u64) -> Automerge {
+    increment_doc(n, put_counter)
+}
+
+/// The same with two conflicting counters, so every increment succeeds both.
+fn conflicted_increment_doc(n: u64) -> Automerge {
+    increment_doc(n, |doc| {
+        let mut other = doc.fork();
+        put_counter(doc);
+        put_counter(&mut other);
+        doc.merge(&mut other).unwrap();
+    })
+}
+
+fn put_counter(doc: &mut Automerge) {
+    let mut tx = doc.transaction();
+    tx.put(ROOT, "counter", ScalarValue::counter(0)).unwrap();
+    tx.commit();
+}
+
+fn increment_doc(n: u64, counters: fn(&mut Automerge)) -> Automerge {
     let mut doc = AuthorBlocks::<Automerge>::new();
-    doc.as_local_user(|doc| {
-        let mut tx = doc.transaction();
-        tx.put(ROOT, "counter", ScalarValue::counter(0)).unwrap();
-        tx.commit();
-    });
+    doc.as_local_user(counters);
     doc.transactions(n as usize, |tx, range| {
         write_increments(tx, range.start as u64..range.end as u64)
     });
@@ -246,7 +267,7 @@ fn write_decreasing_puts(tx: &mut Transaction<'_>, range: Range<u64>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_changes, benchmarks, receiver_and_tail, PATTERNS};
+    use super::{apply_changes, benchmarks, conflicted_increment_doc, receiver_and_tail, PATTERNS};
     use benchmark_battery::automerge::{ReadDoc, ScalarValue, ROOT};
     use benchmark_battery::{hidden, masked};
 
@@ -268,6 +289,14 @@ mod tests {
         assert_eq!(counter(&receiver), n as i64, "base: all increments visible");
         let receiver = apply_changes((receiver, changes));
         assert_eq!(counter(&receiver), 2 * n as i64, "base + tail");
+    }
+
+    #[test]
+    fn conflicted_increments_reach_both_counters() {
+        let doc = conflicted_increment_doc(80);
+        let totals: Vec<_> = doc.get_all(ROOT, "counter").unwrap();
+        assert_eq!(totals.len(), 2);
+        assert!(totals.iter().all(|(v, _)| v.as_i64() == Some(80)));
     }
 
     /// Under `hidden`, half the authors' base increments are excluded; the

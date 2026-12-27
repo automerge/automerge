@@ -5,8 +5,7 @@
 macro_rules! log {
      ( $( $t:tt )* ) => {
           {
-            use $crate::__log;
-            __log!( $( $t )* );
+            $crate::__log!( $( $t )* );
           }
      }
  }
@@ -119,6 +118,8 @@ pub mod bijou {
 
 pub mod bool;
 pub(crate) mod btree;
+#[cfg(feature = "debug")]
+pub use btree::debug;
 pub mod codec;
 pub mod column;
 pub mod delta;

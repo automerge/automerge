@@ -8,8 +8,11 @@
 //!
 //! [`Automerge`]: crate::Automerge
 
-use crate::write_frontier::WriteFrontier;
 use crate::ChangeHash;
+
+mod frontier;
+
+pub use frontier::WriteFrontier;
 
 /// A position from which a document is read.
 ///
@@ -26,6 +29,9 @@ use crate::ChangeHash;
 ///
 /// The [`Default`] view point has no heads, i.e. it is the empty document.
 ///
+/// The `next` document types name heads by [`ChangeId`](crate::ChangeId)
+/// instead, as `ViewPoint<ChangeId>`.
+///
 /// # Write-frontier
 ///
 /// A [`ViewPoint`], by default, will follow any document's [`WriteFrontier`].
@@ -40,21 +46,31 @@ use crate::ChangeHash;
 ///
 /// [`Automerge::view_point`]: crate::Automerge::view_point
 /// [`Automerge::view_at`]: crate::Automerge::view_at
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ViewPoint {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewPoint<Id = ChangeHash> {
     /// Sorted and deduplicated.
-    heads: Vec<ChangeHash>,
-    frontier: Frontier,
+    heads: Vec<Id>,
+    frontier: Frontier<Id>,
+}
+
+// `Default` and `new` are for hashes only so that `ViewPoint::default()` and
+// `ViewPoint::new(Vec::new())` infer; other head names use `From`.
+impl Default for ViewPoint {
+    fn default() -> Self {
+        Self {
+            heads: Vec::new(),
+            frontier: Frontier::Current,
+        }
+    }
 }
 
 /// The write-frontier a [`ViewPoint`] reads under.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum Frontier {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Frontier<Id> {
     /// Follow the document's write-frontier at the time of the read.
-    #[default]
     Current,
     /// Use the supplied [`WriteFrontier`] while reading from the document.
-    Fixed(WriteFrontier),
+    Fixed(WriteFrontier<Id>),
 }
 
 impl ViewPoint {
@@ -68,7 +84,13 @@ impl ViewPoint {
     /// order-independent and matches [`Automerge::get_heads`].
     ///
     /// [`Automerge::get_heads`]: crate::Automerge::get_heads
-    pub fn new(mut heads: Vec<ChangeHash>) -> Self {
+    pub fn new(heads: Vec<ChangeHash>) -> Self {
+        Self::normalized(heads)
+    }
+}
+
+impl<Id: Ord> ViewPoint<Id> {
+    fn normalized(mut heads: Vec<Id>) -> Self {
         heads.sort_unstable();
         heads.dedup();
         Self {
@@ -78,18 +100,18 @@ impl ViewPoint {
     }
 
     /// The heads of this [`ViewPoint`].
-    pub fn heads(&self) -> &[ChangeHash] {
+    pub fn heads(&self) -> &[Id] {
         &self.heads
     }
 
     /// Consume this [`ViewPoint`], returning its heads.
-    pub fn into_heads(self) -> Vec<ChangeHash> {
+    pub fn into_heads(self) -> Vec<Id> {
         self.heads
     }
 
     /// The view point's write-frontier, or `None` if it follows the
     /// document's write-frontier.
-    pub fn write_frontier(&self) -> Option<&WriteFrontier> {
+    pub fn write_frontier(&self) -> Option<&WriteFrontier<Id>> {
         match &self.frontier {
             Frontier::Current => None,
             Frontier::Fixed(frontier) => Some(frontier),
@@ -98,14 +120,22 @@ impl ViewPoint {
 
     /// Give this [`ViewPoint`] `write_frontier` as its write-frontier, replacing
     /// any existing one.
-    pub fn with_write_frontier(mut self, write_frontier: WriteFrontier) -> Self {
+    pub fn with_write_frontier(mut self, write_frontier: WriteFrontier<Id>) -> Self {
         self.frontier = Frontier::Fixed(write_frontier);
         self
     }
 
+    pub(crate) fn into_parts(self) -> (Vec<Id>, Option<WriteFrontier<Id>>) {
+        let frontier = match self.frontier {
+            Frontier::Current => None,
+            Frontier::Fixed(frontier) => Some(frontier),
+        };
+        (self.heads, frontier)
+    }
+
     /// Set the [`WriteFrontier`] of the [`ViewPoint`] when its frontier is set
     /// to [`Frontier::Current`].
-    pub(crate) fn or_write_frontier(self, f: impl FnOnce() -> WriteFrontier) -> Self {
+    pub(crate) fn or_write_frontier(self, f: impl FnOnce() -> WriteFrontier<Id>) -> Self {
         if let Frontier::Current = self.frontier {
             self.with_write_frontier(f())
         } else {
@@ -119,7 +149,12 @@ impl ViewPoint {
     /// Heads are compared first. `default` is only invoked when exactly one
     /// side follows the document, so comparing two following view points, or
     /// two with a write-frontier, never computes it.
-    pub(crate) fn eq_under(&self, other: &Self, default: impl FnOnce() -> WriteFrontier) -> bool {
+    #[cfg(test)]
+    pub(crate) fn eq_under(
+        &self,
+        other: &Self,
+        default: impl FnOnce() -> WriteFrontier<Id>,
+    ) -> bool {
         if self.heads == other.heads {
             match (&self.frontier, &other.frontier) {
                 (Frontier::Current, Frontier::Current) => true,
@@ -133,38 +168,38 @@ impl ViewPoint {
     }
 }
 
-impl From<Vec<ChangeHash>> for ViewPoint {
-    fn from(heads: Vec<ChangeHash>) -> Self {
-        Self::new(heads)
+impl<Id: Ord> From<Vec<Id>> for ViewPoint<Id> {
+    fn from(heads: Vec<Id>) -> Self {
+        Self::normalized(heads)
     }
 }
 
-impl From<&[ChangeHash]> for ViewPoint {
-    fn from(heads: &[ChangeHash]) -> Self {
-        Self::new(heads.to_vec())
+impl<Id: Ord + Clone> From<&[Id]> for ViewPoint<Id> {
+    fn from(heads: &[Id]) -> Self {
+        Self::normalized(heads.to_vec())
     }
 }
 
-impl From<&Vec<ChangeHash>> for ViewPoint {
-    fn from(heads: &Vec<ChangeHash>) -> Self {
-        Self::new(heads.clone())
+impl<Id: Ord + Clone> From<&Vec<Id>> for ViewPoint<Id> {
+    fn from(heads: &Vec<Id>) -> Self {
+        Self::normalized(heads.clone())
     }
 }
 
-impl<const N: usize> From<[ChangeHash; N]> for ViewPoint {
-    fn from(heads: [ChangeHash; N]) -> Self {
-        Self::new(heads.to_vec())
+impl<Id: Ord + Clone, const N: usize> From<[Id; N]> for ViewPoint<Id> {
+    fn from(heads: [Id; N]) -> Self {
+        Self::normalized(heads.to_vec())
     }
 }
 
-impl<const N: usize> From<&[ChangeHash; N]> for ViewPoint {
-    fn from(heads: &[ChangeHash; N]) -> Self {
-        Self::new(heads.to_vec())
+impl<Id: Ord + Clone, const N: usize> From<&[Id; N]> for ViewPoint<Id> {
+    fn from(heads: &[Id; N]) -> Self {
+        Self::normalized(heads.to_vec())
     }
 }
 
-impl From<&ViewPoint> for ViewPoint {
-    fn from(vp: &ViewPoint) -> Self {
+impl<Id: Clone> From<&ViewPoint<Id>> for ViewPoint<Id> {
+    fn from(vp: &ViewPoint<Id>) -> Self {
         vp.clone()
     }
 }

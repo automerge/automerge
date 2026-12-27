@@ -60,6 +60,13 @@ macro_rules! bench_pair {
                 let data = $gen();
                 bencher.bench_local(|| black_box(<$col>::load_with(&data, LoadOpts::new())));
             }
+
+            #[divan::bench]
+            fn load_exactly_n(bencher: Bencher) {
+                let data = $gen();
+                let n = <$col>::load_with(&data, LoadOpts::new()).unwrap().len();
+                bencher.bench_local(|| black_box(<$col>::load_exactly_n(n, &data)));
+            }
         }
     };
 }

@@ -123,6 +123,19 @@ pub(crate) struct VerifiedSignature<'author, 'signature> {
 }
 
 impl<'author, 'signature> VerifiedSignature<'author, 'signature> {
+    #[cfg(test)]
+    pub(crate) fn assume_verified(
+        author: Author<'author>,
+        hash: ChangeHash,
+        signature: &'signature Signature,
+    ) -> Self {
+        Self {
+            author,
+            hash,
+            signature,
+        }
+    }
+
     /// Borrow the identity under which the signature was verified.
     pub(super) fn author(&self) -> &Author<'author> {
         &self.author

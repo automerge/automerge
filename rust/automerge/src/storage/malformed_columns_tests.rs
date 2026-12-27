@@ -2,9 +2,11 @@
 //! some of its columns without checking them first, and those decoders
 //! panic (or loop forever) on malformed bytes. These tests replace one
 //! column of a valid chunk with malformed bytes, fix up the checksum, and
-//! expect an error.
+//! expect an error. A bundle's columns are found by their place in its
+//! fixed column layout.
 
 use crate::marks::{ExpandMark, Mark};
+use crate::storage::bundle::replace_bundle_column;
 use crate::transaction::CommitOptions;
 use crate::transaction::Transactable;
 use crate::{AutoCommit, Automerge, Bundle, ObjType, ScalarValue, ROOT};
@@ -232,10 +234,23 @@ const MALFORMED: &[&[u8]] = &[&[0x05], &[0x02, 0xff], &[0x7f], &[0x7e, 0x05]];
 
 /// Document change columns: actor, seq, max_op, deps count, deps.
 const DOC_CHANGE_COLUMNS: [u64; 5] = [0x01, 0x03, 0x13, 0x40, 0x43];
-/// Bundle change columns: actor, seq, start_op, max_op.
-const BUNDLE_CHANGE_COLUMNS: [u64; 4] = [0x01, 0x03, 0x13, 0x23];
-/// Bundle op columns: key strings, actions.
-const BUNDLE_OP_COLUMNS: [u64; 2] = [0x15, 0x42];
+/// The most columns a bundle section's layout has.
+const LAYOUT_COLUMNS: usize = 20;
+
+/// The bundle a `next` document saves `doc` as.
+fn bundle_of(doc: &mut AutoCommit) -> Vec<u8> {
+    let mut next = crate::next::AutoCommit::load(&doc.save()).unwrap();
+    let bundle = next.save_nocompress();
+    assert_eq!(bundle[8], u8::from(crate::storage::ChunkType::Bundle));
+    bundle
+}
+
+/// Parse `bytes` as a bundle and decode its changes and ops.
+fn read_bundle(bytes: &[u8]) -> Result<Vec<crate::Change>, String> {
+    let b = Bundle::try_from(bytes).map_err(|e| e.to_string())?;
+    b.iter_changes().map_err(|e| e.to_string())?.for_each(drop);
+    b.to_changes().map_err(|e| e.to_string())
+}
 
 /// A bundle with data in every change and op column: two commits by two
 /// actors, with messages and times, the second depending on the first.
@@ -258,60 +273,55 @@ fn bundle_of_every_column() -> Vec<u8> {
     let bold = Mark::new("bold".to_string(), true, 0, 3);
     d.mark(&text, bold, ExpandMark::Both).unwrap();
     d.commit_with(CommitOptions::default().with_message("two").with_time(2));
-    let heads = d.get_heads();
-    d.bundle(heads).unwrap().bytes().to_vec()
+    bundle_of(&mut d)
 }
-
-/// The op column of raw values (id 5, type 7): not decoded, but sliced by
-/// the lengths in the value metadata, and a separate bug (reading it
-/// panics if it is shorter than they say).
-const RAW_VALUE_COLUMN: u64 = 0x57;
 
 /// Bytes malformed in every column encoding, bools' included: a number cut
 /// off by the end. (Some of [`MALFORMED`] are runs of `false`.)
 const MALFORMED_IN_EVERY_ENCODING: &[&[u8]] = &[&[0x80], &[0x02, 0xff]];
 
-/// For every change or op column spec, uncompressed, malformed bytes in it
-/// in a bundle that is otherwise valid (a column it has, or one added)
-/// make the bundle an error to parse, or one that reads without panicking.
-/// And for every column the bundle has, so one that parsing or reading it
-/// decodes, bytes malformed in every encoding are an error to parse: each
-/// decoded column is checked first. The bundle has data in every column,
-/// so that reading it reaches each.
+/// The layout positions of the columns `bundle`'s change (`ops == false`)
+/// or op section holds, with whether each is a bool column, leaving out the
+/// raw value column: it is sliced by the value metadata, not decoded.
+fn decoded_columns(bundle: &[u8], ops: bool) -> Vec<(usize, bool)> {
+    (0..LAYOUT_COLUMNS)
+        .filter_map(|at| {
+            let (_, col) = replace_bundle_column(bundle, ops, at, &|old| old.to_vec())?;
+            (!col.is_raw()).then_some((at, col.is_bool()))
+        })
+        .collect()
+}
+
+/// Malformed bytes in any column a bundle's change or op section holds
+/// make reading it an error or a different bundle, never a panic. The
+/// columns are back to back with no lengths, so bytes cut off in one can
+/// run on into the next; in a section's last column they cannot, and bytes
+/// malformed in every encoding are an error.
 #[test]
 fn every_decoded_bundle_column_is_checked() {
     let bundle = bundle_of_every_column();
     let (mut panics, mut accepted) = (vec![], vec![]);
     for ops in [false, true] {
-        for id in 0..32u64 {
-            for col_type in 0..8u64 {
-                let spec = (id << 4) | col_type;
-                if ops && spec == RAW_VALUE_COLUMN {
-                    continue;
-                }
-                for bad in MALFORMED.iter().chain(MALFORMED_IN_EVERY_ENCODING) {
-                    let (bytes, had) = put_column(&bundle, ops, spec, &|_| bad.to_vec());
-                    let parsed = std::panic::catch_unwind(|| {
-                        let b = Bundle::try_from(&bytes[..]).ok()?;
-                        b.iter_changes().for_each(drop);
-                        let _ = b.to_changes();
-                        Some(())
-                    });
-                    let section = if ops { "op" } else { "change" };
-                    let case = format!("{section} column {spec:#x} = {bad:x?}");
-                    match parsed {
-                        Err(_) => panics.push(case),
-                        Ok(Some(())) if had && MALFORMED_IN_EVERY_ENCODING.contains(bad) => {
-                            accepted.push(case)
-                        }
-                        Ok(_) => {}
+        let columns = decoded_columns(&bundle, ops);
+        let last = columns.last().unwrap().0;
+        for (at, _) in columns {
+            for bad in MALFORMED.iter().chain(MALFORMED_IN_EVERY_ENCODING) {
+                let (bytes, _) =
+                    replace_bundle_column(&bundle, ops, at, &|_| bad.to_vec()).unwrap();
+                let section = if ops { "op" } else { "change" };
+                let case = format!("{section} column {at} = {bad:x?}");
+                match std::panic::catch_unwind(|| read_bundle(&bytes)) {
+                    Err(_) => panics.push(case),
+                    Ok(Ok(_)) if at == last && MALFORMED_IN_EVERY_ENCODING.contains(bad) => {
+                        accepted.push(case)
                     }
+                    Ok(_) => {}
                 }
             }
         }
     }
     assert!(panics.is_empty(), "reading panicked on {panics:#?}");
-    assert!(accepted.is_empty(), "parsing accepted {accepted:#?}");
+    assert!(accepted.is_empty(), "reading accepted {accepted:#?}");
 }
 
 proptest! {
@@ -327,15 +337,15 @@ proptest! {
         }
         let loaded = Automerge::load(&saved).unwrap();
         prop_assert_eq!(loaded.get_heads(), d.get_heads());
-        let heads = d.get_heads();
-        let bundle = d.bundle(heads).unwrap();
-        for spec in BUNDLE_CHANGE_COLUMNS {
-            prop_assert_eq!(&replace_column(bundle.bytes(), false, spec, &same), bundle.bytes());
+        let bundle = bundle_of(&mut d);
+        let changes = read_bundle(&bundle).unwrap();
+        for ops in [false, true] {
+            for at in 0..LAYOUT_COLUMNS {
+                if let Some((bytes, _)) = replace_bundle_column(&bundle, ops, at, &same) {
+                    prop_assert_eq!(&read_bundle(&bytes).unwrap(), &changes);
+                }
+            }
         }
-        for spec in BUNDLE_OP_COLUMNS {
-            prop_assert_eq!(&replace_column(bundle.bytes(), true, spec, &same), bundle.bytes());
-        }
-        prop_assert!(Bundle::try_from(bundle.bytes()).is_ok());
     }
 
     /// For any document, replacing one change column with malformed bytes
@@ -353,13 +363,24 @@ proptest! {
         let bytes = replace_column(&saved, false, spec, &|_| bad.to_vec());
         prop_assert!(Automerge::load(&bytes).is_err(), "change column {:#x} = {:x?}", spec, bad);
 
-        let heads = d.get_heads();
-        let bundle = d.bundle(heads).unwrap();
-        let spec = *which.get(&BUNDLE_CHANGE_COLUMNS);
-        let bytes = replace_column(bundle.bytes(), false, spec, &|_| bad.to_vec());
-        prop_assert!(Bundle::try_from(&bytes[..]).is_err(), "bundle change column {:#x} = {:x?}", spec, bad);
-        let spec = *which.get(&BUNDLE_OP_COLUMNS);
-        let bytes = replace_column(bundle.bytes(), true, spec, &|_| bad.to_vec());
-        prop_assert!(Bundle::try_from(&bytes[..]).is_err(), "bundle op column {:#x} = {:x?}", spec, bad);
+        let bundle = bundle_of(&mut d);
+        for ops in [false, true] {
+            let columns = decoded_columns(&bundle, ops);
+            let (at, is_bool) = *which.get(&columns);
+            let last = columns.last().unwrap().0;
+            let (bytes, _) = replace_bundle_column(&bundle, ops, at, &|_| bad.to_vec()).unwrap();
+            let read = std::panic::catch_unwind(|| read_bundle(&bytes));
+            let section = if ops { "op" } else { "change" };
+            prop_assert!(read.is_ok(), "bundle {} column {} = {:x?} panicked", section, at, bad);
+            if at == last && !is_bool {
+                prop_assert!(
+                    Bundle::try_from(&bytes[..]).is_err(),
+                    "bundle {} column {} = {:x?}",
+                    section,
+                    at,
+                    bad
+                );
+            }
+        }
     }
 }

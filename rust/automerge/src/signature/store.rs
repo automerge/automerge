@@ -17,13 +17,23 @@ use super::ed25519;
 const MAX_SIGNATURES_PER_HASH: usize = 16;
 
 /// Verified evidence only. Every resident record is nonempty and author-bound.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SignatureStore {
-    by_hash: BTreeMap<ChangeHash, VerifiedChangeSignatures>,
+/// Verified signatures by change, keyed by hash or, once applied, by node.
+#[derive(Clone, Debug)]
+pub(crate) struct SignatureStore<K = ChangeHash> {
+    by_key: BTreeMap<K, VerifiedChangeSignatures>,
+}
+
+impl<K> Default for SignatureStore<K> {
+    fn default() -> Self {
+        Self {
+            by_key: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct VerifiedChangeSignatures {
+    hash: ChangeHash,
     author: Author<'static>,
     signatures: Ed25519Evidence,
 }
@@ -78,23 +88,24 @@ pub enum InsertError {
     AuthorConflict { change: ChangeHash },
 }
 
-impl SignatureStore {
-    /// Retain verified evidence, rejecting an author conflict before insertion.
-    pub(crate) fn insert_ed25519(
+impl<K: Ord + Copy> SignatureStore<K> {
+    pub(crate) fn insert_ed25519_at(
         &mut self,
+        key: K,
         witness: ed25519::VerifiedSignature<'_, '_>,
     ) -> Result<Insert, InsertError> {
         let hash = *witness.hash();
-        match self.by_hash.entry(hash) {
+        match self.by_key.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(VerifiedChangeSignatures {
+                    hash,
                     author: witness.author().clone().into_owned(),
                     signatures: Ed25519Evidence::new(*witness.signature()),
                 });
                 Ok(Insert::Stored)
             }
             Entry::Occupied(mut entry) => {
-                if &entry.get().author != witness.author() {
+                if entry.get().hash != hash || &entry.get().author != witness.author() {
                     return Err(InsertError::AuthorConflict { change: hash });
                 }
                 Ok(entry.get_mut().signatures.insert(*witness.signature()))
@@ -102,40 +113,56 @@ impl SignatureStore {
         }
     }
 
-    /// Borrow the retained author/signature pairs for an exact hash.
-    pub(crate) fn ed25519_entries(
+    /// The signed change's hash and every signature on it, with its author.
+    pub(crate) fn entries(
         &self,
-        hash: &ChangeHash,
-    ) -> impl Iterator<Item = (&Author<'static>, &ed25519::Signature)> {
-        self.by_hash.get(hash).into_iter().flat_map(|record| {
+        key: &K,
+    ) -> Option<(
+        ChangeHash,
+        impl Iterator<Item = (&Author<'static>, &ed25519::Signature)>,
+    )> {
+        let record = self.by_key.get(key)?;
+        Some((
+            record.hash,
             record
                 .signatures
                 .iter()
-                .map(|signature| (&record.author, signature))
-        })
+                .map(|signature| (&record.author, signature)),
+        ))
     }
 
-    /// Borrow hashes holding verified evidence.
-    pub(crate) fn verified_hashes(&self) -> impl Iterator<Item = &ChangeHash> {
-        self.by_hash.keys()
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.by_key.keys()
     }
 
-    /// Merge verified evidence without repeating cryptographic verification.
+    /// Merge verified evidence without repeating cryptographic verification,
+    /// keying each of `other`'s records by `key_of` its hash.
     ///
     /// All author conflicts are checked before mutation. Duplicate evidence is
     /// ignored; full records keep their existing signatures. `other` is unchanged.
-    pub(crate) fn merge_verified(&mut self, other: &Self) -> Result<(), InsertError> {
-        for (hash, incoming) in &other.by_hash {
+    pub(crate) fn merge_verified_with(
+        &mut self,
+        other: &SignatureStore,
+        mut key_of: impl FnMut(&ChangeHash) -> K,
+    ) -> Result<(), InsertError> {
+        let keyed: Vec<(K, &VerifiedChangeSignatures)> = other
+            .by_key
+            .iter()
+            .map(|(hash, incoming)| (key_of(hash), incoming))
+            .collect();
+        for (key, incoming) in &keyed {
             if self
-                .by_hash
-                .get(hash)
+                .by_key
+                .get(key)
                 .is_some_and(|existing| existing.author != incoming.author)
             {
-                return Err(InsertError::AuthorConflict { change: *hash });
+                return Err(InsertError::AuthorConflict {
+                    change: incoming.hash,
+                });
             }
         }
-        for (&hash, incoming) in &other.by_hash {
-            match self.by_hash.entry(hash) {
+        for (key, incoming) in keyed {
+            match self.by_key.entry(key) {
                 Entry::Vacant(entry) => {
                     entry.insert(incoming.clone());
                 }
@@ -149,9 +176,67 @@ impl SignatureStore {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries_for_hash(
+        &self,
+        hash: &ChangeHash,
+    ) -> impl Iterator<Item = (&Author<'static>, &ed25519::Signature)> {
+        let hash = *hash;
+        self.by_key
+            .values()
+            .filter(move |record| record.hash == hash)
+            .flat_map(|record| {
+                record
+                    .signatures
+                    .iter()
+                    .map(move |signature| (&record.author, signature))
+            })
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(K, &ChangeHash) -> bool) {
+        self.by_key.retain(|key, record| keep(*key, &record.hash));
+    }
+}
+
+impl SignatureStore {
+    pub(crate) fn insert_ed25519(
+        &mut self,
+        witness: ed25519::VerifiedSignature<'_, '_>,
+    ) -> Result<Insert, InsertError> {
+        self.insert_ed25519_at(*witness.hash(), witness)
+    }
+
+    pub(crate) fn ed25519_entries(
+        &self,
+        hash: &ChangeHash,
+    ) -> impl Iterator<Item = (&Author<'static>, &ed25519::Signature)> {
+        self.entries(hash)
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+    }
+
+    pub(crate) fn verified_hashes(&self) -> impl Iterator<Item = &ChangeHash> {
+        self.keys()
+    }
+
+    #[cfg(test)]
+    /// Merge verified evidence without repeating cryptographic verification.
+    ///
+    /// All author conflicts are checked before mutation. Duplicate evidence is
+    /// ignored; full records keep their existing signatures. `other` is unchanged.
+    pub(crate) fn merge_verified(&mut self, other: &Self) -> Result<(), InsertError> {
+        self.merge_verified_with(other, |hash| *hash)
+    }
+
+    #[cfg(test)]
     /// Retain only records whose change hashes pass `keep`.
     pub(crate) fn retain_hashes(&mut self, mut keep: impl FnMut(&ChangeHash) -> bool) {
-        self.by_hash.retain(|hash, _| keep(hash));
+        self.retain(|_, hash| keep(hash));
     }
 }
 

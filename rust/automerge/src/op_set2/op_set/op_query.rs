@@ -39,8 +39,9 @@ pub(crate) trait OpQuery<'a>: OpQueryTerm<'a> + Clone {
     /// Restrict this query to the ops visible under `read`, with counter
     /// values summed accordingly.
     ///
-    /// A current read uses the op set's indexes whether or not a mask is
-    /// present, while historical reads will use the supplied clock.
+    /// As in [`super::TopOps::new`], a current read uses the indexes whether
+    /// or not a mask is present, and a historical read scans against its
+    /// clock.
     fn visible(
         self,
         op_set: &'a OpSet,
@@ -80,6 +81,7 @@ impl<'a, I: OpQueryTerm<'a> + Clone> OpQuery<'a> for I {}
 #[derive(Clone, Debug)]
 pub(crate) struct FixCounters<'a, I> {
     iter: I,
+    /// `None` reads totals from the counter index
     clock: Option<Clock>,
     op_set: &'a OpSet,
 }
@@ -102,10 +104,9 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut op = self.iter.next()?;
-        if self.clock.is_none() {
-            op.set_counter_from_index(self.op_set);
-        } else {
-            op.fix_counter(self.clock.as_ref());
+        match &self.clock {
+            None => op.set_counter_from_index(self.op_set),
+            Some(clock) => op.fix_counter(Some(clock)),
         }
         Some(op)
     }
@@ -138,9 +139,10 @@ mod tests {
     //! tests on `TopOps` for the same invariant on the top-op iterator.
 
     use super::OpQuery;
+    use crate::next::transaction::Transactable;
+    use crate::next::AutoCommit;
     use crate::op_set2::op_set::VisIter;
-    use crate::transaction::Transactable;
-    use crate::{Author, AutoCommit, ROOT};
+    use crate::{Author, ChangeId, ROOT};
 
     fn author(n: u8) -> Author<'static> {
         Author::from(vec![n])
@@ -149,7 +151,8 @@ mod tests {
     /// A two-author map, masked at its heads so that a mask is present but
     /// nothing is hidden.
     fn masked_doc() -> AutoCommit {
-        let mut doc = AutoCommit::from_config(crate::Config::default().author(Some(author(1))));
+        let mut doc =
+            AutoCommit::from_config(crate::Config::default().author(Some(author(1)))).unwrap();
         doc.put(ROOT, "k", 1).unwrap();
         doc.commit();
         doc = doc.fork_with_author(Some(author(2))).unwrap();
@@ -175,11 +178,19 @@ mod tests {
     #[test]
     fn historical_read_scans() {
         let mut doc = masked_doc();
-        let heads = vec![doc.get_changes(&[])[0].hash()];
+        let first = &doc.get_changes(&[]).unwrap()[0];
+        let heads = vec![ChangeId::from_parts(
+            first.actor_id().clone(),
+            std::num::NonZeroU64::new(first.seq()).unwrap(),
+        )];
         let am = doc.document();
         let obj = am.exid_to_obj(&ROOT).unwrap();
         let range = am.ops().prop_range(&obj.id, "k");
-        let read = am.read_at(Some(&crate::ViewPoint::from(&heads)));
+        let read = am
+            .read_at(Some(&crate::automerge::view::CoreView::at_heads(
+                heads.clone(),
+            )))
+            .unwrap();
         let visible = am.ops().iter_range(&range).visible(am.ops(), &read);
         assert!(matches!(visible.inner().skipper(), VisIter::Scan(_)));
     }

@@ -1,7 +1,6 @@
 use crate::{marks::MarkSet, types::Clock};
 
 use super::{ActionIter, Op, OpId, OpIdIter, OpQueryTerm, SuccIterIter};
-use crate::op_set2::op::SuccCursors;
 use crate::op_set2::types::{Action, ScalarValue};
 use crate::op_set2::OpSet;
 
@@ -12,20 +11,72 @@ use std::sync::Arc;
 use crate::iter::tools::{BoolColumnSkipper, Shiftable, Skipper};
 
 impl Shiftable for VisIter<'_> {
+    fn get_pos(&self) -> usize {
+        match self {
+            Self::Indexed(index) => index.get_pos(),
+            Self::Scan(scan) => scan.get_pos(),
+            Self::Dirty(dirty) => dirty.get_pos(),
+        }
+    }
+
+    fn get_max(&self) -> usize {
+        match self {
+            Self::Indexed(index) => index.get_max(),
+            Self::Scan(scan) => scan.get_max(),
+            Self::Dirty(dirty) => dirty.get_max(),
+        }
+    }
+
+    fn set_max(&mut self, pos: usize) {
+        match self {
+            Self::Indexed(index) => index.set_max(pos),
+            Self::Scan(scan) => scan.set_max(pos),
+            Self::Dirty(dirty) => dirty.set_max(pos),
+        }
+    }
+
+    fn shift(&mut self, range: Range<usize>) {
+        match self {
+            Self::Indexed(index) => index.shift(range),
+            Self::Scan(scan) => scan.shift(range),
+            Self::Dirty(dirty) => dirty.shift(range),
+        }
+    }
+
     fn shift_next(&mut self, range: Range<usize>) -> Option<usize> {
         match self {
             Self::Indexed(index) => index.shift_next(range),
             Self::Scan(scan) => scan.shift_next(range),
+            Self::Dirty(dirty) => dirty.shift_next(range),
         }
     }
 }
 
 impl Shiftable for ScanVisIter<'_> {
+    fn get_pos(&self) -> usize {
+        self.id.get_pos()
+    }
+
+    fn get_max(&self) -> usize {
+        self.id.get_max()
+    }
+
+    fn set_max(&mut self, pos: usize) {
+        self.id.set_max(pos);
+        self.action.set_max(pos);
+        self.succ.set_max(pos);
+    }
+
+    // items are skip counts, so the default item-walking shift is wrong
+    fn shift(&mut self, range: Range<usize>) {
+        self.id.shift(range.clone());
+        self.action.shift(range.clone());
+        self.succ.shift(range);
+    }
+
     fn shift_next(&mut self, range: Range<usize>) -> Option<usize> {
-        let id = self.id.shift_next(range.clone());
-        let action = self.action.shift_next(range.clone());
-        let succ = self.succ.shift_next(range);
-        let vis = Self::is_visible(id?, action?, &mut succ?, &self.clock);
+        self.shift(range);
+        let vis = self.next_visible()?;
         if vis {
             Some(0)
         } else {
@@ -36,8 +87,64 @@ impl Shiftable for ScanVisIter<'_> {
 }
 
 impl Shiftable for IndexedVisIter<'_> {
+    fn get_pos(&self) -> usize {
+        self.iter.get_pos()
+    }
+
+    fn get_max(&self) -> usize {
+        self.iter.get_max()
+    }
+
+    fn set_max(&mut self, pos: usize) {
+        self.iter.set_max(pos);
+    }
+
+    fn shift(&mut self, range: Range<usize>) {
+        self.iter.shift(range);
+    }
+
     fn shift_next(&mut self, range: Range<usize>) -> Option<usize> {
         self.iter.shift_next(range)
+    }
+}
+
+impl Shiftable for DirtyVisIter<'_> {
+    fn get_pos(&self) -> usize {
+        self.pos - self.pending_visible
+    }
+
+    fn get_max(&self) -> usize {
+        self.end
+    }
+
+    fn set_max(&mut self, pos: usize) {
+        self.end = pos;
+        self.dirty.set_max(pos);
+        self.visible.set_max(pos);
+        self.scan.set_max(pos);
+    }
+
+    fn shift(&mut self, range: Range<usize>) {
+        debug_assert!(
+            range.start >= self.get_pos(),
+            "DirtyVisIter shifts forward only"
+        );
+        let range = range.start.max(self.get_pos())..range.end;
+        let index = &self.op_set.cols.index;
+        self.dirty = index.dirty.iter_range(range.clone());
+        self.visible = index.visible.iter_range(range.clone());
+        self.scan.shift(range.clone());
+        self.dirty_run = None;
+        self.visible_run = None;
+        self.pending_visible = 0;
+        self.exhausted = false;
+        self.pos = range.start;
+        self.end = range.end;
+    }
+
+    fn shift_next(&mut self, range: Range<usize>) -> Option<usize> {
+        self.shift(range);
+        self.next()
     }
 }
 
@@ -45,6 +152,7 @@ impl Shiftable for IndexedVisIter<'_> {
 pub(crate) enum VisIter<'a> {
     Indexed(IndexedVisIter<'a>),
     Scan(Box<ScanVisIter<'a>>),
+    Dirty(Box<DirtyVisIter<'a>>),
 }
 
 impl Default for VisIter<'_> {
@@ -65,6 +173,13 @@ impl<'a> VisIter<'a> {
             Self::Indexed(indexed)
         }
     }
+
+    /// Visibility under `clock`, which must be the view the op set's dirty
+    /// bits were last cleared at. Costs time in the number of index runs and
+    /// dirty rows in `range`, not its length.
+    pub(crate) fn since_dirty(op_set: &'a OpSet, clock: &Clock, range: Range<usize>) -> Self {
+        Self::Dirty(Box::new(DirtyVisIter::new(op_set, range, clock.clone())))
+    }
 }
 
 impl Iterator for VisIter<'_> {
@@ -74,6 +189,7 @@ impl Iterator for VisIter<'_> {
         match self {
             Self::Scan(s) => s.next(),
             Self::Indexed(i) => i.next(),
+            Self::Dirty(d) => d.next(),
         }
     }
 }
@@ -87,7 +203,7 @@ impl<'a> IndexedVisIter<'a> {
     fn new(op_set: &'a OpSet, range: Range<usize>) -> Self {
         let iter = op_set.cols.index.visible.iter_range(range.clone());
         Self {
-            iter: BoolColumnSkipper::new(iter, range),
+            iter: BoolColumnSkipper::new(iter),
         }
     }
 }
@@ -121,25 +237,18 @@ impl<'a> ScanVisIter<'a> {
         }
     }
 
-    fn is_visible(id: OpId, action: Action, succ: &mut SuccCursors<'_>, clock: &Clock) -> bool {
-        let is_inc = action == Action::Increment;
-        let mut deleted = false;
-        while let Some((id, inc)) = succ.next_with_inc() {
-            if inc.is_none() && clock.covers(&id) {
-                deleted = true;
-            }
-        }
-        !(deleted || !clock.covers(&id) || is_inc)
+    fn hidden_whatever_succ(id: OpId, action: Action, clock: &Clock) -> bool {
+        action == Action::Increment || !clock.covers(&id)
     }
 
     fn next_visible(&mut self) -> Option<bool> {
         let id = self.id.next()?;
         let action = self.action.next()?;
-        // by reference: moving the cursors out of the option costs a
-        // copy of several hundred bytes per op
-        let mut succ = self.succ.next();
-        let succ = succ.as_mut()?;
-        Some(Self::is_visible(id, action, succ, &self.clock))
+        if Self::hidden_whatever_succ(id, action, &self.clock) {
+            self.succ.skip_next()?;
+            return Some(false);
+        }
+        Some(!self.succ.next_deleted_in(&self.clock)?)
     }
 }
 
@@ -155,6 +264,110 @@ impl Iterator for ScanVisIter<'_> {
                 skip += 1;
             }
         }
+        Some(skip)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DirtyVisIter<'a> {
+    op_set: &'a OpSet,
+    dirty: hexane::Iter<'a, bool>,
+    visible: hexane::Iter<'a, bool>,
+    // the column iterators hand out whole runs; these are the unconsumed
+    // tails, as (value, count)
+    dirty_run: Option<(bool, usize)>,
+    visible_run: Option<(bool, usize)>,
+    scan: ScanVisIter<'a>,
+    pending_visible: usize,
+    pos: usize,
+    end: usize,
+    exhausted: bool,
+}
+
+impl<'a> DirtyVisIter<'a> {
+    fn new(op_set: &'a OpSet, range: Range<usize>, clock: Clock) -> Self {
+        let index = &op_set.cols.index;
+        Self {
+            op_set,
+            dirty: index.dirty.iter_range(range.clone()),
+            visible: index.visible.iter_range(range.clone()),
+            dirty_run: None,
+            visible_run: None,
+            scan: ScanVisIter::new(op_set, range.clone(), clock),
+            pending_visible: 0,
+            pos: range.start,
+            end: range.end,
+            exhausted: false,
+        }
+    }
+
+    fn fill(
+        run: &mut Option<(bool, usize)>,
+        iter: &mut hexane::Iter<'a, bool>,
+    ) -> Option<(bool, usize)> {
+        while run.is_none_or(|(_, count)| count == 0) {
+            let next = iter.next_run()?;
+            *run = Some((next.value, next.count));
+        }
+        *run
+    }
+
+    fn consume(&mut self, n: usize) {
+        for (_, count) in [&mut self.dirty_run, &mut self.visible_run]
+            .into_iter()
+            .flatten()
+        {
+            *count -= n;
+        }
+        self.pos += n;
+    }
+
+    fn dirty_row_visible(&mut self) -> Option<bool> {
+        if self.scan.get_pos() < self.pos {
+            self.scan.shift(self.pos..self.end);
+        }
+        debug_assert_eq!(self.scan.get_pos(), self.pos);
+        self.scan.next_visible()
+    }
+}
+
+impl Iterator for DirtyVisIter<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.exhausted {
+            return None;
+        }
+        if self.pending_visible > 0 {
+            self.pending_visible -= 1;
+            return Some(0);
+        }
+        let mut skip = 0;
+        while self.pos < self.end {
+            let (Some((dirty, dirty_left)), Some((visible, visible_left))) = (
+                Self::fill(&mut self.dirty_run, &mut self.dirty),
+                Self::fill(&mut self.visible_run, &mut self.visible),
+            ) else {
+                break;
+            };
+            if dirty {
+                let vis = self.dirty_row_visible()?;
+                self.consume(1);
+                if vis {
+                    return Some(skip);
+                }
+                skip += 1;
+                continue;
+            }
+            let n = dirty_left.min(visible_left).min(self.end - self.pos);
+            self.consume(n);
+            if visible {
+                self.pending_visible = n - 1;
+                return Some(skip);
+            }
+            skip += n;
+        }
+        self.exhausted = true;
         Some(skip)
     }
 }
@@ -201,18 +414,18 @@ impl<'a> Op<'a> {
         counter: i64,
         clock: Option<&Clock>,
     ) -> (bool, Option<i64>) {
-        let mut inc = 0;
+        let mut inc = 0i64;
         let mut deleted = false;
         for (i, val) in self.succ_inc() {
             if vis(clock, &i) {
                 if let Some(v) = val {
-                    inc += v;
+                    inc = inc.wrapping_add(v);
                 } else {
                     deleted = true;
                 }
             }
         }
-        (deleted, Some(counter + inc))
+        (deleted, Some(counter.wrapping_add(inc)))
     }
 
     pub(crate) fn scope_to_clock(&mut self, clock: Option<&Clock>) -> bool {

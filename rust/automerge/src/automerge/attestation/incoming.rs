@@ -13,22 +13,27 @@
 //!    against DAG-derived canonical membership and their own attached signatures.
 //! 4. **Causal selection & equivocation check** (`plan_group_admission`):
 //!    selects the maximal subset causally closed down to `PublishedClock` and
-//!    orders unapplied changes topologically before any mutation.
+//!    orders unapplied changes topologically before any mutation. Queued groups
+//!    with different versions of a change stay queued: neither is chosen.
 //! 5. **Completion**: the document coordinator applies borrowed selected
 //!    contents, then `PreparedAdmission::complete` merges proofs, publishes
 //!    history and removes completed or invalidated pending groups.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::admission::{select_fragments, PublishedHistory};
-use crate::change_graph::ChangeGraph;
+use crate::admission::{select_fragments, HashFragment, PublishedHistory};
+use crate::change_graph::{ChangeGraph, NodeIdx};
+use crate::hash_retention::HashRetention;
 use crate::signature::error::{AttestationError, InvalidFragment, ProofError};
 use crate::signature::{
     ed25519, verify_frontier_entry, FragmentRequirements, Signature, SignatureStore,
 };
 use crate::storage::load::{LoadedGroup, LoadedGroupBody};
-use crate::storage::signatures::HashEntries;
-use crate::{ActorId, Author, AutomergeError, Change, ChangeHash, Fragment};
+use crate::storage::signatures::{HashEntries, SignaturesChunk};
+use crate::storage::{parse, Chunk, ChunkType};
+use crate::types::Timestamp;
+use crate::{ActorId, Author, AutomergeError, Change, ChangeHash, ChangeId};
 
 use super::{has_signature, AttestedDocument};
 
@@ -40,6 +45,10 @@ pub(super) struct PendingGroup {
     signatures: HashEntries,
     /// Frontiers already cryptographically verified against established authors.
     preverified: SignatureStore,
+    external: Vec<(ChangeHash, ChangeId)>,
+    wire: Option<Vec<u8>>,
+    /// Whether the call in progress brought it.
+    delivered: bool,
 }
 
 impl PendingGroup {
@@ -105,6 +114,41 @@ impl PendingGroups {
         self.groups.iter().flat_map(|group| group.changes.iter())
     }
 
+    /// Each group as it arrived: its content chunk, then its signatures.
+    ///
+    /// # Panics
+    ///
+    /// If a queued group of several changes was not read from bytes. Groups
+    /// built in process (merge, verified snapshots) carry their own causal
+    /// context and are never queued.
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for group in &self.groups {
+            match (&group.wire, group.changes.as_slice()) {
+                (Some(wire), _) => bytes.extend_from_slice(wire),
+                (None, [change]) => bytes.extend_from_slice(change.raw_bytes()),
+                (None, _) => panic!("a queued group of several changes keeps its bytes"),
+            }
+            let carries_signatures = group.wire.as_deref().is_some_and(|w| {
+                Chunk::peek_type(parse::Input::new(w)).is_ok_and(|t| t == ChunkType::Bundle)
+            });
+            if !carries_signatures {
+                bytes.extend_from_slice(SignaturesChunk::encode(group.signatures.clone()).bytes());
+            }
+        }
+        bytes
+    }
+
+    pub(super) fn queued_external(&self) -> impl Iterator<Item = &(ChangeHash, ChangeId)> {
+        self.groups.iter().flat_map(|group| group.external.iter())
+    }
+
+    pub(super) fn end_delivery(&mut self) {
+        for group in &mut self.groups {
+            group.delivered = false;
+        }
+    }
+
     fn push_dedup(&mut self, incoming: PendingGroup) {
         if !self
             .groups
@@ -143,6 +187,14 @@ struct ResolvedAncestry<'a> {
     has_any_equivocation: bool,
 }
 
+/// A change in a group's ancestry, by node if the graph holds it: its hash
+/// may be freed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Ancestor {
+    Held(NodeIdx),
+    Incoming(ChangeHash),
+}
+
 /// Memoized boundary causal pasts shared across fragment checks in one batch.
 #[derive(Default)]
 struct BoundaryPastMemo {
@@ -152,14 +204,14 @@ struct BoundaryPastMemo {
 enum GroupEvaluation {
     WaitingForAncestry,
     Verified {
-        fragment: Fragment,
+        fragment: HashFragment,
         proof: SignatureStore,
     },
 }
 
 struct VerifiedGroup {
     candidate_index: usize,
-    fragment: Fragment,
+    fragment: HashFragment,
     proof: SignatureStore,
 }
 
@@ -173,14 +225,16 @@ struct AdmissionPlan {
     ordered_unapplied_hashes: Vec<ChangeHash>,
     published_member_hashes: Vec<ChangeHash>,
     remaining_candidate_indices: HashSet<usize>,
+    /// A change left queued because another version of it is queued too.
+    rival: Option<ChangeHash>,
 }
 
-struct PublishedGraph<'a> {
-    graph: &'a ChangeGraph,
+struct PublishedGraph<'a, H: HashRetention> {
+    graph: &'a ChangeGraph<H>,
     attested: &'a super::AttestedState,
 }
 
-impl PublishedHistory for PublishedGraph<'_> {
+impl<H: HashRetention> PublishedHistory for PublishedGraph<'_, H> {
     fn contains(&self, hash: &ChangeHash) -> bool {
         self.graph
             .actor_seq_for_hash(hash)
@@ -189,14 +243,14 @@ impl PublishedHistory for PublishedGraph<'_> {
 }
 
 /// Attested view for incoming validation and causal planning.
-pub(super) struct Incoming<'a> {
-    pub(super) graph: &'a ChangeGraph,
+pub(super) struct Incoming<'a, H: HashRetention> {
+    pub(super) graph: &'a ChangeGraph<H>,
     pub(super) ops: &'a crate::op_set2::OpSet,
     pub(super) authors: &'a crate::author::Authors,
     pub(super) state: &'a super::AttestedState,
 }
 
-impl Incoming<'_> {
+impl<H: HashRetention> Incoming<'_, H> {
     fn has_actor_seq(&self, change: &Change) -> bool {
         self.ops
             .lookup_actor(change.actor_id())
@@ -204,8 +258,8 @@ impl Incoming<'_> {
     }
 
     /// Plan without mutating pending history. Blocked groups remain pending;
-    /// disproved old groups are traced and dropped on completion. Invalid new
-    /// input or planning conflicts leave the document's pending owner unchanged.
+    /// disproved old groups are traced and dropped on completion. Fails on invalid
+    /// new input only.
     pub(super) fn prepare(
         &self,
         groups: Vec<LoadedGroup>,
@@ -215,7 +269,7 @@ impl Incoming<'_> {
             Self::collect_candidate_groups(self.state.pending.groups.clone(), incoming);
         let ancestry = self.resolve_unapplied_ancestry(&candidates);
         let evaluated = self.verify_resolved_groups(&candidates, &ancestry)?;
-        let plan = self.plan_group_admission(&candidates, &ancestry, &evaluated)?;
+        let plan = self.plan_group_admission(&candidates, &ancestry, &evaluated);
         Ok(PreparedAdmission {
             candidates,
             verified: evaluated.verified,
@@ -237,7 +291,7 @@ impl Incoming<'_> {
         for group in &groups {
             if let LoadedGroupBody::Changes(changes) = &group.body {
                 for change in changes {
-                    if change.seq() == 1 && !self.graph.has_change(&change.hash()) {
+                    if change.seq() == 1 && !self.graph.contains_hash(&change.hash()) {
                         incoming_actor_authors
                             .entry(change.actor_id().clone())
                             .or_insert_with(|| change.author().map(Author::into_owned));
@@ -266,6 +320,8 @@ impl Incoming<'_> {
         incoming_actor_authors: &HashMap<ActorId, Option<Author<'static>>>,
         prepared_keys: &mut HashMap<Author<'static>, ed25519::VerifyingAuthor<'static>>,
     ) -> Result<PendingGroup, AutomergeError> {
+        let external = group.external;
+        let wire = group.wire;
         let changes = match group.body {
             // Signed snapshots are expanded into verified canonical groups
             // before admission; a snapshot reaching this point is bare.
@@ -304,6 +360,9 @@ impl Incoming<'_> {
             changes,
             signatures,
             preverified,
+            external,
+            wire,
+            delivered: true,
         })
     }
 
@@ -321,11 +380,12 @@ impl Incoming<'_> {
             if change.author().is_some() && seq != 1 {
                 return Err(AutomergeError::author_on_non_initial_seq(change));
             }
+            Timestamp::checked(change.timestamp())?;
             let hash = change.hash();
             if in_group.insert(hash, change).is_some() {
                 return Err(AttestationError::from(InvalidFragment::DuplicateMember(hash)).into());
             }
-            if !self.graph.has_change(&hash) && self.has_actor_seq(change) {
+            if !self.graph.contains_hash(&hash) && self.has_actor_seq(change) {
                 return Err(AutomergeError::duplicate_seq(change));
             }
             let key = (change.actor_id().clone(), seq);
@@ -521,7 +581,7 @@ impl Incoming<'_> {
         for candidate in candidates {
             for change in &candidate.group.changes {
                 let hash = change.hash();
-                if self.graph.has_change(&hash) {
+                if self.graph.contains_hash(&hash) {
                     continue;
                 }
                 if self.has_actor_seq(change) {
@@ -562,7 +622,7 @@ impl Incoming<'_> {
         for (&hash, &change) in changes_by_hash {
             let mut missing_deps = 0usize;
             for dep in change.deps() {
-                if !self.graph.has_change(dep) {
+                if !self.graph.contains_hash(dep) {
                     missing_deps += 1;
                     if changes_by_hash.contains_key(dep) {
                         dependents.entry(*dep).or_default().push(hash);
@@ -719,7 +779,7 @@ impl Incoming<'_> {
 
         let all_resolved = group.changes.iter().all(|change| {
             let hash = change.hash();
-            self.graph.has_change(&hash) || ancestry.valid_authors.contains_key(&hash)
+            self.graph.contains_hash(&hash) || ancestry.valid_authors.contains_key(&hash)
         });
         if !all_resolved {
             return Ok(GroupEvaluation::WaitingForAncestry);
@@ -733,19 +793,19 @@ impl Incoming<'_> {
             }
         }
 
-        let canonical =
-            self.derive_canonical_fragment(group.head, &ancestry.changes_by_hash, boundary_memo);
         let group_hashes: HashSet<ChangeHash> = group.changes.iter().map(Change::hash).collect();
-        let matches_canonical = canonical.members.len() == group_hashes.len()
-            && canonical
-                .members
-                .iter()
-                .all(|member| group_hashes.contains(member));
-        if !matches_canonical {
-            return Err(
-                AttestationError::from(InvalidFragment::NonCanonicalMembership(group.head)).into(),
-            );
-        }
+        let canonical = self
+            .derive_canonical_fragment(group, &ancestry.changes_by_hash, boundary_memo)
+            .filter(|canonical| {
+                canonical.members.len() == group_hashes.len()
+                    && canonical
+                        .members
+                        .iter()
+                        .all(|member| group_hashes.contains(member))
+            })
+            .ok_or_else(|| {
+                AttestationError::from(InvalidFragment::NonCanonicalMembership(group.head))
+            })?;
 
         let requirements = FragmentRequirements::for_members(
             group
@@ -797,7 +857,7 @@ impl Incoming<'_> {
         let mut actor_seqs: HashMap<(&ActorId, u64), ChangeHash> = HashMap::new();
         let mut stack = vec![*head];
         while let Some(hash) = stack.pop() {
-            if self.graph.has_change(&hash) || !seen.insert(hash) {
+            if self.graph.contains_hash(&hash) || !seen.insert(hash) {
                 continue;
             }
             let change = changes_by_hash[&hash];
@@ -817,56 +877,79 @@ impl Incoming<'_> {
         None
     }
 
+    /// The canonical fragment `group`'s head ends, or `None` if it has a
+    /// member whose hash was freed. Those of the group's own changes are
+    /// rebuilt before admission, so it then has a member the group lacks.
     fn derive_canonical_fragment(
         &self,
-        head: ChangeHash,
+        group: &PendingGroup,
         changes_by_hash: &HashMap<ChangeHash, &Change>,
         memo: &mut BoundaryPastMemo,
-    ) -> Fragment {
-        let parents_of = |hash: &ChangeHash| -> Vec<ChangeHash> {
-            if self.graph.has_change(hash) {
-                self.graph.deps(hash).collect()
-            } else {
-                changes_by_hash[hash].deps().to_vec()
-            }
-        };
-
+    ) -> Option<HashFragment> {
+        let head = group.head;
         let level = head.fragment_level();
         if level == 0 {
-            return Fragment {
+            return Some(HashFragment {
                 head,
                 level: 0,
-                boundary: parents_of(&head),
+                boundary: group.changes[0].deps().to_vec(),
                 checkpoints: Vec::new(),
                 members: vec![head],
-            };
+            });
         }
+
+        let locate = |hash: &ChangeHash| match self.graph.node_by_hash(hash) {
+            Some(node) => Ancestor::Held(node),
+            None => Ancestor::Incoming(*hash),
+        };
+        let parents_of = |ancestor: &Ancestor| -> Vec<Ancestor> {
+            match ancestor {
+                Ancestor::Held(node) => {
+                    let parents = self.graph.parent_slice(*node).iter();
+                    parents.copied().map(Ancestor::Held).collect()
+                }
+                Ancestor::Incoming(hash) => {
+                    changes_by_hash[hash].deps().iter().map(locate).collect()
+                }
+            }
+        };
+        let level_of = |ancestor: &Ancestor| match ancestor {
+            Ancestor::Held(node) => self.graph.node_level(*node),
+            Ancestor::Incoming(hash) => hash.fragment_level(),
+        };
+        let hash_of = |ancestor: &Ancestor| match ancestor {
+            Ancestor::Held(node) => self.graph.hash_for_node(*node),
+            Ancestor::Incoming(hash) => Some(*hash),
+        };
 
         let mut boundary = Vec::new();
         let mut seen_boundary = HashSet::new();
-        let mut stack = parents_of(&head);
-        while let Some(node) = stack.pop() {
-            if !seen_boundary.insert(node) {
+        let mut stack = parents_of(&locate(&head));
+        while let Some(ancestor) = stack.pop() {
+            if !seen_boundary.insert(ancestor) {
                 continue;
             }
-            if node.fragment_level() >= level {
-                boundary.push(node);
+            if level_of(&ancestor) >= level {
+                boundary.push(ancestor);
             } else {
-                stack.extend(parents_of(&node));
+                stack.extend(parents_of(&ancestor));
             }
         }
 
         let mut candidate_clock: HashMap<ActorId, u64> = HashMap::new();
-        let mut graph_boundary_seeds: BTreeSet<ChangeHash> = BTreeSet::new();
         // Seed coverage with the parents of every first hit: their combined
         // past is the union of the hits' strict pasts, which contains exactly
         // the hits dominated by another hit. The inclusive cut used for
         // membership is this strict past plus the retained frontier.
-        let seeds = boundary
-            .iter()
-            .flat_map(parents_of)
-            .collect::<BTreeSet<_>>();
-        for seed in seeds {
+        let mut graph_seeds: BTreeSet<NodeIdx> = BTreeSet::new();
+        let mut incoming_seeds: BTreeSet<ChangeHash> = BTreeSet::new();
+        for hit in &boundary {
+            match hit {
+                Ancestor::Held(node) => graph_seeds.extend(self.graph.parent_slice(*node)),
+                Ancestor::Incoming(hash) => incoming_seeds.extend(changes_by_hash[hash].deps()),
+            }
+        }
+        for seed in incoming_seeds {
             let (b_clock, b_seeds) = self.boundary_past_for(seed, changes_by_hash, memo);
             for (actor, seq) in b_clock {
                 candidate_clock
@@ -874,32 +957,40 @@ impl Incoming<'_> {
                     .and_modify(|curr| *curr = (*curr).max(seq))
                     .or_insert(seq);
             }
-            graph_boundary_seeds.extend(b_seeds);
+            graph_seeds.extend(b_seeds.iter().map(|hash| {
+                self.graph
+                    .node_by_hash(hash)
+                    .expect("a graph seed is found by its hash")
+            }));
         }
-        let seeds_vec: Vec<ChangeHash> = graph_boundary_seeds.into_iter().collect();
-        let graph_boundary_clock = self.graph.seq_clock_for_heads(&seeds_vec);
+        let graph_boundary_clock = self
+            .graph
+            .calculate_clock(graph_seeds.into_iter().collect());
 
-        let covered = |hash: &ChangeHash| -> bool {
-            if let Some((actor_idx, seq)) = self.graph.actor_seq_for_hash(hash) {
-                graph_boundary_clock
-                    .get_for_actor(&actor_idx)
-                    .is_some_and(|covered| seq <= covered.get())
-            } else {
-                let change = changes_by_hash[hash];
-                candidate_clock
-                    .get(change.actor_id())
-                    .is_some_and(|&max_seq| change.seq() <= max_seq)
+        let covered = |ancestor: &Ancestor| -> bool {
+            match ancestor {
+                Ancestor::Held(node) => {
+                    let (actor_idx, seq) = self.graph.actor_seq(*node);
+                    graph_boundary_clock
+                        .get_for_actor(&actor_idx)
+                        .is_some_and(|covered| seq <= covered.get())
+                }
+                Ancestor::Incoming(hash) => {
+                    let change = changes_by_hash[hash];
+                    candidate_clock
+                        .get(change.actor_id())
+                        .is_some_and(|&max_seq| change.seq() <= max_seq)
+                }
             }
         };
 
         boundary.retain(|b| !covered(b));
-        boundary.sort_unstable();
         let mut members = Vec::new();
-        let mut visited = HashSet::from([head]);
+        let mut visited = HashSet::from([locate(&head)]);
         visited.extend(&boundary);
-        let mut queue = VecDeque::from([head]);
+        let mut queue = VecDeque::from([locate(&head)]);
         while let Some(curr) = queue.pop_front() {
-            members.push(curr);
+            members.push(hash_of(&curr)?);
             for parent in parents_of(&curr) {
                 if !visited.contains(&parent) && !covered(&parent) {
                     visited.insert(parent);
@@ -912,14 +1003,19 @@ impl Incoming<'_> {
             .copied()
             .filter(|hash| *hash != head && hash.fragment_level() > 0)
             .collect();
+        let mut boundary = boundary
+            .iter()
+            .map(hash_of)
+            .collect::<Option<Vec<ChangeHash>>>()?;
+        boundary.sort_unstable();
 
-        Fragment {
+        Some(HashFragment {
             head,
             level,
             boundary,
             checkpoints,
             members,
-        }
+        })
     }
 
     fn boundary_past_for(
@@ -931,7 +1027,7 @@ impl Incoming<'_> {
         if let Some(cached) = memo.by_boundary.get(&boundary_node) {
             return cached.clone();
         }
-        if self.graph.has_change(&boundary_node) {
+        if self.graph.contains_hash(&boundary_node) {
             return (HashMap::new(), BTreeSet::from([boundary_node]));
         }
 
@@ -940,7 +1036,7 @@ impl Incoming<'_> {
         let mut visited = HashSet::new();
         let mut stack = vec![boundary_node];
         while let Some(node) = stack.pop() {
-            if self.graph.has_change(&node) {
+            if self.graph.contains_hash(&node) {
                 graph_seeds.insert(node);
                 continue;
             }
@@ -976,65 +1072,129 @@ impl Incoming<'_> {
         candidates: &[CandidateGroup],
         ancestry: &ResolvedAncestry<'_>,
         evaluated: &EvaluatedGroups,
-    ) -> Result<AdmissionPlan, AutomergeError> {
-        let attested = self.state;
-        let fragments: Vec<Fragment> = evaluated
-            .verified
-            .iter()
-            .map(|v| v.fragment.clone())
-            .collect();
-        let published_view = PublishedGraph {
-            graph: self.graph,
-            attested,
-        };
-        let selection = select_fragments(&published_view, &fragments);
-        let selected_verified_indices: Vec<usize> = selection.selected_indices().collect();
-
-        let mut selected_unapplied: HashSet<ChangeHash> = HashSet::new();
-        let mut selected_actor_seqs: HashMap<(ActorId, u64), ChangeHash> = HashMap::new();
-        let mut published_member_hashes: Vec<ChangeHash> = Vec::new();
-        for &v_idx in &selected_verified_indices {
-            let group = &candidates[evaluated.verified[v_idx].candidate_index].group;
-            for change in &group.changes {
-                let hash = change.hash();
-                published_member_hashes.push(hash);
-                if self.graph.has_change(&hash) {
-                    continue;
-                }
-                if self.has_actor_seq(change) {
-                    return Err(AutomergeError::duplicate_seq(change));
-                }
-                let key = (change.actor_id().clone(), change.seq());
-                if let Some(&prev) = selected_actor_seqs.get(&key) {
-                    if prev != hash {
-                        return Err(AutomergeError::duplicate_seq(change));
-                    }
-                } else {
-                    selected_actor_seqs.insert(key, hash);
-                }
-                selected_unapplied.insert(hash);
-            }
+    ) -> AdmissionPlan {
+        let everything = (0..evaluated.verified.len()).collect();
+        let (mut selected, mut blocked) = self.select_groups(evaluated, everything);
+        let rivals = self.find_rivals(candidates, evaluated, &selected);
+        if !rivals.is_empty() {
+            // what waits on a rival has to wait as well
+            selected.retain(|index| !rivals.contains_key(index));
+            let (independent, dependent) = self.select_groups(evaluated, selected);
+            selected = independent;
+            blocked.extend(rivals.keys().copied().chain(dependent));
         }
 
-        let mut ordered_unapplied_hashes: Vec<ChangeHash> =
-            selected_unapplied.into_iter().collect();
-        ordered_unapplied_hashes.sort_unstable_by_key(|hash| ancestry.topo_rank[hash]);
-
-        let mut remaining_candidate_indices: HashSet<usize> = evaluated
-            .waiting_candidate_indices
+        let published_member_hashes: Vec<ChangeHash> = selected
             .iter()
+            .map(|&index| &candidates[evaluated.verified[index].candidate_index].group)
+            .flat_map(|group| group.changes.iter().map(Change::hash))
+            .collect();
+        let unapplied: HashSet<ChangeHash> = published_member_hashes
+            .iter()
+            .filter(|hash| !self.graph.contains_hash(hash))
             .copied()
             .collect();
-        for v_idx in selection.pending_indices() {
-            remaining_candidate_indices.insert(evaluated.verified[v_idx].candidate_index);
-        }
+        let mut ordered_unapplied_hashes: Vec<ChangeHash> = unapplied.into_iter().collect();
+        ordered_unapplied_hashes.sort_unstable_by_key(|hash| ancestry.topo_rank[hash]);
 
-        Ok(AdmissionPlan {
-            selected_verified_indices,
+        let blocked = blocked
+            .iter()
+            .map(|&i| evaluated.verified[i].candidate_index);
+        let waiting = evaluated.waiting_candidate_indices.iter().copied();
+        let remaining_candidate_indices = waiting.chain(blocked).collect();
+
+        AdmissionPlan {
+            selected_verified_indices: selected,
             ordered_unapplied_hashes,
             published_member_hashes,
             remaining_candidate_indices,
-        })
+            rival: rivals.into_values().next(),
+        }
+    }
+
+    /// Divides the verified groups at `among` into those that can be published
+    /// together and the rest.
+    fn select_groups(
+        &self,
+        evaluated: &EvaluatedGroups,
+        among: Vec<usize>,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let fragments: Vec<HashFragment> = among
+            .iter()
+            .map(|&index| evaluated.verified[index].fragment.clone())
+            .collect();
+        let published = PublishedGraph {
+            graph: self.graph,
+            attested: self.state,
+        };
+        let selection = select_fragments(&published, &fragments);
+        (
+            selection.selected_indices().map(|i| among[i]).collect(),
+            selection.pending_indices().map(|i| among[i]).collect(),
+        )
+    }
+
+    /// The queued groups at `selected` with another version of a selected
+    /// change, and such a change of each. A version this call brought has no
+    /// queued rivals, and it cannot bring two.
+    fn find_rivals(
+        &self,
+        candidates: &[CandidateGroup],
+        evaluated: &EvaluatedGroups,
+        selected: &[usize],
+    ) -> BTreeMap<usize, ChangeHash> {
+        struct Version {
+            hash: ChangeHash,
+            delivered: bool,
+            contested: bool,
+        }
+        let unapplied = |index: usize| {
+            let candidate = &candidates[evaluated.verified[index].candidate_index];
+            let changes = candidate.group.changes.iter();
+            let changes = changes.filter(|change| !self.graph.contains_hash(&change.hash()));
+            (candidate.group.delivered, changes)
+        };
+        let mut versions: HashMap<(&ActorId, u64), Version> = HashMap::new();
+        for &index in selected {
+            let (delivered, changes) = unapplied(index);
+            for change in changes {
+                let this = Version {
+                    hash: change.hash(),
+                    delivered,
+                    contested: false,
+                };
+                match versions.entry((change.actor_id(), change.seq())) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(this);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let known = entry.get_mut();
+                        if known.hash == this.hash {
+                            known.delivered |= delivered;
+                        } else if delivered {
+                            *known = this;
+                        } else {
+                            known.contested = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut rivals = BTreeMap::new();
+        for &index in selected {
+            let (delivered, mut changes) = unapplied(index);
+            if delivered {
+                continue;
+            }
+            let rival = changes.find(|change| {
+                let version = &versions[&(change.actor_id(), change.seq())];
+                version.hash != change.hash() || (version.contested && !version.delivered)
+            });
+            if let Some(change) = rival {
+                rivals.insert(index, change.hash());
+            }
+        }
+        rivals
     }
 
     fn pending_group_remains_viable(&self, group: &PendingGroup) -> bool {
@@ -1049,7 +1209,7 @@ impl Incoming<'_> {
         }
         for change in &group.changes {
             let hash = change.hash();
-            if !self.graph.has_change(&hash) && self.has_actor_seq(change) {
+            if !self.graph.contains_hash(&hash) && self.has_actor_seq(change) {
                 return false;
             }
         }
@@ -1087,6 +1247,7 @@ pub(super) struct PreparedAdmission {
 }
 
 impl PreparedAdmission {
+    /// The changes to apply, dependencies first.
     pub(super) fn changes(&self) -> Vec<&Change> {
         let by_hash: HashMap<ChangeHash, &Change> = self
             .candidates
@@ -1106,28 +1267,118 @@ impl PreparedAdmission {
             .collect()
     }
 
-    pub(super) fn complete(self, attested: &mut AttestedDocument<'_>) {
+    /// Reports queued groups that each could be admitted, but not together.
+    pub(super) fn rivalry(&self) -> Option<AutomergeError> {
+        let rival = self.plan.rival?;
+        let mut changes = self.candidates.iter().flat_map(|c| &c.group.changes);
+        changes
+            .find(|change| change.hash() == rival)
+            .map(AutomergeError::duplicate_seq)
+    }
+
+    pub(super) fn into_queued_and_incoming(self) -> (Vec<PendingGroup>, Vec<PendingGroup>) {
+        let (queued, incoming): (Vec<_>, Vec<_>) = self
+            .candidates
+            .into_iter()
+            .partition(|candidate| candidate.origin == Origin::ExistingPending);
+        let groups = |candidates: Vec<CandidateGroup>| {
+            candidates
+                .into_iter()
+                .map(|candidate| candidate.group)
+                .collect()
+        };
+        (groups(queued), groups(incoming))
+    }
+
+    /// The selected groups, each after those it needs published, and the
+    /// rest.
+    pub(super) fn into_enabled_and_waiting(self) -> (Vec<PendingGroup>, Vec<PendingGroup>) {
+        let order = self.publication_order();
+        let mut groups: Vec<_> = self
+            .candidates
+            .into_iter()
+            .map(|candidate| Some(candidate.group))
+            .collect();
+        let enabled = order
+            .into_iter()
+            .filter_map(|index| groups[index].take())
+            .collect();
+        (enabled, groups.into_iter().flatten().collect())
+    }
+
+    /// The candidate indices of the selected groups.
+    fn publication_order(&self) -> Vec<usize> {
+        #[derive(Default)]
+        struct Needed {
+            unplaced: usize,
+            dependents: Vec<usize>,
+        }
+        let selected = &self.plan.selected_verified_indices;
+        let mut members: HashMap<ChangeHash, Needed> = HashMap::new();
+        for &index in selected {
+            for member in &self.verified[index].fragment.members {
+                members.entry(*member).or_default().unplaced += 1;
+            }
+        }
+        let mut missing: HashMap<usize, usize> = HashMap::new();
+        let mut ready = VecDeque::new();
+        for &index in selected {
+            let mut count = 0;
+            for hash in &self.verified[index].fragment.boundary {
+                if let Some(needed) = members.get_mut(hash) {
+                    needed.dependents.push(index);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                ready.push_back(index);
+            }
+            missing.insert(index, count);
+        }
+        let mut order = Vec::with_capacity(selected.len());
+        while let Some(index) = ready.pop_front() {
+            order.push(self.verified[index].candidate_index);
+            for member in &self.verified[index].fragment.members {
+                let needed = members.get_mut(member).expect("it was counted");
+                needed.unplaced -= 1;
+                if needed.unplaced > 0 {
+                    continue;
+                }
+                for &dependent in &needed.dependents {
+                    let count = missing.get_mut(&dependent).expect("it was counted");
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.push_back(dependent);
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    pub(super) fn complete<H: HashRetention>(self, attested: &mut AttestedDocument<'_, H>) {
+        let graph = attested.graph;
+        let node_of = |hash: &ChangeHash| {
+            graph
+                .node_by_hash(hash)
+                .expect("admitted changes are applied")
+        };
         for index in self.plan.selected_verified_indices {
             let proof = &self.verified[index].proof;
-            let newly_verified: Vec<_> = proof
+            let newly_verified: Vec<NodeIdx> = proof
                 .verified_hashes()
-                .filter(|hash| {
-                    !has_signature(
-                        attested.graph,
-                        attested.authors,
-                        &attested.state.signatures,
-                        hash,
-                    )
+                .map(node_of)
+                .filter(|node| {
+                    !has_signature(graph, attested.authors, &attested.state.signatures, *node)
                 })
-                .copied()
                 .collect();
             attested
                 .state
                 .signatures
-                .merge_verified(proof)
+                .merge_verified_with(proof, node_of)
                 .expect("admitted proof must match historical authors");
-            for hash in newly_verified {
-                attested.state.fragment_readiness.signature_added(&hash);
+            for node in newly_verified {
+                attested.state.fragment_readiness.signature_added(node);
             }
         }
         attested
@@ -1136,6 +1387,18 @@ impl PreparedAdmission {
             .include_hashes(attested.graph, self.plan.published_member_hashes);
         attested.state.reclaim_covered(attested.graph);
         attested.state.remove_published_drafts(attested.graph);
+        Self::keep_pending(
+            self.candidates,
+            &self.plan.remaining_candidate_indices,
+            attested,
+        );
+    }
+
+    fn keep_pending<H: HashRetention>(
+        candidates: Vec<CandidateGroup>,
+        remaining: &HashSet<usize>,
+        attested: &mut AttestedDocument<'_, H>,
+    ) {
         let incoming = Incoming {
             graph: attested.graph,
             ops: attested.ops,
@@ -1143,9 +1406,8 @@ impl PreparedAdmission {
             state: attested.state,
         };
         let mut pending = PendingGroups::default();
-        for (index, candidate) in self.candidates.into_iter().enumerate() {
-            if self.plan.remaining_candidate_indices.contains(&index)
-                && incoming.pending_group_remains_viable(&candidate.group)
+        for (index, candidate) in candidates.into_iter().enumerate() {
+            if remaining.contains(&index) && incoming.pending_group_remains_viable(&candidate.group)
             {
                 pending.push_dedup(candidate.group);
             }

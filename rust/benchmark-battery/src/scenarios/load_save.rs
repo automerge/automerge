@@ -1,7 +1,5 @@
 use super::SampledBenchmark;
-use benchmark_battery::automerge::{
-    Author, AutoCommit, Automerge, ChangeHash, LoadOptions, PatchLog,
-};
+use benchmark_battery::automerge::{Author, AutoCommit, Automerge, ChangeHash, LoadOptions};
 use benchmark_battery::Transactable;
 use benchmark_battery::{
     author, authors, big_paste_doc, big_random_doc, deep_history_doc, maps_in_maps_doc, masked,
@@ -152,8 +150,7 @@ fn hidden_doc(doc: Automerge) -> Automerge {
 /// Hide the last author entirely on a `masked` document. The mask changes,
 /// so the indexes are rebuilt.
 fn mask_last_author(mut doc: Automerge) -> Automerge {
-    doc.mask_author(author(N_AUTHORS - 1), &[], &mut PatchLog::inactive())
-        .unwrap();
+    doc.mask_author(author(N_AUTHORS - 1), &[]);
     doc
 }
 
@@ -161,7 +158,7 @@ fn mask_last_author(mut doc: Automerge) -> Automerge {
 /// indexes are rebuilt.
 fn reveal_last_author(mut doc: Automerge) -> Automerge {
     let last = authors().pop().unwrap();
-    doc.reveal_author(&last, &mut PatchLog::inactive()).unwrap();
+    doc.reveal_author(&last);
     doc
 }
 

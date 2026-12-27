@@ -91,7 +91,9 @@ pub struct Parent {
 #[cfg(test)]
 mod tests {
     use super::Parent;
-    use crate::{transaction::Transactable, AutoCommit, ObjId, ObjType, Prop, ReadDoc, ROOT};
+    use crate::autocommit::AutoCommit;
+    use crate::read::ReadDoc;
+    use crate::{tx::Transactable, ObjId, ObjType, Prop, ROOT};
 
     /// A list whose only element is a map that has since been deleted.
     fn deleted_only_child() -> (AutoCommit, ObjId, ObjId) {
@@ -180,7 +182,7 @@ mod tests {
         // Create a document with a list of objects, then delete one of the objects, then generate
         // a path to the deleted object.
 
-        let mut doc = crate::AutoCommit::new();
+        let mut doc = crate::autocommit::AutoCommit::new();
         let list = doc
             .put_object(crate::ROOT, "list", crate::ObjType::List)
             .unwrap();

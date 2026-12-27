@@ -1,5 +1,6 @@
+use crate::automerge::Automerge;
 use crate::legacy::{ElementId, Key, MarkData, ObjectId, OpId, OpType};
-use crate::{ActorId, Automerge, AutomergeError, Change, ChangeHash, ScalarValue};
+use crate::{ActorId, AutomergeError, Change, ChangeHash, ScalarValue};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::RngExt;
@@ -24,8 +25,14 @@ pub enum AnonymizeError {
 }
 
 /// Return a new document anonymized with a fresh random seed.
-pub fn anonymize(document: &Automerge) -> Result<Automerge, AnonymizeError> {
+pub fn anonymize(document: &crate::Automerge) -> Result<crate::Automerge, AnonymizeError> {
     Anonymization::new(rand::make_rng()).anonymize(document)
+}
+
+pub(crate) fn anonymize_doc<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+    document: &Automerge<H, S>,
+) -> Result<Automerge<H, S>, AnonymizeError> {
+    Anonymization::new(rand::make_rng()).anonymize_doc(document)
 }
 
 /// Return a new document anonymized deterministically from `seed`.
@@ -35,10 +42,20 @@ pub fn anonymize(document: &Automerge) -> Result<Automerge, AnonymizeError> {
 /// reproducing an anonymized document, or for tests which depend on the
 /// shape of the anonymized history.
 pub fn anonymize_with_seed(
-    document: &Automerge,
+    document: &crate::Automerge,
     seed: [u8; 32],
-) -> Result<Automerge, AnonymizeError> {
+) -> Result<crate::Automerge, AnonymizeError> {
     Anonymization::from_seed(seed).anonymize(document)
+}
+
+pub(crate) fn anonymize_doc_with_seed<
+    H: crate::hash_retention::Supports<S>,
+    S: crate::signing::Signing,
+>(
+    document: &Automerge<H, S>,
+    seed: [u8; 32],
+) -> Result<Automerge<H, S>, AnonymizeError> {
+    Anonymization::from_seed(seed).anonymize_doc(document)
 }
 
 struct Anonymization {
@@ -69,11 +86,22 @@ impl Anonymization {
         Self::new(StdRng::from_seed(seed))
     }
 
-    fn anonymize(mut self, document: &Automerge) -> Result<Automerge, AnonymizeError> {
-        let changes = document.get_changes(&[]);
+    fn anonymize(self, document: &crate::Automerge) -> Result<crate::Automerge, AnonymizeError> {
+        self.anonymize_doc(&document.0).map(crate::Automerge)
+    }
+
+    fn anonymize_doc<H: crate::hash_retention::Supports<S>, S: crate::signing::Signing>(
+        mut self,
+        document: &Automerge<H, S>,
+    ) -> Result<Automerge<H, S>, AnonymizeError> {
+        let changes = document.get_changes(&[])?;
         let actor_map = self.actor_map(&changes);
         let mut change_hashes = HashMap::<ChangeHash, ChangeHash>::new();
-        let mut anonymized = Automerge::new_with_encoding(document.text_encoding());
+        // replaying a change chain needs every hash; converted to `H` at the end
+        let mut anonymized =
+            Automerge::<crate::hash_retention::Full, crate::signing::Runtime>::empty(
+                document.text_encoding(),
+            );
 
         for change in changes {
             let old_hash = change.hash();
@@ -109,7 +137,7 @@ impl Anonymization {
             change_hashes.insert(old_hash, anonymized_hash);
         }
 
-        Ok(anonymized)
+        Ok(H::from_full(anonymized))
     }
 
     fn actor_map(&mut self, changes: &[Change]) -> HashMap<ActorId, ActorId> {

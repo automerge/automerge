@@ -7,24 +7,44 @@
 //! therefore converges in a single exclusion worklist pass.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
-use crate::{ChangeHash, Fragment};
+use crate::change_graph::NodeIdx;
+use crate::ChangeHash;
+
+/// A fragment: the head, its level, the nearest level-or-higher ancestors on
+/// each path, the leveled members below the head and every member. Members
+/// are those of the head's ancestry outside the boundary's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Fragment<K> {
+    pub(crate) head: K,
+    pub(crate) level: usize,
+    pub(crate) boundary: Vec<K>,
+    pub(crate) checkpoints: Vec<K>,
+    pub(crate) members: Vec<K>,
+}
+
+/// A fragment named by change hashes, as it travels.
+pub(crate) type HashFragment = Fragment<ChangeHash>;
+
+/// A fragment of the applied graph, named by node.
+pub(crate) type NodeFragment = Fragment<NodeIdx>;
 
 /// Membership in dependency-closed published history.
-pub(crate) trait PublishedHistory {
-    fn contains(&self, hash: &ChangeHash) -> bool;
+pub(crate) trait PublishedHistory<K = ChangeHash> {
+    fn contains(&self, key: &K) -> bool;
 }
 
 /// Partition of input fragment occurrences into causally admissible and waiting sets.
 #[derive(Debug)]
 #[must_use]
-pub(crate) struct Selection<'a> {
-    selected: Vec<(usize, &'a Fragment)>,
-    pending: Vec<(usize, &'a Fragment)>,
+pub(crate) struct Selection<'a, K = ChangeHash> {
+    selected: Vec<(usize, &'a Fragment<K>)>,
+    pending: Vec<(usize, &'a Fragment<K>)>,
 }
 
-impl<'a> Selection<'a> {
-    pub(crate) fn selected(&self) -> impl ExactSizeIterator<Item = &'a Fragment> + '_ {
+impl<'a, K> Selection<'a, K> {
+    pub(crate) fn selected(&self) -> impl ExactSizeIterator<Item = &'a Fragment<K>> + '_ {
         self.selected.iter().map(|(_, fragment)| *fragment)
     }
 
@@ -39,18 +59,18 @@ impl<'a> Selection<'a> {
 
 /// Select every proved fragment whose causal boundary is satisfied by `published`
 /// and/or other selected fragments.
-pub(crate) fn select_fragments<'a>(
-    published: &impl PublishedHistory,
-    fragments: &'a [Fragment],
-) -> Selection<'a> {
-    let mut counts: HashMap<ChangeHash, usize> = HashMap::new();
+pub(crate) fn select_fragments<'a, K: Copy + Eq + Hash>(
+    published: &impl PublishedHistory<K>,
+    fragments: &'a [Fragment<K>],
+) -> Selection<'a, K> {
+    let mut counts: HashMap<K, usize> = HashMap::new();
     for fragment in fragments {
         for &hash in &fragment.members {
             *counts.entry(hash).or_default() += 1;
         }
     }
 
-    let mut dependents: HashMap<ChangeHash, Vec<usize>> = HashMap::new();
+    let mut dependents: HashMap<K, Vec<usize>> = HashMap::new();
     let mut to_exclude = Vec::new();
     for (index, fragment) in fragments.iter().enumerate() {
         let members: HashSet<_> = fragment.members.iter().copied().collect();
