@@ -800,6 +800,15 @@ function progressDocument<T>(
 // bypass the proxy checks on document-level operations.
 const activeChanges = new WeakSet<Automerge>()
 
+function restoreUnchangedDocument<T>(state: InternalState<T>, scope?: Heads) {
+  state.supersededAt = undefined
+  if (scope) {
+    state.handle.integrate()
+    // Neither the trip to the old heads nor the trip back is a user edit.
+    state.handle.updateDiffCursor()
+  }
+}
+
 function _change<T>(
   doc: Doc<T>,
   source: PatchSource,
@@ -846,10 +855,7 @@ function _change<T>(
       activeChanges.delete(state.handle)
     }
     if (state.handle.pendingOps() === 0) {
-      state.supersededAt = undefined
-      if (scope) {
-        state.handle.integrate()
-      }
+      restoreUnchangedDocument(state, scope)
       return {
         newDoc: doc,
         newHeads: null,
@@ -858,8 +864,8 @@ function _change<T>(
     newHead = state.handle.commit(options.message, options.time)
     state.handle.integrate()
   } catch (e) {
-    state.supersededAt = undefined
     state.handle.rollback()
+    restoreUnchangedDocument(state, scope)
     throw e
   }
   // The change is committed, so `doc` stays superseded even if the patch
