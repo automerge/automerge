@@ -343,15 +343,16 @@ impl OpSet {
             if i.masked {
                 undo.push(SuccUndo::new(*i, None, None, None));
             } else if i.inc.is_none() {
-                delete = true;
                 let visible = self.cols.index.visible.get(i.pos);
                 let text = self.cols.index.text.values().get(i.pos);
                 let top = self.cols.index.top.values().get(i.pos);
+                // Only removing the top op leaves the register without one.
+                delete |= top == Some(true);
                 undo.push(SuccUndo::new(*i, visible, text, top));
                 self.cols.index.visible.splice(i.pos, 1, [false]);
                 self.cols.index.text.splice(i.pos, 1, [None::<u32>]);
                 self.cols.index.top.splice(i.pos, 1, [false]);
-            } else if delete && !expose {
+            } else if delete && !expose && self.cols.index.visible.get(i.pos) == Some(true) {
                 expose = true;
                 let top = self.cols.index.top.values().get(i.pos);
                 undo.push(SuccUndo::new(*i, None, None, top));

@@ -1875,6 +1875,59 @@ fn list_counter_del() -> Result<(), automerge::AutomergeError> {
     Ok(())
 }
 
+/// Merge three concurrent values for one register into `base`, in ascending
+/// op ID order, so that the last one wins.
+fn put_concurrently(base: &mut AutoCommit, obj: &ObjId, prop: Prop, values: [ScalarValue; 3]) {
+    let mut forks = vec![];
+    for (i, value) in values.into_iter().enumerate() {
+        let actor = ActorId::from([i as u8 + 1]);
+        let mut fork = base.fork().with_actor(actor).unwrap();
+        fork.put(obj, prop.clone(), value).unwrap();
+        forks.push(fork);
+    }
+    for fork in &mut forks {
+        base.merge(fork).unwrap();
+    }
+}
+
+#[test]
+fn incrementing_conflicted_counters_keeps_later_list_edits_on_the_right_element() {
+    // The increment removes "x", which sits between the two counters. The
+    // element must still be counted once when later edits look up an index.
+    let mut doc = AutoCommit::new().with_actor(ActorId::from([0])).unwrap();
+    let list = doc.put_object(ROOT, "list", ObjType::List).unwrap();
+    for (i, value) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        doc.insert(&list, i, value).unwrap();
+    }
+    let values = [ScalarValue::counter(0), "x".into(), ScalarValue::counter(0)];
+    put_concurrently(&mut doc, &list, Prop::Seq(0), values);
+
+    doc.increment(&list, 0, 1).unwrap();
+    assert_eq!(doc.length(&list), 4);
+    assert_eq!(doc.get(&list, 2).unwrap().unwrap().0, "c".into());
+
+    doc.delete(&list, 2).unwrap();
+    let expected = vec![ScalarValue::counter(1), "b".into(), "d".into()];
+    let items = |doc: &AutoCommit| -> Vec<ScalarValue> {
+        doc.list_range(&list, ..)
+            .map(|item| item.value.into_value().into_scalar().unwrap())
+            .collect()
+    };
+    assert_eq!(items(&doc), expected);
+    let loaded = AutoCommit::load(&doc.save()).unwrap();
+    assert_eq!(items(&loaded), expected);
+}
+
+#[test]
+fn incrementing_conflicted_counters_lists_a_map_key_once() {
+    let mut doc = AutoCommit::new().with_actor(ActorId::from([0])).unwrap();
+    let values = [ScalarValue::counter(0), "x".into(), ScalarValue::counter(0)];
+    put_concurrently(&mut doc, &ROOT, "key".into(), values);
+
+    doc.increment(ROOT, "key", 1).unwrap();
+    assert_eq!(doc.keys(ROOT).collect::<Vec<_>>(), ["key"]);
+}
+
 #[test]
 fn observe_counter_change_application() {
     let mut doc = AutoCommit::new();

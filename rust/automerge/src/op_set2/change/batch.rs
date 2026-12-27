@@ -1874,6 +1874,119 @@ mod tests {
     }
 
     #[test]
+    fn counter_conflicts_with_increments() {
+        let mut rng = make_rng();
+        let mut doc = AutoCommit::new().with_actor(rng.random()).unwrap();
+
+        const ROUNDS: u32 = 5;
+        const CYCLES: u32 = 5;
+        const DOCS: u32 = 4;
+        const KEYS: usize = 3;
+
+        for _ in 0..ROUNDS {
+            let list = doc.put_object(&ROOT, "list", ObjType::List).unwrap();
+            let map = doc.put_object(&ROOT, "map", ObjType::Map).unwrap();
+            for i in 0..KEYS {
+                doc.insert(&list, i, "_").unwrap();
+            }
+            let mut docs: Vec<_> = (0..DOCS)
+                .map(|_| doc.fork().with_actor(rng.random()).unwrap())
+                .collect();
+            let mut heads = vec![doc.get_heads()];
+
+            for _ in 0..CYCLES {
+                for d in &mut docs {
+                    let isolated = rng.random::<bool>();
+                    if isolated {
+                        let head = rng.random::<u32>() as usize % heads.len();
+                        d.isolate(&heads[head]);
+                    }
+                    for _ in 0..4 {
+                        let n = rng.random::<u32>();
+                        let key = format!("key{}", n as usize % KEYS);
+                        let len = d.length(&list);
+                        let index = n as usize % len.max(1);
+                        match rng.random::<u32>() % 8 {
+                            0..3 => {
+                                d.put(&map, &key, ScalarValue::counter(0)).unwrap();
+                                if len > 0 {
+                                    d.put(&list, index, ScalarValue::counter(0)).unwrap();
+                                }
+                            }
+                            3 => {
+                                d.put(&map, &key, "x").unwrap();
+                                if len > 0 {
+                                    d.put(&list, index, "x").unwrap();
+                                }
+                            }
+                            4 => {
+                                d.delete(&map, &key).unwrap();
+                                if len > 0 {
+                                    d.delete(&list, index).unwrap();
+                                }
+                                d.insert(&list, 0, "y").unwrap();
+                            }
+                            _ => {
+                                // Fails when there is no counter to increment.
+                                let _ = d.increment(&map, &key, 1);
+                                let _ = d.increment(&list, index, 1);
+                            }
+                        }
+                        d.validate_top_index();
+                    }
+                    if rng.random::<u32>() % 4 == 0 {
+                        d.rollback();
+                        d.validate_top_index();
+                    }
+                    if isolated {
+                        d.integrate();
+                        d.validate_top_index();
+                    }
+                }
+
+                for d in &mut docs {
+                    doc.merge(d).unwrap();
+                }
+                doc.validate_top_index();
+                heads.push(doc.get_heads());
+                for d in &mut docs {
+                    d.merge(&mut doc).unwrap();
+                    d.validate_top_index();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_increment_does_not_expose_a_deleted_counter() {
+        let mut doc = AutoCommit::new().with_actor([0].into()).unwrap();
+        let mut counter1 = doc.fork().with_actor([1].into()).unwrap();
+        let mut scalar = doc.fork().with_actor([2].into()).unwrap();
+        let mut counter2 = doc.fork().with_actor([3].into()).unwrap();
+        counter1.put(&ROOT, "key", ScalarValue::counter(0)).unwrap();
+        scalar.put(&ROOT, "key", "x").unwrap();
+        counter2.put(&ROOT, "key", ScalarValue::counter(0)).unwrap();
+        doc.merge(&mut counter1).unwrap();
+        doc.merge(&mut scalar).unwrap();
+        doc.merge(&mut counter2).unwrap();
+        let heads = doc.get_heads();
+
+        // Both counters are deleted after `heads`, leaving "x" as the top op.
+        counter1.delete(&ROOT, "key").unwrap();
+        counter2.delete(&ROOT, "key").unwrap();
+        doc.merge(&mut counter1).unwrap();
+        doc.merge(&mut counter2).unwrap();
+
+        // At `heads` the counters are still visible, so the increment removes
+        // "x" but must not make either deleted counter the top op.
+        doc.isolate(&heads);
+        doc.increment(&ROOT, "key", 1).unwrap();
+        doc.integrate();
+        doc.validate_top_index();
+        assert_eq!(doc.keys(&ROOT).count(), 0);
+    }
+
+    #[test]
     fn batch_multiple_changes_same_author() {
         let author = crate::Author::try_from("aabbccdd").unwrap();
         let mut doc1 =
