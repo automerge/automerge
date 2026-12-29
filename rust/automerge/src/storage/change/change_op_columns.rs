@@ -449,6 +449,8 @@ impl Iterator for ChangeOpsIter<'_> {
 pub(crate) enum ParseChangeColumnsError {
     #[error("mismatching column at {index}.")]
     MismatchingColumn { index: usize },
+    #[error("unknown column: {spec:?}")]
+    UnknownColumn { spec: ColumnSpec },
 }
 
 impl From<MismatchingColumn> for ParseChangeColumnsError {
@@ -489,7 +491,6 @@ impl TryFrom<Columns> for ChangeOpsColumns {
         let mut pred_ctr: Option<DeltaRange> = None;
         let mut expand: Option<MaybeBooleanRange> = None;
         let mut mark_name: Option<RleRange<smol_str::SmolStr>> = None;
-        let mut other = Columns::empty();
 
         for (index, col) in columns.into_iter().enumerate() {
             match (col.id(), col.col_type()) {
@@ -545,10 +546,10 @@ impl TryFrom<Columns> for ChangeOpsColumns {
                 },
                 (EXPAND_COL_ID, ColumnType::Boolean) => expand = Some(col.range().into()),
                 (MARK_NAME_COL_ID, ColumnType::String) => mark_name = Some(col.range().into()),
-                (other_type, other_col) => {
-                    tracing::warn!(typ=?other_type, id=?other_col, "unknown column");
-                    other.append(col);
-                }
+                // The hash of a change covers all of its columns, but a document only stores the
+                // ones above. If we ignored this column then we would save a document from which
+                // the change can't be rebuilt with the same hash, and so can't be loaded.
+                _ => return Err(ParseChangeColumnsError::UnknownColumn { spec: col.spec() }),
             }
         }
         let pred = OpIdListRange::new(

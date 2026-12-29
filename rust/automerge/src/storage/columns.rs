@@ -64,16 +64,6 @@ pub(crate) struct Columns {
 }
 
 impl Columns {
-    pub(crate) fn empty() -> Self {
-        Self {
-            columns: Vec::new(),
-        }
-    }
-
-    pub(crate) fn append(&mut self, col: Column) {
-        self.columns.push(col)
-    }
-
     pub(crate) fn parse2<'a, I: Iterator<Item = &'a RawColumn<compression::Uncompressed>>>(
         data_size: usize,
         cols: I,
@@ -197,6 +187,16 @@ impl ColumnLayoutParser {
                 return Err(BadColumnLayout::DuplicateColumnSpecs(column.into()));
             }
         }
+        self.last_spec = Some(column);
+        self.place_column(column, range)
+    }
+
+    /// Add a column which has passed the checks in `add_column` to the layout
+    fn place_column(
+        &mut self,
+        column: ColumnSpec,
+        range: Range<usize>,
+    ) -> Result<(), BadColumnLayout> {
         match &mut self.state {
             LayoutParserState::Ready => match column.col_type() {
                 ColumnType::Group => {
@@ -252,7 +252,7 @@ impl ColumnLayoutParser {
                 _ => {
                     self.columns.push(builder.build((0..0).into()));
                     self.state = LayoutParserState::Ready;
-                    self.add_column(column, range)
+                    self.place_column(column, range)
                 }
             },
             LayoutParserState::InGroup(id, group_state) => {
@@ -262,7 +262,7 @@ impl ColumnLayoutParser {
                         GroupParseState::InValue(b) => self.columns.push(b.finish_empty().finish()),
                     };
                     self.state = LayoutParserState::Ready;
-                    self.add_column(column, range)
+                    self.place_column(column, range)
                 } else {
                     match group_state {
                         GroupParseState::Ready(builder) => match column.col_type() {
@@ -301,7 +301,7 @@ impl ColumnLayoutParser {
                             }
                             _ => {
                                 *group_state = GroupParseState::Ready(builder.finish_empty());
-                                self.add_column(column, range)
+                                self.place_column(column, range)
                             }
                         },
                     }
