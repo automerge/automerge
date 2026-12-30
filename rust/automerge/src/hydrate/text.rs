@@ -54,9 +54,8 @@ impl Text {
                 }
                 Ok(())
             }
-            PatchAction::Mark { marks: _ } => {
-                todo!()
-            }
+            // Hydrated text does not record marks, so there is nothing to update.
+            PatchAction::Mark { .. } => Ok(()),
             p => Err(HydrateError::InvalidTextOp(p)),
         }
     }

@@ -1,3 +1,10 @@
+## Unreleased
+
+### Fixed
+
+* `hydrate::Value::apply_patches` no longer panics on `PatchAction::Mark`.
+  Hydrated values do not record marks, so the patch leaves them unchanged.
+
 ## 0.13.0
 
 ### Changed
