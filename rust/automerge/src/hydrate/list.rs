@@ -85,9 +85,8 @@ impl List {
                     .conflict = true;
                 Ok(())
             }
-            PatchAction::Mark { marks: _ } => {
-                todo!()
-            }
+            // Hydrated lists do not record marks, so there is nothing to update.
+            PatchAction::Mark { .. } => Ok(()),
             _ => Err(HydrateError::InvalidListOp),
         }
     }

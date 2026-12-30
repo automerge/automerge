@@ -21,8 +21,8 @@ use automerge::{
     hydrate,
     marks::{ExpandMark, Mark as TextMark},
     transaction::Transactable,
-    ActorId, Author, AutoCommit, Automerge, ChangeHash, LoadOptions, ObjId, ObjType, Patch,
-    PatchAction, PatchLog, ReadDoc, ScalarValue, TextEncoding, Value, ROOT,
+    ActorId, Author, AutoCommit, Automerge, ChangeHash, LoadOptions, ObjId, ObjType, PatchLog,
+    ReadDoc, ScalarValue, TextEncoding, Value, ROOT,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{TestCaseError, TestRunner};
@@ -742,13 +742,7 @@ impl Runner {
         twin.set_write_frontier_log_patches(new_policy.clone(), &mut log)
             .expect("a fresh patch log belongs to any document");
         let patches = twin.make_patches(&mut log);
-        // `hydrate::Value` cannot replay text `Mark` patches; both sides of
-        // the comparison leave marks out of the hydrated text value.
-        let replayable = patches
-            .iter()
-            .filter(|p| !(p.obj == self.text && matches!(p.action, PatchAction::Mark { .. })))
-            .cloned();
-        view.apply_patches(ENCODING, replayable).map_err(|e| {
+        view.apply_patches(ENCODING, patches.clone()).map_err(|e| {
             TestCaseError::fail(format!("twin rejected policy patches: {e} ({patches:?})"))
         })?;
         prop_assert_eq!(
@@ -838,18 +832,12 @@ impl Runner {
         let patches = self.main.diff_incremental();
         // Oracle 1: the model, maintained only from patches, equals hydrate
         // at the observed heads. Text patches also feed the rich-text model
-        // (oracle 4); `hydrate::Value` cannot replay `Mark` patches, and
-        // hydrated text values carry no marks on either side.
+        // (oracle 4), since hydrated text values carry no marks.
         for patch in patches.iter().filter(|p| p.obj == self.text) {
             self.rich.apply(patch);
         }
-        let replayable: Vec<Patch> = patches
-            .iter()
-            .filter(|p| !(p.obj == self.text && matches!(p.action, PatchAction::Mark { .. })))
-            .cloned()
-            .collect();
         self.model
-            .apply_patches(ENCODING, replayable)
+            .apply_patches(ENCODING, patches.clone())
             .map_err(|e| {
                 TestCaseError::fail(format!("model rejected patches: {e} ({patches:?})"))
             })?;
@@ -1294,20 +1282,6 @@ fn read_view(
     ))
 }
 
-/// The patches [`hydrate::Value`] can replay.
-///
-/// Note that it cannot apply `Mark` patches, since these are currently marked
-/// as `todo!()`. Hydrated values carry no marks, so dropping them loses nothing
-/// from comparisons.
-///
-/// See <https://github.com/automerge/automerge/issues/1794>.
-fn replayable(patches: &[Patch]) -> impl Iterator<Item = Patch> + '_ {
-    patches
-        .iter()
-        .filter(|p| !matches!(p.action, PatchAction::Mark { .. }))
-        .cloned()
-}
-
 /// Assert that `diff(from, to)`, replayed over the view at `from`, reaches the
 /// view at `to`. The two view points may differ in heads, write-frontier, or
 /// both, so each end of the diff can be read under a different mask.
@@ -1319,7 +1293,7 @@ fn assert_diff_replays(
     let mut replayed = doc.hydrate(Some(from.clone()));
     let patches = doc.diff(from, to);
     replayed
-        .apply_patches(ENCODING, replayable(&patches))
+        .apply_patches(ENCODING, patches.clone())
         .map_err(|e| TestCaseError::fail(format!("diff did not replay: {e} ({patches:?})")))?;
     prop_assert_eq!(
         &replayed,
