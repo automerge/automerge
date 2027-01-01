@@ -28,9 +28,34 @@ use std::ops::Range;
 /// [`RawColumn::with_max_segments`].
 const DEFAULT_MAX_SEGMENTS: usize = 4_096;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct RawSlab {
-    data: Vec<u8>,
+    storage: Vec<u8>,
+    // Only storage[start..] belongs to this slab.
+    start: usize,
+}
+
+impl Clone for RawSlab {
+    fn clone(&self) -> Self {
+        Self::new(self.bytes().to_vec())
+    }
+}
+
+impl RawSlab {
+    fn new(storage: Vec<u8>) -> Self {
+        Self { storage, start: 0 }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.storage[self.start..]
+    }
+
+    // Reclaim unused capacity geometrically as a loaded column splits.
+    fn trim(&mut self, budget: usize) {
+        if self.storage.capacity() / 2 > self.bytes().len().max(budget) {
+            *self = self.clone();
+        }
+    }
 }
 
 /// A byte arena with O(log S) random splices.
@@ -164,14 +189,14 @@ impl RawColumn {
 
         // Ensure we have at least one slab to land in.
         if self.slabs.is_empty() {
-            self.slabs.push(RawSlab { data: Vec::new() });
-            self.bit = rebuild_bit(&self.slabs, |s| s.data.len());
+            self.slabs.push(RawSlab::new(Vec::new()));
+            self.bit = rebuild_bit(&self.slabs, |s| s.bytes().len());
         }
 
         let (si, offset) = self.find_slab(index);
 
         let mut range = si..(si + 1);
-        let mut old_slab_len = self.slabs[si].data.len();
+        let mut old_slab_len = self.slabs[si].bytes().len();
         let old_weight = old_slab_len;
         let old_slab_count = self.slabs.len();
 
@@ -189,7 +214,7 @@ impl RawColumn {
         let mut remaining = overflow_del;
         let drain_start = range.end;
         while remaining > 0 && range.end < self.slabs.len() {
-            let slab_len = self.slabs[range.end].data.len();
+            let slab_len = self.slabs[range.end].bytes().len();
             if remaining >= slab_len {
                 old_slab_len += slab_len;
                 remaining -= slab_len;
@@ -228,12 +253,12 @@ impl RawColumn {
         // Update total_len from the affected range.
         self.total_len += self.slabs[range.clone()]
             .iter()
-            .map(|s| s.data.len())
+            .map(|s| s.bytes().len())
             .sum::<usize>();
         self.total_len -= old_slab_len;
         debug_assert_eq!(
             self.total_len,
-            self.slabs.iter().map(|s| s.data.len()).sum::<usize>()
+            self.slabs.iter().map(|s| s.bytes().len()).sum::<usize>()
         );
 
         // Merge undersized neighbours at the boundaries.
@@ -245,16 +270,16 @@ impl RawColumn {
         // transparent to sequential readers, so drop them before rebuilding
         // the index.
         let slabs_before_empty_cleanup = self.slabs.len();
-        self.slabs.retain(|slab| !slab.data.is_empty());
+        self.slabs.retain(|slab| !slab.bytes().is_empty());
         let removed_empty_slabs = self.slabs.len() != slabs_before_empty_cleanup;
 
         // Update BIT: point update if exactly one slab's weight changed,
         // full rebuild otherwise.
         if !removed_empty_slabs && self.slabs.len() == old_slab_count && range.len() == 1 {
-            let new_weight = self.slabs[range.start].data.len();
+            let new_weight = self.slabs[range.start].bytes().len();
             bit_point_update(&mut self.bit, range.start, old_weight, new_weight);
         } else {
-            self.bit = rebuild_bit(&self.slabs, |s| s.data.len());
+            self.bit = rebuild_bit(&self.slabs, |s| s.bytes().len());
         }
 
         Ok(())
@@ -264,7 +289,7 @@ impl RawColumn {
         if index == self.total_len {
             // Appending at the very end: land in the last slab.
             let last = self.slabs.len() - 1;
-            (last, self.slabs[last].data.len())
+            (last, self.slabs[last].bytes().len())
         } else {
             find_slab_bit(&self.bit, index, self.slabs.len())
         }
@@ -275,15 +300,15 @@ impl RawColumn {
     fn try_merge_pair(&mut self, a: usize, b: usize) -> bool {
         let max = self.max_segments;
         let min = self.max_segments / 4;
-        let Some(a_len) = self.slabs.get(a).map(|s| s.data.len()) else {
+        let Some(a_len) = self.slabs.get(a).map(|s| s.bytes().len()) else {
             return false;
         };
-        let Some(b_len) = self.slabs.get(b).map(|s| s.data.len()) else {
+        let Some(b_len) = self.slabs.get(b).map(|s| s.bytes().len()) else {
             return false;
         };
         if (a_len < min || b_len < min) && a_len + b_len <= max {
             let slab_b = self.slabs.remove(b);
-            self.slabs[a].data.extend_from_slice(&slab_b.data);
+            self.slabs[a].storage.extend_from_slice(slab_b.bytes());
             true
         } else {
             false
@@ -317,7 +342,7 @@ impl RawColumn {
     /// must give every `pos` and every `range` endpoint on a value
     /// boundary — exactly the existing splice contract. Splits only ever
     /// happen at a splice point or at the end of an inserted payload
-    /// (see `pick_split`), so no value ends up spanning a slab.
+    /// (see `splice_slab`), so no value ends up spanning a slab.
     pub fn copy_ranges<I>(&mut self, src: Self, splices: I)
     where
         I: IntoIterator<Item = Splice>,
@@ -361,7 +386,7 @@ impl RawColumn {
             if pos >= end {
                 return None;
             }
-            let data = &self.slabs[i].data;
+            let data = self.slabs[i].bytes();
             let take = (data.len() - off).min(end - pos);
             pos += take;
             at = Some((i + 1, 0));
@@ -392,16 +417,16 @@ impl RawColumn {
         let (slab_idx, offset) = find_slab_bit(&self.bit, range.start, self.slabs.len());
         let span = range.end - range.start;
         let slab = &self.slabs[slab_idx];
-        if offset + span > slab.data.len() {
+        if offset + span > slab.bytes().len() {
             return Err(PackError::InvalidValue(format!(
                 "raw get spans slab boundary: range={:?} slab={} offset={} slab_len={}",
                 range,
                 slab_idx,
                 offset,
-                slab.data.len(),
+                slab.bytes().len(),
             )));
         }
-        Ok(&slab.data[offset..offset + span])
+        Ok(&slab.bytes()[offset..offset + span])
     }
 
     // ── Iter ────────────────────────────────────────────────────────────────
@@ -452,7 +477,7 @@ impl RawColumn {
     pub fn save_to(&self, out: &mut Vec<u8>) -> Range<usize> {
         let start = out.len();
         for slab in &self.slabs {
-            out.extend_from_slice(&slab.data);
+            out.extend_from_slice(slab.bytes());
         }
         start..out.len()
     }
@@ -470,11 +495,9 @@ impl RawColumn {
         if data.is_empty() {
             return Ok(Self::with_max_segments(max_segments));
         }
-        let slab = RawSlab {
-            data: data.to_vec(),
-        };
+        let slab = RawSlab::new(data.to_vec());
         let slabs = vec![slab];
-        let bit = rebuild_bit(&slabs, |s| s.data.len());
+        let bit = rebuild_bit(&slabs, |s| s.bytes().len());
         Ok(Self {
             slabs,
             bit,
@@ -508,73 +531,48 @@ fn splice_slab(
     values: &[u8],
     max_segments: usize,
 ) -> (Vec<RawSlab>, usize) {
-    let slab_len = slab.data.len();
+    let slab_len = slab.bytes().len();
     let local_del = del.min(slab_len - index);
     let overflow_del = del - local_del;
 
-    // Predict post-splice size without committing the work yet — if the slab
-    // will overflow we want to split *before* splicing so we don't shift the
-    // suffix in place only to immediately move half of it into a new slab.
-    let new_len = slab_len - local_del + values.len();
-    if new_len <= max_segments {
-        // Fast path: in-place splice, no overflow.
-        splice_bytes(&mut slab.data, index, local_del, values);
-        return (Vec::new(), overflow_del);
-    }
-
-    let split_at = pick_split(index, values.len(), new_len);
-    if split_at == 0 || split_at == new_len {
-        // Edge split wouldn't actually reduce size — happens when a single
-        // inserted blob is itself larger than `max_segments`.  Leave the
-        // slab oversize (invariant still holds: the blob lives as one unit).
-        splice_bytes(&mut slab.data, index, local_del, values);
-        return (Vec::new(), overflow_del);
-    }
-
-    // Split first: peel the suffix (everything past the deleted region) off
-    // as its own Vec, truncate the original down to just the prefix, then
-    // distribute `values` to whichever side the balanced split picked.  This
-    // saves the in-place suffix memmove that a post-splice split would do.
-    let suffix = slab.data.split_off(index + local_del);
-    slab.data.truncate(index); // drop the deleted bytes
-
-    let right_data = if split_at == index {
-        // Split *before* the inserted bytes: left = prefix, right = values + suffix.
-        let mut right = Vec::with_capacity(values.len() + suffix.len());
-        right.extend_from_slice(values);
-        right.extend_from_slice(&suffix);
-        right
+    // Put the inserted bytes on the shorter side of the splice for the
+    // most balanced split. Ties put them on the right.
+    let suffix_len = slab_len - index - local_del;
+    let new_len = index + values.len() + suffix_len;
+    let split_before = index >= suffix_len;
+    let split_at = if split_before {
+        index
     } else {
-        // Split *after* the inserted bytes: left = prefix + values, right = suffix.
-        slab.data.extend_from_slice(values);
-        suffix
+        index + values.len()
     };
 
-    (vec![RawSlab { data: right_data }], overflow_del)
-}
-
-/// Pick the byte offset at which to split a slab that has just overflowed.
-///
-/// Two candidate splits are considered — both at splice-point boundaries,
-/// which preserves the "values never cross slabs" invariant:
-///
-/// * **before the inserted bytes**: `split = offset_before_insert`
-///   (left = prefix, right = inserted + suffix)
-/// * **after the inserted bytes**: `split = offset_before_insert + inserted_len`
-///   (left = prefix + inserted, right = suffix)
-///
-/// Returns whichever produces the more balanced result.  Ties prefer the
-/// "before" split.
-fn pick_split(offset_before_insert: usize, inserted_len: usize, total_len: usize) -> usize {
-    let split_a = offset_before_insert;
-    let imbalance_a = split_a.abs_diff(total_len - split_a);
-    let split_b = offset_before_insert + inserted_len;
-    let imbalance_b = split_b.abs_diff(total_len - split_b);
-    if imbalance_a <= imbalance_b {
-        split_a
-    } else {
-        split_b
+    // An edge split can't make the slab smaller (e.g. one large value).
+    if new_len <= max_segments || split_at == 0 || split_at == new_len {
+        splice_bytes(&mut slab.storage, slab.start + index, local_del, values);
+        slab.trim(max_segments);
+        return (Vec::new(), overflow_del);
     }
+
+    // A loaded slab may hold the entire column. Keep its allocation with
+    // the larger part of the old data and copy only the smaller part.
+    // Advancing the start avoids shifting the suffix for every insertion.
+    let right = if split_before {
+        let mut right = Vec::with_capacity(new_len - index);
+        right.extend_from_slice(values);
+        right.extend_from_slice(&slab.bytes()[index + local_del..]);
+        slab.storage.truncate(slab.start + index);
+        slab.trim(max_segments);
+        RawSlab::new(right)
+    } else {
+        let mut left = Vec::with_capacity(split_at);
+        left.extend_from_slice(&slab.bytes()[..index]);
+        left.extend_from_slice(values);
+        slab.start += index + local_del;
+        slab.trim(max_segments);
+        std::mem::replace(slab, RawSlab::new(left))
+    };
+
+    (vec![right], overflow_del)
 }
 
 // ── Iter ───────────────────────────────────────────────────────────────────
@@ -618,15 +616,15 @@ impl<'a> RawColumnIter<'a> {
             .slabs
             .get(self.slab_idx)
             .expect("RawColumnIter::take past end");
-        let available = slab.data.len() - self.offset_in_slab;
+        let available = slab.bytes().len() - self.offset_in_slab;
         assert!(
             n <= available,
             "RawColumnIter::take would cross slab boundary: want {n}, have {available}",
         );
-        let out = &slab.data[self.offset_in_slab..self.offset_in_slab + n];
+        let out = &slab.bytes()[self.offset_in_slab..self.offset_in_slab + n];
         self.offset_in_slab += n;
         self.pos += n;
-        if self.offset_in_slab >= slab.data.len() && self.slab_idx + 1 < self.slabs.len() {
+        if self.offset_in_slab >= slab.bytes().len() && self.slab_idx + 1 < self.slabs.len() {
             self.slab_idx += 1;
             self.offset_in_slab = 0;
         }
@@ -643,7 +641,7 @@ impl<'a> RawColumnIter<'a> {
                 .slabs
                 .get(self.slab_idx)
                 .expect("RawColumnIter::skip past end");
-            let available = slab.data.len() - self.offset_in_slab;
+            let available = slab.bytes().len() - self.offset_in_slab;
             if remaining < available {
                 self.offset_in_slab += remaining;
                 return;
@@ -749,8 +747,8 @@ mod tests {
         drive(&col, b"PPPPXSSSSSSSS");
         assert_eq!(col.slabs.len(), 2);
         // Better split is "after insert": left=5 bytes, right=8.
-        assert_eq!(col.slabs[0].data, b"PPPPX");
-        assert_eq!(col.slabs[1].data, b"SSSSSSSS");
+        assert_eq!(col.slabs[0].bytes(), b"PPPPX");
+        assert_eq!(col.slabs[1].bytes(), b"SSSSSSSS");
     }
 
     #[test]
@@ -764,8 +762,8 @@ mod tests {
         col.splice_slice(9, 0, b"X");
         drive(&col, b"PPPPPPPPPXS");
         assert_eq!(col.slabs.len(), 2);
-        assert_eq!(col.slabs[0].data, b"PPPPPPPPP");
-        assert_eq!(col.slabs[1].data, b"XS");
+        assert_eq!(col.slabs[0].bytes(), b"PPPPPPPPP");
+        assert_eq!(col.slabs[1].bytes(), b"XS");
     }
 
     #[test]
@@ -914,12 +912,63 @@ mod tests {
         assert_eq!(col.slabs.len(), 1);
 
         col.splice_slice(0, 0, b"X");
-        assert_eq!(col.slabs[0].data, b"X");
+        assert_eq!(col.slabs[0].bytes(), b"X");
         col.splice_slice(0, 1, b"");
 
         drive(&col, b"abcdef");
         let mut it = col.iter();
         assert_eq!(it.take(1), b"a");
+    }
+
+    #[test]
+    fn walking_forward_through_a_large_slab_keeps_space_linear() {
+        // Both a load and a bulk insertion can start with one oversized slab.
+        let data = vec![1; 128 * 1024];
+        let mut inserted = RawColumn::new();
+        inserted.splice_slice(0, 0, &data);
+        for mut col in [RawColumn::load(&data).unwrap(), inserted] {
+            // Count relocations of the last byte while the remaining suffix
+            // is oversized. Once it fits in one slab, in-place inserts are
+            // expected to shift the last byte on every edit.
+            let last = |c: &RawColumn| c.get(c.len() - 1..c.len()).as_ptr();
+            let mut moves = 0;
+            for i in 0..data.len() / 128 {
+                let tail = last(&col);
+                col.splice_slice(i * (128 + 32), 0, &[2; 32]);
+                if data.len() - i * 128 > col.max_segments && last(&col) != tail {
+                    moves += 1;
+                }
+            }
+
+            let capacity: usize = col.slabs.iter().map(|s| s.storage.capacity()).sum();
+            assert!(
+                capacity <= 3 * col.len(),
+                "{capacity} bytes for {}",
+                col.len()
+            );
+            assert!(moves < 16, "relocated the last byte {moves} times");
+            let mut iter = col.iter();
+            for value in data.chunks_exact(128) {
+                assert_eq!(iter.take(32), &[2; 32]);
+                assert_eq!(iter.take(128), value);
+            }
+        }
+    }
+
+    #[test]
+    fn editing_both_ends_of_a_split_slab_preserves_its_live_bytes() {
+        let mut col = RawColumn::load_with_max_segments(b"abcdefghijklmnop", 4).unwrap();
+        col.splice_slice(2, 1, b"XY");
+        col.splice_slice(14, 1, b"Z");
+        drive(&col, b"abXYdefghijklmZop");
+        let mut copy = col.clone();
+        // Delete across the split, then splice into the remaining middle.
+        col.splice_slice(3, 4, b"!");
+        col.splice_slice(6, 1, b"?");
+        drive(&col, b"abX!gh?jklmZop");
+        drive(&copy, b"abXYdefghijklmZop");
+        copy.splice_slice(0, 4, b"");
+        drive(&copy, b"defghijklmZop");
     }
 
     #[test]
@@ -975,10 +1024,13 @@ mod tests {
         assert_eq!(dst.save(), expected, "merged bytes");
         assert_eq!(dst.len(), expected.len(), "merged len");
         // the BIT and the slab vector must agree, and no slab may be empty
-        assert!(dst.slabs.iter().all(|s| !s.data.is_empty()), "empty slab");
+        assert!(
+            dst.slabs.iter().all(|s| !s.bytes().is_empty()),
+            "empty slab"
+        );
         assert_eq!(
             dst.bit,
-            rebuild_bit(&dst.slabs, |s| s.data.len()),
+            rebuild_bit(&dst.slabs, |s| s.bytes().len()),
             "BIT out of sync"
         );
         // every byte must still be reachable through the sequential reader
