@@ -264,13 +264,13 @@ impl RawColumn {
         // Merge undersized neighbours at the boundaries.
         let range = try_merge_range_skeleton(range, |a, b| self.try_merge_pair(a, b));
 
-        // A delete can leave an empty slab behind, for example when a tiny
-        // value is inserted at the front of a loaded oversize slab and then
-        // removed again. Empty slabs have zero weight in the BIT but are not
-        // transparent to sequential readers, so drop them before rebuilding
-        // the index.
+        // Only a pure deletion can empty the edited slab. A split leaves
+        // both sides nonempty, and later slabs are removed or only partly
+        // deleted. Sequential readers cannot step over an empty slab.
         let slabs_before_empty_cleanup = self.slabs.len();
-        self.slabs.retain(|slab| !slab.bytes().is_empty());
+        if bytes.is_empty() {
+            self.slabs.retain(|slab| !slab.bytes().is_empty());
+        }
         let removed_empty_slabs = self.slabs.len() != slabs_before_empty_cleanup;
 
         // Update BIT: point update if exactly one slab's weight changed,
