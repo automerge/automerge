@@ -1,3 +1,11 @@
+## Unreleased
+
+### Fixed
+
+* Reject documents with duplicate operation IDs or operations outside any
+  change, including deletes inferred from successors. This also applies to
+  `load_unverified_heads`, which skips only the head comparison (#1845).
+
 ## 0.13.0
 
 ### Changed
