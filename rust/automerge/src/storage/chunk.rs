@@ -327,6 +327,10 @@ impl Header {
         self.header_size..(self.header_size + self.data_len)
     }
 
+    pub(crate) fn chunk_type(&self) -> ChunkType {
+        self.chunk_type
+    }
+
     pub(crate) fn hash(&self) -> ChangeHash {
         self.hash
     }

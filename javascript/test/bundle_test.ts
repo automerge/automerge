@@ -53,6 +53,14 @@ describe("the bundle format", () => {
     }
   })
 
+  it("rejects a bundle with a damaged checksum", () => {
+    const doc = Automerge.from({ foo: "bar" })
+    const bundle = Automerge.saveBundle(doc, Automerge.getHeads(doc))
+    assert.strictEqual(Automerge.readBundle(bundle).changes.length, 1)
+    bundle[4] ^= 1 // First checksum byte, after the magic bytes.
+    assert.throws(() => Automerge.readBundle(bundle), /bad checksum/)
+  })
+
   it("should show the dependencies of a bundle", () => {
     let doc = Automerge.from({ foo: "bar" })
     const startHeads = Automerge.getHeads(doc)

@@ -278,6 +278,24 @@ describe("Automerge", () => {
       assert.deepEqual(docB2, doc2)
     })
 
+    it("rejects a damaged change and still accepts the original", () => {
+      const original = Automerge.from({ title: "hello" })
+      const change = Automerge.getLastLocalChange(original)!
+      const damaged = change.slice()
+      const offset = Buffer.from(damaged).lastIndexOf("hello")
+      assert.notEqual(offset, -1)
+      damaged[offset] ^= 2 // "hello" becomes "jello", still valid text
+
+      const doc = Automerge.init<{ title: string }>()
+      assert.throws(() => Automerge.decodeChange(damaged), /bad checksum/)
+      assert.throws(
+        () => Automerge.applyChanges(doc, [damaged]),
+        /bad checksum/,
+      )
+      const [updated] = Automerge.applyChanges(doc, [change])
+      assert.equal(updated.title, "hello")
+    })
+
     it("have many list methods", () => {
       let doc1 = Automerge.from({ list: [1, 2, 3] })
       assert.deepEqual(doc1, { list: [1, 2, 3] })

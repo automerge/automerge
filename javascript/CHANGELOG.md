@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+* `applyChanges`, `decodeChange` and `readBundle` now reject bad checksums.
+  `readBundle` also rejects other chunk types and trailing bytes (#1849).
+
 ## 3.6.0
 
 Changes since 3.5.0.
