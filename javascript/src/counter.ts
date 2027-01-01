@@ -10,6 +10,9 @@ export class Counter {
    * The current value of the counter. Inside a {@link change} callback, change
    * it with {@link Counter.increment} or {@link Counter.decrement} rather than
    * by assigning to this field.
+   *
+   * Values outside the safe integer range are returned as `bigint` at
+   * runtime, although the TypeScript declaration still says `number`.
    */
   value: number
 
@@ -40,8 +43,8 @@ export class Counter {
   }
 
   /**
-   * Returns the counter value, so that a JSON serialization of an Automerge
-   * document represents the counter simply as an integer.
+   * Returns the counter value. If the value is a `bigint`, `JSON.stringify`
+   * requires a replacer that handles it.
    */
   toJSON(): number {
     return this.value
@@ -103,7 +106,9 @@ class WriteableCounter extends Counter {
   increment(delta: number): number {
     delta = typeof delta === "number" ? delta : 1
     this.context.increment(this.objectId, this.key, delta)
-    this.value += delta
+    // Read back the exact i64 result, including wrapping and transitions
+    // between number and bigint, rather than adding in floating point.
+    this.value = this.context.get(this.objectId, this.key) as number
     return this.value
   }
 

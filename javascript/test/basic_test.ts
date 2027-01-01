@@ -917,6 +917,96 @@ describe("Automerge", () => {
     assert.deepEqual(save1, save2)
   })
 
+  describe("counters beyond the safe integer range", () => {
+    const start = Number.MAX_SAFE_INTEGER - 1
+    const large = BigInt(start) + BigInt(5)
+
+    function counters() {
+      return Automerge.from({
+        n: new Automerge.Counter(start),
+        list: [new Automerge.Counter(-start)],
+      })
+    }
+
+    it("keeps the returned and stored values exact across both boundaries", () => {
+      const doc = Automerge.change(counters(), d => {
+        const n = d.n
+        const item = d.list[0]
+        assert.strictEqual(n.increment(5), large)
+        assert.strictEqual(item.decrement(5), -large)
+        assert.strictEqual(n.value, large)
+        assert.strictEqual(item.value, -large)
+      })
+      assert.strictEqual(doc.n.value, large)
+      assert.strictEqual(doc.list[0].value, -large)
+
+      const restored = Automerge.change(doc, d => {
+        assert.strictEqual(d.n.decrement(5), start)
+        assert.strictEqual(d.list[0].increment(5), -start)
+      })
+      assert.strictEqual(restored.n.value, start)
+      assert.strictEqual(restored.list[0].value, -start)
+    })
+
+    it("can edit a counter starting at MAX_SAFE_INTEGER", () => {
+      const max = Number.MAX_SAFE_INTEGER
+      const base = Automerge.from({ n: new Automerge.Counter(max) })
+      const doc = Automerge.change(base, d => {
+        assert.strictEqual(d.n.increment(2), BigInt(max) + BigInt(2))
+      })
+      assert.strictEqual(doc.n.value, BigInt(max) + BigInt(2))
+    })
+
+    it("wraps at the signed 64-bit limit", () => {
+      const base = Automerge.from({ n: new Automerge.Counter(-(2 ** 63)) })
+      const max = BigInt("9223372036854775807")
+      const doc = Automerge.change(base, d => {
+        assert.strictEqual(d.n.decrement(1), max)
+      })
+      assert.strictEqual(doc.n.value, max)
+    })
+
+    it("applies remote increments to large counters in maps and lists", () => {
+      const base = Automerge.change(counters(), d => {
+        d.n.increment(5)
+        d.list[0].decrement(5)
+      })
+      const remote = Automerge.change(Automerge.clone(base), d => {
+        d.n.increment(2)
+        d.list[0].decrement(2)
+      })
+      const changes = Automerge.getChanges(base, remote)
+      for (const doc of [
+        Automerge.applyChanges(Automerge.clone(base), changes)[0],
+        Automerge.loadIncremental(Automerge.clone(base), changes[0]),
+      ]) {
+        assert.strictEqual(doc.n.value, large + BigInt(2))
+        assert.strictEqual(doc.list[0].value, -large - BigInt(2))
+      }
+    })
+
+    it("merges concurrent increments and leaves the document editable", () => {
+      const base = counters()
+      const a = Automerge.change(Automerge.clone(base), d => {
+        d.n.increment(5)
+        d.list[0].decrement(5)
+      })
+      const b = Automerge.change(Automerge.clone(base), d => {
+        d.n.increment(2)
+        d.list[0].decrement(2)
+      })
+      const merged = Automerge.merge(a, b)
+      assert.strictEqual(merged.n.value, large + BigInt(2))
+      assert.strictEqual(merged.list[0].value, -large - BigInt(2))
+      const edited = Automerge.change(merged, d => {
+        d.n.decrement(7)
+        d.list[0].increment(7)
+      })
+      assert.strictEqual(edited.n.value, start)
+      assert.strictEqual(edited.list[0].value, -start)
+    })
+  })
+
   it("it should be able to handle ints and floats at their limits", () => {
     let imax = BigInt("9223372036854775807")
     let imin = BigInt("-9223372036854775808")
