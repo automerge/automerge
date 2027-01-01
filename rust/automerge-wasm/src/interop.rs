@@ -1387,6 +1387,22 @@ impl Automerge {
         Ok(value)
     }
 
+    fn increment_counter(
+        &self,
+        counter: JsValue,
+        delta: i64,
+        cache: &ExportCache<'_>,
+    ) -> Result<JsValue, error::ApplyPatch> {
+        let raw = self.unwrap_scalar(counter, cache)?;
+        let old = match raw.as_f64() {
+            Some(number) => number as i64,
+            // wasm-bindgen converts a BigInt directly, without rounding through f64.
+            None => i64::try_from(raw).map_err(|_| error::ApplyPatch::IncrementNonNumeric)?,
+        };
+        let new = am::ScalarValue::counter(old.wrapping_add(delta));
+        Ok(self.export_value(alloc_scalar(&new), cache)?)
+    }
+
     pub(crate) fn apply_patch_to_array(
         &self,
         array: &Array,
@@ -1409,16 +1425,10 @@ impl Automerge {
             PatchAction::Increment { prop, value, .. } => {
                 if let Prop::Seq(index) = prop {
                     let index = *index as f64;
-                    let old_val = js_get(array, index)?.0;
-                    let old_val = self.unwrap_scalar(old_val, cache)?;
-                    if let Some(old) = old_val.as_f64() {
-                        let new_value: Value<'_> =
-                            am::ScalarValue::counter(old as i64 + *value).into();
-                        js_set(array, index, &self.export_value(alloc(&new_value), cache)?)?;
-                        Ok(())
-                    } else {
-                        Err(error::ApplyPatch::IncrementNonNumeric)
-                    }
+                    let old = js_get(array, index)?.0;
+                    let new = self.increment_counter(old, *value, cache)?;
+                    js_set(array, index, &new)?;
+                    Ok(())
                 } else {
                     Err(error::ApplyPatch::IncrementKeyInSeq)
                 }
@@ -1453,16 +1463,10 @@ impl Automerge {
             }
             PatchAction::Increment { prop, value, .. } => {
                 if let Prop::Map(key) = prop {
-                    let old_val = js_get(map, key)?.0;
-                    let old_val = self.unwrap_scalar(old_val, cache)?;
-                    if let Some(old) = old_val.as_f64() {
-                        let new_value: Value<'_> =
-                            am::ScalarValue::counter(old as i64 + *value).into();
-                        js_set(map, key, &self.export_value(alloc(&new_value), cache)?)?;
-                        Ok(())
-                    } else {
-                        Err(error::ApplyPatch::IncrementNonNumeric)
-                    }
+                    let old = js_get(map, key)?.0;
+                    let new = self.increment_counter(old, *value, cache)?;
+                    js_set(map, key, &new)?;
+                    Ok(())
                 } else {
                     Err(error::ApplyPatch::IncrementIndexInMap)
                 }
