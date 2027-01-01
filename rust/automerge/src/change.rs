@@ -220,6 +220,11 @@ impl<'a> TryFrom<&'a [u8]> for Change {
         if !remaining.is_empty() {
             return Err(LoadError::LeftoverData);
         }
+        if !chunk.checksum_valid() {
+            return Err(LoadError::Parse(Box::new(
+                crate::storage::load::Error::BadChecksum,
+            )));
+        }
         match chunk {
             Chunk::Change(c) => Self::new_from_unverified(c.into_owned(), None)
                 .map_err(|e| LoadError::Parse(Box::new(e))),
@@ -442,8 +447,29 @@ fn decode_author_footer<'a>(mut buff: &'a [u8]) -> Option<Author<'a>> {
 #[cfg(test)]
 mod tests {
     use super::{decode_author_footer, encode_author_footer};
-    use crate::Author;
+    use crate::transaction::Transactable;
+    use crate::{Author, AutoCommit, Change, ROOT};
     use proptest::prelude::*;
+
+    #[test]
+    fn standalone_change_rejects_bad_checksums() {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "title", "hello".repeat(100)).unwrap();
+        let mut change = doc.get_last_local_change().unwrap();
+        let raw = change.raw_bytes().to_vec();
+        let compressed = change.bytes().into_owned();
+        assert_ne!(raw, compressed);
+
+        for mut bytes in [raw, compressed] {
+            assert_eq!(
+                Change::try_from(bytes.as_slice()).unwrap().hash(),
+                change.hash()
+            );
+            bytes[crate::storage::MAGIC_BYTES.len()] ^= 1;
+            let err = Change::from_bytes(bytes).unwrap_err();
+            assert!(err.to_string().contains("bad checksum"));
+        }
+    }
 
     /// Author byte lengths that cross the leb128 single-byte boundary
     /// (127/128), so the length prefix is sometimes multi-byte.

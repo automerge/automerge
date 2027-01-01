@@ -1,3 +1,10 @@
+## Unreleased
+
+### Fixed
+
+* `Change::from_bytes` and `Bundle::try_from` now reject bad checksums.
+  Standalone bundles must contain exactly one bundle chunk (#1849).
+
 ## 0.13.0
 
 ### Changed

@@ -2,7 +2,7 @@ use crate::change_graph::ChangeGraph;
 use crate::op_set2::change::{ActorMapper, BuildChangeMetadata};
 use crate::op_set2::OpSet;
 use crate::storage::change::{Unverified, Verified};
-use crate::storage::{parse, Header};
+use crate::storage::{parse, ChunkType, Header};
 use crate::types::{ActorId, ChangeHash};
 use crate::{AutomergeError, Change};
 
@@ -159,6 +159,18 @@ impl<'a> TryFrom<&'a [u8]> for Bundle {
         let input = parse::Input::new(bytes);
         let (i, header) = Header::parse::<crate::storage::chunk::error::Header>(input)
             .map_err(|e| InvalidBundle(format!("invalid header: {}", e)))?;
+        if header.chunk_type() != ChunkType::Bundle {
+            return Err(InvalidBundle("wrong chunk type".into()));
+        }
+        if !header.checksum_valid() {
+            return Err(InvalidBundle(
+                crate::storage::load::Error::BadChecksum.to_string(),
+            ));
+        }
+        // BundleStorage expects the entire input to be exactly one chunk.
+        if header.data_bytes().end != bytes.len() {
+            return Err(InvalidBundle("leftover data after parsing".into()));
+        }
         let (_i, bundle) = BundleStorage::parse_following_header(i, header)
             .map_err(|e| InvalidBundle(format!("invalid contents: {}", e)))?;
         let verified = bundle
@@ -178,6 +190,39 @@ pub struct InvalidBundle(String);
 mod test {
     use crate::transaction::Transactable;
     use crate::{ActorId, Automerge, Change, ROOT};
+
+    #[test]
+    fn standalone_bundle_requires_one_valid_bundle_chunk() {
+        use crate::storage::{chunk, parse, Bundle, ChunkType, Header, MAGIC_BYTES};
+
+        let mut doc = Automerge::new();
+        let mut tx = doc.transaction();
+        tx.put(ROOT, "title", "hello").unwrap();
+        let (Some(hash), _) = tx.commit() else {
+            panic!()
+        };
+        let bundle = doc.bundle([hash]).unwrap();
+        let bytes = bundle.bytes();
+        assert_eq!(Bundle::try_from(bytes).unwrap().bytes(), bytes);
+
+        let mut damaged = bytes.to_vec();
+        damaged[MAGIC_BYTES.len()] ^= 1;
+        let err = Bundle::try_from(damaged.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("bad checksum"));
+
+        // Keep the bundle body and use a valid checksum for the wrong type.
+        let (body, _) = Header::parse::<chunk::error::Header>(parse::Input::new(bytes)).unwrap();
+        let mut mistyped = Vec::new();
+        Header::new(ChunkType::Change, body.unconsumed_bytes()).write(&mut mistyped);
+        mistyped.extend_from_slice(body.unconsumed_bytes());
+        let err = Bundle::try_from(mistyped.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("wrong chunk type"));
+
+        let mut trailing = bytes.to_vec();
+        trailing.push(0);
+        let err = Bundle::try_from(trailing.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("leftover data"));
+    }
 
     /// Regression for wire-byte determinism, not just document convergence.
     /// Two actors concurrently delete the same prior write. The bundle builder
