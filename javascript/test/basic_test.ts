@@ -917,6 +917,33 @@ describe("Automerge", () => {
     assert.deepEqual(save1, save2)
   })
 
+  it("stores the same numeric type in direct and nested writes", () => {
+    for (const [n, type] of [
+      [0, "int"],
+      [-0, "f64"],
+      [-1, "int"],
+      [Number.MIN_SAFE_INTEGER, "int"],
+      [-0.5, "f64"],
+    ] as const) {
+      const doc = Automerge.change(Automerge.init<any>(), d => {
+        d.direct = n
+        d.map = { n }
+        d.list = [n, null]
+        d.list[1] = n
+        d.list.push(n)
+        d.list.splice(1, 0, n)
+      })
+      for (const copy of [doc, Automerge.load(Automerge.save(doc))]) {
+        const backend = Automerge.getBackend(copy)
+        assert.deepStrictEqual(backend.getWithType("/", "direct"), [type, n])
+        assert.deepStrictEqual(backend.getWithType("/map", "n"), [type, n])
+        for (let i = 0; i < 4; i++) {
+          assert.deepStrictEqual(backend.getWithType("/list", i), [type, n])
+        }
+      }
+    }
+  })
+
   it("it should be able to handle ints and floats at their limits", () => {
     let imax = BigInt("9223372036854775807")
     let imin = BigInt("-9223372036854775808")

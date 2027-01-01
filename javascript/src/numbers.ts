@@ -7,8 +7,8 @@ import { INT, UINT, F64 } from "./constants.js"
  * integer.
  *
  * @remarks
- * Plain JavaScript numbers are stored as integers when they are whole and as
- * 64-bit floats otherwise. Assign an `Int`, {@link Uint} or {@link Float64}
+ * Plain safe integers are stored as integers, except for `-0`, which is
+ * stored as a 64-bit float. Assign an `Int`, {@link Uint} or {@link Float64}
  * inside a {@link change} callback to choose the stored type explicitly. When
  * read back from the document the value is a plain `number`.
  *

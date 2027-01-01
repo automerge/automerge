@@ -542,6 +542,20 @@ describe("Automerge", () => {
       assert.deepEqual(C.text(At), "hell! world");
     });
 
+    it("stores zero and negative safe integers as ints, except for -0", () => {
+      const doc: Automerge = create({ actor: "aabbcc" });
+      for (const [n, type] of [
+        [0, "int"],
+        [-0, "f64"],
+        [-1, "int"],
+        [Number.MIN_SAFE_INTEGER, "int"],
+        [Number.MIN_SAFE_INTEGER - 1, "f64"],
+      ] as const) {
+        doc.put("_root", "n", n);
+        assert.deepStrictEqual(doc.getWithType("_root", "n"), [type, n]);
+      }
+    });
+
     it("should round floats to an int if they're exactly that integer", () => {
       const doc: Automerge = create({ actor: "aabbcc" });
       // Highest double that isn't 1.0
