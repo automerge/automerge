@@ -92,6 +92,7 @@ pub(crate) struct ChangeCollector<'a> {
     pub(crate) builders: Vec<ChangeBuilder<'a>>,
     last: Option<(ObjId, KeyRef<'a>)>,
     preds: HashMap<OpId, Vec<OpId>>,
+    has_unowned_ops: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -130,6 +131,10 @@ pub(crate) struct ChangeBuilder<'a> {
 enum OpEncoderStrategy<'a> {
     Ops(VecEncoder<'a>),
     Enc(Box<ProgressiveEncoder<'a>>),
+    // Keep the range intact for builders_index until finish reports the error.
+    DuplicateOp {
+        num_ops: u64,
+    },
     #[default]
     Null, // this can be removed if we can consume the builder on finnish
 }
@@ -160,15 +165,21 @@ impl<'a> OpEncoderStrategy<'a> {
         match self {
             Self::Ops(v) => v.num_ops(),
             Self::Enc(e) => e.num_ops,
+            Self::DuplicateOp { num_ops } => *num_ops,
             Self::Null => 0,
         }
     }
 
     fn add(&mut self, index: usize, op: OpBuilder<'a>) {
-        match self {
-            Self::Ops(v) => v.add(index, op),
-            Self::Enc(e) => e.add(index, op),
-            Self::Null => (),
+        let inserted = match self {
+            Self::Ops(v) => v.insert(index, op),
+            Self::Enc(e) => e.insert(index, op),
+            Self::DuplicateOp { .. } | Self::Null => return,
+        };
+        if !inserted {
+            *self = Self::DuplicateOp {
+                num_ops: self.num_ops(),
+            };
         }
     }
 
@@ -181,6 +192,7 @@ impl<'a> OpEncoderStrategy<'a> {
         match self {
             Self::Ops(mut v) => v.finish(change, mapper),
             Self::Enc(e) => Ok(e.finish(change, mapper)),
+            Self::DuplicateOp { .. } => Err(Error::DuplicateOp),
             Self::Null => Err(Error::InvalidState),
         }
     }
@@ -294,9 +306,8 @@ impl<'a> VecEncoder<'a> {
         self.data.len() as u64
     }
 
-    fn add(&mut self, index: usize, op: OpBuilder<'a>) {
-        assert!(self.data[index].is_none());
-        self.data[index] = Some(op);
+    fn insert(&mut self, index: usize, op: OpBuilder<'a>) -> bool {
+        self.data[index].replace(op).is_none()
     }
 
     fn finish(
@@ -382,7 +393,10 @@ impl<'a> ProgressiveEncoder<'a> {
         }
     }
 
-    fn add(&mut self, index: usize, op: OpBuilder<'a>) {
+    fn insert(&mut self, index: usize, op: OpBuilder<'a>) -> bool {
+        if index < self.len {
+            return false; // Already encoded.
+        }
         self.process_op(&op);
         if index == self.len {
             self.append(op);
@@ -391,8 +405,9 @@ impl<'a> ProgressiveEncoder<'a> {
                 self.append(op);
                 self.len += 1;
             }
+            true
         } else {
-            self.queue.insert(index, op);
+            self.queue.insert(index, op).is_none()
         }
     }
 
@@ -642,6 +657,7 @@ impl<'a> ChangeCollector<'a> {
             builders,
             last: None,
             preds: HashMap::default(),
+            has_unowned_ops: false,
         })
     }
 
@@ -817,6 +833,10 @@ impl<'a> ChangeCollector<'a> {
     pub(crate) fn add(&mut self, op: OpBuilder<'a>) {
         if let Some(index) = self.builders_index(op.id) {
             self.builders[index].add(op);
+        } else {
+            // Partial extraction can encounter operations outside the requested
+            // changes. Only full document reconstruction (collect) rejects them.
+            self.has_unowned_ops = true;
         }
     }
 
@@ -837,14 +857,14 @@ impl<'a> ChangeCollector<'a> {
 
     pub(crate) fn flush_deletes(&mut self) {
         if let Some((obj, key)) = self.last.take() {
-            for (id, pred) in &self.preds {
-                let op = Op::del(*id, obj, key.clone());
-                let op = op.build(pred.to_vec());
-                if let Some(index) = self.builders_index(op.id) {
-                    self.builders[index].add(op);
-                }
+            if self.preds.is_empty() {
+                return;
             }
-            self.preds.clear();
+            let mut preds = std::mem::take(&mut self.preds);
+            for (id, pred) in preds.drain() {
+                self.add(Op::del(id, obj, key.clone()).build(pred));
+            }
+            self.preds = preds;
         }
     }
 
@@ -895,9 +915,8 @@ impl<'a> ChangeCollector<'a> {
             }
 
             let all_deps = BundleDeps::new(num_changes, &changes, deps);
-            let change = self.builders[change.builder]
-                .finish(&change, &all_deps, &mut self.mapper)
-                .unwrap();
+            let change =
+                self.builders[change.builder].finish(&change, &all_deps, &mut self.mapper)?;
 
             changes.push(Change::from(change));
         }
@@ -906,6 +925,10 @@ impl<'a> ChangeCollector<'a> {
 
     pub(crate) fn collect(mut self, op_set: &OpSet) -> Result<CollectedChanges, Error> {
         self.flush_deletes();
+        // Operation ownership is structural, even when head verification is disabled.
+        if self.has_unowned_ops {
+            return Err(Error::UnownedOp);
+        }
 
         let num_actors = op_set.actors.len();
         let mut max_ops = vec![0; num_actors];

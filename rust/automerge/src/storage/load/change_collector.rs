@@ -10,6 +10,10 @@ pub(crate) enum Error {
     IncorrectMaxOp,
     #[error("missing ops")]
     MissingOps,
+    #[error("operation outside any change")]
+    UnownedOp,
+    #[error("duplicate operation ID")]
+    DuplicateOp,
     #[error("missing ops")]
     MissingDep(#[from] crate::change_graph::MissingDep),
 }

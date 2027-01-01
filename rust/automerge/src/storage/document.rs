@@ -506,3 +506,130 @@ impl std::fmt::Debug for MismatchedHeads {
 }
 
 use super::load::VerificationMode;
+
+#[cfg(test)]
+mod reconstruction_tests {
+    use super::{CompressConfig, Document, ReconstructError};
+    use crate::op_set2::{KeyRef, OpSet};
+    use crate::storage::load::change_collector::Error;
+    use crate::{transaction::Transactable, Automerge, ReadDoc, TextEncoding, ROOT};
+
+    fn single_put() -> Automerge {
+        let mut doc = Automerge::new();
+        let mut tx = doc.transaction();
+        tx.put(ROOT, "x", true).unwrap();
+        tx.commit();
+        doc
+    }
+
+    // Use the original change graph and heads with the later operation columns.
+    // The checksum and the reconstructed head hash still match (#1845).
+    fn assert_unowned_op_rejected(snapshot: Document<'_>) {
+        assert!(matches!(
+            snapshot.reconstruct_changes(TextEncoding::UnicodeCodePoint),
+            Err(ReconstructError::InvalidChanges(Error::UnownedOp))
+        ));
+        let bytes = snapshot.into_bytes();
+        assert!(Automerge::load(&bytes).is_err());
+        assert!(Automerge::load_unverified_heads(&bytes).is_err());
+
+        // Incremental load into a nonempty document skips an invalid chunk.
+        let mut receiver = single_put();
+        let heads = receiver.get_heads();
+        assert_eq!(receiver.load_incremental(&bytes).unwrap(), 0);
+        assert_eq!(receiver.get_heads(), heads);
+    }
+
+    #[test]
+    fn rejects_unowned_put() {
+        let mut doc = single_put();
+        let graph = doc.change_graph.clone();
+        let mut tx = doc.transaction();
+        tx.put(ROOT, "y", true).unwrap();
+        tx.commit();
+        assert_unowned_op_rejected(Document::new(&doc.ops, &graph, CompressConfig::None));
+    }
+
+    #[test]
+    fn rejects_unowned_delete() {
+        let mut doc = single_put();
+        let graph = doc.change_graph.clone();
+        let mut tx = doc.transaction();
+        tx.delete(ROOT, "x").unwrap();
+        tx.commit();
+        assert_unowned_op_rejected(Document::new(&doc.ops, &graph, CompressConfig::None));
+    }
+
+    #[test]
+    fn rejects_duplicate_operation_ids() {
+        // Exercise both encoders, including the progressive encoder's queue.
+        for extra in [0, 1000] {
+            let mut doc = Automerge::new();
+            let mut tx = doc.transaction();
+            tx.put(ROOT, "z", true).unwrap();
+            tx.put(ROOT, "b", true).unwrap();
+            for i in 0..extra {
+                tx.put(ROOT, format!("c{i}"), true).unwrap();
+            }
+            tx.commit();
+            let mut ops: Vec<_> = doc.ops.iter().collect();
+            // The second op (b) is queued until the first (z) arrives.
+            // Repeat b while queued, or z after it has been encoded.
+            for (index, at, key) in [(0, 0, "a"), (ops.len() - 1, ops.len(), "zz")] {
+                let mut duplicate = ops[index].clone();
+                duplicate.key = KeyRef::Map(key.into());
+                ops.insert(at, duplicate);
+                let set = OpSet::from_doc_ops(doc.ops.actors.to_vec(), ops.iter().cloned());
+                assert_duplicate_rejected(&doc, &set);
+                ops.remove(at);
+            }
+        }
+    }
+
+    fn assert_duplicate_rejected(doc: &Automerge, ops: &OpSet) {
+        let snapshot = Document::new(ops, &doc.change_graph, CompressConfig::None);
+        assert!(matches!(
+            snapshot.reconstruct_changes(TextEncoding::UnicodeCodePoint),
+            Err(ReconstructError::InvalidChanges(Error::DuplicateOp))
+        ));
+        let bytes = snapshot.into_bytes();
+        assert!(Automerge::load(&bytes).is_err());
+        assert!(Automerge::load_unverified_heads(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_delete_reusing_a_put_id() {
+        for extra in [0, 1000] {
+            let mut doc = Automerge::new();
+            let mut tx = doc.transaction();
+            tx.put(ROOT, "a", true).unwrap();
+            tx.delete(ROOT, "a").unwrap();
+            tx.put(ROOT, "b", true).unwrap();
+            for i in 0..extra {
+                tx.put(ROOT, format!("c{i}"), true).unwrap();
+            }
+            tx.commit();
+            let mut ops: Vec<_> = doc.ops.iter().collect();
+            // The delete of a is reconstructed from its successor ID.
+            ops[1].id = ops[0].succ().next().unwrap();
+            let set = OpSet::from_doc_ops(doc.ops.actors.to_vec(), ops.into_iter());
+            assert_duplicate_rejected(&doc, &set);
+        }
+    }
+
+    #[test]
+    fn partial_extraction_skips_unrequested_operations_and_deletes() {
+        let mut doc = single_put();
+        let put = doc.get_heads()[0];
+        let mut tx = doc.transaction();
+        tx.delete(ROOT, "x").unwrap();
+        let delete = tx.commit().0.unwrap();
+        let doc = Automerge::load(&doc.save()).unwrap();
+        // Extracting the put encounters its successor, and extracting the
+        // delete needs the predecessor even though it belongs to the put.
+        assert_eq!(doc.get_change_by_hash(&put).unwrap().hash(), put);
+        let changes = doc.get_changes(&[put]);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].hash(), delete);
+    }
+}

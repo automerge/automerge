@@ -1376,7 +1376,9 @@ impl Automerge {
 
     /// Load a document without verifying the head hashes
     ///
-    /// This is useful for debugging as it allows you to examine a corrupted document.
+    /// This allows inspection when the stored heads differ from the reconstructed
+    /// heads. Only that comparison is skipped. Structural checks still apply:
+    /// operation IDs must be unique and belong to a change.
     ///
     /// The resulting document is only intended for inspection (e.g. with
     /// [`ReadDoc`] methods). Because the stored heads may not correspond to the
